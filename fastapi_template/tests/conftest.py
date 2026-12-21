@@ -151,8 +151,8 @@ def docker_services(  # noqa: PLR0913 - pytest fixture params can't be restructu
             # First worker - start Docker
             if docker_setup:
                 setup_commands = [docker_setup] if isinstance(docker_setup, str) else docker_setup
-                for command in setup_commands:
-                    docker_compose.execute(command)
+                for setup_cmd in setup_commands:
+                    docker_compose.execute(setup_cmd)
             ready_file.write_text("ready")
 
     # All workers can now use the services
@@ -168,8 +168,8 @@ def docker_services(  # noqa: PLR0913 - pytest fixture params can't be restructu
             # Last worker - clean up Docker
             if docker_cleanup:
                 cleanup_commands = [docker_cleanup] if isinstance(docker_cleanup, str) else docker_cleanup
-                for command in cleanup_commands:
-                    docker_compose.execute(command)
+                for cleanup_cmd in cleanup_commands:
+                    docker_compose.execute(cleanup_cmd)
             # Clean up marker files for next test run
             ready_file.unlink(missing_ok=True)
             refcount_file.unlink(missing_ok=True)
