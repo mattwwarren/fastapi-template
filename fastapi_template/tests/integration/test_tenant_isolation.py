@@ -10,18 +10,24 @@ a critical security boundary. These tests ensure:
 5. Query filters are applied to prevent data leaks
 """
 
+from collections.abc import AsyncGenerator
 from http import HTTPStatus
 from typing import cast
 from uuid import UUID
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import FastAPI
+from fastapi_pagination import add_pagination
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 
+from fastapi_template.api import organizations as organizations_api
+from fastapi_template.api.routes import router as api_router
 from fastapi_template.core.tenants import TenantContext, add_tenant_filter
+from fastapi_template.db.session import get_session
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
@@ -93,6 +99,18 @@ async def org_c_without_user(session: AsyncSession) -> Organization:
     session.add(org_c)
     await session.commit()
     return org_c
+
+
+@pytest.fixture
+async def scoped_list_seed(
+    org_a_with_user_a: tuple[Organization, User],
+    org_b_with_user_b: tuple[Organization, User],
+    org_c_without_user: Organization,
+) -> tuple[Organization, User, User, Organization]:
+    """Return the users and organizations used by the list snapshot test."""
+    org_a, user_a = org_a_with_user_a
+    _org_b, user_b = org_b_with_user_b
+    return org_a, user_a, user_b, org_c_without_user
 
 
 class TestTenantIsolationDocuments:
@@ -432,3 +450,176 @@ class TestTenantIsolationMiddlewareIntegration:
         # Result should be a paginated response with items list
         assert "items" in result
         assert isinstance(result["items"], list)
+
+
+class TestScopedLists:
+    """Verify organization and membership collections follow caller membership."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/organizations", "/memberships"])
+    async def test_anonymous_list_requires_tenant_context(
+        self,
+        path: str,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        app = FastAPI()
+        app.include_router(api_router)
+        add_pagination(app)
+
+        async def get_test_session() -> AsyncGenerator[AsyncSession]:
+            async with session_maker() as test_session:
+                yield test_session
+
+        app.dependency_overrides[get_session] = get_test_session
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as anonymous_client:
+            response = await anonymous_client.get(path)
+
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert "items" not in response.json()
+
+    @pytest.mark.asyncio
+    async def test_lists_exclude_other_organizations_and_page_totals_are_scoped(
+        self,
+        client: AsyncClient,
+        org_a_with_user_a: tuple[Organization, User],
+        org_b_with_user_b: tuple[Organization, User],
+    ) -> None:
+        org_a, user_a = org_a_with_user_a
+        _org_b, _user_b = org_b_with_user_b
+        assert org_a.id is not None
+        assert user_a.id is not None
+        headers = {"X-Test-User-ID": str(user_a.id), "X-Test-Org-ID": str(org_a.id)}
+
+        organizations_response = await client.get("/organizations", headers=headers)
+        assert organizations_response.status_code == HTTPStatus.OK
+        organization_page = organizations_response.json()
+        assert organization_page["total"] == 1
+        assert {item["id"] for item in organization_page["items"]} == {str(org_a.id)}
+        assert {user["id"] for item in organization_page["items"] for user in item["users"]} == {str(user_a.id)}
+
+        memberships_response = await client.get("/memberships", headers=headers)
+        assert memberships_response.status_code == HTTPStatus.OK
+        membership_page = memberships_response.json()
+        assert membership_page["total"] == 1
+        assert {(item["organization_id"], item["user_id"]) for item in membership_page["items"]} == {
+            (str(org_a.id), str(user_a.id))
+        }
+
+        for path in ("/organizations", "/memberships"):
+            page_two = await client.get(path, params={"page": 2, "size": 1}, headers=headers)
+            assert page_two.status_code == HTTPStatus.OK
+            assert page_two.json()["total"] == 1
+            assert page_two.json()["items"] == []
+
+    @pytest.mark.asyncio
+    async def test_lists_include_peers_in_every_caller_organization(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        org_a_with_user_a: tuple[Organization, User],
+        org_b_with_user_b: tuple[Organization, User],
+        org_c_without_user: Organization,
+    ) -> None:
+        org_a, user_a = org_a_with_user_a
+        _org_b, user_b = org_b_with_user_b
+        assert org_a.id is not None
+        assert org_c_without_user.id is not None
+        assert user_a.id is not None
+        assert user_b.id is not None
+        session.add_all(
+            [
+                Membership(user_id=user_a.id, organization_id=org_c_without_user.id),
+                Membership(user_id=user_b.id, organization_id=org_c_without_user.id),
+            ]
+        )
+        await session.commit()
+        headers = {"X-Test-User-ID": str(user_a.id), "X-Test-Org-ID": str(org_a.id)}
+
+        organizations_response = await client.get("/organizations", headers=headers)
+        assert organizations_response.status_code == HTTPStatus.OK
+        organization_page = organizations_response.json()
+        organizations_by_id = {item["id"]: item for item in organization_page["items"]}
+        assert organization_page["total"] == 2
+        assert set(organizations_by_id) == {str(org_a.id), str(org_c_without_user.id)}
+        assert {user["id"] for user in organizations_by_id[str(org_a.id)]["users"]} == {str(user_a.id)}
+        assert {user["id"] for user in organizations_by_id[str(org_c_without_user.id)]["users"]} == {
+            str(user_a.id),
+            str(user_b.id),
+        }
+
+        memberships_response = await client.get("/memberships", headers=headers)
+        assert memberships_response.status_code == HTTPStatus.OK
+        membership_page = memberships_response.json()
+        assert membership_page["total"] == 3
+        assert {(item["organization_id"], item["user_id"]) for item in membership_page["items"]} == {
+            (str(org_a.id), str(user_a.id)),
+            (str(org_c_without_user.id), str(user_a.id)),
+            (str(org_c_without_user.id), str(user_b.id)),
+        }
+
+    @pytest.mark.asyncio
+    async def test_organization_expansion_uses_same_snapshot_as_pagination(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        scoped_list_seed: tuple[Organization, User, User, Organization],
+    ) -> None:
+        org_a, user_a, user_b, org_c_without_user = scoped_list_seed
+        assert org_a.id is not None
+        assert org_c_without_user.id is not None
+        assert user_a.id is not None
+        assert user_b.id is not None
+        org_c_id = org_c_without_user.id
+        user_a_id = user_a.id
+        user_b_id = user_b.id
+        session.add(Membership(user_id=user_a.id, organization_id=org_c_without_user.id))
+        await session.commit()
+        headers = {"X-Test-User-ID": str(user_a.id), "X-Test-Org-ID": str(org_a.id)}
+        real_lookup = organizations_api.list_users_for_organizations
+        expansion_reached = False
+
+        async def revoke_and_expand(
+            request_session: AsyncSession,
+            organization_ids: list[UUID],
+        ) -> dict[UUID, list[User]]:
+            nonlocal expansion_reached
+            expansion_reached = True
+            assert org_c_id in organization_ids
+            async with session_maker() as writer:
+                await writer.execute(
+                    delete(Membership).where(
+                        col(Membership.user_id) == user_a_id,
+                        col(Membership.organization_id) == org_c_id,
+                    )
+                )
+                writer.add(Membership(user_id=user_b_id, organization_id=org_c_id))
+                await writer.commit()
+            return await real_lookup(request_session, organization_ids)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(organizations_api, "list_users_for_organizations", revoke_and_expand)
+            in_flight_response = await client.get("/organizations", headers=headers)
+
+        assert expansion_reached
+        assert in_flight_response.status_code == HTTPStatus.OK
+        in_flight_page = in_flight_response.json()
+        assert in_flight_page["total"] == 2
+        in_flight_by_id = {item["id"]: item for item in in_flight_page["items"]}
+        assert set(in_flight_by_id) == {str(org_a.id), str(org_c_without_user.id)}
+        assert {
+            organization_id: {user["id"] for user in item["users"]}
+            for organization_id, item in in_flight_by_id.items()
+        } == {str(org_a.id): {str(user_a.id)}, str(org_c_without_user.id): {str(user_a.id)}}
+
+        organizations_response = await client.get("/organizations", headers=headers)
+        memberships_response = await client.get("/memberships", headers=headers)
+        assert organizations_response.status_code == HTTPStatus.OK
+        assert memberships_response.status_code == HTTPStatus.OK
+        assert organizations_response.json()["total"] == 1
+        assert {item["id"] for item in organizations_response.json()["items"]} == {str(org_a.id)}
+        assert memberships_response.json()["total"] == 1
+        assert {(item["organization_id"], item["user_id"]) for item in memberships_response.json()["items"]} == {
+            (str(org_a.id), str(user_a.id))
+        }

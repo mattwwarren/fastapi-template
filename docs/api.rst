@@ -1,6 +1,23 @@
 API Reference
 =============
 
+Tenant-scoped collection endpoints
+----------------------------------
+
+``GET /organizations`` and ``GET /memberships`` require tenant context with an
+authenticated user ID. They return HTTP 401 when that context is absent. The
+organization list includes every organization the user belongs to. The
+membership list includes memberships in those organizations, including other
+members of the same organization. Pagination totals count only visible rows.
+
+Each request reads its page and, for organizations, expanded users from one
+PostgreSQL ``REPEATABLE READ`` snapshot. A membership change committed before
+the first snapshot-taking query is reflected in that request. A revocation
+committed after the snapshot begins may remain visible to the in-flight
+request, which finishes with a consistent view; the next request observes the
+revocation. The runnable template does not enable tenant middleware by default,
+so deployments must provide tenant context for these endpoints.
+
 Core modules (auto-documented):
 
 .. automodule:: fastapi_template.main

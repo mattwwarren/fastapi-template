@@ -5,6 +5,7 @@ from uuid import UUID
 
 from sqlalchemy import CursorResult, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import Select
 from sqlmodel import col
 
 from fastapi_template.core.config import settings
@@ -17,6 +18,11 @@ from fastapi_template.models.membership import (
     MembershipCreate,
     MembershipUpdate,
 )
+
+
+def user_org_ids_stmt(user_id: UUID) -> Select[tuple[UUID]]:
+    """Build a query for organization IDs visible through the user's memberships."""
+    return select(col(Membership.organization_id)).where(col(Membership.user_id) == user_id)
 
 
 async def get_membership(session: AsyncSession, membership_id: UUID) -> Membership | None:

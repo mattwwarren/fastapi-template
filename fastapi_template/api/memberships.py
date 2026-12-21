@@ -5,7 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, status
 from fastapi_pagination import Page
 from fastapi_pagination.ext.sqlalchemy import apaginate
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col
 
@@ -25,6 +25,7 @@ from fastapi_template.services.membership_service import (
     delete_membership,
     get_membership,
     update_membership,
+    user_org_ids_stmt,
 )
 from fastapi_template.services.organization_service import get_organization
 from fastapi_template.services.user_service import get_user
@@ -72,8 +73,15 @@ async def create_membership_endpoint(
 async def list_memberships_endpoint(
     session: SessionDep,
     params: ParamsDep,
+    tenant: TenantDep,
 ) -> Page[MembershipRead]:
-    return await apaginate(session, select(Membership).order_by(col(Membership.created_at)), params)
+    await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+    statement = (
+        select(Membership)
+        .where(col(Membership.organization_id).in_(user_org_ids_stmt(tenant.user_id)))
+        .order_by(col(Membership.created_at))
+    )
+    return await apaginate(session, statement, params)
 
 
 @router.patch("/{membership_id}", response_model=MembershipRead)
