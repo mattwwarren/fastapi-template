@@ -18,6 +18,16 @@ request, which finishes with a consistent view; the next request observes the
 revocation. The runnable template does not enable tenant middleware by default,
 so deployments must provide tenant context for these endpoints.
 
+Validation error responses
+--------------------------
+
+Request validation errors return HTTP 422 with ``Request validation failed``.
+Internal Pydantic validation errors return HTTP 422 with ``Data validation failed``.
+Both use the validation envelope with ``status_code`` 422,
+``error_code`` ``VALIDATION_ERROR``, a ``message``, and a ``details`` array.
+Each detail contains only ``loc``, ``msg``, and ``type``. Rejected input and
+exception context are omitted.
+
 Core modules (auto-documented):
 
 .. automodule:: fastapi_template.main

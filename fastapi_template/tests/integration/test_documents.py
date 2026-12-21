@@ -60,7 +60,14 @@ class TestDocumentUpload:
         files = {"file": ("", BytesIO(file_content), "text/plain")}
 
         response = await client.post("/documents", files=files)
-        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        body = response.json()
+        assert body["status_code"] == HTTPStatus.UNPROCESSABLE_ENTITY
+        assert body["error_code"] == "VALIDATION_ERROR"
+        assert body["message"] == "Request validation failed"
+        assert any(detail["loc"] == ["body", "file"] for detail in body["details"])
+        assert all(set(detail) == {"loc", "msg", "type"} for detail in body["details"])
+        assert "Test content" not in response.text
 
     @pytest.mark.asyncio
     async def test_upload_document_no_content_type(self, client: AsyncClient) -> None:

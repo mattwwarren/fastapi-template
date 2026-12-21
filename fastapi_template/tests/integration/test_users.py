@@ -279,11 +279,15 @@ class TestUserValidation:
                 "email": "test@example.com",
             },
         )
-        # Pydantic validators raise ValueError which can be converted to either 400 or 422
-        assert response.status_code in (
-            HTTPStatus.BAD_REQUEST,  # 400
-            HTTPStatus.UNPROCESSABLE_ENTITY,  # 422
-        )
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        body = response.json()
+        assert body["status_code"] == HTTPStatus.UNPROCESSABLE_ENTITY
+        assert body["error_code"] == "VALIDATION_ERROR"
+        assert body["message"] == "Request validation failed"
+        detail = body["details"][0]
+        assert detail["loc"] == ["body", "name"]
+        assert detail["type"] == "value_error"
+        assert "Name cannot be empty or whitespace" in detail["msg"]
 
     @pytest.mark.asyncio
     async def test_create_user_missing_email(self, client: AsyncClient) -> None:
@@ -306,6 +310,7 @@ class TestUserValidation:
             },
         )
         assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        assert "test@example.com" not in response.text
 
     @pytest.mark.asyncio
     async def test_update_user_invalid_email(self, client: AsyncClient) -> None:
