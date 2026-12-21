@@ -3,10 +3,19 @@
 Tests cover CRUD operations, validation, relationships, and error handling.
 """
 
+import logging
 from http import HTTPStatus
+from unittest.mock import MagicMock, patch
+from uuid import UUID
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlmodel import col
+
+from fastapi_template.models.activity_log import ActivityAction, ActivityLog
+from fastapi_template.models.user import User
 
 # Test constants
 NUM_TEST_USERS = 3
@@ -17,13 +26,14 @@ class TestUserCRUD:
     """Test basic user CRUD operations."""
 
     @pytest.mark.asyncio
-    async def test_create_user_success(self, client: AsyncClient) -> None:
+    async def test_create_user_success(self, client: AsyncClient, caplog: pytest.LogCaptureFixture) -> None:
         """Create a user with valid data.
 
         Note: POST /users auto-creates a membership to the current tenant's
         organization (the default test org). This is expected behavior for
         the API - users are automatically added to the org they're created in.
         """
+        caplog.set_level(logging.INFO, logger="fastapi_template.core.background_tasks")
         response = await client.post(
             "/users",
             json={
@@ -41,6 +51,12 @@ class TestUserCRUD:
         assert "id" in user
         assert "created_at" in user
         assert "updated_at" in user
+        assert any(
+            record.name == "fastapi_template.core.background_tasks"
+            and record.message == "sending_welcome_email"
+            and record.__dict__.get("user_id") == user["id"]
+            for record in caplog.records
+        )
 
     @pytest.mark.asyncio
     async def test_create_user_with_duplicate_email(self, client: AsyncClient) -> None:
@@ -80,7 +96,11 @@ class TestUserCRUD:
         assert user["email"] == "john@example.com"
 
     @pytest.mark.asyncio
-    async def test_update_user(self, client: AsyncClient) -> None:
+    async def test_update_user(
+        self,
+        client: AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
         """Update user fields."""
         # Create user
         create_response = await client.post(
@@ -102,6 +122,73 @@ class TestUserCRUD:
         updated_user = update_response.json()
         assert updated_user["name"] == "Updated Name"
         assert updated_user["email"] == "original@example.com"
+
+        user_uuid = UUID(user_id)
+        async with session_maker() as verification_session:
+            stored_user = (
+                await verification_session.execute(select(User).where(col(User.id) == user_uuid))
+            ).scalar_one()
+            create_activities = (
+                (
+                    await verification_session.execute(
+                        select(ActivityLog).where(
+                            col(ActivityLog.resource_type) == "user",
+                            col(ActivityLog.resource_id) == user_uuid,
+                            col(ActivityLog.action) == ActivityAction.CREATE,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            update_activities = (
+                (
+                    await verification_session.execute(
+                        select(ActivityLog).where(
+                            col(ActivityLog.resource_type) == "user",
+                            col(ActivityLog.resource_id) == user_uuid,
+                            col(ActivityLog.action) == ActivityAction.UPDATE,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        assert stored_user.name == "Updated Name"
+        assert len(create_activities) == 1
+        assert len(update_activities) == 1
+
+        disabled_settings = MagicMock()
+        disabled_settings.activity_logging_enabled = False
+        with patch("fastapi_template.core.activity_logging.settings", disabled_settings):
+            disabled_update_response = await client.patch(
+                f"/users/{user_id}",
+                json={"name": "Updated Without Activity"},
+                headers={"X-User-ID": str(user_id), "X-Email": "original@example.com"},
+            )
+
+        assert disabled_update_response.status_code == HTTPStatus.OK
+        async with session_maker() as verification_session:
+            stored_user = (
+                await verification_session.execute(select(User).where(col(User.id) == user_uuid))
+            ).scalar_one()
+            update_activities = (
+                (
+                    await verification_session.execute(
+                        select(ActivityLog).where(
+                            col(ActivityLog.resource_type) == "user",
+                            col(ActivityLog.resource_id) == user_uuid,
+                            col(ActivityLog.action) == ActivityAction.UPDATE,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        assert stored_user.name == "Updated Without Activity"
+        assert len(update_activities) == 1
 
     @pytest.mark.asyncio
     async def test_delete_user(self, client: AsyncClient) -> None:

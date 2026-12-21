@@ -53,8 +53,7 @@ async def create_org(
         role=MembershipRole.OWNER,
     )
     session.add(membership)
-
-    await session.commit()
+    await session.flush()
 
     # Return actual users (including the auto-created OWNER membership)
     users = await list_users_for_organization(session, organization.id)
@@ -126,7 +125,6 @@ async def update_org(
             detail="Organization not found",
         )
     updated = await update_organization(session, organization, payload)
-    await session.commit()
     users = await list_users_for_organization(session, organization_id)
     response = OrganizationRead.model_validate(updated)
     response.users = [UserInfo.model_validate(user) for user in users]
@@ -155,4 +153,3 @@ async def delete_org(
             detail="Organization not found",
         )
     await delete_organization(session, organization)
-    await session.commit()

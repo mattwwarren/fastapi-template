@@ -1,10 +1,9 @@
 """User CRUD endpoints and membership expansion."""
 
-import asyncio
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, status
 from fastapi_pagination import Page, create_page
 from fastapi_pagination.ext.sqlalchemy import apaginate
 from sqlalchemy import select
@@ -36,12 +35,14 @@ async def create_user_endpoint(
     payload: UserCreate,
     session: SessionDep,
     current_user: CurrentUserFromHeaders,  # noqa: ARG001
+    background_tasks: BackgroundTasks,
 ) -> UserRead:
     """Create a new user and send welcome email asynchronously.
 
     This endpoint demonstrates the background task pattern:
-    1. Create user in database (blocking, part of request)
-    2. Send welcome email in background (non-blocking, fire-and-forget)
+    1. Create the user and stage activity in the request transaction.
+    2. Commit the request transaction in the activity decorator.
+    3. Send welcome email after the successful response.
 
     The API response is returned immediately without waiting for email delivery.
     Email failures are logged but do not affect user creation.
@@ -50,7 +51,6 @@ async def create_user_endpoint(
     """
     try:
         user = await create_user(session, payload)
-        await session.commit()
     except IntegrityError as e:
         error_str = str(e).lower()
         if "uq_app_user_email" in error_str or "app_user_email_key" in error_str or "unique" in error_str:
@@ -61,12 +61,10 @@ async def create_user_endpoint(
         raise
 
     # Send welcome email in background (non-blocking, fire-and-forget)
-    # RUF006: Store task reference. Task lifecycle is managed by event loop;
-    # variable prevents premature garbage collection in CPython.
     if user.id is None:
-        user_id_error_msg = "User ID not assigned after commit"
+        user_id_error_msg = "User ID not assigned after flush"
         raise RuntimeError(user_id_error_msg)
-    asyncio.create_task(send_welcome_email_task(user.id, user.email))  # noqa: RUF006
+    background_tasks.add_task(send_welcome_email_task, user.id, user.email)
 
     # Load organizations for the newly created user (includes tenant's org)
     organizations = await list_organizations_for_user(session, user.id)
@@ -163,7 +161,6 @@ async def delete_user_endpoint(
             detail="User not found",
         )
     await delete_user(session, user)
-    await session.commit()
 
 
 @router.get("/debug/headers")

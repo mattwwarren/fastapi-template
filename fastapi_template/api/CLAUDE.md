@@ -1,6 +1,6 @@
 # API Layer
 
-HTTP endpoints. Handles routing, serialization, auth, and transaction commits. No business logic here.
+HTTP endpoints. Handles routing, serialization, and auth. Services flush; transaction owners commit.
 
 ## Router Registration
 
@@ -31,11 +31,21 @@ async def list_users(
 - `TenantDep` - tenant/organization context
 - `ParamsDep` - pagination parameters
 
-## Transaction Commits
+## Transaction Ownership
 
-Endpoints own the transaction. Services only `flush()`.
+Services only `flush()`. Undecorated endpoints commit explicitly. An endpoint
+using `log_activity_decorator` leaves commit to the wrapper, which stages the
+activity and commits the request session after the handler returns.
 
 ```python
+@router.patch("/{user_id}")
+@log_activity_decorator(ActivityAction.UPDATE, "user")
+async def update_user_endpoint(user_id: UUID, payload: UserUpdate, session: SessionDep) -> User:
+    user = await get_user(session, user_id)
+    updated = await update_user(session, user, payload)  # flushes changes
+    return updated  # wrapper commits update and activity together
+
+# An undecorated endpoint commits its own transaction.
 user = await create_user(session, payload)
 await session.commit()
 return user
@@ -52,11 +62,12 @@ Always specify both:
 
 ## Error Handling
 
-IntegrityError for unique constraint violations:
+IntegrityError for unique constraint violations should be handled around the
+service call that flushes the constraint:
 
 ```python
 try:
-    await session.commit()
+    await create_user(session, payload)
 except IntegrityError as e:
     error_str = str(e).lower()
     if "uq_app_user_email" in error_str or "unique" in error_str:
@@ -68,6 +79,12 @@ except IntegrityError as e:
 ```
 
 ## Activity Logging
+
+With a decorated endpoint, an exception from the handler skips activity staging
+and commit. A staging or commit error propagates; `get_session` rolls back the
+request transaction. Direct `log_activity(..., session=session)` only stages a
+row, so its caller calls `log_activity` before committing. Without a session,
+logging commits in its own transaction and suppresses failures.
 
 ```python
 @router.post("/", ...)
@@ -102,8 +119,9 @@ For lists, use batch query functions (see services/CLAUDE.md) to prevent N+1.
 
 ## Background Tasks
 
-Fire-and-forget for non-blocking operations:
+Use FastAPI `BackgroundTasks` when work should run after a successful response.
+This keeps work such as a welcome email behind the decorated endpoint's commit:
 
 ```python
-asyncio.create_task(send_notification(user.id))  # noqa: RUF006
+background_tasks.add_task(send_notification, user.id)
 ```

@@ -38,7 +38,7 @@ Middleware stack (logging → rate limit → [auth] → [tenant] → CORS)
     │
     ▼
 api/          routers — HTTP concerns only: routing, status codes,
-    │         serialization, pagination, transaction COMMIT
+    │         serialization, pagination, transaction ownership
     ▼
 services/     business logic and data access helpers — flush, never commit
     │
@@ -55,10 +55,11 @@ Postgres 18 (asyncpg)
 The dependency direction is strictly downward. Two rules carry most of the
 weight:
 
-1. **Endpoints own the transaction.** Services call `session.flush()` so IDs
-   and constraint errors surface early; the endpoint calls `session.commit()`
-   exactly once. `db/session.py:get_session` rolls back automatically on any
-   exception.
+1. **Request code owns the transaction.** Services call `session.flush()` so
+   IDs and constraint errors surface early. Undecorated endpoints commit once;
+   endpoints with `log_activity_decorator` rely on the wrapper to stage activity
+   and commit once after the handler returns. `db/session.py:get_session` does
+   not commit on success and rolls back and re-raises on exceptions.
 2. **No business logic in `api/`.** Routers translate HTTP ↔ domain calls
    (including mapping `IntegrityError` to 409, validation to 422) and nothing
    else.
@@ -217,13 +218,16 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
   `storage_provider` Copier variable; provider SDKs are optional
   dependencies. The `documents` API is the reference consumer.
 - **Activity logging** (`core/activity_logging.py`) — audit trail via
-  `@log_activity_decorator` on endpoints; transactional (joins the caller's
-  session/commit) or fire-and-forget (own transaction via the module-level
-  session maker).
-- **Background work** (`core/background_tasks.py`) — fire-and-forget
+  `@log_activity_decorator` on endpoints; the wrapper commits staged activity
+  with the request operation. Direct helper calls stage into a supplied session
+  for the caller to commit; fire-and-forget logging uses its own transaction.
+  Structured activity events include nullable `request_id`, `user_id`, and
+  `org_id` context; staging events do not claim a successful commit.
+- **Background work** (`core/background_tasks.py`) — FastAPI `BackgroundTasks`
+  for work that must follow a successful response commit, plus fire-and-forget
   `asyncio.create_task` patterns with logging context; distributed queues
-  (Celery/RQ) are documented but out of scope — that's what
-  `worker-template` is for.
+  (Celery/RQ) are documented but out of scope — that's what `worker-template`
+  is for.
 - **Cross-service HTTP** (`core/http_client.py`) — shared async httpx client
   factory; integration examples live as commented reference implementations
   with docs in `docs/service_integration_patterns.md`.
