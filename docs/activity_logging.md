@@ -4,14 +4,16 @@ Comprehensive guide for implementing and using activity logging in the FastAPI a
 
 ## Overview
 
-Activity logging provides an audit trail of all important operations in the system. Each activity log entry captures:
+Activity logging stores an audit trail of important operations and emits
+structured events with request context. The database row captures:
 
-- **What**: Action performed (CREATE, UPDATE, DELETE, READ)
-- **Who**: User ID who performed the action
-- **When**: Timestamp of the action
-- **Where**: Organization ID (for multi-tenant isolation)
-- **Context**: Request ID for request tracing
-- **Why**: Additional details or metadata about the operation
+- **What**: Action and resource type
+- **Resource**: Optional resource ID
+- **When**: Timestamp of the activity
+- **Details**: Optional operation metadata
+
+`request_id`, `user_id`, and `org_id` are structured log context, not activity
+table columns. Each can be `None` when it is unavailable during logging.
 
 ## Architecture
 
@@ -30,15 +32,13 @@ Request arrives
 ↓
 TenantIsolationMiddleware extracts tenant context
 ↓
-RequestContextMiddleware captures request_id, user_id
+LoggingMiddleware sets request_id before the endpoint runs
 ↓
-Endpoint executes
+Endpoint handler executes
 ↓
-log_activity() called (manually or via decorator)
+Decorator stages activity and commits the request session after handler success
 ↓
-Context automatically inherited from request
-↓
-ActivityLog stored with all metadata
+ActivityLog and the primary change are committed together
 ```
 
 ## Usage Patterns
@@ -57,14 +57,12 @@ async def create_user_endpoint(
     """Create user with automatic activity logging."""
     user = User(**payload.model_dump())
     session.add(user)
-    await session.commit()
-    # Activity log automatically created with:
+    await session.flush()  # Get generated ID and surface constraints early.
+    # After this handler returns, the decorator stages activity and commits:
     # - action: CREATE
     # - resource_type: "user"
     # - resource_id: user.id (from response)
-    # - user_id: extracted from request context
-    # - organization_id: extracted from request context
-    # - request_id: extracted from request context
+    # - request_id, user_id and org_id from logging context, if available
     return user
 
 @router.delete("/{user_id}", status_code=204)
@@ -79,9 +77,16 @@ async def delete_user_endpoint(
     """Delete user with activity logging."""
     user = await get_user(session, user_id)
     await session.delete(user)
-    await session.commit()
-    # Activity log created with resource_id from path parameter
+    # The decorator commits deletion and activity, using the path ID.
 ```
+
+If a handler raises, the decorator skips activity staging and commit. If
+activity staging or the wrapper commit fails, the error propagates and
+`get_session` rolls back the request transaction. A successful
+`activity_logged` event with `transaction_mode="transactional"` means the row
+was staged; it does not mean commit succeeded. `activity_logging_failed` records
+a staging failure before it is re-raised. With no supplied session, logging
+commits in its own transaction and suppresses failures.
 
 ### Pattern 2: Manual Logging in Business Logic
 
@@ -97,9 +102,8 @@ async def archive_document(
     document = await get_document(session, document_id)
     document.archived_at = datetime.now(UTC)
     session.add(document)
-    await session.commit()
 
-    # Log activity with transactional consistency
+    # Stage audit activity before the caller's one commit.
     await log_activity(
         action=ActivityAction.UPDATE,
         resource_type="document",
@@ -107,6 +111,7 @@ async def archive_document(
         details={"action": "archive"},
         session=session,  # Uses same transaction
     )
+    await session.commit()
 ```
 
 ### Pattern 3: Fire-and-Forget Logging for Background Tasks
@@ -135,17 +140,17 @@ async def send_email_notification(user_id: UUID, email: str) -> None:
 
 ## Request Context Inheritance
 
-The activity logging system automatically inherits context from the HTTP request:
+The activity logger reads context from `get_logging_context()` when it emits
+activity events. Values can be absent, so user and organization identity remain
+nullable; the resource ID is not used to fill in an actor.
 
 ### Extracted Fields
 
 | Field | Source | Purpose |
 |-------|--------|---------|
-| `user_id` | JWT token claims via AuthMiddleware | Identifies who performed action |
-| `organization_id` | TenantIsolationMiddleware | Multi-tenant data isolation |
 | `request_id` | x-request-id header or generated | Request correlation/tracing |
-| `ip_address` | Request headers | Audit trail IP tracking |
-| `user_agent` | Request headers | Browser/client identification |
+| `user_id` | Request context when available | Actor context |
+| `org_id` | Request context when available | Organization context |
 
 ### Accessing in Endpoints
 
@@ -164,25 +169,18 @@ async def create_document(
     # Get full context
     context = get_logging_context()
     print(context)
-    # {
-    #     "user_id": "550e8400-e29b-41d4-a716-446655440000",
-    #     "organization_id": "550e8400-e29b-41d4-a716-446655440001",
-    #     "request_id": "req-abc123def456",
-    #     "ip_address": "192.0.2.1",
-    # }
+    # {"request_id": "req-abc123def456", "user_id": None, "org_id": None}
 
     # ... create document ...
 
-    # Context automatically included in activity log
+    # Context appears on the structured activity event; the row is staged.
     await log_activity(
         action=ActivityAction.CREATE,
         resource_type="document",
         resource_id=document.id,
         session=session,
     )
-    # Activity log will contain:
-    # - user_id, organization_id, request_id from context
-    # - Plus any additional fields from details
+    # A caller using log_activity directly must commit this session afterward.
 ```
 
 ## Activity Log Schema
@@ -192,15 +190,10 @@ async def create_document(
 ```sql
 CREATE TABLE activity_log (
     id UUID PRIMARY KEY,
-    action VARCHAR(20) NOT NULL,           -- CREATE, READ, UPDATE, DELETE
+    action VARCHAR(20) NOT NULL,           -- create, read, update, delete, login, logout
     resource_type VARCHAR(100) NOT NULL,   -- "user", "document", "organization"
     resource_id UUID,                      -- ID of affected resource
-    user_id UUID NOT NULL,                 -- Who performed the action
-    organization_id UUID NOT NULL,         -- Tenant/organization context
-    request_id VARCHAR(255),               -- HTTP request ID for tracing
-    details JSONB,                         -- Additional metadata
-    ip_address VARCHAR(45),                -- Source IP address
-    user_agent VARCHAR(500),               -- Client user agent
+    details JSONB NOT NULL DEFAULT '{}',   -- Additional metadata
     created_at TIMESTAMP NOT NULL,         -- When action occurred
     updated_at TIMESTAMP NOT NULL          -- Last modified (soft deletes)
 );

@@ -4,23 +4,29 @@ These tests cover:
 - Activity logging when enabled/disabled
 - Fire-and-forget mode (without session)
 - Transactional mode (with session)
-- Exception handling (best-effort logging)
+- Failure handling (transactional propagation and fire-and-forget suppression)
 - Decorator functionality
 """
 
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from httpx import AsyncClient
+from sqlalchemy import Connection, event, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Mapper
 from sqlmodel import col
 
 from fastapi_template.core.activity_logging import (
     log_activity,
     log_activity_decorator,
 )
+from fastapi_template.db.session import get_session
+from fastapi_template.main import app
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
+from fastapi_template.models.user import User
 
 
 class TestLogActivityDisabled:
@@ -67,17 +73,43 @@ class TestLogActivityTransactional:
     async def test_log_activity_with_session_adds_to_session(
         self,
         session: AsyncSession,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """log_activity with session adds ActivityLog to caller's session."""
         resource_id = uuid4()
+        actor_id = uuid4()
+        assert actor_id != resource_id
+        expected_context = {
+            "request_id": "request-transactional-activity",
+            "user_id": str(actor_id),
+            "org_id": str(uuid4()),
+        }
 
-        await log_activity(
-            action=ActivityAction.CREATE,
-            resource_type="test_transactional",
-            resource_id=resource_id,
-            session=session,
-        )
+        with (
+            caplog.at_level(logging.INFO, logger="fastapi_template.core.activity_logging"),
+            patch(
+                "fastapi_template.core.activity_logging.get_logging_context",
+                return_value=expected_context,
+            ),
+        ):
+            await log_activity(
+                action=ActivityAction.CREATE,
+                resource_type="test_transactional",
+                resource_id=resource_id,
+                session=session,
+            )
         await session.commit()
+
+        activity_record = next(record for record in caplog.records if record.message == "activity_logged")
+        activity_fields = activity_record.__dict__
+        assert activity_fields["request_id"] == expected_context["request_id"]
+        assert activity_fields["user_id"] == str(actor_id)
+        assert activity_fields["user_id"] != str(resource_id)
+        assert activity_fields["org_id"] == expected_context["org_id"]
+        assert activity_fields["action"] == ActivityAction.CREATE.value
+        assert activity_fields["resource_type"] == "test_transactional"
+        assert activity_fields["resource_id"] == str(resource_id)
+        assert activity_fields["transaction_mode"] == "transactional"
 
         # Verify activity was logged
         result = await session.execute(select(ActivityLog).where(col(ActivityLog.resource_id) == resource_id))
@@ -156,22 +188,32 @@ class TestLogActivityFireAndForget:
 
 
 class TestLogActivityExceptionHandling:
-    """Test exception handling (best-effort logging)."""
+    """Test transactional propagation and fire-and-forget suppression."""
 
     @pytest.mark.asyncio
-    async def test_log_activity_suppresses_database_errors(
+    async def test_log_activity_with_session_propagates_database_errors(
         self,
         session: AsyncSession,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """log_activity catches database errors without propagating.
-
-        This ensures logging failures don't interrupt the primary operation.
-        """
+        """Transactional logging errors are visible and retain nullable context."""
         resource_id = uuid4()
+        error_message = "Simulated transactional add error"
+        expected_context = {
+            "request_id": "request-transactional-error",
+            "user_id": None,
+            "org_id": None,
+        }
 
-        # Mock session.add to raise an exception
-        with patch.object(session, "add", side_effect=Exception("Simulated DB error")):
-            # This should NOT raise - errors are suppressed
+        with (
+            caplog.at_level(logging.ERROR, logger="fastapi_template.core.activity_logging"),
+            patch(
+                "fastapi_template.core.activity_logging.get_logging_context",
+                return_value=expected_context,
+            ),
+            patch.object(session, "add", side_effect=RuntimeError(error_message)),
+            pytest.raises(RuntimeError, match=error_message),
+        ):
             await log_activity(
                 action=ActivityAction.CREATE,
                 resource_type="test_error",
@@ -179,7 +221,15 @@ class TestLogActivityExceptionHandling:
                 session=session,
             )
 
-        # Test passes if no exception was raised
+        failure_record = next(record for record in caplog.records if record.message == "activity_logging_failed")
+        failure_fields = failure_record.__dict__
+        assert failure_fields["request_id"] == expected_context["request_id"]
+        assert failure_fields["user_id"] is None
+        assert failure_fields["org_id"] is None
+        assert failure_fields["action"] == ActivityAction.CREATE.value
+        assert failure_fields["resource_type"] == "test_error"
+        assert failure_fields["resource_id"] == str(resource_id)
+        assert failure_record.exc_info is not None
 
     @pytest.mark.asyncio
     async def test_log_activity_fire_and_forget_suppresses_errors(self) -> None:
@@ -212,6 +262,7 @@ class TestLogActivityDecorator:
     async def test_decorator_logs_activity_on_success(
         self,
         session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
     ) -> None:
         """Decorator logs activity after successful endpoint execution."""
         resource_id = uuid4()
@@ -221,13 +272,14 @@ class TestLogActivityDecorator:
             return {"id": resource_id}
 
         result = await mock_endpoint(session=session)
-        await session.commit()
 
         assert result["id"] == resource_id
 
-        # Verify activity was logged
-        result_db = await session.execute(select(ActivityLog).where(col(ActivityLog.resource_id) == resource_id))
-        activity = result_db.scalar_one_or_none()
+        async with session_maker() as verification_session:
+            result_db = await verification_session.execute(
+                select(ActivityLog).where(col(ActivityLog.resource_id) == resource_id)
+            )
+            activity = result_db.scalar_one_or_none()
 
         assert activity is not None
         assert activity.action == ActivityAction.CREATE
@@ -237,6 +289,7 @@ class TestLogActivityDecorator:
     async def test_decorator_extracts_id_from_dict_result(
         self,
         session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
     ) -> None:
         """Decorator extracts resource_id from dict response with 'id' key."""
         resource_id = uuid4()
@@ -246,10 +299,12 @@ class TestLogActivityDecorator:
             return {"id": resource_id, "name": "test"}
 
         await mock_endpoint(session=session)
-        await session.commit()
 
-        result = await session.execute(select(ActivityLog).where(col(ActivityLog.resource_id) == resource_id))
-        activity = result.scalar_one_or_none()
+        async with session_maker() as verification_session:
+            result = await verification_session.execute(
+                select(ActivityLog).where(col(ActivityLog.resource_id) == resource_id)
+            )
+            activity = result.scalar_one_or_none()
 
         assert activity is not None
         assert activity.resource_id == resource_id
@@ -258,6 +313,7 @@ class TestLogActivityDecorator:
     async def test_decorator_extracts_id_from_path_param(
         self,
         session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
     ) -> None:
         """Decorator extracts resource_id from path parameter for DELETE endpoints."""
         resource_id = uuid4()
@@ -268,10 +324,12 @@ class TestLogActivityDecorator:
             pass
 
         await delete_endpoint(item_id=resource_id, session=session)
-        await session.commit()
 
-        result = await session.execute(select(ActivityLog).where(col(ActivityLog.resource_id) == resource_id))
-        activity = result.scalar_one_or_none()
+        async with session_maker() as verification_session:
+            result = await verification_session.execute(
+                select(ActivityLog).where(col(ActivityLog.resource_id) == resource_id)
+            )
+            activity = result.scalar_one_or_none()
 
         assert activity is not None
         assert activity.resource_id == resource_id
@@ -297,3 +355,102 @@ class TestLogActivityDecorator:
 
         # No activity logged because session was not passed
         assert activity is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("reset_db", "default_auth_user_in_org")
+    async def test_create_user_and_activity_roll_back_when_activity_commit_fails(
+        self,
+        client: AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A failed activity insert rolls back the user and skips welcome email."""
+        email = f"rollback-{uuid4()}@example.com"
+        failure_message = "Activity insert failed before transaction commit"
+        activity_resource_ids: list[UUID | None] = []
+
+        def fail_after_activity_insert(
+            _mapper: Mapper[ActivityLog],
+            _connection: Connection,
+            target: ActivityLog,
+        ) -> None:
+            activity_resource_ids.append(target.resource_id)
+            raise ValueError(failure_message)
+
+        caplog.set_level(logging.INFO, logger="fastapi_template.core.background_tasks")
+        with monkeypatch.context() as request_patch:
+            request_patch.delitem(app.dependency_overrides, get_session)
+            event.listen(ActivityLog, "after_insert", fail_after_activity_insert)
+            try:
+                response = await client.post(
+                    "/users",
+                    json={"name": "Rollback User", "email": email},
+                )
+            finally:
+                event.remove(ActivityLog, "after_insert", fail_after_activity_insert)
+
+        assert len(activity_resource_ids) == 1
+        resource_id = activity_resource_ids[0]
+        assert resource_id is not None
+        assert response.status_code == 400
+        assert response.json()["error_code"] == "INVALID_VALUE"
+        assert response.json()["message"] == failure_message
+
+        async with session_maker() as verification_session:
+            user_result = await verification_session.execute(select(User).where(col(User.email) == email))
+            activity_result = await verification_session.execute(
+                select(ActivityLog).where(
+                    col(ActivityLog.resource_type) == "user",
+                    col(ActivityLog.resource_id) == resource_id,
+                    col(ActivityLog.action) == ActivityAction.CREATE,
+                )
+            )
+
+        assert user_result.scalar_one_or_none() is None
+        assert activity_result.scalars().all() == []
+        assert not any(
+            record.name == "fastapi_template.core.background_tasks"
+            and record.message == "sending_welcome_email"
+            and record.__dict__.get("email") == email
+            for record in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_duplicate_user_post_keeps_only_original_user_and_activity(
+        self,
+        client: AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Handler failures before wrapper logging do not add a second activity."""
+        email = f"duplicate-{uuid4()}@example.com"
+        caplog.set_level(logging.INFO, logger="fastapi_template.core.background_tasks")
+
+        first_response = await client.post("/users", json={"name": "Original User", "email": email})
+        assert first_response.status_code == 201
+        user_id = UUID(first_response.json()["id"])
+
+        duplicate_response = await client.post("/users", json={"name": "Duplicate User", "email": email})
+        assert duplicate_response.status_code == 409
+
+        async with session_maker() as verification_session:
+            users_result = await verification_session.execute(select(User).where(col(User.email) == email))
+            activities_result = await verification_session.execute(
+                select(ActivityLog).where(
+                    col(ActivityLog.resource_type) == "user",
+                    col(ActivityLog.resource_id) == user_id,
+                    col(ActivityLog.action) == ActivityAction.CREATE,
+                )
+            )
+
+        assert len(users_result.scalars().all()) == 1
+        assert len(activities_result.scalars().all()) == 1
+        welcome_events = [
+            record
+            for record in caplog.records
+            if record.name == "fastapi_template.core.background_tasks"
+            and record.message == "sending_welcome_email"
+            and record.__dict__.get("email") == email
+        ]
+        assert len(welcome_events) == 1

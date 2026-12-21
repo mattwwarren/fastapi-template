@@ -131,14 +131,10 @@ async_session_maker: async_sessionmaker[AsyncSession] = create_session_maker(eng
 async def get_session() -> AsyncGenerator[AsyncSession]:
     """Create async database session for request scope.
 
-    Session lifecycle:
-    1. Session created from pool
-    2. Yielded to request handler
-    3. Committed on success OR rolled back on exception
-    4. Session closed and returned to pool
-
-    The session dependency handles rollback automatically on exceptions.
-    Callers are responsible for explicit commits.
+    The dependency creates and yields a session but does not commit on success.
+    The endpoint or activity decorator commits explicitly. If request handling
+    raises, the dependency rolls back and re-raises the exception. The context
+    manager closes the session when the request finishes.
 
     For pytest-xdist compatibility, test fixtures update the global
     async_session_maker to use the worker-specific database. This allows

@@ -58,7 +58,6 @@ async def create_membership_endpoint(
         )
     try:
         membership = await create_membership(session, payload)
-        await session.commit()
     except IntegrityError as e:
         if "uq_membership_user_org" in str(e):
             raise HTTPException(
@@ -113,7 +112,6 @@ async def update_membership_endpoint(
         )
 
     updated = await update_membership(session, membership, payload)
-    await session.commit()
     return MembershipRead.model_validate(updated)
 
 
@@ -135,7 +133,6 @@ async def delete_membership_endpoint(
             detail="Membership not found",
         )
     rows_deleted = await delete_membership(session, membership)
-    await session.commit()
 
     # Handle race condition: if another request deleted the membership first
     if rows_deleted == 0:

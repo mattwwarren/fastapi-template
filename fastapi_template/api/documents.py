@@ -191,7 +191,7 @@ async def upload_document(
             detail=storage_upload_failed_msg,
         ) from e
 
-    await session.commit()
+    await session.flush()
     await session.refresh(document)
 
     return DocumentRead.model_validate(document)
@@ -365,4 +365,3 @@ async def delete_document(
 
     # Delete from database
     await session.delete(document)
-    await session.commit()

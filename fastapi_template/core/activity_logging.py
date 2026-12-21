@@ -4,13 +4,15 @@ Transaction Model
 -----------------
 Activity logging supports two transaction patterns:
 
-1. **Transactional (with session)**: Activity log is added to caller's session.
-   Caller commits the activity log alongside the primary operation.
+1. **Transactional (with session)**: Activity log is added to the caller's
+   session. Decorated endpoints commit after the handler returns; direct helper
+   callers commit after logging.
 
 2. **Fire-and-forget (without session)**: Activity log is committed immediately
    in its own transaction, independent of caller's transaction.
 
-Both patterns are best-effort: logging failures never interrupt the primary operation.
+Transactional logging failures propagate so the primary operation can roll back.
+Fire-and-forget logging remains best-effort.
 
 Security Notes
 --------------
@@ -45,15 +47,15 @@ async def log_activity(
 ) -> None:
     """Log an activity to the audit trail.
 
-    This is a best-effort function that will not raise exceptions if logging
-    fails. Logging failures are logged to the application logger but never
-    interrupt the primary operation.
+    With a caller session, the activity is staged in that transaction. Staging
+    failures are logged and re-raised so the primary operation can roll back.
+    Without a caller session, logging is best-effort and commits in its own
+    transaction.
 
     Transaction Patterns:
-        - **With session**: Activity log is added to provided session. Caller
-          is responsible for committing the transaction. Use this pattern in
-          API endpoints to ensure activity log is committed atomically with
-          the primary operation.
+        - **With session**: Activity log is added to the provided session. A
+          direct caller must commit the transaction; the activity decorator
+          commits decorated endpoint changes and activity together.
 
         - **Without session**: Activity log is committed immediately in its own
           transaction (fire-and-forget). Use this pattern for background tasks
@@ -76,13 +78,14 @@ async def log_activity(
             ... ) -> User:
             ...     user = User(**payload.model_dump())
             ...     session.add(user)
-            ...     await session.commit()
+            ...     await session.flush()
             ...     await log_activity(
             ...         action=ActivityAction.CREATE,
             ...         resource_type="user",
             ...         resource_id=user.id,
             ...         session=session,
             ...     )
+            ...     await session.commit()
             ...     return user
 
         Fire-and-forget pattern (background task):
@@ -103,9 +106,10 @@ async def log_activity(
         Tests should verify:
         - Activity is logged on success (check database)
         - Activity NOT logged when settings.activity_logging_enabled is False
-        - Primary operation not interrupted if logging fails
-        - Transactional pattern: activity committed with primary operation
-        - Fire-and-forget pattern: activity committed immediately
+        - Transactional staging failures propagate and roll back with the
+          primary operation
+        - Direct transactional callers commit the activity with their operation
+        - Fire-and-forget failures are logged and suppressed
     """
     if not settings.activity_logging_enabled:
         return
@@ -119,7 +123,7 @@ async def log_activity(
         )
 
         if session is not None:
-            # Transactional: add to caller's session, caller commits
+            # Transactional: add to caller's session; its owner commits.
             session.add(activity)
             context = get_logging_context()
             LOGGER.info(
@@ -149,34 +153,6 @@ async def log_activity(
                     },
                 )
     except Exception:
-        """Best-Effort Exception Handling
-
-        Rationale for Bare Exception Clause:
-        =====================================
-        Activity logging is a best-effort service. If logging fails for ANY reason,
-        we MUST NOT interrupt the primary operation. This requires catching all
-        possible exceptions:
-
-        1. Database Errors: Connection failures, deadlocks, constraint violations
-        2. Validation Errors: Invalid ActivityLog data, serialization failures
-        3. Async Errors: Task cancellation, event loop issues
-        4. Unexpected Errors: Any exception we didn't anticipate
-
-        Using bare `except Exception:` (not `except BaseException:`) ensures we:
-        - Catch all application errors (safe to suppress)
-        - Still respect KeyboardInterrupt and SystemExit (allow graceful shutdown)
-        - Log the error for debugging without failing the user request
-
-        Alternative approaches rejected:
-        - Catching specific exceptions: Would miss unexpected errors
-        - Re-raising: Would break the primary operation
-        - Silent ignoring: Would hide logging bugs in production
-
-        This pattern is appropriate for background/fire-and-forget operations where
-        the side effect (activity log) is less critical than the primary operation
-        (user request handling).
-        """
-        # Log error without propagating to caller
         context = get_logging_context()
         LOGGER.exception(
             "activity_logging_failed",
@@ -187,6 +163,8 @@ async def log_activity(
                 "resource_id": str(resource_id) if resource_id else None,
             },
         )
+        if session is not None:
+            raise
 
 
 def log_activity_decorator(
@@ -202,14 +180,12 @@ def log_activity_decorator(
 
     Transaction Model:
         The decorator extracts the session from endpoint kwargs and passes it to
-        log_activity(). The activity log is added to the same session as the
-        primary operation, ensuring transactional consistency. The endpoint is
-        responsible for committing the session, which will commit both the primary
-        operation and the activity log atomically.
+        log_activity(). After the handler returns, the decorator commits the
+        primary operation and activity log atomically.
 
-        If the endpoint raises an exception before committing, the entire transaction
-        (including the activity log) will be rolled back automatically by the session
-        dependency's exception handler.
+        If the endpoint raises, the decorator skips activity logging and commit.
+        If staging or commit fails, the error propagates and the session
+        dependency rolls back the request transaction.
 
     Args:
         action: ActivityAction enum for the audit log
@@ -234,8 +210,8 @@ def log_activity_decorator(
             ... ) -> User:
             ...     user = User(**payload.model_dump())
             ...     session.add(user)
-            ...     await session.commit()
-            ...     # Activity log committed atomically with user creation
+            ...     await session.flush()
+            ...     # Decorator commits user and activity after this returns.
             ...     # resource_id extracted from response.id
             ...     return user
 
@@ -251,7 +227,7 @@ def log_activity_decorator(
             ... ) -> None:
             ...     user = await get_user(session, user_id)
             ...     await delete_user(session, user)
-            ...     # Activity log committed atomically with user deletion
+            ...     # Decorator commits deletion and activity after this returns.
             ...     # resource_id extracted from path parameter user_id
 
         UPDATE action (automatic extraction from response):
@@ -264,8 +240,8 @@ def log_activity_decorator(
             ... ) -> User:
             ...     user = await get_user(session, user_id)
             ...     user.update(**payload.model_dump(exclude_unset=True))
-            ...     await session.commit()
-            ...     # Activity log committed atomically with user update
+            ...     await session.flush()
+            ...     # Decorator commits update and activity after this returns.
             ...     return user
 
     Security Notes:
@@ -276,9 +252,10 @@ def log_activity_decorator(
         - Sanitize user input before including in activity log details
 
     Error Handling:
-        - If endpoint raises before commit: transaction rolls back, no activity logged
-        - If log_activity() fails: error logged but endpoint execution continues
-        - Activity logging failures never interrupt the primary operation
+        - If the endpoint raises, the wrapper does not stage activity or commit
+        - If activity staging or the wrapper commit fails, the error propagates
+          and the session dependency rolls back the request transaction
+        - Without a session keyword, the wrapper passes through without logging
     """
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
@@ -323,7 +300,7 @@ def log_activity_decorator(
             if resource_id is None and resource_id_param_name is not None:
                 resource_id = kwargs.get(resource_id_param_name)  # type: ignore[assignment]
 
-            # Log activity (best-effort, doesn't fail request)
+            # Stage activity and commit the request transaction after success.
             if session is not None:
                 await log_activity(
                     action=action,
@@ -331,6 +308,7 @@ def log_activity_decorator(
                     resource_id=resource_id,
                     session=session,
                 )
+                await session.commit()
 
             return result
 
