@@ -124,12 +124,7 @@ class TestOrganizationValidation:
             "/organizations",
             json={"name": ""},
         )
-        # Should fail if name has min_length validation
-        # Pydantic validators raise ValueError which can be converted to either 400 or 422
-        assert response.status_code in (
-            HTTPStatus.BAD_REQUEST,  # 400
-            HTTPStatus.UNPROCESSABLE_ENTITY,  # 422
-        )
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
     @pytest.mark.asyncio
     async def test_create_organization_missing_name(self, client: AsyncClient) -> None:
@@ -147,11 +142,7 @@ class TestOrganizationValidation:
             "/organizations",
             json={"name": "   "},
         )
-        # Pydantic validators raise ValueError which can be converted to either 400 or 422
-        assert response.status_code in (
-            HTTPStatus.BAD_REQUEST,  # 400
-            HTTPStatus.UNPROCESSABLE_ENTITY,  # 422
-        )
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
     @pytest.mark.asyncio
     async def test_update_organization_empty_name(self, client: AsyncClient) -> None:
@@ -168,12 +159,7 @@ class TestOrganizationValidation:
             f"/organizations/{org_id}",
             json={"name": ""},
         )
-        # Depends on validation rules - may fail with 400, 422, or succeed
-        assert update_response.status_code in (
-            HTTPStatus.BAD_REQUEST,
-            HTTPStatus.UNPROCESSABLE_ENTITY,
-            HTTPStatus.OK,
-        )
+        assert update_response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
 
 class TestOrganizationUserRelationship:
