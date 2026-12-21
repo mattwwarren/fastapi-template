@@ -60,6 +60,22 @@ from fastapi_template.tests.fixtures.settings import (  # noqa: F401
 POSTGRES_PORT = 5432
 REDIS_PORT = 6379
 SOCKET_TIMEOUT_SECONDS = 1
+
+
+def _coordination_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Directory shared by this test session's xdist workers, and only by them.
+
+    Under xdist each worker's basetemp is ``pytest-N/popen-gwX``, so its parent
+    ``pytest-N`` is unique to the session. Without xdist the basetemp is
+    ``pytest-N`` itself, and its parent is the machine-wide
+    ``/tmp/pytest-of-<user>`` shared by every run; coordination files there
+    (e.g. a saved Postgres port) leak into later runs and point them at a dead
+    container.
+    """
+    basetemp = tmp_path_factory.getbasetemp()
+    return basetemp.parent if os.environ.get("PYTEST_XDIST_WORKER") else basetemp
+
+
 DOCKER_TIMEOUT_SECONDS = 30.0
 DOCKER_PAUSE_SECONDS = 0.5
 
@@ -87,7 +103,7 @@ def docker_compose_project_name(tmp_path_factory: pytest.TempPathFactory) -> str
         A consistent project name like "pytest_abc123" shared across all workers
     """
     # Get root tmp dir shared across workers
-    root_tmp = tmp_path_factory.getbasetemp().parent
+    root_tmp = _coordination_dir(tmp_path_factory)
     lock_file = root_tmp / "docker_project.lock"
     name_file = root_tmp / "docker_project_name.txt"
 
@@ -135,7 +151,7 @@ def docker_services(  # noqa: PLR0913 - pytest fixture params can't be restructu
     docker_compose = DockerComposeExecutor(docker_compose_command, docker_compose_file, docker_compose_project_name)
 
     # Get root tmp dir shared across workers
-    root_tmp = tmp_path_factory.getbasetemp().parent
+    root_tmp = _coordination_dir(tmp_path_factory)
     lock_file = root_tmp / "docker_startup.lock"
     ready_file = root_tmp / "docker_ready.txt"
     refcount_file = root_tmp / "docker_refcount.txt"
@@ -270,7 +286,7 @@ def database_url(
         Database URL for test Postgres instance
     """
     # Get root tmp dir shared across workers for coordination files
-    root_tmp = tmp_path_factory.getbasetemp().parent
+    root_tmp = _coordination_dir(tmp_path_factory)
     lock_file = root_tmp / "postgres.lock"
     port_file = root_tmp / "postgres_port.txt"
 
@@ -283,9 +299,14 @@ def database_url(
             port = docker_services.port_for("postgres", POSTGRES_PORT)  # type: ignore[attr-defined]
 
             def is_responsive() -> bool:
+                # A bare TCP connect is not enough: Docker's port proxy accepts
+                # on the host port before Postgres in the container is ready
+                # (and the image restarts the server after initdb), so only a
+                # real login proves the server can take connections.
+                conn_str = f"host={docker_ip} port={port} user=app password=app dbname=postgres"
                 try:
-                    socket.create_connection((docker_ip, port), timeout=SOCKET_TIMEOUT_SECONDS).close()
-                except OSError:
+                    psycopg.connect(conn_str, connect_timeout=SOCKET_TIMEOUT_SECONDS).close()
+                except psycopg.OperationalError:
                     return False
                 return True
 
