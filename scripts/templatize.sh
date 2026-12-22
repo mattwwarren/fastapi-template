@@ -429,8 +429,21 @@ while IFS= read -r -d '' file; do
     fi
 done < <(find "${OUTPUT_DIR}" -type f \( -name '*.py' -o -name '*.md' -o -name '*.rst' \) -print0)
 
-# Step 5: Verify Jinja2 templated files are preserved
-echo -e "${GREEN}[5/6] Verifying Jinja2 templated files...${NC}"
+# Step 5: Normalize and verify Jinja2 templated files
+echo -e "${GREEN}[5/6] Preparing and verifying Jinja2 templated files...${NC}"
+
+# Copier renders this post-generation message both for a new project and in a
+# temporary directory during updates. Keep the copied config stable between
+# those renders so an untouched generated project does not conflict on a path
+# that belongs only to Copier's temporary worktree.
+COPIER_CONFIG="${OUTPUT_DIR}/copier.yaml"
+if [[ -f "${COPIER_CONFIG}" ]]; then
+    if ! grep -Fq 'cd {{ _copier_conf.dst_path }}' "${COPIER_CONFIG}"; then
+        echo -e "${RED}ERROR: Expected generated-project path in Copier quick-start message was not found${NC}"
+        exit 1
+    fi
+    sed -i 's|cd {{ _copier_conf.dst_path }}|From the generated project directory, run:|' "${COPIER_CONFIG}"
+fi
 
 ANSWERS_TEMPLATE='{{_copier_conf.answers_file}}'
 if [[ ! -s "${PROJECT_ROOT}/${ANSWERS_TEMPLATE}" ]]; then
