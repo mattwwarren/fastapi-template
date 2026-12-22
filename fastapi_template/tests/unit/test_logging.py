@@ -4,7 +4,11 @@ These are unit tests that do not require database access.
 """
 
 import logging
+import os
+import subprocess
+import sys
 from collections.abc import Generator
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -50,6 +54,81 @@ def reset_context_vars() -> Generator[None]:
     _request_id_var.reset(token1)
     _user_id_var.reset(token2)
     _org_id_var.reset(token3)
+
+
+@pytest.mark.parametrize(
+    ("log_level", "expected_level_name"),
+    [
+        pytest.param("warning", "WARNING", id="warning"),
+        pytest.param(None, "DEBUG", id="default-debug"),
+        pytest.param("iNfO", "INFO", id="mixed-case-info"),
+        pytest.param("no-such-level", None, id="unknown-level"),
+    ],
+)
+@pytest.mark.usefixtures("reset_db", "default_auth_user_in_org")
+def test_uvicorn_log_levels_follow_settings(
+    tmp_path: Path,
+    log_level: str | None,
+    expected_level_name: str | None,
+) -> None:
+    """Check the settings singleton through Uvicorn's shipped YAML loader.
+
+    The unit conftest's ``test_settings_factory`` creates independent settings
+    instances, so each child must read LOG_LEVEL from its own environment.
+    The local ``reset_context_vars`` fixture and database fixture overrides keep
+    this test independent of other unit and database state.
+    """
+    project_root = Path(__file__).resolve().parents[3]
+    logging_config = Path(__file__).resolve().parents[2] / "core" / "logging.yaml"
+    child_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": str(project_root),
+    }
+    if log_level is not None:
+        child_env["LOG_LEVEL"] = log_level
+
+    child_code = f"""
+import logging
+import uvicorn
+
+uvicorn.Config(
+    "fastapi_template.main:app",
+    log_config={str(logging_config)!r},
+)
+expected_level = getattr(logging, {expected_level_name!r})
+logger_names = (
+    "",
+    "fastapi_template.main",
+    "uvicorn",
+    "uvicorn.error",
+    "uvicorn.access",
+)
+actual_levels = [logging.getLogger(name).getEffectiveLevel() for name in logger_names]
+assert actual_levels == [expected_level] * len(logger_names), actual_levels
+app_logger = logging.getLogger("fastapi_template.main")
+assert app_logger.isEnabledFor(expected_level)
+if expected_level > logging.DEBUG:
+    assert not app_logger.isEnabledFor(expected_level - 10)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child_code],
+        cwd=tmp_path,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    if expected_level_name is None:
+        assert result.returncode != 0, (
+            f"Uvicorn accepted an unknown LOG_LEVEL.\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+        assert "no-such-level" in result.stderr.lower(), result.stderr
+        return
+
+    assert result.returncode == 0, (
+        f"LOG_LEVEL={log_level!r} failed.\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
 
 
 class TestRequestIdContextVar:
