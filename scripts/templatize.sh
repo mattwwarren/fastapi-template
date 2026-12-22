@@ -16,7 +16,7 @@
 # 2. Renames fastapi_template/ directory to {{ project_slug }}/
 # 3. Replaces "fastapi_template" with "{{ project_slug }}" in Python files
 # 4. Updates pyproject.toml, alembic.ini, alembic/env.py
-# 5. Preserves existing Jinja2 templated files (QUICKSTART.md, dotenv.example)
+# 5. Preserves existing Jinja2 files and the Copier answers template
 
 set -euo pipefail
 
@@ -432,13 +432,29 @@ done < <(find "${OUTPUT_DIR}" -type f \( -name '*.py' -o -name '*.md' -o -name '
 # Step 5: Verify Jinja2 templated files are preserved
 echo -e "${GREEN}[5/6] Verifying Jinja2 templated files...${NC}"
 
+ANSWERS_TEMPLATE='{{_copier_conf.answers_file}}'
+if [[ ! -s "${PROJECT_ROOT}/${ANSWERS_TEMPLATE}" ]]; then
+    echo -e "${RED}ERROR: Required Copier answers template is missing or empty: ${ANSWERS_TEMPLATE}${NC}"
+    exit 1
+fi
+
 JINJA_FILES=(
     "QUICKSTART.md"
     "dotenv.example"
     "copier.yaml"
+    "${ANSWERS_TEMPLATE}"
 )
 
 for file in "${JINJA_FILES[@]}"; do
+    if [[ "${file}" == "${ANSWERS_TEMPLATE}" ]]; then
+        if [[ ! -f "${OUTPUT_DIR}/${file}" ]] || ! cmp -s "${PROJECT_ROOT}/${file}" "${OUTPUT_DIR}/${file}"; then
+            echo -e "${RED}ERROR: Required Copier answers template was not preserved byte-for-byte: ${file}${NC}"
+            exit 1
+        fi
+        echo "  Preserved: ${file} (required Copier answers template)"
+        continue
+    fi
+
     if [[ -f "${OUTPUT_DIR}/${file}" ]]; then
         # Check if file contains Jinja2 syntax
         if grep -qE '\{\{|\{%' "${OUTPUT_DIR}/${file}" 2>/dev/null; then
