@@ -22,6 +22,7 @@ on:
       - 'fastapi_template/**'
       - 'pyproject.toml'
       - 'Dockerfile'
+      - 'alembic.ini'
   pull_request:
     branches: [main]
 
@@ -88,6 +89,29 @@ jobs:
 
       - name: Build Docker image
         run: cd /tmp/test-project && docker build -t test:latest .
+
+      - name: Upgrade migrations in generated image
+        shell: bash
+        run: |
+          set -euo pipefail
+          project="alembic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.name }}"
+
+          cleanup() {
+            local status=$?
+            local cleanup_status=0
+            trap - EXIT
+            docker compose -p "$project" -f tests/docker-compose.yml down -v || cleanup_status=$?
+            if [ "$status" -ne 0 ]; then
+              exit "$status"
+            fi
+            exit "$cleanup_status"
+          }
+
+          trap cleanup EXIT
+          docker compose -p "$project" -f tests/docker-compose.yml up -d --wait --wait-timeout 60 postgres
+          docker run --rm --network "${project}_default" \
+            -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test \
+            test:latest /app/.venv/bin/alembic upgrade head
 
       - name: Summary
         if: always()
