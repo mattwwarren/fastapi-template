@@ -113,6 +113,36 @@ def test_install_precommit_skips_in_linked_worktree(
     assert not (main / ".git" / "hooks" / "pre-commit").exists()
 
 
+@pytest.mark.parametrize("existing_hook", [False, True], ids=["no-hook", "existing-hook"])
+def test_install_precommit_skips_in_nested_project_without_touching_parent_hooks(
+    existing_hook: bool,
+    tasks: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parent = _init_repo(tmp_path)
+    generated = parent / "services" / "generated"
+    generated.mkdir(parents=True)
+    (generated / ".pre-commit-config.yaml").write_text("repos: []\n")
+
+    hooks_dir = parent / ".git" / "hooks"
+    if existing_hook:
+        (hooks_dir / "pre-commit").write_bytes(b"existing parent hook\n")
+    hooks_before = {path.name: path.read_bytes() for path in hooks_dir.iterdir() if path.is_file()}
+
+    monkeypatch.chdir(generated)
+    result = tasks.install_precommit()
+
+    captured = capsys.readouterr()
+    hooks_after = {path.name: path.read_bytes() for path in hooks_dir.iterdir() if path.is_file()}
+    assert result is False
+    assert hooks_after == hooks_before
+    assert "Git top-level" in captured.out
+    assert "skipping" in captured.out
+    assert captured.err == ""
+
+
 def test_install_precommit_installs_hooks_in_real_repo(
     tasks: ModuleType,
     tmp_path: Path,
