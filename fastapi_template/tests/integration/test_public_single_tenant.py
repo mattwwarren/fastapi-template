@@ -654,6 +654,8 @@ async def test_membership_change_before_route_recheck_fails_closed(
                 async with public_test_context.session_maker() as observer:
                     document_count_before_request = await observer.scalar(select(func.count()).select_from(Document))
                 assert document_count_before_request is not None
+                stored_files_before_request = _stored_files(public_test_context.storage_path)
+                assert stored_files_before_request
                 pause_route = True
 
                 request_task = asyncio.create_task(
@@ -671,9 +673,9 @@ async def test_membership_change_before_route_recheck_fails_closed(
                             await asyncio.wait_for(request_task, timeout=10)
 
                 assert response.status_code == HTTPStatus.FORBIDDEN
-                async with public_test_context.session_maker() as observer:
-                    document_count_after_request = await observer.scalar(select(func.count()).select_from(Document))
-                    assert document_count_after_request == document_count_before_request
+                await _assert_no_upload_side_effects(
+                    public_test_context, document_count_before_request, stored_files_before_request
+                )
                 next_request = await client.get("/organizations")
                 assert next_request.status_code == HTTPStatus.FORBIDDEN
     finally:
@@ -735,6 +737,20 @@ async def test_membership_change_after_route_snapshot_cannot_expand_results(
                 assert (await client.get("/organizations")).status_code == HTTPStatus.FORBIDDEN
     finally:
         main_module.app = original_app
+
+
+def _stored_files(storage_path: Path) -> set[Path]:
+    return {path.relative_to(storage_path) for path in storage_path.rglob("*") if path.is_file()}
+
+
+async def _assert_no_upload_side_effects(
+    context: PublicTestContext,
+    document_count: int,
+    stored_files: set[Path],
+) -> None:
+    async with context.session_maker() as observer:
+        assert await observer.scalar(select(func.count()).select_from(Document)) == document_count
+    assert _stored_files(context.storage_path) == stored_files
 
 
 async def _send_endpoint_request(
