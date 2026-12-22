@@ -33,7 +33,10 @@ for local development.
    .. rubric:: Database Settings
 
    - ``DATABASE_URL`` - PostgreSQL connection string
-   - ``SQLALCHEMY_ECHO`` - Enable SQL query logging (default: ``false``)
+   - ``SQLALCHEMY_ECHO`` - Enable SQL query logging (default: ``false``).
+     SQLAlchemy hides bound parameter values in its statement logs and formatted
+     exceptions. SQL literals and values added independently by the database
+     remain visible.
    - ``DB_POOL_SIZE`` - Connection pool size (default: ``5``)
    - ``DB_MAX_OVERFLOW`` - Max connections beyond pool (default: ``10``)
    - ``DB_POOL_TIMEOUT`` - Connection wait timeout (default: ``30``)
