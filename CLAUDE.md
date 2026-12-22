@@ -1,6 +1,6 @@
-# Backend Template - Python FastAPI Microservice
+# Backend Project - Python FastAPI Microservice
 
-Claude Code configuration for Python FastAPI microservice development.
+Claude Code guidance for developing this FastAPI microservice.
 
 ## What's Included
 
@@ -33,7 +33,7 @@ Backend-specific review and implementation agents:
 
 ## Tech Stack
 
-This template assumes:
+This project uses:
 - **Language**: Python 3.11+
 - **Framework**: FastAPI
 - **Database**: PostgreSQL with SQLAlchemy/SQLModel
@@ -45,34 +45,43 @@ This template assumes:
 ## Project Structure
 
 ```
-fastapi-template/
-├── fastapi_template/        # Runnable Python package (main branch)
-│   ├── api/                # API endpoints
-│   ├── models/             # Database models
-│   ├── services/           # Business logic
-│   └── main.py             # FastAPI app
-├── tests/                   # Test suite
-│   ├── unit/               # Unit tests
-│   ├── integration/        # Integration tests
-│   └── conftest.py         # Shared fixtures
-├── scripts/
-│   ├── templatize.sh       # Generate template from runnable code
-│   └── ...
-├── copier.yaml              # Copier configuration
-├── _tasks.py                # Post-generation tasks
-├── pyproject.toml           # Python dependencies
-└── .claude/                 # Claude Code configuration
+my-service/
+├── fastapi_template/        # Application package and package tests
+├── alembic/                 # Database migrations
+├── docs/                    # Project and operations guides
+├── scripts/                 # Local development helpers
+├── tests/                   # PostgreSQL test services
+├── .claude/                 # Claude Code configuration
+├── AGENTS.md                # Shared project instructions
+├── pyproject.toml           # Dependencies and tool settings
+└── devspace.yaml            # Local Kubernetes development
 ```
+
+<!-- COPIER:MAINTAINER-BEGIN -->
+### Template Source Layout
+
+The source repository also carries template-maintenance files:
+
+```text
+scripts/templatize.sh       # Build template input from runnable source
+copier.yaml                 # Copier configuration and generation task
+_tasks.py                   # Post-generation setup
+tests/test_tasks.py         # Template task tests
+.github/workflows/          # Template validation and publication
+```
+<!-- COPIER:MAINTAINER-END -->
 
 ## How to Use
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 ### 1. Copy to Your Backend Project
 
 ```bash
 cp -r backend-template/.claude /path/to/your/backend/
 ```
+<!-- COPIER:MAINTAINER-END -->
 
-### 2. Customize for Your Project
+### 1. Customize for Your Project
 
 Edit paths and project-specific details:
 - Replace generic paths in commands
@@ -80,7 +89,7 @@ Edit paths and project-specific details:
 - Include business domain patterns
 - Configure cloud provider specifics (if not generic)
 
-### 3. Use the Agents
+### 2. Use the Agents
 
 ```bash
 # In Claude Code chat
@@ -89,14 +98,11 @@ Edit paths and project-specific details:
 /review-thorough
 ```
 
-### 4. Create Project-Specific CLAUDE.md
+### 3. Add Project-Specific Guidance
 
-```bash
-# /path/to/your/backend/CLAUDE.md
-# Point to universal patterns
-See [PYTHON-PATTERNS.md](../PYTHON-PATTERNS.md) for coding standards
+Add domain guidance to this file or to a focused document under `docs/`:
 
-# Add project-specific patterns
+```markdown
 ## Database Schema
 - users table: id, email, password_hash
 - sessions table: id, user_id, token, expires_at
@@ -106,6 +112,7 @@ See [PYTHON-PATTERNS.md](../PYTHON-PATTERNS.md) for coding standards
 - Permissions: read, write, delete
 ```
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 ## Development Workflow
 
 ### Runnable-First Architecture
@@ -245,6 +252,7 @@ For production instance creation:
 - No Jinja2 templating in core Python files (only in config files if needed)
 - Development velocity: instant edit-test cycles
 - Parallel development: multiple features simultaneously via worktrees
+<!-- COPIER:MAINTAINER-END -->
 
 ## Key Patterns Enforced
 
@@ -253,7 +261,9 @@ For production instance creation:
 - **Blocking type gate** - `mypy` must report zero errors.
 - **Advisory** - CI runs `ty` with `continue-on-error: true`. Known diagnostics on `main` do not block changes.
 - Run `uv run --with ty==0.0.84 ty check <changed files>`. Add no new diagnostics in touched files. Do not edit unrelated files to reduce the baseline.
+<!-- COPIER:MAINTAINER-BEGIN -->
 - See [the ty baseline and review triggers](docs/type-checker-comparison.md).
+<!-- COPIER:MAINTAINER-END -->
 - **100% test pass rate** - All tests must pass
 - **No shortcuts** - Fix root causes, no suppressions
 
@@ -347,6 +357,7 @@ Raw `op.execute()` SQL is a **last resort** — only after exhausting ORM/extens
 
 Agents inherit model from parent unless specified in frontmatter.
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 ## Integration with Workspace Patterns
 
 This template is designed to work with:
@@ -355,6 +366,7 @@ This template is designed to work with:
 - **CLAUDE.md** - Claude Code-specific configuration
 
 Place all three at workspace level and reference from this template.
+<!-- COPIER:MAINTAINER-END -->
 
 ## Common Workflows
 
@@ -376,9 +388,11 @@ Place all three at workspace level and reference from this template.
 4. Write test to reproduce
 5. Fix and verify
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 ## Contributing Back
 
 If you develop new agents or patterns, consider open-sourcing them! These templates benefit from community contributions.
+<!-- COPIER:MAINTAINER-END -->
 
 ## License
 

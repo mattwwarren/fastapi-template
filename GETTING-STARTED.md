@@ -1,7 +1,8 @@
-# Getting Started with FastAPI Template
+# Getting Started with Your FastAPI Project
 
-Create a new FastAPI microservice from this template using Copier.
+Set up and run your FastAPI microservice locally or with DevSpace.
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 ## Prerequisites
 
 Install these tools before starting:
@@ -19,7 +20,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 curl -s https://raw.githubusercontent.com/loft-sh/devspace/main/install.sh | bash
 ```
 
-## Quick Start
+## Generate a New Project
 
 ### Create a New Project
 
@@ -59,8 +60,11 @@ Maintainers can recover a failed or superseded publication by dispatching
 | `cors_origins` | string | "http://localhost:3000" | CORS allowed origins |
 | `enable_metrics` | bool | true | Enable Prometheus metrics at /metrics |
 | `enable_activity_logging` | bool | true | Enable audit trail logging |
+<!-- COPIER:MAINTAINER-END -->
 
-### Post-Generation Steps
+## Quick Start
+
+### Initial Setup
 
 Auth-disabled projects with `multi_tenant=false` are configured for one shared
 MEMBER workspace. Every caller sees the same tenant, so use this mode only for local
@@ -74,14 +78,12 @@ Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
 `ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
 variables there.
 
-After Copier generates your project:
+From your project root:
 
 ```bash
-cd my-new-service
-
-# 1. Configure environment
-cp dotenv.example .env
-# Edit .env - set DATABASE_URL
+# 1. Configure environment if the setup task did not create it
+if [ ! -f .env ]; then cp dotenv.example .env; fi
+# Edit .env and set DATABASE_URL
 
 # 2. Install dependencies (if not done automatically)
 uv sync
@@ -93,7 +95,7 @@ git init
 pre-commit install
 
 # 5. Start development server
-uv run fastapi dev my_new_service/main.py
+uv run fastapi dev {{ project_slug }}/main.py
 ```
 
 ## Development Workflow
@@ -108,13 +110,13 @@ docker run -d --name postgres \
   postgres:16
 
 # Create database
-docker exec postgres createdb my_new_service
+docker exec postgres createdb {{ project_slug }}
 
 # Run migrations
 uv run alembic upgrade head
 
 # Start server
-uv run fastapi dev my_new_service/main.py
+uv run fastapi dev {{ project_slug }}/main.py
 
 # Visit http://localhost:8000/docs
 ```
@@ -129,7 +131,7 @@ uv run fastapi dev my_new_service/main.py
 devspace dev
 
 # In another terminal, create database
-kubectl exec -it postgres -- createdb my_new_service
+kubectl exec -it postgres -- createdb {{ project_slug }}
 
 # Run migrations
 devspace run alembic-upgrade
@@ -142,10 +144,10 @@ devspace run alembic-upgrade
 uv run pytest
 
 # Run with coverage
-uv run pytest --cov=my_new_service --cov-report=term-missing
+uv run pytest --cov={{ project_slug }} --cov-report=term-missing
 
 # Run specific test file
-uv run pytest my_new_service/tests/integration/test_health.py
+uv run pytest {{ project_slug }}/tests/integration/test_health.py
 ```
 
 ### Code Quality
@@ -187,7 +189,7 @@ git add -A && git commit -m "chore: update from template"
 
 ```
 my-new-service/
-├── my_new_service/           # Python package
+├── {{ project_slug }}/       # Python package and tests
 │   ├── api/                  # API endpoints
 │   │   ├── health.py         # Health check endpoint
 │   │   ├── users.py          # User endpoints
@@ -257,7 +259,7 @@ settings = Settings()
 Use the async session dependency:
 
 ```python
-from my_new_service.db.session import get_session
+from {{ project_slug }}.db.session import get_session
 
 @router.get("/items")
 async def list_items(session: AsyncSession = Depends(get_session)):
@@ -271,10 +273,10 @@ async def list_items(session: AsyncSession = Depends(get_session)):
 
 ```bash
 # Local Docker
-docker exec postgres createdb my_new_service
+docker exec postgres createdb {{ project_slug }}
 
 # DevSpace/Kubernetes
-kubectl exec -it postgres -- createdb my_new_service
+kubectl exec -it postgres -- createdb {{ project_slug }}
 ```
 
 ### "Alembic migration failed"

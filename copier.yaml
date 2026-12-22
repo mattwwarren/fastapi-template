@@ -3,12 +3,24 @@ _templates_suffix: ""
 _envops:
   keep_trailing_newline: true
 _exclude:
-  # Template-maintainer tooling config (cw / auto-dev tracker pin), not for generated projects
+  # Template-maintainer inputs and generated artifacts, not for project output.
+  - ".github/workflows/validate-template.yml"
+  - ".github/workflows/publish-template.yml"
+  - ".github/README.md"
+  - ".claude/TEMPLATE-TESTING.md"
+  - ".claude/commands/ship-it.md"
   - ".claude/project-config.yaml"
   - ".claude/cw-context.json*"
   - ".claude/review-verdict.*"
+  - ".copierignore"
+  - "copier.yaml"
+  - "_tasks.py"
   - "scripts/templatize.sh"
   - "tests/test_tasks.py"
+  - "INSTANCES.md"
+  - "docs/type-checker-comparison.md"
+  - ".cw"
+  - ".cw/**"
   - ".git"
   - ".git/**"
   - ".templatized"
@@ -96,7 +108,7 @@ enable_activity_logging:
   default: true
 
 _tasks:
-  - "python3 _tasks.py"
+  - [python3, "{{ _copier_conf.src_path }}/_tasks.py"]
 
 _message_after: |
 

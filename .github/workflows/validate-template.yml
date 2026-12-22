@@ -70,11 +70,20 @@ jobs:
       - name: Create local copier source branch
         run: |
           set -euo pipefail
-          template_path="$(mktemp -d "$RUNNER_TEMP/copier-template.XXXXXX")"
+          template_path="$(mktemp -d "$RUNNER_TEMP/copier template.XXXXXX")"
           cp -a .templatized/. "$template_path/"
           git -C "$template_path" init -q --initial-branch=copier
           git -C "$template_path" config user.name "Copier validation"
           git -C "$template_path" config user.email "copier-validation@example.invalid"
+
+          # Mirror the publication-only README so project generation exercises
+          # its Copier exclusion from a source path containing spaces.
+          cat > "$template_path/.github/README.md" <<'EOF'
+          # Copier publication notes
+
+          This file is only for the generated template branch. Run `copier copy`
+          after reviewing its setup instructions.
+          EOF
 
           if [ ! -f "$template_path/QUICKSTART.md" ]; then
             echo "ERROR: Templatized source is missing QUICKSTART.md."
@@ -160,6 +169,150 @@ jobs:
             --defaults --trust \
             --data project_name="Test Project" \
             ${{ matrix.data_args }}
+
+      - name: Check generated project output (${{ matrix.name }})
+        run: |
+          set -euo pipefail
+          root=/tmp/test-project
+
+          forbidden_paths=(
+            .github/workflows/validate-template.yml
+            .github/workflows/publish-template.yml
+            .github/README.md
+            .claude/TEMPLATE-TESTING.md
+            .claude/commands/ship-it.md
+            .claude/project-config.yaml
+            .copierignore
+            copier.yaml
+            _tasks.py
+            scripts/templatize.sh
+            tests/test_tasks.py
+            INSTANCES.md
+            docs/type-checker-comparison.md
+            .cw
+            .templatized
+          )
+          for path in "${forbidden_paths[@]}"; do
+            if [[ -e "$root/$path" || -L "$root/$path" ]]; then
+              echo "ERROR: generated project contains forbidden path: $path"
+              exit 1
+            fi
+          done
+
+          for pattern in "$root/.claude/cw-context.json*" "$root/.claude/review-verdict.*"; do
+            if compgen -G "$pattern" >/dev/null; then
+              echo "ERROR: generated project contains forbidden path matching: ${pattern#"$root/"}"
+              exit 1
+            fi
+          done
+
+          required_files=(
+            .github/workflows/ci.yml
+            .pre-commit-config.yaml
+            tests/docker-compose.yml
+            test_project/main.py
+            scripts/start.sh
+            scripts/devspace-banner.sh
+            scripts/export-openapi.sh
+            CLAUDE.md
+            AGENTS.md
+            README.md
+            GETTING-STARTED.md
+            QUICKSTART.md
+            TESTING_GUIDE.md
+            ARCHITECTURE.md
+            docs/copier_auth_configuration.md
+            docs/DEPLOYMENT.md
+            docs/TENANT_ISOLATION.md
+            docs/troubleshooting.rst
+            test_project/tests/conftest.py
+            test_project/tests/unit/test_config.py
+            .claude/agents/backend-implementer.md
+            .claude/shared/testing-philosophy.md
+            .claude/skills/implement/skill.md
+            .claude/README.md
+            .claude/RUFF-GUIDE.md
+          )
+          for path in "${required_files[@]}"; do
+            if [[ ! -s "$root/$path" ]]; then
+              echo "ERROR: generated project is missing required nonempty file: $path"
+              exit 1
+            fi
+          done
+
+          if [[ ! -s "$root/.env" ]] || ! cmp -s "$root/dotenv.example" "$root/.env"; then
+            echo "ERROR: generated .env is missing or does not match dotenv.example"
+            exit 1
+          fi
+
+          if ! grep -Fq '## Conventions' "$root/AGENTS.md"; then
+            echo "ERROR: generated AGENTS.md is missing project conventions"
+            exit 1
+          fi
+          if ! grep -Fq '## Key Patterns Enforced' "$root/CLAUDE.md"; then
+            echo "ERROR: generated CLAUDE.md is missing key patterns"
+            exit 1
+          fi
+          if ! grep -Fq '## Layering' "$root/ARCHITECTURE.md"; then
+            echo "ERROR: generated ARCHITECTURE.md is missing layering guidance"
+            exit 1
+          fi
+          if ! grep -Fq '## Quickstart (local)' "$root/README.md"; then
+            echo "ERROR: generated README.md is missing the local quickstart"
+            exit 1
+          fi
+          if ! grep -Fq 'name = "test_project"' "$root/pyproject.toml" || \
+             ! grep -Fq 'test_project/main.py' "$root/GETTING-STARTED.md"; then
+            echo "ERROR: generated package references were not rendered"
+            exit 1
+          fi
+
+          deny_rules="$(jq -er '.permissions.deny[]' "$root/.claude/settings.json")"
+          for required_rule in \
+            'Edit alembic/versions/**' \
+            'Write alembic/versions/**' \
+            'Bash(kubectl apply*)' \
+            'Bash(kubectl delete*)' \
+            'Bash(k3d cluster create*)' \
+            'Bash(helm install*)' \
+            'Bash(docker build*)'; do
+            if ! grep -Fxq "$required_rule" <<< "$deny_rules"; then
+              echo "ERROR: generated settings are missing required deny rule: $required_rule"
+              exit 1
+            fi
+          done
+
+          forbidden_text='(^|[^[:alnum:]_])((validate-template|publish-template)\.yml|TEMPLATE-TESTING|Template[[:space:]]+variables|runnable-first|Testing[[:space:]]+Template[[:space:]]+Generation|copier[[:space:]]+copy|Copier[[:space:]]+Branch|Validate[[:space:]]+\(\*\)|branch[[:space:]]+protection|templatize\.sh|\.templatized|copier\.yaml|_tasks\.py|INSTANCES\.md|type-checker-comparison\.md|template-maintainer|COPIER:MAINTAINER-(BEGIN|END))([^[:alnum:]_]|$)'
+          mapfile -d '' generated_files < <(
+            find "$root" \
+              -type d \( \
+                -name .git -o -name .venv -o -name .python -o -name __pycache__ -o \
+                -name .pytest_cache -o -name .mypy_cache -o -name .ruff_cache -o \
+                -name .cache -o -name .tox -o -name .nox -o -name node_modules \
+              \) -prune -o -type f -print0
+          )
+          if [[ ${#generated_files[@]} -eq 0 ]]; then
+            echo "ERROR: generated project has no files to scan"
+            exit 1
+          fi
+
+          leak_found=false
+          for file in "${generated_files[@]}"; do
+            if grep -nI -iE -- "$forbidden_text" "$file"; then
+              leak_found=true
+            else
+              grep_status=$?
+              if [[ $grep_status -ne 1 ]]; then
+                echo "ERROR: text scan failed for $file with grep status $grep_status"
+                exit "$grep_status"
+              fi
+            fi
+          done
+          if [[ "$leak_found" == true ]]; then
+            echo "ERROR: generated project contains template-maintenance text"
+            exit 1
+          fi
+          echo "Generated project output contains project files and guidance only."
 
       - name: Verify generated Copier answers (${{ matrix.name }})
         run: |

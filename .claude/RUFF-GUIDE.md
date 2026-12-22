@@ -1,10 +1,12 @@
-# Ruff Linting Guide for FastAPI Template
+# Ruff Linting Guide for FastAPI Projects
 
 ## Overview
 
-This template enforces a comprehensive set of ruff linting rules to maintain production-grade code quality. All violations must be fixed **without using `noqa` suppressions** (except where explicitly documented).
+This project enforces a comprehensive set of ruff linting rules to maintain production-grade code quality. All violations must be fixed **without using `noqa` suppressions** (except where explicitly documented).
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 **Current Status:** 0 violations in generated projects ✅
+<!-- COPIER:MAINTAINER-END -->
 
 ## Ruff Configuration
 
@@ -254,6 +256,16 @@ class MyImpl(MyProtocol):
 
 ## Verification Workflow
 
+Run lint and formatting checks from the project root:
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+```
+
+For tests, type checks, and migrations, see [TESTING_GUIDE.md](../TESTING_GUIDE.md).
+
+<!-- COPIER:MAINTAINER-BEGIN -->
 ### 1. Generate Fresh Project
 ```bash
 cd /tmp && rm -rf test_verify
@@ -283,9 +295,11 @@ uv run mypy . --ignore-missing-imports 2>&1 | head -20
 uv run pytest -xvs 2>&1 | head -50
 ```
 
+<!-- COPIER:MAINTAINER-END -->
+
 ## Files to Modify When Adding Features
 
-### Template Source Files
+### Project Source Files
 - `alembic/env.py` - Database migrations
 - `fastapi_template/api/*.py` - API endpoints
 - `fastapi_template/core/*.py` - Business logic, middleware
@@ -316,9 +330,12 @@ Only use `# noqa` for:
 ## Resources
 
 - **Ruff Documentation:** https://docs.astral.sh/ruff/
+<!-- COPIER:MAINTAINER-BEGIN -->
 - **Python Patterns:** See `PYTHON-PATTERNS.md`
 - **Last Commit:** `f3feba4` - Fix all remaining ruff violations
+<!-- COPIER:MAINTAINER-END -->
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 ## Session Context
 
 **Previous Session Results:** Fixed 25 violations across 8 files
@@ -328,3 +345,4 @@ Only use `# noqa` for:
 - Line wrapping and constants (5 files)
 
 Use this guide to avoid the investigation work from the last session!
+<!-- COPIER:MAINTAINER-END -->

@@ -1,4 +1,4 @@
-# Claude Code Configuration - Backend Template
+# Claude Code Configuration for FastAPI Projects
 
 Claude Code agents, commands, and documentation for Python FastAPI microservice development.
 
@@ -34,17 +34,13 @@ Backend-specific guidelines:
 
 ### Code Quality Guides
 
-- **TEMPLATE-TESTING.md** - Complete testing workflow for generated projects
-  - Quick verification (5 min) and comprehensive testing phases
-  - Project generation, linting, type checking, testing
-  - Troubleshooting guide and complete verification script
-  - How to launch and test running application
-
+- **[TESTING_GUIDE.md](../TESTING_GUIDE.md)** - Project testing workflow and troubleshooting
+  - PostgreSQL-backed pytest setup
+  - Lint, type-check, migration, and application checks
 - **RUFF-GUIDE.md** - Comprehensive ruff linting rules and violation fixes
   - Rule categories and enforcement strategy
   - Common violations with code examples and fixes
-  - Verification workflow for generated projects
-  - Patterns from template production-readiness work
+  - Project lint commands and patterns
 
 ## How to Use
 
@@ -121,7 +117,7 @@ mypy .         # Must pass
 pytest         # 100% pass rate
 ```
 
-For complete testing workflow, see **[TEMPLATE-TESTING.md](TEMPLATE-TESTING.md)** with:
+For complete testing workflow, see **[TESTING_GUIDE.md](../TESTING_GUIDE.md)** with:
 - Quick verification (5 min)
 - Comprehensive testing phases
 - Troubleshooting guide
@@ -134,7 +130,7 @@ All ruff violations must be **fixed through code refactoring**, not suppressed. 
 - Rule categories (E, F, I, ANN, UP, EM, TRY, PLR, ARG, S, etc.)
 - Common patterns causing violations
 - Fixes using dispatch patterns, exception restructuring, constant extraction
-- Verification workflow with copier generation
+- Project lint and formatting checks
 
 **Suppressions only allowed with explicit justification:**
 - `S608` - SQL injection false positives on exception messages
@@ -150,6 +146,7 @@ All ruff violations must be **fixed through code refactoring**, not suppressed. 
 - **Error messages in variables** (EM101 rule)
 - **No magic numbers** (extract to constants)
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 ## Customization
 
 This is a template project. Customize for your needs:
@@ -158,7 +155,9 @@ This is a template project. Customize for your needs:
 2. **Add domain knowledge** - Include business-specific patterns
 3. **Configure agents** - Adjust agent tools/models in frontmatter
 4. **Extend shared docs** - Add project-specific guidelines
+<!-- COPIER:MAINTAINER-END -->
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 ## Universal Patterns
 
 For language-agnostic patterns and Python conventions, see:
@@ -166,6 +165,7 @@ For language-agnostic patterns and Python conventions, see:
 - `../workspace-template/PYTHON-PATTERNS.md` - Universal Python coding standards
 - `../workspace-template/WORKSPACE-PATTERNS.md` - Workspace organization and development workflows
 - `RUFF-GUIDE.md` - FastAPI template-specific ruff enforcement patterns (this directory)
+<!-- COPIER:MAINTAINER-END -->
 
 ## License
 
