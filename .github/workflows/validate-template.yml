@@ -528,7 +528,9 @@ jobs:
         run: |
           uv run --no-project --with pyyaml python - "$TEMPLATE_PATH" "$RUNNER_TEMP" <<'PY'
           import json
+          import os
           from pathlib import Path
+          import shutil
           import subprocess
           import sys
           import tempfile
@@ -561,6 +563,12 @@ jobs:
               mcp_path = root / ".vscode/mcp.json"
               if mcp_path.is_file() and any(json.loads(mcp_path.read_text())["servers"]["devspace"]["env"].get(name) != expected for name in ("CLUSTER_NAME", "NAMESPACE")):
                   raise SystemExit(f"Unexpected MCP defaults for {expected!r}")
+              names = ("CLUSTER_NAME", "NAMESPACE", "IMAGE_NAME")
+              env = {key: value for key, value in os.environ.items() if key not in names}
+              source_command = 'source "$1"; printf "%s\\n" "$CLUSTER_NAME" "$NAMESPACE" "$IMAGE_NAME"'
+              result = subprocess.run((shutil.which("bash"), "--noprofile", "--norc", "-c", source_command, "_", str(root / "scripts/devspace-defaults.sh")), env=env, capture_output=True, text=True, check=True)
+              if result.stdout.splitlines() != [expected] * len(names):
+                  raise SystemExit(f"Unexpected shell defaults for {expected!r}: {result.stdout!r}")
 
           cases = (
               ("custom", "Billing_API", "Independent Billing Display", "billing-api"),
