@@ -302,7 +302,7 @@ jobs:
 
           leak_found=false
           for file in "${generated_files[@]}"; do
-            if grep -nI -iE -- "$forbidden_text" "$file"; then
+            if grep -HnI -iE -- "$forbidden_text" "$file"; then
               leak_found=true
             else
               grep_status=$?
