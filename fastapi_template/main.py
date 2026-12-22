@@ -52,6 +52,11 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import _check_limits, _find_route_handler, _should_exempt
 from slowapi.util import get_remote_address
 from sqlalchemy import text
+
+# COPIER:PUBLIC-IMPORT-BEGIN
+from sqlalchemy.exc import ProgrammingError
+
+# COPIER:PUBLIC-IMPORT-END
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
@@ -79,6 +84,10 @@ from fastapi_template.services.single_tenant import provision_single_tenant_iden
 # COPIER:PUBLIC-IMPORT-END
 
 logger = logging.getLogger(__name__)
+
+# COPIER:PUBLIC-BEGIN
+_UNDEFINED_TABLE_SQLSTATE = "42P01"
+# COPIER:PUBLIC-END
 
 
 async def _initialize_database(app: FastAPI) -> None:
@@ -112,8 +121,17 @@ async def _initialize_database(app: FastAPI) -> None:
 
     # COPIER:PUBLIC-BEGIN
     if getattr(app.state, "public_single_tenant_enabled", False) and public_single_tenant_enabled():
-        async with app.state.async_session_maker.begin() as session:
-            identity = await provision_single_tenant_identity(session)
+        try:
+            async with app.state.async_session_maker.begin() as session:
+                identity = await provision_single_tenant_identity(session)
+        except ProgrammingError as exc:
+            if getattr(exc.orig, "sqlstate", None) != _UNDEFINED_TABLE_SQLSTATE:
+                raise
+            error_msg = (
+                'Database tables are missing: run "alembic upgrade head" before starting the app; '
+                "public single-tenant mode provisions after migrations"
+            )
+            raise RuntimeError(error_msg) from exc
         app.state.single_tenant_identity = identity
     # COPIER:PUBLIC-END
 

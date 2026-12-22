@@ -7,17 +7,17 @@ import contextlib
 import importlib
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from typing import Protocol, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import func, make_url, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import col
 
 from fastapi_template import main as main_module
@@ -430,6 +430,41 @@ async def test_configured_gateway_disables_public_provisioning(
             "single-tenant mode with shared default actor" in record.getMessage() for record in caplog.records
         )
         assert not startup_announced
+    finally:
+        main_module.app = original_app
+
+
+@pytest.fixture
+async def unmigrated_database_url(database_url: str) -> AsyncGenerator[str]:
+    """Provide a throwaway database that has never been migrated."""
+    name = f"unmigrated_{uuid4().hex}"
+    admin_engine = create_async_engine(database_url, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin_engine.connect() as connection:
+            await connection.execute(text(f"CREATE DATABASE {name}"))
+        try:
+            yield make_url(database_url).set(database=name).render_as_string(hide_password=False)
+        finally:
+            async with admin_engine.connect() as connection:
+                await connection.execute(text(f"DROP DATABASE {name} WITH (FORCE)"))
+    finally:
+        await admin_engine.dispose()
+
+
+async def test_unmigrated_database_fails_startup_with_remedy(
+    monkeypatch: pytest.MonkeyPatch,
+    unmigrated_database_url: str,
+    tmp_path: Path,
+) -> None:
+    """Provisioning before migrations names the fix and publishes nothing."""
+    _configure_public_mode(monkeypatch, unmigrated_database_url, tmp_path)
+    original_app = main_module.app
+    try:
+        app = importlib.reload(main_module).app
+        with pytest.raises(RuntimeError, match='run "alembic upgrade head" before starting the app'):
+            async with app.router.lifespan_context(app):
+                pytest.fail("Startup accepted an unmigrated database")
+        assert getattr(app.state, "single_tenant_identity", None) is None
     finally:
         main_module.app = original_app
 
