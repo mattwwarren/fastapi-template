@@ -689,6 +689,61 @@ jobs:
               raise SystemExit("legacy project update removed or changed the existing _tasks.py")
           PY
 
+      # Earlier revisions accepted any slug. Update must keep such a slug or
+      # fail; it must never fall back to the project_name default.
+      - name: Update keeps or refuses a previously accepted unusable slug
+        if: matrix.name == 'default'
+        run: |
+          uv run --no-project --with pyyaml python - "$TEMPLATE_PATH" "$RUNNER_TEMP" <<'PY'
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import yaml
+
+          template, temp = Path(sys.argv[1]), Path(sys.argv[2])
+          work = Path(tempfile.mkdtemp(prefix="copier-unusable-slug-", dir=temp))
+          source = work / "template"
+
+          def git(repo, *args):
+              identity = ("-c", "user.name=Copier validation", "-c", "user.email=copier-validation@example.invalid")
+              return subprocess.run(("git", *identity, "-C", str(repo), *args), check=True, text=True, stdout=subprocess.PIPE).stdout
+          def commit(repo, message):
+              git(repo, "add", "-A")
+              git(repo, "commit", "-q", "-m", message)
+
+          shutil.copytree(template, source, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+          current_config = (source / "copier.yaml").read_text()
+          unvalidated = (
+              "project_slug:\n  type: str\n"
+              "  default: \"{{ project_name | lower | replace(' ', '_') | replace('-', '_') }}\"\n\n"
+          )
+          previous_config, count = re.subn(r"(?ms)^project_slug:\n.*?(?=^description:)", lambda _: unvalidated, current_config)
+          if count != 1:
+              raise SystemExit(f"expected one project_slug question in copier.yaml, replaced {count}")
+          (source / "copier.yaml").write_text(previous_config)
+          git(source, "init", "-q")
+          commit(source, "Template revision without slug validation")
+          git(source, "tag", "v1.0.0")
+          (source / "copier.yaml").write_text(current_config)
+          commit(source, "Current template revision")
+          git(source, "tag", "v2.0.0")
+
+          for index, slug in enumerate(("legacy_" + "a" * 64, "facturación")):
+              project = work / f"project-{index}"
+              subprocess.run(("copier", "copy", str(source), str(project), "--vcs-ref", "v1.0.0", "--defaults", "--trust", "--skip-tasks", "--data", "project_name=Test Project", "--data", f"project_slug={slug}"), check=True)
+              git(project, "init", "-q")
+              commit(project, "Commit untouched generated project")
+              result = subprocess.run(("copier", "update", "--defaults", "--trust", "--skip-tasks", "--vcs-ref", "v2.0.0"), cwd=project, capture_output=True, text=True)
+              answer = yaml.safe_load((project / ".copier-answers.yml").read_text())["project_slug"]
+              if answer != slug or not (project / slug / "main.py").is_file() or (project / "test_project").exists():
+                  raise SystemExit(f"copier update replaced the accepted slug {slug!r} with {answer!r} (exit {result.returncode})")
+              if result.returncode and "Project slug must use ASCII" not in result.stdout + result.stderr:
+                  raise SystemExit(f"copier update failed without slug guidance:\n{result.stdout}\n{result.stderr}")
+          PY
+
       - name: Install dependencies
         run: cd /tmp/test-project && uv sync
 
