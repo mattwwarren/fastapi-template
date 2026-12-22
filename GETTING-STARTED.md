@@ -2,7 +2,6 @@
 
 Set up and run your FastAPI microservice locally or with DevSpace.
 
-<!-- COPIER:MAINTAINER-BEGIN -->
 ## Prerequisites
 
 Install these tools before starting:
@@ -20,6 +19,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 curl -s https://raw.githubusercontent.com/loft-sh/devspace/main/install.sh | bash
 ```
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 ## Generate a New Project
 
 ### Create a New Project
