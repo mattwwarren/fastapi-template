@@ -220,8 +220,10 @@ even when `AUTH_PROVIDER_TYPE=none`; partial settings fail configuration
 validation.
 
 For HTTP, `CurrentUserFromHeaders` receives the trusted Kratos identity UUID
-from `X-User-ID`, resolves it to the application `User.id`, then checks
-`X-Selected-Org` against database membership. This dependency remains distinct
+from `X-User-ID`. Only when `X-Selected-Org` is present does it resolve that
+identity to the application `User.id` (401 if unmapped) and check database
+membership; the principal's `id` is then `User.id`. Without a selection there is
+no lookup and `id` stays the `X-User-ID` value. This dependency remains distinct
 from `AuthMiddleware`, which is opt-in and does not activate globally.
 
 For Socket.IO, the browser sends `auth: { org_id }` when connecting to

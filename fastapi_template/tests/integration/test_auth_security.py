@@ -26,6 +26,7 @@ from sqlmodel import col
 from fastapi_template.core.auth import (
     AuthMiddleware,
     AuthProviderType,
+    CurrentUserFromHeaders,
     TokenValidationError,
     _extract_bearer_token,
     _extract_user_from_claims,
@@ -959,3 +960,31 @@ class TestGatewayJWTValidation:
         with pytest.raises(HTTPException) as error:
             await get_user_from_headers((user.id, user.email, organization.id), session)
         assert error.value.status_code == HTTPStatus.UNAUTHORIZED
+
+    @pytest.mark.asyncio
+    async def test_unmapped_identity_is_rejected_only_when_selecting_an_organization(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        unmapped_identity = uuid4()
+
+        async def get_session_override() -> AsyncGenerator[AsyncSession]:
+            async with session_maker() as session:
+                yield session
+
+        header_app = FastAPI()
+        header_app.dependency_overrides[get_session] = get_session_override
+
+        @header_app.get("/principal")
+        async def principal(current_user: CurrentUserFromHeaders) -> dict[str, str]:
+            return {"id": str(current_user.id)}
+
+        headers = {"X-User-ID": str(unmapped_identity), "X-Email": VALID_USER_EMAIL}
+        async with AsyncClient(transport=ASGITransport(app=header_app), base_url="http://test") as http:
+            unselected = await http.get("/principal", headers=headers)
+            selected = await http.get("/principal", headers={**headers, "X-Selected-Org": str(uuid4())})
+
+        assert unselected.status_code == HTTPStatus.OK
+        assert unselected.json() == {"id": str(unmapped_identity)}
+        assert selected.status_code == HTTPStatus.UNAUTHORIZED
+        assert selected.json() == {"detail": "Unknown user identity"}

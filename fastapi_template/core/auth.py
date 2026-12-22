@@ -1248,21 +1248,25 @@ async def get_user_from_headers(
         session: Database session for membership validation
 
     Returns:
-        CurrentUser instance with id, email, and organization_id
+        CurrentUser instance with id, email, and organization_id. With an
+        organization selected, id is the application User.id; without one it is
+        the X-User-ID value and no database lookup happens.
 
     Raises:
-        HTTPException: 403 if user is not a member of selected organization
+        HTTPException: 401 if an organization is selected by an unknown identity,
+            403 if user is not a member of selected organization
     """
-    kratos_identity_id, email, organization_id = parsed_headers
-
-    user = await get_user_by_kratos_identity_id(session, kratos_identity_id)
-    if user is None or user.id is None:
-        msg = "Unknown user identity"
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
-    user_id = user.id
+    user_id, email, organization_id = parsed_headers
 
     # Validate organization membership if org is selected
     if organization_id is not None:
+        # Membership rows reference the application user, not the Kratos identity.
+        user = await get_user_by_kratos_identity_id(session, user_id)
+        if user is None or user.id is None:
+            msg = "Unknown user identity"
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
+        user_id = user.id
+
         is_member = await authorize_selected_organization(
             session,
             user_id,
