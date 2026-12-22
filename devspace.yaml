@@ -51,7 +51,7 @@ pipelines:
         create_deployments backend
       else
         # Standalone: requires 'devspace run init' first to create cluster
-        bash scripts/devspace-banner.sh STANDALONE fastapi-template "Deploying: backend + postgres"
+        bash scripts/devspace-banner.sh STANDALONE "${CLUSTER_NAME}" "Deploying: backend + postgres"
         build_images --all
         create_deployments --all
       fi
@@ -62,7 +62,7 @@ pipelines:
         start_dev api
       else
         # Standalone: requires 'devspace run init' first to create cluster
-        bash scripts/devspace-banner.sh STANDALONE fastapi-template "Dev services: all"
+        bash scripts/devspace-banner.sh STANDALONE "${CLUSTER_NAME}" "Dev services: all"
         build_images --all
         create_deployments --all
         start_dev --all
@@ -79,7 +79,7 @@ pipelines:
           -- sh -lc 'uv run pytest fastapi_template/tests/integration/ -v --tb=short'
       else
         # Standalone: requires 'devspace run init' first to create cluster
-        bash scripts/devspace-banner.sh STANDALONE fastapi-template "Running: integration tests"
+        bash scripts/devspace-banner.sh STANDALONE "${CLUSTER_NAME}" "Running: integration tests"
         build_images --all
         create_deployments --all
         kubectl wait --for=condition=ready pod -l app=postgres \

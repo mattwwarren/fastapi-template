@@ -423,6 +423,9 @@ jobs:
               raise SystemExit("Backend deployment no longer uses the built image")
           if "test_project/tests/integration/" not in config["pipelines"]["integration-tests"]["run"]:
               raise SystemExit("DevSpace integration tests lost the underscored package path")
+          banners = [line.strip() for pipeline in config["pipelines"].values() for line in pipeline["run"].splitlines() if "devspace-banner.sh STANDALONE" in line]
+          if not banners or any('devspace-banner.sh STANDALONE "${CLUSTER_NAME}" ' not in line for line in banners):
+              raise SystemExit(f"STANDALONE banners must pass the resolved cluster name: {banners}")
 
           mcp_path = root / ".vscode/mcp.json"
           if mcp_path.is_file():
