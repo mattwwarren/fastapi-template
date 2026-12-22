@@ -139,17 +139,25 @@ opposite order.
 Fresh Copier output with `auth_enabled=false` and `multi_tenant=false` sets
 `PUBLIC_SINGLE_TENANT=true`, `AUTH_PROVIDER_TYPE=none`, and
 `ENFORCE_TENANT_ISOLATION=false`. Existing `.env` files are preserved by
-Copier updates, so an existing deployment must opt in explicitly. Projects
+Copier updates, so an existing deployment must opt in explicitly (see below). Projects
 with authentication enabled or explicit tenant isolation do not contain the
 shared-actor service, startup wiring, tenant fallback, route checks, or its
 integration test.
+
+Public mode is active wherever the rendered `.env` file is loaded, such as a
+local `uv run` or pytest from the project root. Container, DevSpace and
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
+`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
+variables there.
 
 After migrations, startup uses a PostgreSQL transaction to insert a reserved
 unlinked user (`shared-actor@example.com`), a `Standalone workspace`, and one
 `MEMBER` relationship. A unique-email insert serializes concurrent workers;
 subsequent startups verify and reuse the same database IDs. Startup rejects
 missing, linked, renamed, elevated, or extra membership records without
-repairing them, and logs once for each successful application startup.
+repairing them, and logs once for each successful application startup. Run
+`alembic upgrade head` before starting the app; startup fails on an unmigrated
+database.
 
 Every anonymous caller shares that actor and workspace. Reads are limited to
 the designated organization, and document upload is the only shared write.
@@ -169,6 +177,17 @@ even when the provider is `none`; partial trust settings remain configuration
 errors. The shared actor provides tenant context, never an authenticated
 principal, so `CurrentUserDep` and other principal dependencies still require
 authentication middleware and a real user.
+
+An existing project cannot opt in by adding the key alone: builds generated with
+authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
+startup rejects unknown `.env` keys (`extra_forbidden`). First run
+`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
+`.copier-answers.yml`; otherwise regenerate the project), then add
+`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
+`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
+build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
+`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
+database after opting out.
 
 ### Standard endpoint dependencies
 

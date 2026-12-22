@@ -241,6 +241,12 @@ PUBLIC_SINGLE_TENANT=true
 ENFORCE_TENANT_ISOLATION=false
 ```
 
+Public mode is active wherever the rendered `.env` file is loaded, such as a
+local `uv run` or pytest from the project root. Container, DevSpace and
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
+`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
+variables there.
+
 The actor is looked up by `shared-actor@example.com`; its database IDs remain
 stable across restarts. Concurrent startup uses the unique email constraint.
 Callers can read the workspace and upload documents, but cannot create
@@ -257,6 +263,17 @@ curl http://localhost:8000/documents/DOCUMENT_ID
 Set `PUBLIC_SINGLE_TENANT=false` to opt out. Setting `multi_tenant=true`
 explicitly retains isolation and omits the shared-actor code from generated
 projects. Existing `.env` files remain unchanged during Copier updates.
+
+An existing project cannot opt in by adding the key alone: builds generated with
+authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
+startup rejects unknown `.env` keys (`extra_forbidden`). First run
+`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
+`.copier-answers.yml`; otherwise regenerate the project), then add
+`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
+`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
+build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
+`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
+database after opting out.
 
 ---
 
