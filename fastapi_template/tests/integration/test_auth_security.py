@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,7 @@ from uuid import UUID, uuid4
 
 import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI, HTTPException, Request
 from httpx import ASGITransport, AsyncClient, RequestError, Response
 from sqlalchemy import select
@@ -988,3 +990,118 @@ class TestGatewayJWTValidation:
         assert unselected.json() == {"id": str(unmapped_identity)}
         assert selected.status_code == HTTPStatus.UNAUTHORIZED
         assert selected.json() == {"detail": "Unknown user identity"}
+
+
+GATEWAY_SUBJECT = UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+HOUR_AGO_CLAIM = int((datetime.now(UTC) - timedelta(hours=1)).timestamp())
+
+
+def _middleware_app() -> tuple[FastAPI, list[str]]:
+    """Build an app behind the real AuthMiddleware that records handler hits."""
+    handled: list[str] = []
+    middleware_app = FastAPI()
+    middleware_app.add_middleware(AuthMiddleware)
+
+    @middleware_app.get("/protected")
+    async def protected(request: Request) -> dict[str, str]:
+        handled.append(str(request.state.user.id))
+        return {"id": str(request.state.user.id)}
+
+    return middleware_app, handled
+
+
+async def _get_protected(middleware_app: FastAPI, token: str) -> Response:
+    async with AsyncClient(transport=ASGITransport(app=middleware_app), base_url="http://test") as http:
+        return await http.get("/protected", headers={"Authorization": f"Bearer {token}"})
+
+
+@pytest.mark.integration
+class TestGatewayMiddlewareRejections:
+    @pytest.mark.parametrize(
+        ("claims", "headers"),
+        [
+            pytest.param({"exp": HOUR_AGO_CLAIM}, None, id="expired"),
+            pytest.param({"iss": "https://wrong.example/"}, None, id="wrong-issuer"),
+            pytest.param({"aud": "wrong-audience"}, None, id="wrong-audience"),
+            pytest.param({}, {"kid": ""}, id="missing-kid"),
+            pytest.param({}, {"kid": "unknown-key"}, id="unknown-kid"),
+        ],
+    )
+    async def test_invalid_gateway_token_never_reaches_the_handler(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        mock_http_client_factory: MockHTTPClientFactory,
+        claims: dict[str, Any],
+        headers: dict[str, Any] | None,
+    ) -> None:
+        middleware_app, handled = _middleware_app()
+        token = gateway_signer.sign(claims={"email": VALID_USER_EMAIL, **claims}, headers=headers)
+        mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+
+        with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+            response = await _get_protected(middleware_app, token)
+
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert handled == []
+
+    async def test_token_signed_by_another_key_never_reaches_the_handler(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        mock_http_client_factory: MockHTTPClientFactory,
+    ) -> None:
+        middleware_app, handled = _middleware_app()
+        forger = replace(gateway_signer, private_key=rsa.generate_private_key(public_exponent=65537, key_size=2048))
+        token = forger.sign(claims={"email": VALID_USER_EMAIL})
+        mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+
+        with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+            response = await _get_protected(middleware_app, token)
+
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert handled == []
+
+    async def test_complete_gateway_settings_authenticate_with_provider_disabled(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        mock_http_client_factory: MockHTTPClientFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(app_settings, "auth_provider_type", AuthProviderType.NONE)
+        middleware_app, handled = _middleware_app()
+        valid = gateway_signer.sign(subject=GATEWAY_SUBJECT, claims={"email": VALID_USER_EMAIL})
+        provider_style = jwt.encode(
+            {"sub": str(GATEWAY_SUBJECT), "email": VALID_USER_EMAIL, "exp": FUTURE_TOKEN_CLAIM_EXP},
+            TEST_SECRET,
+            algorithm="HS256",
+        )
+        mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+
+        with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+            accepted = await _get_protected(middleware_app, valid)
+            rejected = await _get_protected(middleware_app, provider_style)
+
+        assert accepted.status_code == HTTPStatus.OK
+        assert rejected.status_code == HTTPStatus.UNAUTHORIZED
+        assert handled == [str(GATEWAY_SUBJECT)]
+
+    async def test_provider_behavior_is_retained_without_gateway_settings(
+        self,
+        mock_http_client_factory: MockHTTPClientFactory,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        for name in ("oathkeeper_jwks_url", "oathkeeper_issuer", "oathkeeper_audience", "jwt_public_key"):
+            monkeypatch.setattr(app_settings, name, None)
+        monkeypatch.setattr(app_settings, "auth_provider_type", AuthProviderType.ORY)
+        monkeypatch.setattr(app_settings, "auth_provider_url", TEST_ISSUER)
+        middleware_app, handled = _middleware_app()
+        mock_client = mock_http_client_factory(
+            post_response={"active": True, "sub": str(GATEWAY_SUBJECT), "email": VALID_USER_EMAIL},
+        )
+
+        with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+            response = await _get_protected(middleware_app, "provider-token")
+
+        assert response.status_code == HTTPStatus.OK
+        assert handled == [str(GATEWAY_SUBJECT)]
+        mock_client.post.assert_awaited_once()
+        mock_client.get.assert_not_awaited()
