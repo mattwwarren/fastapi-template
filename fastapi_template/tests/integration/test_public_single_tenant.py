@@ -22,7 +22,7 @@ from sqlmodel import col
 
 from fastapi_template import main as main_module
 from fastapi_template.api import documents, memberships, organizations
-from fastapi_template.core.config import settings
+from fastapi_template.core.config import ConfigurationError, settings
 from fastapi_template.core.tenants import TenantContext
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
@@ -465,6 +465,44 @@ async def test_unmigrated_database_fails_startup_with_remedy(
             async with app.router.lifespan_context(app):
                 pytest.fail("Startup accepted an unmigrated database")
         assert getattr(app.state, "single_tenant_identity", None) is None
+    finally:
+        main_module.app = original_app
+
+
+@pytest.mark.parametrize(
+    "trust_values",
+    [
+        ("https://gateway.test/jwks.json", None, None),
+        ("https://gateway.test/jwks.json", " ", "template-test"),
+        ("https://gateway.test/jwks.json", "https://gateway.test/", " "),
+    ],
+    ids=["partial", "blank_issuer", "blank_audience"],
+)
+async def test_invalid_gateway_trust_fails_before_provisioning(
+    trust_values: tuple[str, str | None, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+    public_test_context: PublicTestContext,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Incomplete or blank trust is a configuration error that creates nothing."""
+    _configure_context(monkeypatch, public_test_context)
+    jwks_url, issuer, audience = trust_values
+    monkeypatch.setattr(settings, "oathkeeper_jwks_url", jwks_url)
+    monkeypatch.setattr(settings, "oathkeeper_issuer", issuer)
+    monkeypatch.setattr(settings, "oathkeeper_audience", audience)
+    original_app = main_module.app
+    caplog.set_level(logging.INFO)
+    try:
+        app = importlib.reload(main_module).app
+        with pytest.raises(ConfigurationError):
+            async with app.router.lifespan_context(app):
+                pytest.fail("Startup accepted invalid gateway trust")
+
+        async with public_test_context.session_maker() as session:
+            assert await session.scalar(select(User).where(col(User.email) == SHARED_ACTOR_EMAIL)) is None
+        assert not any(
+            "single-tenant mode with shared default actor" in record.getMessage() for record in caplog.records
+        )
     finally:
         main_module.app = original_app
 
