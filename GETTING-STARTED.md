@@ -95,7 +95,7 @@ git init
 pre-commit install
 
 # 5. Start development server
-uv run fastapi dev {{ project_slug }}/main.py
+uv run fastapi dev fastapi_template/main.py
 ```
 
 ## Development Workflow
@@ -110,13 +110,13 @@ docker run -d --name postgres \
   postgres:16
 
 # Create database
-docker exec postgres createdb {{ project_slug }}
+docker exec postgres createdb fastapi_template
 
 # Run migrations
 uv run alembic upgrade head
 
 # Start server
-uv run fastapi dev {{ project_slug }}/main.py
+uv run fastapi dev fastapi_template/main.py
 
 # Visit http://localhost:8000/docs
 ```
@@ -131,7 +131,7 @@ uv run fastapi dev {{ project_slug }}/main.py
 devspace dev
 
 # In another terminal, create database
-kubectl exec -it postgres -- createdb {{ project_slug }}
+kubectl exec -it postgres -- createdb fastapi_template
 
 # Run migrations
 devspace run alembic-upgrade
@@ -144,10 +144,10 @@ devspace run alembic-upgrade
 uv run pytest
 
 # Run with coverage
-uv run pytest --cov={{ project_slug }} --cov-report=term-missing
+uv run pytest --cov=fastapi_template --cov-report=term-missing
 
 # Run specific test file
-uv run pytest {{ project_slug }}/tests/integration/test_health.py
+uv run pytest fastapi_template/tests/integration/test_health.py
 ```
 
 ### Code Quality
@@ -189,7 +189,7 @@ git add -A && git commit -m "chore: update from template"
 
 ```
 my-new-service/
-├── {{ project_slug }}/       # Python package and tests
+├── fastapi_template/         # Python package and tests
 │   ├── api/                  # API endpoints
 │   │   ├── health.py         # Health check endpoint
 │   │   ├── users.py          # User endpoints
@@ -259,7 +259,7 @@ settings = Settings()
 Use the async session dependency:
 
 ```python
-from {{ project_slug }}.db.session import get_session
+from fastapi_template.db.session import get_session
 
 @router.get("/items")
 async def list_items(session: AsyncSession = Depends(get_session)):
@@ -273,10 +273,10 @@ async def list_items(session: AsyncSession = Depends(get_session)):
 
 ```bash
 # Local Docker
-docker exec postgres createdb {{ project_slug }}
+docker exec postgres createdb fastapi_template
 
 # DevSpace/Kubernetes
-kubectl exec -it postgres -- createdb {{ project_slug }}
+kubectl exec -it postgres -- createdb fastapi_template
 ```
 
 ### "Alembic migration failed"
