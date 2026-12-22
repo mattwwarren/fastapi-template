@@ -19,6 +19,7 @@ on:
       - '_tasks.py'
       - 'tests/test_tasks.py'
       - 'scripts/templatize.sh'
+      - 'scripts/start.sh'
       - 'fastapi_template/**'
       - 'pyproject.toml'
       - 'Dockerfile'
@@ -161,21 +162,29 @@ jobs:
       - name: Build Docker image
         run: cd /tmp/test-project && docker build -t test:latest .
 
-      - name: Upgrade migrations in generated image
+      - name: Upgrade migrations and boot generated image read-only
         shell: bash
         run: |
           set -euo pipefail
           project="alembic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.name }}"
+          app_id=""
 
           cleanup() {
             local status=$?
             local cleanup_status=0
             trap - EXIT
-            docker compose -p "$project" -f tests/docker-compose.yml down -v || cleanup_status=$?
-            if [ "$status" -ne 0 ]; then
-              exit "$status"
+            if [[ -n "$app_id" ]]; then
+              if [[ "$status" -ne 0 ]]; then
+                echo "Generated app container logs ($app_id):"
+                docker logs "$app_id" || true
+              fi
+              docker rm -f "$app_id" || cleanup_status=$?
             fi
-            exit "$cleanup_status"
+            docker compose -p "$project" -f tests/docker-compose.yml down -v || cleanup_status=$?
+            if [[ "$status" -eq 0 ]]; then
+              status=$cleanup_status
+            fi
+            exit "$status"
           }
 
           trap cleanup EXIT
@@ -183,6 +192,35 @@ jobs:
           docker run --rm --network "${project}_default" \
             -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test \
             test:latest /app/.venv/bin/alembic upgrade head
+
+          app_id=$(docker run -d --read-only --tmpfs /tmp --network "${project}_default" \
+            -p 127.0.0.1::8000 -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test test:latest)
+          host_port=$(docker port "$app_id" 8000/tcp | cut -d: -f2)
+          if [[ ! "$host_port" =~ ^[0-9]+$ ]]; then
+            echo "Could not resolve loopback port from docker port output: $host_port"
+            exit 1
+          fi
+
+          deadline=$((SECONDS + 60))
+          http_status="000"
+          while (( SECONDS < deadline )); do
+            request_timeout=$((deadline - SECONDS))
+            (( request_timeout > 0 )) || break
+            (( request_timeout > 3 )) && request_timeout=3
+            http_status=$(curl --silent --max-time "$request_timeout" --output /dev/null \
+              --write-out '%{http_code}' "http://127.0.0.1:${host_port}/health" || true)
+            [[ "$http_status" == "200" ]] && break
+            if ! app_running=$(docker inspect --format '{{.State.Running}}' "$app_id"); then
+              echo "Could not inspect generated app container $app_id"
+              exit 1
+            fi
+            if [[ "$app_running" != "true" ]]; then
+              echo "Generated app container exited before /health returned HTTP 200"
+              exit 1
+            fi
+            (( SECONDS < deadline )) && sleep 1
+          done
+          [[ "$http_status" == "200" ]] || { echo "Generated app did not return HTTP 200 from /health within 60 seconds (last status: $http_status)"; exit 1; }
 
       - name: Summary
         if: always()
