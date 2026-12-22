@@ -334,8 +334,8 @@ Only use `# noqa` for:
 - **Python Patterns:** See `PYTHON-PATTERNS.md`
 - **Last Commit:** `f3feba4` - Fix all remaining ruff violations
 <!-- COPIER:MAINTAINER-END -->
-
 <!-- COPIER:MAINTAINER-BEGIN -->
+
 ## Session Context
 
 **Previous Session Results:** Fixed 25 violations across 8 files
