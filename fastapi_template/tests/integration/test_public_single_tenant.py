@@ -58,6 +58,11 @@ class RevalidationModule(Protocol):
 
 
 @pytest.fixture(autouse=True)
+def ordinary_app_stack() -> None:
+    """Keep the rendered public-mode settings and middleware under test."""
+
+
+@pytest.fixture(autouse=True)
 async def default_auth_user_in_org() -> None:
     """Keep the production-app regression free of the shared test identity."""
 
