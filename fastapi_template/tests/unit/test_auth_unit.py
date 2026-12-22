@@ -221,12 +221,27 @@ class TestGetJwksCached:
             mock_response = MagicMock()
             mock_response.json.return_value = mock_jwks
             mock_response.raise_for_status = MagicMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
+            fetch_entered = asyncio.Event()
+            release_fetch = asyncio.Event()
+
+            async def suspended_get(_url: str) -> MagicMock:
+                fetch_entered.set()
+                await release_fetch.wait()
+                return mock_response
+
+            mock_client.get = AsyncMock(side_effect=suspended_get)
             mock_client.__aenter__.return_value = mock_client
             mock_client.__aexit__ = AsyncMock(return_value=None)
             mock_http.return_value = mock_client
 
-            results = await asyncio.gather(get_jwks_cached(jwks_url), get_jwks_cached(jwks_url))
+            first = asyncio.create_task(get_jwks_cached(jwks_url))
+            second = asyncio.create_task(get_jwks_cached(jwks_url))
+            await fetch_entered.wait()
+            # Let the second caller run into the in-flight refresh before it completes.
+            for _ in range(5):
+                await asyncio.sleep(0)
+            release_fetch.set()
+            results = await asyncio.gather(first, second)
 
         assert results == [mock_jwks, mock_jwks]
         assert mock_client.get.call_count == 1
