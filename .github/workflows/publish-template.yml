@@ -259,10 +259,10 @@ jobs:
               echo
               echo "The validated source is no longer current, so the copier branch was left unchanged."
               echo
-              echo "- Validated source: `$GITHUB_SHA`"
-              echo "- Current main: `$current_main_sha`"
+              echo "- Validated source: \`$GITHUB_SHA\`"
+              echo "- Current main: \`$current_main_sha\`"
               echo
-              echo "For recovery, dispatch Publish Copier Template from `main`; both checks and the freshness check still apply."
+              echo "For recovery, dispatch Publish Copier Template from \`main\`; both checks and the freshness check still apply."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -283,12 +283,12 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "### Usage" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Review the template source before using `--trust`; it allows Copier to execute template task code." >> "$GITHUB_STEP_SUMMARY"
+          echo "Review the template source before using \`--trust\`; it allows Copier to execute template task code." >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "```bash" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`bash" >> "$GITHUB_STEP_SUMMARY"
           echo "copier copy gh:${{ github.repository }} --vcs-ref copier --trust my-project" >> "$GITHUB_STEP_SUMMARY"
-          echo "```" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Without `--data project_name=...`, Copier prompts for the project name and derives the package slug." >> "$GITHUB_STEP_SUMMARY"
+          echo "Without \`--data project_name=...\`, Copier prompts for the project name and derives the package slug." >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Source commit: `${{ github.sha }}`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Source commit: \`${{ github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
