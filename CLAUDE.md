@@ -242,7 +242,10 @@ For production instance creation:
 
 ### Code Quality
 - **Zero linter violations** - `ruff check` must pass
-- **Zero type errors** - `mypy` must pass
+- **Blocking type gate** - `mypy` must report zero errors.
+- **Advisory** - CI runs `ty` with `continue-on-error: true`. Known diagnostics on `main` do not block changes.
+- Run `uv run --with ty==0.0.84 ty check <changed files>`. Add no new diagnostics in touched files. Do not edit unrelated files to reduce the baseline.
+- See [the ty baseline and review triggers](docs/type-checker-comparison.md).
 - **100% test pass rate** - All tests must pass
 - **No shortcuts** - Fix root causes, no suppressions
 
