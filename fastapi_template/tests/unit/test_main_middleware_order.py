@@ -20,12 +20,21 @@ from fastapi_template import main as main_module
 from fastapi_template.core import auth as auth_module
 from fastapi_template.core import config as config_module
 from fastapi_template.core import tenants as tenants_module
-from fastapi_template.core.config import Settings
+from fastapi_template.core.config import Settings, settings
 
 # COPIER:PUBLIC-IMPORT-END
 from fastapi_template.core.logging import LoggingMiddleware
 
 
+# COPIER:PUBLIC-BEGIN
+@pytest.fixture(autouse=True)
+def ordinary_stack_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a rendered public-mode .env from changing the ordinary stack."""
+    monkeypatch.setattr(settings, "public_single_tenant", False)
+    monkeypatch.setattr(settings, "enforce_tenant_isolation", True)
+
+
+# COPIER:PUBLIC-END
 def test_active_middleware_executes_logging_then_ratelimit_then_cors() -> None:
     """Starlette executes middleware in reverse of add order.
 

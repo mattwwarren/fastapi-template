@@ -126,6 +126,14 @@ jobs:
           assert TenantIsolationMiddleware not in stack, stack
           '
 
+      - name: Default project passes its unit tests with its rendered .env
+        if: matrix.name == 'default'
+        run: |
+          cd /tmp/test-project
+          uv run pytest test_project/tests/unit \
+            test_project/tests/integration/test_tenants_unit.py \
+            -o addopts=
+
       - name: Generated project passes its own pre-commit
         run: |
           cd /tmp/test-project
