@@ -4,29 +4,69 @@ Complete testing workflow for verifying generated template instances are product
 
 ---
 
-## Quick Verification (5 minutes)
+## Reproduce a fresh copy locally
 
-For quick validation after template changes:
+Use a clean temporary root outside the template checkout. Do not copy the checkout's `.venv`, `uv.lock`, `node_modules`, or Git metadata into the Copier source. The source must have a local committed ref because `copier copy --vcs-ref` reads Git history. Do not add a remote to the generated project.
 
 ```bash
-# 1. Generate fresh project
-cd /tmp && rm -rf test_template
-copier copy /path/to/fastapi-template test_template \
-  --data project_slug=myproject \
-  --data "project_name=My Project" \
-  --defaults
+set -euo pipefail
 
-# 2. Run all checks
-cd test_template
-uv run ruff check .
-uv run mypy . --ignore-missing-imports
-uv run pytest tests/ -q
+uv run pytest tests/test_tasks.py -o addopts=
+./scripts/templatize.sh .templatized
+pipx install copier
+
+RUN_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/template-validation.XXXXXX")"
+TEMPLATE_PATH="$RUN_ROOT/copier-template"
+PROJECT_DIR="$(mktemp -d "$RUN_ROOT/test-project.XXXXXX")"
+UV_CACHE_DIR="$RUN_ROOT/uv-cache"
+mkdir -p "$TEMPLATE_PATH" "$UV_CACHE_DIR"
+cp -a .templatized/. "$TEMPLATE_PATH/"
+
+git -C "$TEMPLATE_PATH" init -q --initial-branch=copier
+git -C "$TEMPLATE_PATH" config user.name "Copier validation"
+git -C "$TEMPLATE_PATH" config user.email "copier-validation@example.invalid"
+git -C "$TEMPLATE_PATH" add -A
+git -C "$TEMPLATE_PATH" rm --cached --quiet -- QUICKSTART.md
+git -C "$TEMPLATE_PATH" commit -q -m "Create previous Copier template revision"
+git -C "$TEMPLATE_PATH" tag v1.0.0
+git -C "$TEMPLATE_PATH" add -- QUICKSTART.md
+git -C "$TEMPLATE_PATH" commit -q -m "Add QUICKSTART.md to current Copier template revision"
+
+unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+export UV_CACHE_DIR
+copier copy "$TEMPLATE_PATH" "$PROJECT_DIR" \
+  --vcs-ref v1.0.0 --defaults --trust \
+  --data project_name="Test Project"
+
+cd "$PROJECT_DIR"
+test -f .env
+test -f uv.lock
+test -x .venv/bin/python
+test -f test_project/main.py
+test ! -e .git
+NODE_MODULES_DIR="$(find . -type d -name node_modules -print -quit)"
+test -z "$NODE_MODULES_DIR"
+
+git init -q
+git config user.name "Copier validation"
+git config user.email "copier-validation@example.invalid"
+git add -A
+git ls-files --error-unmatch test_project/main.py
+git commit -q -m "Commit untouched generated project"
+test -z "$(git remote)"
+copier update --defaults --trust --vcs-ref HEAD
+test -f QUICKSTART.md
+test -z "$(git remote)"
+uv sync --locked --dev
 ```
 
-Expected results:
-- ✅ `ruff check`: All checks passed!
-- ✅ `mypy`: No errors
-- ✅ `pytest`: All tests pass
+For the non-default `auth-ory` copy, use a second empty project directory, select `--vcs-ref HEAD`, and add these arguments to `copier copy`:
+
+```bash
+--data auth_enabled=true --data auth_provider=ory
+```
+
+Use an empty generated directory and isolated `UV_CACHE_DIR` for each copy. Keep `VIRTUAL_ENV` and `UV_PROJECT_ENVIRONMENT` unset from `copier copy` through the generated project's checks. The normal Copier tasks must run; do not use `--skip-tasks`.
 
 ---
 
@@ -34,51 +74,17 @@ Expected results:
 
 ### Phase 1: Project Generation
 
-```bash
-# Create temporary directory
-cd /tmp && rm -rf test_fastapi_template
-mkdir -p test_fastapi_template
+Use the fresh-copy sequence above to templatize the candidate, create a local committed Copier source, and copy into an empty temporary directory with trusted tasks enabled. It never supplies a remote to the generated project.
 
-# Generate from template using copier
-copier copy /path/to/fastapi-template test_fastapi_template \
-  --data project_slug=test_project \
-  --data "project_name=Test Project" \
-  --defaults
-
-# Verify project structure
-cd test_fastapi_template
-ls -la
-```
-
-**What this does:**
-- Generates a concrete project instance from the template
-- Replaces all `fastapi_template` and `{{ project_name }}` variables
-- Creates complete file structure with all dependencies
-
-**Expected output:**
-```
-├── alembic/                    # Database migrations
-├── test_project/               # Main package
-│   ├── api/                    # API endpoints
-│   ├── core/                   # Config, auth, storage
-│   ├── db/                     # Database session, models
-│   ├── models/                 # Pydantic schemas
-│   ├── services/               # Business logic
-│   ├── main.py                 # FastAPI app
-│   └── tests/                  # Test suite
-├── pyproject.toml              # Dependencies
-├── .env.example                # Environment template
-└── .claude/                    # Claude Code configuration
-```
-
----
+The CI matrix retains default, auth-single-tenant, auth-disabled-isolated, auth-ory, and auth-auth0. The default variant copies the previous local ref and updates to the candidate; the other variants copy the candidate directly. Default and auth-ory run the complete unit and integration gates.
 
 ### Phase 2: Environment Setup
 
+Run from the generated project root after the fresh-copy sequence.
+
 ```bash
 # Install dependencies via uv
-cd test_fastapi_template
-uv sync
+uv sync --locked --dev
 
 # Verify uv installation
 uv --version
@@ -91,7 +97,7 @@ uv --version
 **If installation fails:**
 - Check `pyproject.toml` for syntax errors
 - Verify Python 3.11+ is available: `python --version`
-- Clear cache: `rm -rf .venv && uv sync`
+- Use a fresh temporary project directory and an isolated UV_CACHE_DIR for a clean install.
 
 ---
 
@@ -132,68 +138,51 @@ uv run ruff check test_project/api/users.py
 ### Phase 4: Type Checking (MyPy)
 
 ```bash
-# Run mypy with lenient settings (some errors expected in generated projects)
-uv run mypy . --ignore-missing-imports
-
-# Stricter check
-uv run mypy . --ignore-missing-imports --warn-unused-configs
+uv run mypy .
 ```
 
-**Expected output:**
-```
-Success: no issues found in X source files
-```
+The generated hook and direct CI check both run mypy without lenient flags. Fix errors in the template source and regenerate the project.
 
-**If type errors found:**
-- Check specific files: `uv run mypy test_project/api/`
-- Add missing type annotations
-- Fix incompatible types
+## Generated project gates
 
-**Common issues:**
-- Missing return type on async functions → Add `-> None` or return type
-- Implicit `Any` types → Replace with specific types or `object`
-- SQLAlchemy type confusion → Use `cast()` or fix column type definitions
+Run these from the generated project root. The workflow first installs from the generated lock, then checks that the rendered CI unit and integration commands target `test_project`, that mypy targets the rendered package, and that coverage combines both artifacts at 90%. It also checks DevSpace's API probes target `/health` and `/healthz` on port 8000.
 
----
+The unit and integration suites use `pytest-docker`; local runs need a working Docker Engine and Docker Compose.
 
-### Phase 5: Testing (Pytest)
+The fresh base install runs the unit suite:
 
 ```bash
-# Run tests with Docker dependencies
-uv run pytest tests/ -v
-
-# Run specific test
-uv run pytest tests/test_users.py -v
-
-# Run with coverage
-uv run pytest tests/ --cov=test_project --cov-report=html
+uv run pytest test_project/tests/unit/ \
+  -v --tb=short -o "addopts=" \
+  --cov=test_project --cov-report=term-missing
+mv .coverage .coverage.unit
 ```
 
-**Prerequisites:**
-- Docker running for Postgres test database
-- `.env` file with `DATABASE_URL` pointing to test DB
+Then install the integration extra from the same lock and run the integration suite in a separate process:
 
-**Expected output:**
+```bash
+uv sync --locked --dev --extra otel
+uv run --locked --extra otel pytest test_project/tests/ \
+  --collect-only -v -o "addopts="
+uv run --locked --extra otel pytest test_project/tests/integration/ \
+  -v --tb=short -n auto -o "addopts=" \
+  --cov=test_project --cov-report=term-missing
+mv .coverage .coverage.integration
+uv run coverage combine .coverage.unit .coverage.integration
+uv run coverage report --fail-under=90
 ```
-tests/test_api_users.py::test_create_user PASSED         [ 10%]
-tests/test_api_users.py::test_get_user PASSED            [ 20%]
-tests/test_api_organizations.py::test_create_org PASSED  [ 30%]
-...
-========== X passed in Y.XXs ==========
+
+Pytest's non-zero exit on zero collected tests makes an empty unit, integration, or full-tree collection fail. Both `unit/` and `integration/` must remain under `test_project/tests/`; do not replace these paths with repository-root `tests/`.
+
+Run the generated project's own hooks and direct required checks:
+
+```bash
+uv run pre-commit run --all-files
+uv run ruff check .
+uv run mypy .
 ```
 
-**If tests fail:**
-- Check Docker: `docker ps` should show postgres container
-- Check database: `docker logs postgres_container_name`
-- Run specific test with `-vv` for debugging: `uv run pytest tests/test_users.py::test_create_user -vv`
-
-**Common issues:**
-- **Database connection failed** → Start Docker, ensure `DATABASE_URL` is set
-- **Migration errors** → Check `alembic/versions/` for valid migrations
-- **Import errors** → Verify package structure, check `__init__.py` files
-- **Async errors** → Use `@pytest.mark.asyncio` on async test functions
-
----
+Do not add lenient mypy flags. CI's advisory `ty` report remains in application CI and is separate from this generated-project gate.
 
 ### Phase 6: Application Launch
 
@@ -241,59 +230,17 @@ uv run mypy .
 uv run pytest
 ```
 
-### Alternative: One-Off Copier Verification
+## Image, migration, and probe checks
 
-For testing that Copier generation works correctly:
+The workflow needs Docker Engine and Compose. It builds the generated production image, starts Postgres using the generated `tests/docker-compose.yml`, upgrades migrations using the same image, then boots the unchanged image command with a read-only root filesystem and a writable `/tmp` tmpfs. It publishes the API on a dynamically assigned loopback port.
 
-```bash
-#!/bin/bash
-set -e
-
-TEMPLATE_PATH="/path/to/fastapi-template"
-TEST_DIR="/tmp/test_fastapi_template_$(date +%s)"
-
-echo "📦 Generating template instance..."
-mkdir -p "$TEST_DIR"
-copier copy "$TEMPLATE_PATH" "$TEST_DIR" \
-  --data project_slug=test_project \
-  --data "project_name=Test Project" \
-  --defaults
-
-cd "$TEST_DIR"
-
-echo "📚 Installing dependencies..."
-uv sync
-
-echo "🔍 Running ruff check..."
-if ! uv run ruff check . --statistics; then
-  echo "❌ Ruff violations found"
-  exit 1
-fi
-
-echo "🔎 Running mypy..."
-if ! uv run mypy . --ignore-missing-imports; then
-  echo "❌ Type errors found"
-  exit 1
-fi
-
-echo "🧪 Running pytest..."
-if ! uv run pytest tests/ -q; then
-  echo "❌ Tests failed"
-  exit 1
-fi
-
-echo "✅ All checks passed!"
-echo "Template location: $TEST_DIR"
-```
-
-Save as `verify-template.sh`, make executable, and run:
+Both live probes must complete a successful curl and return HTTP 200 within 60 seconds. If the image declares a Docker healthcheck, that status must also become `healthy`. A stopped container, failed inspect, unhealthy healthcheck, failed migration, or timeout fails the job. On boot failure, the workflow prints app-container logs and removes the app and Compose project. For manual runs, keep the Compose project name unique and always clean it up:
 
 ```bash
-chmod +x verify-template.sh
-./verify-template.sh
+docker compose -p "$PROJECT" -f "$PROJECT_DIR/tests/docker-compose.yml" down -v
 ```
 
----
+When diagnosing a local failure, inspect the failing step first. For container startup failures, capture `docker logs <container-id>` before removing the container. Do not edit generated output to make a check pass; fix the template source and regenerate.
 
 ## Troubleshooting
 
@@ -303,7 +250,7 @@ chmod +x verify-template.sh
 
 **Solution:**
 ```bash
-pip install copier>=9.0.0
+pipx install copier
 ```
 
 ### Ruff violations in generated project
@@ -360,11 +307,11 @@ When fixing template source files to improve the generated project:
 - `fastapi_template/core/*.py` - Config, auth, storage
 - `fastapi_template/models/*.py` - Pydantic schemas
 - `fastapi_template/services/*.py` - Business logic
-- `fastapi_template/tests/*.py` - Test fixtures
+- `fastapi_template/tests/unit/*.py` and `fastapi_template/tests/integration/*.py` - Test fixtures
 - `pyproject.toml` - Dependencies and configuration
 
 **Template configuration:**
-- `copier.yml` - Template parameters
+- `copier.yaml` - Template parameters
 - `_templates/` - Jinja2 template files
 - `.claude/` - Claude Code configuration
 
@@ -380,28 +327,29 @@ When fixing template source files to improve the generated project:
 
 ---
 
-## Quick Reference
+## Fault and restoration verification
 
-| Command | Purpose |
-|---------|---------|
-| `copier copy ...` | Generate new project from template |
-| `uv sync` | Install dependencies |
-| `uv run ruff check .` | Lint violations |
-| `uv run mypy .` | Type checking |
-| `uv run pytest tests/` | Run test suite |
-| `uv run fastapi dev` | Start dev server |
-| `uv run alembic upgrade head` | Apply migrations |
+Test the faults one at a time on a disposable PR branch, changing runnable template source before generation. Cover a Dockerfile build failure, invalid probe path, failing image HEALTHCHECK, and missing Alembic directory. Each fault should fail at its intended build, probe validation, health inspection, or migration step. Restore each fault in its own commit and confirm green results before introducing the next fault. Do not edit generated migration revisions.
+
+For every fault push, restoration push, and final clean run:
+
+1. Record the PR number, fault or restoration label, expected outcome, and full `git rev-parse HEAD` SHA before pushing. After push, read the PR's `headRefOid` and require an exact match before collecting results.
+2. Select the `.github/workflows/validate-template.yml` `pull_request` run for that PR and expected SHA. Confirm its PR association, event, workflow path, head SHA, run ID, and attempt. Inspect that attempt's jobs, linked check runs, and step logs. Each accepted check must have the expected SHA and match the check-run link for that job and attempt. Confirm the required name and GitHub App identity; the existing required checks come from app `15368`.
+3. For a fault, require a completed failure in the expected validation job and log evidence of the intended step. For a restoration, require all five validation jobs to complete successfully. Skipped, cancelled, missing, unrelated, or mixed-attempt results do not count. Record check IDs, conclusions, and log links with the expected SHA, run ID, and attempt.
+4. Immediately before accepting results, read the PR head SHA again. If it changed, discard the results and repeat for the intended fault or restoration at the new SHA. If a rerun superseded the selected attempt, repeat against the new attempt without mixing evidence.
+
+Verify that main's required status checks still include exactly the intended baseline names: `Validate (default)`, `Validate (auth-ory)`, and `Validate (auth-auth0)`. Do not change branch protection in this task. Confirm the final clean PR results against the current PR head using the same SHA, run, attempt, and check-link procedure, and report any protection drift.
 
 ---
 
-## Current Template Status
+## Quick Reference
 
-**Last verified:** 2026-01-06
+Use the following commands from the appropriate source or generated project root:
 
-Generated projects have:
-- ✅ **0 ruff violations** - All linting rules enforced
-- ✅ **0 type errors** - Full type coverage
-- ✅ **100% test pass rate** - All integration tests passing
-- ✅ **Production-ready** - Async, multi-tenant, cloud storage support
-
-See commit `f3feba4` for latest fixes.
+- `./scripts/templatize.sh .templatized` prepares a candidate Copier source.
+- `copier copy ... --vcs-ref ... --defaults --trust` runs a fresh project copy.
+- `uv sync --locked --dev` resolves generated dependencies from its lock.
+- `uv run pytest test_project/tests/unit/` runs generated unit tests.
+- `uv run --locked --extra otel pytest test_project/tests/integration/ -n auto` runs generated integration tests.
+- `uv run ruff check .` and `uv run mypy .` run required code checks.
+- `uv run alembic upgrade head` applies migrations.

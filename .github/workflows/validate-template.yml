@@ -28,7 +28,10 @@ on:
       - 'Dockerfile'
       - 'alembic.ini'
   pull_request:
-    branches: [main]
+    # Validate every PR so branch and path filters cannot hide template defects.
+
+permissions:
+  contents: read
 
 jobs:
   validate:
@@ -53,6 +56,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -127,10 +132,21 @@ jobs:
             echo "ERROR: Generated Copier source contains a lock file or virtual environment."
             exit 1
           fi
+          if grep -Eq '(^|/)node_modules(/|$)' <<< "$tree_files"; then
+            echo "ERROR: Generated Copier source contains node_modules."
+            exit 1
+          fi
+
+          generated_project_dir="$(mktemp -d "$RUNNER_TEMP/test-project.XXXXXX")"
+          missing_ref_dir="$(mktemp -d "$RUNNER_TEMP/copier-missing-ref.XXXXXX")"
+          uv_cache_dir="$(mktemp -d "$RUNNER_TEMP/uv-cache.XXXXXX")"
 
           {
             echo "TEMPLATE_PATH=$template_path"
             echo "COPIER_PREVIOUS_REF=v1.0.0"
+            echo "GENERATED_PROJECT_DIR=$generated_project_dir"
+            echo "MISSING_REF_PROJECT_DIR=$missing_ref_dir"
+            echo "UV_CACHE_DIR=$uv_cache_dir"
           } >> "$GITHUB_ENV"
 
       - name: Install Copier
@@ -138,7 +154,8 @@ jobs:
 
       - name: Verify missing copier ref fails
         run: |
-          if copier copy "$TEMPLATE_PATH" /tmp/missing-ref-project \
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          if copier copy "$TEMPLATE_PATH" "$MISSING_REF_PROJECT_DIR" \
             --vcs-ref missing-ref-does-not-exist \
             --defaults --trust \
             --data project_name="Missing Ref"; then
@@ -150,20 +167,70 @@ jobs:
       - name: Generate project (${{ matrix.name }})
         run: |
           set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
           vcs_ref=HEAD
           if [[ "${{ matrix.name }}" == "default" ]]; then
             vcs_ref="$COPIER_PREVIOUS_REF"
           fi
 
-          copier copy "$TEMPLATE_PATH" /tmp/test-project \
+          copier copy "$TEMPLATE_PATH" "$GENERATED_PROJECT_DIR" \
             --vcs-ref "$vcs_ref" \
             --defaults --trust \
             --data project_name="Test Project" \
             ${{ matrix.data_args }}
 
+      - name: Verify fresh output and initialize remote-free Git root (${{ matrix.name }})
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+
+          for required in .env uv.lock .venv/bin/python test_project/main.py; do
+            if [[ ! -e "$required" ]]; then
+              echo "Generated project is missing $required before locked dependency installation."
+              exit 1
+            fi
+          done
+          if [[ ! -x .venv/bin/python ]]; then
+            echo "Generated project interpreter .venv/bin/python is not executable."
+            exit 1
+          fi
+          if [[ -e .git || -L .git ]]; then
+            echo "Generated Copier output unexpectedly contains Git metadata."
+            exit 1
+          fi
+          node_modules_dir="$(find . -type d -name node_modules -print -quit)"
+          if [[ -n "$node_modules_dir" ]]; then
+            echo "Generated Copier output unexpectedly contains node_modules."
+            exit 1
+          fi
+
+          git init -q
+          git config user.name "Copier validation"
+          git config user.email "copier-validation@example.invalid"
+          git add -A
+          git commit -q -m "Commit untouched generated project"
+
+          git_root="$(git rev-parse --show-toplevel)"
+          if [[ "$git_root" != "$GENERATED_PROJECT_DIR" ]]; then
+            echo "Generated project Git root is $git_root, expected $GENERATED_PROJECT_DIR."
+            exit 1
+          fi
+          staged_main="$(git ls-files --stage -- test_project/main.py)"
+          if [[ -z "$staged_main" ]]; then
+            echo "Generated test_project/main.py is not staged in the local Git root."
+            exit 1
+          fi
+          remotes="$(git remote)"
+          if [[ -n "$remotes" ]]; then
+            echo "Generated project unexpectedly has Git remotes: $remotes"
+            exit 1
+          fi
+
       - name: Verify generated Copier answers (${{ matrix.name }})
         run: |
           set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
           case "${{ matrix.name }}" in
             default) expected_auth=false; expected_provider=; expected_multi=false ;;
             auth-single-tenant) expected_auth=true; expected_provider=ory; expected_multi=false ;;
@@ -177,7 +244,7 @@ jobs:
           fi
           expected_commit="$(git -C "$TEMPLATE_PATH" describe --tags --always "$vcs_ref")"
 
-          cd /tmp/test-project
+          cd "$GENERATED_PROJECT_DIR"
           TEMPLATE_PATH="$TEMPLATE_PATH" EXPECTED_COMMIT="$expected_commit" \
             EXPECTED_AUTH_ENABLED="$expected_auth" EXPECTED_AUTH_PROVIDER="$expected_provider" \
             EXPECTED_MULTI_TENANT="$expected_multi" \
@@ -222,6 +289,7 @@ jobs:
       - name: Update default project from previous Copier revision
         if: matrix.name == 'default'
         run: |
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
           uv run --no-project --with pyyaml python - "$TEMPLATE_PATH" "$RUNNER_TEMP" <<'PY'
           import os
           from pathlib import Path
@@ -232,7 +300,7 @@ jobs:
           import yaml
 
           template, temp = Path(sys.argv[1]), Path(sys.argv[2])
-          project = Path("/tmp/test-project")
+          project = Path(os.environ["GENERATED_PROJECT_DIR"])
           def run(*args, cwd=None, capture=False):
               result = subprocess.run(args, cwd=cwd, check=True, text=True, stdout=subprocess.PIPE if capture else None)
               return result.stdout if capture else ""
@@ -241,11 +309,6 @@ jobs:
 
           if (project / "QUICKSTART.md").exists():
               raise SystemExit("QUICKSTART.md should be absent from the previous Copier revision")
-          git("init", "-q")
-          git("config", "user.name", "Copier validation")
-          git("config", "user.email", "copier-validation@example.invalid")
-          git("add", "-A")
-          git("commit", "-q", "-m", "Commit untouched generated project")
           if git("status", "--porcelain"):
               raise SystemExit("Generated project is not clean before copier update")
 
@@ -293,18 +356,82 @@ jobs:
               raise SystemExit("copier update differs from a fresh HEAD copy (file set or file contents)")
           PY
 
-      - name: Install dependencies
-        run: cd /tmp/test-project && uv sync
-
-      - name: Generated CI workflow is valid YAML
+      - name: Resolve generated dependencies from fresh lock
         run: |
-          cd /tmp/test-project
-          uv run --with pyyaml python -c \
-            'import pathlib, yaml; yaml.safe_load(pathlib.Path(".github/workflows/ci.yml").read_text())'
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          uv sync --locked --dev
+
+      - name: Generated CI and DevSpace gates target rendered project
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          remotes="$(git remote)"
+          if [[ -n "$remotes" ]]; then
+            echo "Generated project unexpectedly has Git remotes: $remotes"
+            exit 1
+          fi
+          uv run --no-project --with pyyaml python - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          ci = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
+          precommit = yaml.safe_load(Path(".pre-commit-config.yaml").read_text())
+          devspace = yaml.safe_load(Path("devspace.yaml").read_text())
+          jobs = ci.get("jobs", {})
+
+          def run_step(job_name, step_name):
+              steps = jobs.get(job_name, {}).get("steps", [])
+              return next((step.get("run", "") for step in steps if step.get("name") == step_name), "")
+
+          unit = run_step("unit-tests", "Run unit tests")
+          integration = run_step("integration-tests", "Run integration tests")
+          coverage = run_step("coverage", "Combine coverage and check threshold")
+          expected = (
+              ("unit tests", unit, "test_project/tests/unit/"),
+              ("unit coverage", unit, "--cov=test_project"),
+              ("integration tests", integration, "test_project/tests/integration/"),
+              ("integration coverage", integration, "--cov=test_project"),
+              ("integration parallelism", integration, "-n auto"),
+              ("coverage combine", coverage, "coverage combine .coverage.unit .coverage.integration"),
+              ("coverage threshold", coverage, "coverage report --fail-under=90"),
+          )
+          for label, command, target in expected:
+              if not command.strip() or target not in command or "fastapi_template" in command:
+                  raise SystemExit(f"Generated CI has a missing, empty, or stale {label} target")
+
+          mypy_hooks = [
+              hook
+              for repo in precommit.get("repos", [])
+              for hook in repo.get("hooks", [])
+              if hook.get("id") == "mypy"
+          ]
+          if len(mypy_hooks) != 1:
+              raise SystemExit("Generated pre-commit config must contain exactly one mypy hook")
+          mypy_args = mypy_hooks[0].get("args")
+          if mypy_hooks[0].get("entry") != "uv run mypy" or not isinstance(mypy_args, list) or mypy_args != ["test_project"]:
+              raise SystemExit("Generated mypy hook has a missing or stale package target")
+
+          api_containers = [
+              container
+              for container in devspace["deployments"]["backend"]["helm"]["values"]["containers"]
+              if container.get("name") == "api"
+          ]
+          if len(api_containers) != 1:
+              raise SystemExit("Generated DevSpace backend must contain exactly one api container")
+          api = api_containers[0]
+          for probe_name, path in (("readinessProbe", "/health"), ("livenessProbe", "/healthz")):
+              probe = api.get(probe_name, {}).get("httpGet", {})
+              if probe.get("path") != path or probe.get("port") != 8000:
+                  raise SystemExit(f"Generated api {probe_name} must target {path}:8000")
+          PY
 
       - name: Validate generated single-tenant selection
         run: |
-          cd /tmp/test-project
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
           package_dir="test_project"
           if [ "${{ matrix.name }}" = "default" ]; then
             grep -qx 'PUBLIC_SINGLE_TENANT=true' dotenv.example
@@ -338,7 +465,8 @@ jobs:
       - name: Import non-default application and check its middleware stack
         if: matrix.name != 'default'
         run: |
-          cd /tmp/test-project
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
           uv run python -c '
           from test_project.core.tenants import TenantIsolationMiddleware
           from test_project.main import app
@@ -352,39 +480,87 @@ jobs:
       - name: Default project passes its auth tests alone with its rendered .env
         if: matrix.name == 'default'
         run: |
-          cd /tmp/test-project
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
           grep -qx 'PUBLIC_SINGLE_TENANT=true' .env
           grep -qx 'ENFORCE_TENANT_ISOLATION=false' .env
           uv run pytest test_project/tests/integration/test_auth_security.py -o addopts= -v
 
-      - name: Default project passes its full test suite with its rendered .env
-        if: matrix.name == 'default'
+      - name: Generated project passes unit tests with fresh install
+        if: matrix.name == 'default' || matrix.name == 'auth-ory'
         run: |
-          cd /tmp/test-project
-          uv run pytest test_project/tests -o addopts= -v
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          uv run pytest test_project/tests/unit/ \
+            -v --tb=short -o "addopts=" \
+            --cov=test_project --cov-report=term-missing
+          mv .coverage .coverage.unit
+
+      - name: Add integration dependencies from fresh lock
+        if: matrix.name == 'default' || matrix.name == 'auth-ory'
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          uv sync --locked --dev --extra otel
+
+      - name: Verify generated project full test tree is discoverable
+        if: matrix.name == 'default' || matrix.name == 'auth-ory'
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          uv run --locked --extra otel pytest test_project/tests/ \
+            --collect-only -v -o "addopts="
+
+      - name: Generated project passes integration tests with fresh install
+        if: matrix.name == 'default' || matrix.name == 'auth-ory'
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          uv run --locked --extra otel pytest test_project/tests/integration/ \
+            -v --tb=short -n auto -o "addopts=" \
+            --cov=test_project --cov-report=term-missing
+          mv .coverage .coverage.integration
+
+      - name: Combine generated unit and integration coverage
+        if: matrix.name == 'default' || matrix.name == 'auth-ory'
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          uv run coverage combine .coverage.unit .coverage.integration
+          uv run coverage report --fail-under=90
 
       - name: Generated project passes its own pre-commit
         run: |
-          cd /tmp/test-project
-          git init -q
-          git add -A
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
           uv run pre-commit run --all-files
 
       - name: Lint (ruff check)
         run: |
-          cd /tmp/test-project
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
           uv run ruff check .
 
       - name: Type check (mypy)
-        run: cd /tmp/test-project && uv run mypy .
+        run: |
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          uv run mypy .
 
       - name: Build Docker image
-        run: cd /tmp/test-project && docker build -t test:latest .
+        run: cd "$GENERATED_PROJECT_DIR" && docker build -t test:latest .
 
       - name: Upgrade migrations and boot generated image read-only
         shell: bash
         run: |
           set -euo pipefail
+          cd "$GENERATED_PROJECT_DIR"
           project="alembic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.name }}"
           app_id=""
 
@@ -399,7 +575,7 @@ jobs:
               fi
               docker rm -f "$app_id" || cleanup_status=$?
             fi
-            docker compose -p "$project" -f tests/docker-compose.yml down -v || cleanup_status=$?
+            docker compose -p "$project" -f "$GENERATED_PROJECT_DIR/tests/docker-compose.yml" down -v || cleanup_status=$?
             if [[ "$status" -eq 0 ]]; then
               status=$cleanup_status
             fi
@@ -407,7 +583,7 @@ jobs:
           }
 
           trap cleanup EXIT
-          docker compose -p "$project" -f tests/docker-compose.yml up -d --wait --wait-timeout 60 postgres
+          docker compose -p "$project" -f "$GENERATED_PROJECT_DIR/tests/docker-compose.yml" up -d --wait --wait-timeout 60 postgres
           docker run --rm --network "${project}_default" \
             -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test \
             test:latest /app/.venv/bin/alembic upgrade head
@@ -421,25 +597,63 @@ jobs:
           fi
 
           deadline=$((SECONDS + 60))
-          http_status="000"
+          readiness_status="000"
+          liveness_status="000"
+          has_healthcheck="false"
           while (( SECONDS < deadline )); do
-            request_timeout=$((deadline - SECONDS))
-            (( request_timeout > 0 )) || break
+            remaining=$((deadline - SECONDS))
+            (( remaining >= 2 )) || break
+            request_timeout=$((remaining / 2))
             (( request_timeout > 3 )) && request_timeout=3
-            http_status=$(curl --silent --max-time "$request_timeout" --output /dev/null \
-              --write-out '%{http_code}' "http://127.0.0.1:${host_port}/health" || true)
-            [[ "$http_status" == "200" ]] && break
+            if probe_result=$(curl --silent --max-time "$request_timeout" --output /dev/null \
+              --write-out '%{http_code}' "http://127.0.0.1:${host_port}/health"); then
+              readiness_status="$probe_result"
+            else
+              readiness_status="000"
+            fi
+            if probe_result=$(curl --silent --max-time "$request_timeout" --output /dev/null \
+              --write-out '%{http_code}' "http://127.0.0.1:${host_port}/healthz"); then
+              liveness_status="$probe_result"
+            else
+              liveness_status="000"
+            fi
             if ! app_running=$(docker inspect --format '{{.State.Running}}' "$app_id"); then
               echo "Could not inspect generated app container $app_id"
               exit 1
             fi
             if [[ "$app_running" != "true" ]]; then
-              echo "Generated app container exited before /health returned HTTP 200"
+              echo "Generated app container exited before both probes returned HTTP 200"
               exit 1
+            fi
+            if ! has_healthcheck=$(docker inspect --format '{{if .Config.Healthcheck}}true{{else}}false{{end}}' "$app_id"); then
+              echo "Could not inspect generated app container healthcheck $app_id"
+              exit 1
+            fi
+            health_status="not-present"
+            if [[ "$has_healthcheck" == "true" ]]; then
+              if ! health_status=$(docker inspect --format '{{.State.Health.Status}}' "$app_id"); then
+                echo "Could not inspect generated app container health status $app_id"
+                exit 1
+              fi
+              if [[ "$health_status" == "unhealthy" ]]; then
+                echo "Generated app container healthcheck is unhealthy."
+                exit 1
+              fi
+              if [[ "$health_status" != "healthy" && "$health_status" != "starting" ]]; then
+                echo "Generated app container has unexpected health status: $health_status"
+                exit 1
+              fi
+            fi
+            echo "Probe results: /health=$readiness_status /healthz=$liveness_status Docker=$health_status"
+            if [[ "$readiness_status" == "200" && "$liveness_status" == "200" && \
+              ( "$has_healthcheck" != "true" || "$health_status" == "healthy" ) ]]; then
+              break
             fi
             (( SECONDS < deadline )) && sleep 1
           done
-          [[ "$http_status" == "200" ]] || { echo "Generated app did not return HTTP 200 from /health within 60 seconds (last status: $http_status)"; exit 1; }
+          [[ "$readiness_status" == "200" ]] || { echo "Generated app did not return HTTP 200 from /health within 60 seconds (last status: $readiness_status)"; exit 1; }
+          [[ "$liveness_status" == "200" ]] || { echo "Generated app did not return HTTP 200 from /healthz within 60 seconds (last status: $liveness_status)"; exit 1; }
+          [[ "$has_healthcheck" != "true" || "$health_status" == "healthy" ]] || { echo "Generated app Docker healthcheck did not become healthy within 60 seconds (last status: $health_status)"; exit 1; }
 
       - name: Summary
         if: always()
