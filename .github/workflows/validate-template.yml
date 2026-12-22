@@ -218,7 +218,6 @@ jobs:
             AGENTS.md
             README.md
             GETTING-STARTED.md
-            QUICKSTART.md
             TESTING_GUIDE.md
             ARCHITECTURE.md
             docs/copier_auth_configuration.md
@@ -233,6 +232,11 @@ jobs:
             .claude/README.md
             .claude/RUFF-GUIDE.md
           )
+          # The default leg copies the previous revision, which predates
+          # QUICKSTART.md; the update step checks that copier update adds it.
+          if [[ "${{ matrix.name }}" != "default" ]]; then
+            required_files+=(QUICKSTART.md)
+          fi
           for path in "${required_files[@]}"; do
             if [[ ! -s "$root/$path" ]]; then
               echo "ERROR: generated project is missing required nonempty file: $path"
