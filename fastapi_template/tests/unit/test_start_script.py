@@ -31,7 +31,11 @@ def _start_script_arguments(tmp_path: Path, forwarded_allow_ips: str | None) -> 
     if forwarded_allow_ips is not None:
         child_env["FORWARDED_ALLOW_IPS"] = forwarded_allow_ips
 
-    project_root = Path(__file__).resolve().parents[3]
+    project_root = next(
+        (parent for parent in Path(__file__).resolve().parents if (parent / "scripts" / "start.sh").is_file()),
+        None,
+    )
+    assert project_root is not None, "Could not find project root containing scripts/start.sh"
     result = subprocess.run(
         ["/bin/sh", "scripts/start.sh"],
         cwd=project_root,
