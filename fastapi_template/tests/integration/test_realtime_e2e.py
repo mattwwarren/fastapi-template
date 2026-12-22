@@ -15,7 +15,7 @@ import asyncio
 import socket as stdlib_socket
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -129,6 +129,10 @@ async def _connect_client(port: int, org_id: str) -> socketio.AsyncClient:
         wait_timeout=EVENT_TIMEOUT,
     )
     return client
+
+
+def _tenant_rooms(sio: socketio.AsyncServer, sid: str) -> list[str]:
+    return [room for room in sio.rooms(sid) if room.startswith("org:")]
 
 
 class _EventCollector:
@@ -428,23 +432,61 @@ class TestGatewayRealtime:
         port: int,
         token: str | None,
         org_id: str | None,
-        *,
-        query: str = "",
-        extra_headers: dict[str, str] | None = None,
     ) -> socketio.AsyncClient:
-        client = socketio.AsyncClient(logger=False, engineio_logger=False)
         auth: dict[str, Any] = {} if org_id is None else {"org_id": org_id}
         headers = {} if token is None else {"Authorization": f"Bearer {token}"}
-        headers.update(extra_headers or {})
+        return await self._connect(port, auth=auth, headers=headers)
+
+    async def _connect(
+        self,
+        port: int,
+        *,
+        auth: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        query: str = "",
+        client: socketio.AsyncClient | None = None,
+    ) -> socketio.AsyncClient:
+        client = client or socketio.AsyncClient(logger=False, engineio_logger=False)
         await client.connect(
             f"http://127.0.0.1:{port}{query}",
             socketio_path="ws/socket.io",
             transports=["websocket"],
             auth=auth,
-            headers=headers,
+            headers=headers or {},
             wait_timeout=EVENT_TIMEOUT,
         )
         return client
+
+    async def _assert_namespace_rejected(
+        self,
+        port: int,
+        sio: socketio.AsyncServer,
+        *,
+        auth: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        query: str = "",
+    ) -> None:
+        """Assert the handler refused the namespace and left no authenticated state.
+
+        The server's own rejection payload tells a refusal apart from a wrong
+        mount path or failed upgrade, which also raise ConnectionError.
+        """
+        client = socketio.AsyncClient(logger=False, engineio_logger=False)
+        errors: list[Any] = []
+        client.on("connect_error", errors.append)
+        with (
+            patch.object(sio, "enter_room", wraps=sio.enter_room) as enter_room,
+            patch.object(sio, "save_session", wraps=sio.save_session) as save_session,
+        ):
+            try:
+                with pytest.raises(SocketIOConnectionError, match="namespaces failed to connect"):
+                    await self._connect(port, auth=auth, headers=headers, query=query, client=client)
+            finally:
+                await client.disconnect()
+        assert errors == [{"message": "Connection rejected by server"}]
+        enter_room.assert_not_awaited()
+        save_session.assert_not_awaited()
+        assert not [room for room in sio.manager.rooms.get("/", {}) if str(room).startswith("org:")]
 
     @pytest.mark.asyncio
     async def test_gateway_identity_joins_only_selected_member_rooms_and_delivers_events(
@@ -538,10 +580,101 @@ class TestGatewayRealtime:
             with pytest.raises(SocketIOConnectionError):
                 await self._connect_gateway(port, None, None)
             with pytest.raises(SocketIOConnectionError):
-                await self._connect_gateway(
+                await self._connect(
                     port,
-                    gateway_signer.sign(subject=user_b.kratos_identity_id),
-                    None,
+                    auth={},
+                    headers={
+                        "Authorization": f"Bearer {gateway_signer.sign(subject=user_b.kratos_identity_id)}",
+                        "X-Selected-Org": str(org_a.id),
+                    },
                     query=f"?org_id={org_b.id}",
-                    extra_headers={"X-Selected-Org": str(org_a.id)},
                 )
+
+    @pytest.mark.asyncio
+    async def test_direct_token_joins_claim_room_and_ignores_payload_org(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+    ) -> None:
+        port, sio = gateway_server_stack
+        org_a, user_a, org_b, _user_b = gateway_tenants
+        claims = {"sub": str(user_a.id), "org_id": str(org_a.id)}
+        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims) as verify:
+            client = await self._connect(port, auth={"token": "provider-token", "org_id": str(org_b.id)})
+        try:
+            sid = client.get_sid()
+            assert await sio.get_session(sid) == {"user_id": str(user_a.id), "org_id": str(org_a.id)}
+            assert _tenant_rooms(sio, sid) == [f"org:{org_a.id}"]
+            verify.assert_awaited_once_with("provider-token")
+        finally:
+            await client.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_direct_token_without_org_claim_joins_no_tenant_room(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+    ) -> None:
+        port, sio = gateway_server_stack
+        org_a, user_a, _org_b, _user_b = gateway_tenants
+        claims = {"sub": str(user_a.id)}
+        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
+            client = await self._connect(port, auth={"token": "provider-token", "org_id": str(org_a.id)})
+        try:
+            sid = client.get_sid()
+            assert await sio.get_session(sid) == {"user_id": str(user_a.id), "org_id": None}
+            assert _tenant_rooms(sio, sid) == []
+        finally:
+            await client.disconnect()
+
+    @pytest.mark.parametrize(
+        "auth",
+        [
+            pytest.param({"token": "rejected-token"}, id="invalid-token"),
+            pytest.param({"org_id": "11111111-1111-1111-1111-111111111111"}, id="missing-token"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_direct_rejected_credential_is_refused(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        auth: dict[str, str],
+    ) -> None:
+        port, sio = gateway_server_stack
+        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=None):
+            await self._assert_namespace_rejected(port, sio, auth=auth)
+
+    @pytest.mark.asyncio
+    async def test_gateway_header_and_selector_override_direct_credentials(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        gateway_signer: GatewayTokenSigner,
+        mock_http_client_factory: MockHTTPClientFactory,
+    ) -> None:
+        port, sio = gateway_server_stack
+        org_a, user_a, org_b, user_b = gateway_tenants
+        assert user_a.kratos_identity_id is not None
+        mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+        direct_claims = {"sub": str(user_b.id), "org_id": str(org_b.id)}
+        with (
+            patch("fastapi_template.core.auth.http_client", return_value=mock_client),
+            patch(
+                "fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=direct_claims
+            ) as direct_verify,
+        ):
+            client = await self._connect(
+                port,
+                auth={"token": "provider-token", "org_id": str(org_a.id)},
+                headers={"Authorization": f"Bearer {gateway_signer.sign(subject=user_a.kratos_identity_id)}"},
+            )
+        try:
+            sid = client.get_sid()
+            assert await sio.get_session(sid) == {
+                "user_id": str(user_a.kratos_identity_id),
+                "org_id": str(org_a.id),
+            }
+            assert _tenant_rooms(sio, sid) == [f"org:{org_a.id}"]
+            direct_verify.assert_not_awaited()
+        finally:
+            await client.disconnect()
