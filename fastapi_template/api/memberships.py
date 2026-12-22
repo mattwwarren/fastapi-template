@@ -9,10 +9,10 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col
 
+from fastapi_template.core import tenants as tenant_core
 from fastapi_template.core.activity_logging import ActivityAction, log_activity_decorator
 from fastapi_template.core.pagination import ParamsDep
 from fastapi_template.core.permissions import RequireAdmin, RequireOwner
-from fastapi_template.core.tenants import TenantDep
 from fastapi_template.db.session import SessionDep
 from fastapi_template.models.membership import (
     Membership,
@@ -72,14 +72,23 @@ async def create_membership_endpoint(
 async def list_memberships_endpoint(
     session: SessionDep,
     params: ParamsDep,
-    tenant: TenantDep,
+    tenant: tenant_core.TenantDep,
 ) -> Page[MembershipRead]:
     await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+    # COPIER:PUBLIC-BEGIN
+    is_shared_tenant = isinstance(tenant, tenant_core.SharedTenantContext)
+    if is_shared_tenant:
+        await tenant_core.revalidate_shared_tenant(session, tenant)
+    # COPIER:PUBLIC-END
     statement = (
         select(Membership)
         .where(col(Membership.organization_id).in_(user_org_ids_stmt(tenant.user_id)))
         .order_by(col(Membership.created_at))
     )
+    # COPIER:PUBLIC-BEGIN
+    if is_shared_tenant:
+        statement = statement.where(col(Membership.organization_id) == tenant.organization_id)
+    # COPIER:PUBLIC-END
     return await apaginate(session, statement, params)
 
 
@@ -89,7 +98,7 @@ async def update_membership_endpoint(
     membership_id: UUID,
     payload: MembershipUpdate,
     session: SessionDep,
-    tenant: TenantDep,
+    tenant: tenant_core.TenantDep,
     role_check: RequireOwner,  # noqa: ARG001
 ) -> MembershipRead:
     """Update membership role.

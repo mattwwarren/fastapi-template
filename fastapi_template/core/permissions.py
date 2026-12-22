@@ -43,6 +43,7 @@ Usage:
 """
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Annotated
 from uuid import UUID
 
@@ -122,7 +123,7 @@ def _role_hierarchy_check(user_role: MembershipRole, required_role: MembershipRo
     return hierarchy.get(user_role, 0) >= hierarchy.get(required_role, 0)
 
 
-def require_role(required_role: MembershipRole) -> object:
+def require_role(required_role: MembershipRole) -> Callable[[Request, SessionDep], Awaitable[None]]:
     """Dependency factory for role-based access control.
 
     Creates a FastAPI dependency that validates the user has the required

@@ -12,6 +12,28 @@ Quick Start
 2. Edit values as needed for your environment
 3. The application loads settings automatically on startup
 
+Uvicorn Proxy Trust
+-------------------
+
+``FORWARDED_ALLOW_IPS`` is a server startup setting read by Uvicorn, not an
+application ``Settings`` field. The ``scripts/start.sh`` entrypoint enables
+proxy headers and passes this value to Uvicorn. When unset, the script trusts
+the K3s/K3d pod network ``10.42.0.0/16``. Set a comma-separated list of trusted
+proxy IP addresses or CIDRs to use a different range. An explicitly empty
+value disables trust in forwarded headers.
+
+``scripts/start.sh`` runs ``/app/.venv/bin/uvicorn``, which exists only inside
+the container image. Set this variable in the API container environment before
+the container starts. To run Uvicorn directly on a host, set it on the command:
+
+.. code-block:: sh
+
+   FORWARDED_ALLOW_IPS="192.0.2.4, 198.51.100.0/24" \
+     uv run uvicorn fastapi_template.main:app --proxy-headers
+
+The application reads ``.env`` after the Uvicorn process has started, so a value
+in ``.env`` arrives too late to configure Uvicorn's startup option.
+
 Environment Variables
 ---------------------
 
@@ -33,7 +55,10 @@ for local development.
    .. rubric:: Database Settings
 
    - ``DATABASE_URL`` - PostgreSQL connection string
-   - ``SQLALCHEMY_ECHO`` - Enable SQL query logging (default: ``false``)
+   - ``SQLALCHEMY_ECHO`` - Enable SQL query logging (default: ``false``).
+     SQLAlchemy hides bound parameter values in its statement logs and formatted
+     exceptions. SQL literals and values added independently by the database
+     remain visible.
    - ``DB_POOL_SIZE`` - Connection pool size (default: ``5``)
    - ``DB_MAX_OVERFLOW`` - Max connections beyond pool (default: ``10``)
    - ``DB_POOL_TIMEOUT`` - Connection wait timeout (default: ``30``)
@@ -47,6 +72,20 @@ for local development.
    - ``AUTH_PROVIDER_ISSUER`` - Expected JWT issuer
    - ``JWT_ALGORITHM`` - JWT signing algorithm (default: ``RS256``)
    - ``JWT_PUBLIC_KEY`` - Public key for JWT validation
+   - ``OATHKEEPER_JWKS_URL`` - Public JWKS endpoint for gateway-signed JWTs
+   - ``OATHKEEPER_ISSUER`` - Expected issuer for gateway JWTs
+   - ``OATHKEEPER_AUDIENCE`` - Expected audience for gateway JWTs
+
+   Configure all three Oathkeeper settings together. They are independent of
+   ``AUTH_PROVIDER_TYPE`` and enable gateway JWT verification even when that
+   provider is ``none``. Browser Socket.IO clients send the Ory session cookie
+   to Oathkeeper; FastAPI verifies the forwarded bearer JWT and requires
+   ``auth: { org_id }`` in the Socket.IO handshake. The selected organization
+   is checked against application-user membership before the socket joins its
+   tenant room. Direct clients can still use ``auth.token`` through the
+   configured provider verifier. See ``ARCHITECTURE.md`` for credential
+   precedence and the distinction between the saved Kratos subject and the
+   application user ID used for membership.
 
    .. rubric:: Storage Settings
 
@@ -61,8 +100,36 @@ for local development.
 
    .. rubric:: Security Settings
 
-   - ``ENFORCE_TENANT_ISOLATION`` - Enable multi-tenant isolation (default: ``true``)
+   - ``ENFORCE_TENANT_ISOLATION`` - Enforce tenant isolation (source default: ``true``; eligible generated auth-disabled default: ``false``)
+   - ``PUBLIC_SINGLE_TENANT`` - Enable shared-actor tenant context (eligible generated auth-disabled default: ``true``)
    - ``CORS_ALLOWED_ORIGINS`` - Allowed CORS origins (comma-separated)
+
+Auth-disabled generation with ``multi_tenant=false`` creates one shared MEMBER
+workspace after migrations. This mode is for local or standalone use and is
+not suitable for multi-user deployments. Callers can read the workspace and
+upload documents; organization creation and document deletion are denied.
+Set ``PUBLIC_SINGLE_TENANT=false`` to opt out. Explicit ``multi_tenant=true``
+omits the public implementation, and configured Oathkeeper trust disables it
+even when ``AUTH_PROVIDER_TYPE=none``. The shared actor does not satisfy
+dependencies that require an authenticated principal. See ``README.md`` for
+the credential-free upload and download example.
+
+Public mode is active wherever the rendered ``.env`` file is loaded, such as a
+local ``uv run`` or pytest from the project root. Container, DevSpace and
+Kubernetes deployments do not read ``.env``; set ``PUBLIC_SINGLE_TENANT=true``,
+``ENFORCE_TENANT_ISOLATION=false`` and ``AUTH_PROVIDER_TYPE=none`` as environment
+variables there.
+
+An existing project cannot opt in by adding the key alone: builds generated with
+authentication or ``multi_tenant=true`` do not define ``PUBLIC_SINGLE_TENANT``, and
+startup rejects unknown ``.env`` keys (``extra_forbidden``). First run
+``copier update --data auth_enabled=false --data multi_tenant=false`` (this needs a
+``.copier-answers.yml``; otherwise regenerate the project), then add
+``PUBLIC_SINGLE_TENANT=true`` and set ``ENFORCE_TENANT_ISOLATION=false`` and
+``AUTH_PROVIDER_TYPE=none``. Before switching to an authenticated or isolated
+build, or rolling back, remove ``PUBLIC_SINGLE_TENANT`` from ``.env`` and restore
+``ENFORCE_TENANT_ISOLATION=true``. The shared user and workspace rows remain in the
+database after opting out.
 
    .. rubric:: Feature Flags
 

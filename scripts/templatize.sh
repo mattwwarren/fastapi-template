@@ -133,11 +133,30 @@ done < <(find "${OUTPUT_DIR}/fastapi_template" -name "*.py" -print0 2>/dev/null)
 
 echo "  Updated ${PY_COUNT} Python files in package"
 
+# The logging YAML holds an ext:// reference to the package settings singleton.
+LOGGING_CONFIG="${OUTPUT_DIR}/fastapi_template/core/logging.yaml"
+if [[ -f "${LOGGING_CONFIG}" ]]; then
+    sed -i "s/fastapi_template/${SED_REPLACEMENT}/g" "${LOGGING_CONFIG}"
+    echo "  Updated: fastapi_template/core/logging.yaml"
+fi
+
 # Step 3: Rename fastapi_template/ to {{ project_slug }}/
 echo -e "${GREEN}[3/6] Renaming package directory...${NC}"
 
 mv "${OUTPUT_DIR}/fastapi_template" "${OUTPUT_DIR}/${TEMPLATE_VAR}"
 echo "  Renamed: fastapi_template/ -> ${TEMPLATE_VAR}/"
+
+# Keep the single-tenant implementation and real-app acceptance test out of
+# authenticated and explicitly isolated generated projects.
+for conditional_file in \
+    "${TEMPLATE_VAR}/services/single_tenant.py" \
+    "${TEMPLATE_VAR}/tests/integration/test_public_single_tenant.py"; do
+    source_path="${OUTPUT_DIR}/${conditional_file}"
+    if [[ -f "${source_path}" ]]; then
+        target_path="${OUTPUT_DIR}/${conditional_file%/*}/{% if not auth_enabled and not multi_tenant %}${conditional_file##*/}{% endif %}"
+        mv "${source_path}" "${target_path}"
+    fi
+done
 
 # Step 4: Update configuration files at project root
 echo -e "${GREEN}[4/6] Updating configuration files...${NC}"
@@ -276,6 +295,23 @@ if [[ -f "${OUTPUT_DIR}/dotenv.example" ]]; then
         sed -i "s/fastapi_template/${SED_REPLACEMENT}/g" "${OUTPUT_DIR}/dotenv.example"
         echo "  Updated: dotenv.example"
     fi
+
+    # Fresh eligible projects opt into the generated shared-actor path. An
+    # existing .env remains untouched by _tasks.py during template updates.
+    env_tmp="${OUTPUT_DIR}/dotenv.example.tmp"
+    awk '
+        /^ENFORCE_TENANT_ISOLATION=true$/ {
+            print "ENFORCE_TENANT_ISOLATION={{ \"false\" if not auth_enabled and not multi_tenant else \"true\" }}"
+            prefix = "{% if not auth_enabled and not multi_tenant %}PUBLIC_SINGLE_TENANT=true\n{% endif %}"
+            next
+        }
+        {
+            print prefix $0
+            prefix = ""
+        }
+        END { printf "%s", prefix }
+    ' "${OUTPUT_DIR}/dotenv.example" > "${env_tmp}"
+    mv "${env_tmp}" "${OUTPUT_DIR}/dotenv.example"
 fi
 
 # k8s/ directory - wrap Go template syntax in Jinja2 raw blocks
@@ -293,6 +329,105 @@ if [[ -d "${OUTPUT_DIR}/k8s" ]]; then
     done < <(find "${OUTPUT_DIR}/k8s" -type f \( -name "*.yaml" -o -name "*.yml" \) -print0 2>/dev/null)
     echo "  Wrapped ${K8S_COUNT} k8s files with Jinja2 raw blocks"
 fi
+
+# Convert source-safe markers to Copier blocks after package-name replacement.
+# The runnable source keeps ordinary Python comments; only the template copy
+# contains these Jinja conditionals.
+while IFS= read -r -d '' file; do
+    if grep -q '^[[:space:]]*# COPIER:PUBLIC-' "${file}" 2>/dev/null; then
+        if grep -q '^# COPIER:PUBLIC-IMPORT-' "${file}" 2>/dev/null; then
+            import_tmp="${file}.tmp"
+            awk '
+                /^# COPIER:PUBLIC-IMPORT-BEGIN$/ {
+                    pending_blank_lines = 0
+                    in_public_import_block = 1
+                    block_uses_pytest = 0
+                    print
+                    next
+                }
+                /^# COPIER:PUBLIC-IMPORT-END$/ {
+                    pending_blank_lines = 0
+                    print
+                    if (block_uses_pytest) {
+                        print ""
+                    }
+                    in_public_import_block = 0
+                    next
+                }
+                /^$/ {
+                    pending_blank_lines++
+                    next
+                }
+                {
+                    if (in_public_import_block && $0 == "import pytest") {
+                        block_uses_pytest = 1
+                    }
+                    while (pending_blank_lines > 0) {
+                        print ""
+                        pending_blank_lines--
+                    }
+                    print
+                }
+                END {
+                    while (pending_blank_lines > 0) {
+                        print ""
+                        pending_blank_lines--
+                    }
+                }
+            ' "${file}" > "${import_tmp}"
+            mv "${import_tmp}" "${file}"
+        fi
+        # Prefix each tag to the following line instead of giving it a line of
+        # its own, so neither branch of the conditional renders extra newlines.
+        # This avoids global Jinja whitespace options such as trim_blocks,
+        # which also eat the newlines after raw blocks in unrelated files.
+        # Separator blank lines around a block are placed so they render once:
+        #   - before END: dropped when blank lines or EOF follow the block
+        #   - before BEGIN: moved inside the block in the same cases
+        join_tmp="${file}.tmp"
+        awk '
+            function flush() {
+                while (blanks > 0) {
+                    print prefix
+                    prefix = ""
+                    blanks--
+                }
+            }
+            # True when blank lines or end of file follow the END marker.
+            function separated(end_line) {
+                return end_line == NR || line[end_line + 1] == ""
+            }
+            { line[NR] = $0 }
+            END {
+                begin = "^[[:space:]]*# COPIER:PUBLIC-(IMPORT-)?BEGIN$"
+                finish = "^[[:space:]]*# COPIER:PUBLIC-(IMPORT-)?END$"
+                for (i = 1; i <= NR; i++) {
+                    if (line[i] == "") {
+                        blanks++
+                    } else if (line[i] ~ begin) {
+                        for (j = i + 1; j <= NR && line[j] !~ finish; j++) {}
+                        inside = separated(j)
+                        if (!inside) flush()
+                        prefix = prefix "{% if not auth_enabled and not multi_tenant %}"
+                        if (inside) flush()
+                    } else if (line[i] ~ finish) {
+                        if (separated(i)) blanks = 0
+                        flush()
+                        prefix = prefix "{% endif %}"
+                    } else {
+                        flush()
+                        print prefix line[i]
+                        prefix = ""
+                    }
+                }
+                flush()
+                printf "%s", prefix
+            }
+        ' "${file}" > "${join_tmp}"
+        cat "${join_tmp}" > "${file}"
+        rm "${join_tmp}"
+    fi
+done < <(find "${OUTPUT_DIR}" -type f \( -name '*.py' -o -name '*.md' -o -name '*.rst' \) -print0)
 
 # Step 5: Verify Jinja2 templated files are preserved
 echo -e "${GREEN}[5/6] Verifying Jinja2 templated files...${NC}"

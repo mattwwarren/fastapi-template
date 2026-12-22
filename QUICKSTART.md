@@ -82,17 +82,57 @@ curl http://localhost:8000/docs
 
 ---
 
-### Multi-Tenant Isolation
+### Tenant mode
 
-**Default**: Enabled (`ENFORCE_TENANT_ISOLATION=true`)
+Fresh auth-disabled projects are configured for one public workspace
+(`PUBLIC_SINGLE_TENANT=true`, `ENFORCE_TENANT_ISOLATION=false`). Every caller
+acts as the same MEMBER. Use this only for local or standalone deployments;
+it is not suitable for multi-user deployments. Startup creates the reserved
+shared user, workspace and membership after migrations and reuses their stable
+database IDs on restart.
 
-**What this does**:
+Public mode is active wherever the rendered `.env` file is loaded, such as a
+local `uv run` or pytest from the project root. Container, DevSpace and
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
+`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
+variables there.
+
+Callers can read the workspace and upload documents. Organization creation and
+document deletion are denied. Example without credentials:
+
+```bash
+curl -F 'file=@notes.txt' http://localhost:8000/documents
+curl http://localhost:8000/documents/DOCUMENT_ID
+```
+
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Selecting `multi_tenant=true`
+explicitly keeps tenant isolation enabled and omits the shared-actor code.
+Complete Oathkeeper gateway trust also disables public mode, even with
+`AUTH_PROVIDER_TYPE=none`. The shared actor does not satisfy dependencies that
+require an authenticated principal.
+
+An existing project cannot opt in by adding the key alone: builds generated with
+authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
+startup rejects unknown `.env` keys (`extra_forbidden`). First run
+`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
+`.copier-answers.yml`; otherwise regenerate the project), then add
+`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
+`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
+build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
+`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
+database after opting out.
+
+For authenticated multi-tenant deployments, set `ENFORCE_TENANT_ISOLATION=true`
+and enable authentication middleware.
+
+**Tenant isolation**:
+
 - Prevents User A from accessing Organization B's data
 - Enforces tenant context from JWT claims
 - Applies WHERE clauses to all database queries
 - Protects documents, users, memberships, and custom data
 
-**Note**: Multi-tenant isolation requires authentication to be enabled for full functionality.
+Multi-tenant isolation requires authentication for full functionality.
 
 For details, see [docs/TENANT_ISOLATION.md](docs/TENANT_ISOLATION.md)
 
@@ -278,7 +318,7 @@ Before deploying to production, verify all items:
 - [ ] Set `DEBUG=false` in `.env`
 - [ ] Set `SECRET_KEY` to a random 32+ character value (don't commit to git)
 - [ ] Enable authentication: uncomment AuthMiddleware
-- [ ] Enable tenant isolation if using multi-tenant: uncomment TenantIsolationMiddleware
+- [ ] Enable tenant isolation and authentication if using multi-tenant deployments
 - [ ] Configure external PostgreSQL database (not local)
 - [ ] Configure external storage (S3, Azure, GCS - not local filesystem)
 - [ ] Set up SSL/TLS (use nginx reverse proxy)

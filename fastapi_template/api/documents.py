@@ -28,12 +28,13 @@ from collections.abc import Iterator
 from typing import Annotated, cast
 from uuid import UUID
 
+import sqlalchemy as sa
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from fastapi.responses import RedirectResponse, StreamingResponse
-from sqlalchemy import select
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 
+from fastapi_template.core import tenants as tenant_core
 from fastapi_template.core.activity_logging import ActivityAction, log_activity_decorator
 from fastapi_template.core.config import settings
 from fastapi_template.core.metrics import (
@@ -46,7 +47,6 @@ from fastapi_template.core.storage import (
     StorageService,
     get_storage_service,
 )
-from fastapi_template.core.tenants import TenantDep, add_tenant_filter
 from fastapi_template.db.session import SessionDep
 from fastapi_template.models.document import Document, DocumentRead
 
@@ -92,7 +92,7 @@ def iter_file_chunks(data: bytes, chunk_size: int = 8192) -> Iterator[bytes]:
 @log_activity_decorator(ActivityAction.CREATE, "document")
 async def upload_document(
     session: SessionDep,
-    tenant: TenantDep,
+    tenant: tenant_core.TenantDep,
     storage_service: StorageServiceDep,
     file: UploadFile = File(...),  # noqa: B008
 ) -> DocumentRead:
@@ -119,6 +119,11 @@ async def upload_document(
     Raises:
         HTTPException: If file validation fails or storage operation fails
     """
+    # COPIER:PUBLIC-BEGIN
+    if isinstance(tenant, tenant_core.SharedTenantContext):
+        await session.execute(sa.text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        await tenant_core.revalidate_shared_tenant(session, tenant)
+    # COPIER:PUBLIC-END
     if not file.filename:
         missing_filename_msg = "File must have a filename"
         raise HTTPException(
@@ -202,7 +207,7 @@ async def upload_document(
 async def download_document(
     document_id: UUID,
     session: SessionDep,
-    tenant: TenantDep,
+    tenant: tenant_core.TenantDep,
     storage_service: StorageServiceDep,
 ) -> StreamingResponse | RedirectResponse:
     """Download a document from object storage.
@@ -233,9 +238,14 @@ async def download_document(
     """
     # Record query duration for document fetch
     start = time.perf_counter()
-    stmt = select(Document).where(col(Document.id) == document_id)
+    # COPIER:PUBLIC-BEGIN
+    if isinstance(tenant, tenant_core.SharedTenantContext):
+        await session.execute(sa.text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        await tenant_core.revalidate_shared_tenant(session, tenant)
+    # COPIER:PUBLIC-END
+    stmt = sa.select(Document).where(col(Document.id) == document_id)
     # Apply tenant filter to prevent cross-tenant access
-    stmt = add_tenant_filter(
+    stmt = tenant_core.add_tenant_filter(
         stmt,
         tenant,
         cast(ColumnElement[UUID], col(Document.organization_id)),
@@ -306,7 +316,7 @@ async def download_document(
 async def delete_document(
     document_id: UUID,
     session: SessionDep,
-    tenant: TenantDep,
+    tenant: tenant_core.TenantDep,
     storage_service: StorageServiceDep,
 ) -> None:
     """Delete a document from both database and object storage.
@@ -333,8 +343,8 @@ async def delete_document(
                       or storage operation fails
     """
     # Fetch document with tenant filter
-    stmt = select(Document).where(col(Document.id) == document_id)
-    stmt = add_tenant_filter(
+    stmt = sa.select(Document).where(col(Document.id) == document_id)
+    stmt = tenant_core.add_tenant_filter(
         stmt,
         tenant,
         cast(ColumnElement[UUID], col(Document.organization_id)),

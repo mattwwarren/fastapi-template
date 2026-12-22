@@ -20,9 +20,11 @@ on:
       - '_tasks.py'
       - 'tests/test_tasks.py'
       - 'scripts/templatize.sh'
+      - 'scripts/start.sh'
       - 'fastapi_template/**'
       - 'pyproject.toml'
       - 'Dockerfile'
+      - 'alembic.ini'
   pull_request:
     branches: [main]
 
@@ -35,6 +37,10 @@ jobs:
         include:
           - name: default
             data_args: ""
+          - name: auth-single-tenant
+            data_args: "--data auth_enabled=true --data auth_provider=ory --data multi_tenant=false"
+          - name: auth-disabled-isolated
+            data_args: "--data auth_enabled=false --data multi_tenant=true"
           - name: auth-ory
             data_args: "--data auth_enabled=true --data auth_provider=ory"
           - name: auth-auth0
@@ -117,6 +123,73 @@ jobs:
       - name: Install dependencies
         run: cd /tmp/test-project && uv sync
 
+      - name: Generated CI workflow is valid YAML
+        run: |
+          cd /tmp/test-project
+          uv run --with pyyaml python -c \
+            'import pathlib, yaml; yaml.safe_load(pathlib.Path(".github/workflows/ci.yml").read_text())'
+
+      - name: Validate generated single-tenant selection
+        run: |
+          cd /tmp/test-project
+          package_dir="test_project"
+          if [ "${{ matrix.name }}" = "default" ]; then
+            grep -qx 'PUBLIC_SINGLE_TENANT=true' dotenv.example
+            grep -qx 'ENFORCE_TENANT_ISOLATION=false' dotenv.example
+            test -f "${package_dir}/services/single_tenant.py"
+            test -f "${package_dir}/tests/integration/test_public_single_tenant.py"
+            GENERATED_TEMPLATE_EXPECTED=1 uv run pytest \
+              "${package_dir}/tests/integration/test_public_single_tenant.py" \
+              -o addopts= -v
+          else
+            test ! -e "${package_dir}/services/single_tenant.py"
+            test ! -e "${package_dir}/tests/integration/test_public_single_tenant.py"
+            # Fail closed: only grep's "no match" status passes.
+            leak_status=0
+            grep -rEnI --exclude-dir=__pycache__ \
+              'PUBLIC_SINGLE_TENANT|public_single_tenant|SharedTenantContext|single_tenant_identity|revalidate_shared_tenant|provision_single_tenant_identity' \
+              "${package_dir}" dotenv.example || leak_status=$?
+            case "${leak_status}" in
+              0)
+                echo "Shared-actor implementation leaked into ${{ matrix.name }} output"
+                exit 1
+                ;;
+              1) ;;
+              *)
+                echo "Leak check could not run (grep exit ${leak_status})"
+                exit 1
+                ;;
+            esac
+          fi
+
+      - name: Import non-default application and check its middleware stack
+        if: matrix.name != 'default'
+        run: |
+          cd /tmp/test-project
+          uv run python -c '
+          from test_project.core.tenants import TenantIsolationMiddleware
+          from test_project.main import app
+
+          stack = [middleware.cls for middleware in app.user_middleware]
+          assert TenantIsolationMiddleware not in stack, stack
+          '
+
+      # Fresh process: in the full suite, middleware left on the shared app by
+      # earlier tests can mask a public-mode .env leaking into the auth tests.
+      - name: Default project passes its auth tests alone with its rendered .env
+        if: matrix.name == 'default'
+        run: |
+          cd /tmp/test-project
+          grep -qx 'PUBLIC_SINGLE_TENANT=true' .env
+          grep -qx 'ENFORCE_TENANT_ISOLATION=false' .env
+          uv run pytest test_project/tests/integration/test_auth_security.py -o addopts= -v
+
+      - name: Default project passes its full test suite with its rendered .env
+        if: matrix.name == 'default'
+        run: |
+          cd /tmp/test-project
+          uv run pytest test_project/tests -o addopts= -v
+
       - name: Generated project passes its own pre-commit
         run: |
           cd /tmp/test-project
@@ -134,6 +207,66 @@ jobs:
 
       - name: Build Docker image
         run: cd /tmp/test-project && docker build -t test:latest .
+
+      - name: Upgrade migrations and boot generated image read-only
+        shell: bash
+        run: |
+          set -euo pipefail
+          project="alembic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.name }}"
+          app_id=""
+
+          cleanup() {
+            local status=$?
+            local cleanup_status=0
+            trap - EXIT
+            if [[ -n "$app_id" ]]; then
+              if [[ "$status" -ne 0 ]]; then
+                echo "Generated app container logs ($app_id):"
+                docker logs "$app_id" || true
+              fi
+              docker rm -f "$app_id" || cleanup_status=$?
+            fi
+            docker compose -p "$project" -f tests/docker-compose.yml down -v || cleanup_status=$?
+            if [[ "$status" -eq 0 ]]; then
+              status=$cleanup_status
+            fi
+            exit "$status"
+          }
+
+          trap cleanup EXIT
+          docker compose -p "$project" -f tests/docker-compose.yml up -d --wait --wait-timeout 60 postgres
+          docker run --rm --network "${project}_default" \
+            -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test \
+            test:latest /app/.venv/bin/alembic upgrade head
+
+          app_id=$(docker run -d --read-only --tmpfs /tmp --network "${project}_default" \
+            -p 127.0.0.1::8000 -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test test:latest)
+          host_port=$(docker port "$app_id" 8000/tcp | cut -d: -f2)
+          if [[ ! "$host_port" =~ ^[0-9]+$ ]]; then
+            echo "Could not resolve loopback port from docker port output: $host_port"
+            exit 1
+          fi
+
+          deadline=$((SECONDS + 60))
+          http_status="000"
+          while (( SECONDS < deadline )); do
+            request_timeout=$((deadline - SECONDS))
+            (( request_timeout > 0 )) || break
+            (( request_timeout > 3 )) && request_timeout=3
+            http_status=$(curl --silent --max-time "$request_timeout" --output /dev/null \
+              --write-out '%{http_code}' "http://127.0.0.1:${host_port}/health" || true)
+            [[ "$http_status" == "200" ]] && break
+            if ! app_running=$(docker inspect --format '{{.State.Running}}' "$app_id"); then
+              echo "Could not inspect generated app container $app_id"
+              exit 1
+            fi
+            if [[ "$app_running" != "true" ]]; then
+              echo "Generated app container exited before /health returned HTTP 200"
+              exit 1
+            fi
+            (( SECONDS < deadline )) && sleep 1
+          done
+          [[ "$http_status" == "200" ]] || { echo "Generated app did not return HTTP 200 from /health within 60 seconds (last status: $http_status)"; exit 1; }
 
       - name: Summary
         if: always()

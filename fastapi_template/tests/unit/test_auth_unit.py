@@ -9,6 +9,9 @@ Tests the individual functions and edge cases not covered by integration tests:
 
 from __future__ import annotations
 
+import base64
+import json
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,6 +20,7 @@ from uuid import uuid4
 import httpx
 import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
 
 from fastapi_template.core.auth import (
@@ -34,15 +38,19 @@ from fastapi_template.core.auth import (
     _verify_token_remote_cognito,
     _verify_token_remote_keycloak,
     _verify_token_remote_ory,
+    authorize_selected_organization,
     clear_jwks_cache,
     get_current_user,
     get_current_user_optional,
     get_jwks_cached,
+    verify_gateway_token,
     verify_token,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+    from fastapi_template.tests.conftest import GatewayTokenSigner, MockHTTPClientFactory
 
 
 # Test constants
@@ -495,13 +503,13 @@ class TestDecodeJwtWithKey:
             "exp": int((datetime.now(UTC) - timedelta(hours=1)).timestamp()),
             "iss": TEST_ISSUER,
         }
-        expired_token = jwt.encode(expired_claims, TEST_SECRET, algorithm="HS256")
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        expired_token = jwt.encode(expired_claims, private_key, algorithm="RS256")
 
         with patch("fastapi_template.core.auth.settings") as mock_settings:
             mock_settings.auth_provider_issuer = TEST_ISSUER
 
-            # Use a mock key that would decode HS256
-            result = _decode_jwt_with_key(expired_token, TEST_SECRET)  # type: ignore[arg-type]
+            result = _decode_jwt_with_key(expired_token, private_key.public_key())
             assert result is None
 
     def test_returns_none_on_invalid_token(self) -> None:
@@ -509,7 +517,8 @@ class TestDecodeJwtWithKey:
         with patch("fastapi_template.core.auth.settings") as mock_settings:
             mock_settings.auth_provider_issuer = TEST_ISSUER
 
-            result = _decode_jwt_with_key("invalid-token", TEST_SECRET)  # type: ignore[arg-type]
+            private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            result = _decode_jwt_with_key("invalid-token", private_key.public_key())
             assert result is None
 
 
@@ -777,3 +786,219 @@ class TestGetCurrentUserOptional:
 
         result = get_current_user_optional(mock_request)
         assert result is None
+
+
+@pytest.mark.asyncio
+class TestGatewayTokenVerification:
+    async def test_rejects_missing_trust_and_malformed_token_without_fetching_jwks(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with (
+            patch(
+                "fastapi_template.core.auth.get_logging_context",
+                return_value={
+                    "request_id": "request-123",
+                    "user_id": "ambient-user",
+                    "org_id": "ambient-org",
+                },
+            ),
+            patch("fastapi_template.core.auth.settings.oathkeeper_jwks_url", None),
+            patch("fastapi_template.core.auth.http_client") as client_factory,
+        ):
+            assert await verify_gateway_token(gateway_signer.sign()) is None
+            client_factory.assert_not_called()
+        assert any(
+            record.message == "gateway_token_rejected"
+            and getattr(record, "reason", None) == "trust_not_configured"
+            and getattr(record, "request_id", None) == "request-123"
+            and not hasattr(record, "user_id")
+            and not hasattr(record, "org_id")
+            for record in caplog.records
+        )
+
+        caplog.clear()
+        with patch("fastapi_template.core.auth.http_client") as client_factory:
+            assert await verify_gateway_token("not.a.jwt") is None
+            client_factory.assert_not_called()
+        assert any(
+            record.message == "gateway_token_rejected" and getattr(record, "reason", None) == "malformed_token"
+            for record in caplog.records
+        )
+
+    async def test_accepts_signed_identity_without_email_or_organization_claim(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        mock_http_client_factory: MockHTTPClientFactory,
+    ) -> None:
+        subject = uuid4()
+        token = gateway_signer.sign(subject=subject, excluded_claims={"email"})
+        mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+        with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+            claims = await verify_gateway_token(token)
+        assert claims is not None
+        assert claims["sub"] == str(subject)
+        assert "org_id" not in claims
+        assert "email" not in claims
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            ({"exp": int((datetime.now(UTC) - timedelta(hours=1)).timestamp())}, set(), None, "expired"),
+            ({"iss": "https://wrong.example/"}, set(), None, "invalid_issuer"),
+            ({"aud": "wrong-audience"}, set(), None, "invalid_audience"),
+            ({}, {"aud"}, None, "missing_claim"),
+            ({}, {"exp"}, None, "missing_claim"),
+            ({}, {"iss"}, None, "missing_claim"),
+            ({}, {"sub"}, None, "missing_claim"),
+            ({"sub": "not-a-uuid"}, set(), None, "invalid_subject"),
+            ({}, set(), {"kid": ""}, "missing_kid"),
+            ({}, set(), {"kid": "unknown-key"}, "unknown_kid"),
+            ({}, set(), {"alg": "HS256"}, "invalid_algorithm"),
+        ],
+    )
+    async def test_rejects_invalid_claims_and_headers_with_fixed_reasons(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        mock_http_client_factory: MockHTTPClientFactory,
+        caplog: pytest.LogCaptureFixture,
+        case: tuple[dict[str, Any], set[str], dict[str, Any] | None, str],
+    ) -> None:
+        claims, excluded_claims, headers, expected_reason = case
+        token_headers = headers
+        if headers is not None and headers.get("alg") == "HS256":
+            token = gateway_signer.sign(claims=claims, excluded_claims=excluded_claims)
+            parts = token.split(".")
+            header_bytes = base64.urlsafe_b64decode(parts[0] + "=" * (-len(parts[0]) % 4))
+            header = json.loads(header_bytes)
+            header["alg"] = "HS256"
+            encoded_header = base64.urlsafe_b64encode(json.dumps(header).encode()).decode().rstrip("=")
+            token = f"{encoded_header}.{parts[1]}.{parts[2]}"
+            token_headers = None
+        else:
+            token = gateway_signer.sign(claims=claims, excluded_claims=excluded_claims, headers=token_headers)
+        mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+        with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+            assert await verify_gateway_token(token) is None
+        rejection = next(record for record in caplog.records if record.message == "gateway_token_rejected")
+        assert getattr(rejection, "reason", None) == expected_reason
+        assert getattr(rejection, "validation_method", None) == "oathkeeper_jwks"
+        assert token not in str(rejection.__dict__)
+        assert not any("cognito" in record.message for record in caplog.records)
+
+    async def test_rejects_bad_signature_and_malformed_jwks_without_provider_fallback(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        mock_http_client_factory: MockHTTPClientFactory,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        wrong_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        bad_signature_token = jwt.encode(
+            {
+                "sub": str(uuid4()),
+                "iss": gateway_signer.issuer,
+                "aud": gateway_signer.audience,
+                "exp": int((datetime.now(UTC) + timedelta(hours=1)).timestamp()),
+            },
+            wrong_key,
+            algorithm="RS256",
+            headers={"kid": "gateway-test-key"},
+        )
+        mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+        with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+            assert await verify_gateway_token(bad_signature_token) is None
+
+        clear_jwks_cache()
+        invalid_jwks_client = mock_http_client_factory(get_response={"not_keys": []})
+        with patch("fastapi_template.core.auth.http_client", return_value=invalid_jwks_client):
+            assert await verify_gateway_token(gateway_signer.sign()) is None
+        assert any(
+            record.message == "gateway_token_rejected" and getattr(record, "reason", None) == "invalid_signature"
+            for record in caplog.records
+        )
+        assert any(
+            record.message == "gateway_token_rejected" and getattr(record, "reason", None) == "invalid_jwks"
+            for record in caplog.records
+        )
+
+        clear_jwks_cache()
+        invalid_key_jwks = {"keys": [{"kid": "gateway-test-key", "kty": "RSA"}]}
+        invalid_key_client = mock_http_client_factory(get_response=invalid_key_jwks)
+        with patch("fastapi_template.core.auth.http_client", return_value=invalid_key_client):
+            assert await verify_gateway_token(gateway_signer.sign()) is None
+        assert any(
+            record.message == "gateway_token_rejected" and getattr(record, "reason", None) == "invalid_key"
+            for record in caplog.records
+        )
+
+    async def test_jwks_network_failure_has_terminal_fetch_event(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        mock_http_client_factory: MockHTTPClientFactory,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        request = httpx.Request("GET", gateway_signer.jwks_url)
+        mock_client = mock_http_client_factory(get_side_effect=httpx.RequestError("network issue", request=request))
+        token = gateway_signer.sign()
+        with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+            assert await verify_gateway_token(token) is None
+        fetch = next(record for record in caplog.records if record.message == "gateway_jwks_fetch_failed")
+        assert getattr(fetch, "reason", None) == "request_error"
+        assert getattr(fetch, "jwks_url", None) == gateway_signer.jwks_url
+        assert token not in str(fetch.__dict__)
+        assert not any(record.message == "gateway_token_rejected" for record in caplog.records)
+
+    async def test_jwks_http_failure_omits_response_body_and_reports_status(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        response = MagicMock()
+        response.status_code = 503
+        response.text = "sensitive response body"
+        response.raise_for_status.side_effect = httpx.HTTPStatusError(
+            "upstream failure",
+            request=httpx.Request("GET", gateway_signer.jwks_url),
+            response=response,
+        )
+        mock_client = AsyncMock()
+        mock_client.get = AsyncMock(return_value=response)
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+        with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+            assert await verify_gateway_token(gateway_signer.sign()) is None
+        fetch = next(record for record in caplog.records if record.message == "gateway_jwks_fetch_failed")
+        assert getattr(fetch, "reason", None) == "http_status_error"
+        assert getattr(fetch, "status_code", None) == 503
+        assert response.text not in str(fetch.__dict__)
+
+    async def test_membership_helper_uses_existing_membership_query_and_audits_success(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        user_id = uuid4()
+        organization_id = uuid4()
+        with patch("fastapi_template.core.auth.is_user_member", new=AsyncMock(return_value=True)) as member_check:
+            assert await authorize_selected_organization(
+                MagicMock(),
+                user_id,
+                organization_id,
+                source="socketio.auth.org_id",
+            )
+        member_check.assert_awaited_once()
+        event = next(record for record in caplog.records if record.message == "organization_selected")
+        assert getattr(event, "user_id", None) == str(user_id)
+        assert getattr(event, "organization_id", None) == str(organization_id)
+        assert getattr(event, "source", None) == "socketio.auth.org_id"
+
+        caplog.clear()
+        with patch("fastapi_template.core.auth.is_user_member", new=AsyncMock(return_value=False)):
+            assert not await authorize_selected_organization(
+                MagicMock(),
+                user_id,
+                organization_id,
+                source="X-Selected-Org",
+            )
+        assert not any(record.message == "organization_selected" for record in caplog.records)

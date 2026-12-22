@@ -52,6 +52,11 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import _check_limits, _find_route_handler, _should_exempt
 from slowapi.util import get_remote_address
 from sqlalchemy import text
+
+# COPIER:PUBLIC-IMPORT-BEGIN
+from sqlalchemy.exc import ProgrammingError
+
+# COPIER:PUBLIC-IMPORT-END
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
@@ -65,10 +70,113 @@ from fastapi_template.core.config import ConfigurationError, settings
 from fastapi_template.core.logging import LoggingMiddleware
 from fastapi_template.core.metrics import metrics_app
 from fastapi_template.core.pagination import configure_pagination
+
+# COPIER:PUBLIC-IMPORT-BEGIN
+from fastapi_template.core.tenants import TenantIsolationMiddleware, public_single_tenant_enabled
+
+# COPIER:PUBLIC-IMPORT-END
 from fastapi_template.db.session import PoolConfig, create_db_engine, create_session_maker
 from fastapi_template.realtime.server import get_sio_app, init_sio
 
+# COPIER:PUBLIC-IMPORT-BEGIN
+from fastapi_template.services.single_tenant import provision_single_tenant_identity
+
+# COPIER:PUBLIC-IMPORT-END
+
 logger = logging.getLogger(__name__)
+
+# COPIER:PUBLIC-BEGIN
+_UNDEFINED_TABLE_SQLSTATE = "42P01"
+# COPIER:PUBLIC-END
+
+
+async def _initialize_database(app: FastAPI) -> None:
+    """Create app database resources and complete database startup work."""
+    app.state.tracer_provider = None
+    app.state.redis_client = None
+
+    pool_config = PoolConfig(
+        size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
+        timeout=settings.db_pool_timeout,
+        recycle=settings.db_pool_recycle,
+        pre_ping=settings.db_pool_pre_ping,
+    )
+    app.state.engine = create_db_engine(
+        settings.database_url,
+        echo=settings.sqlalchemy_echo,
+        pool=pool_config,
+    )
+    app.state.async_session_maker = create_session_maker(app.state.engine)
+
+    try:
+        async with app.state.engine.begin() as connection:
+            await connection.execute(text("SELECT 1"))
+        safe_url = str(settings.database_url).split("@")[-1]
+        logger.info("Database connection successful: %s", safe_url)
+    except Exception as exc:
+        db_url = settings.database_url
+        error_msg = f"Failed to connect to database on startup: {exc}. Check DATABASE_URL={db_url}"
+        raise RuntimeError(error_msg) from exc
+
+    # COPIER:PUBLIC-BEGIN
+    if getattr(app.state, "public_single_tenant_enabled", False) and public_single_tenant_enabled():
+        try:
+            async with app.state.async_session_maker.begin() as session:
+                identity = await provision_single_tenant_identity(session)
+        except ProgrammingError as exc:
+            if getattr(exc.orig, "sqlstate", None) != _UNDEFINED_TABLE_SQLSTATE:
+                raise
+            error_msg = (
+                'Database tables are missing: run "alembic upgrade head" before starting the app; '
+                "public single-tenant mode provisions after migrations"
+            )
+            raise RuntimeError(error_msg) from exc
+        app.state.single_tenant_identity = identity
+    # COPIER:PUBLIC-END
+
+
+async def _initialize_optional_services(app: FastAPI) -> None:
+    """Initialize Socket.IO, Redis and optional tracing for a ready app."""
+    init_sio(app.state.async_session_maker)
+    sio_app = get_sio_app()
+    app.mount("/ws", sio_app)
+    logger.info("socketio_mounted", extra={"path": "/ws/socket.io/"})
+
+    app.state.redis_client = await create_redis_client()
+    if app.state.redis_client is not None:
+        logger.info("Redis caching enabled")
+    else:
+        logger.warning("Redis caching disabled - cache operations will be no-ops")
+
+    if settings.otel_enabled:
+        from fastapi_template.core.tracing import setup_tracing  # noqa: PLC0415
+
+        app.state.tracer_provider = setup_tracing(app)
+        logger.info("OpenTelemetry tracing enabled")
+    else:
+        app.state.tracer_provider = None
+
+
+async def _shutdown_resources(app: FastAPI) -> None:
+    """Close startup resources after normal shutdown or a failed startup."""
+    if getattr(app.state, "tracer_provider", None) is not None:
+        from fastapi_template.core.tracing import shutdown_tracing  # noqa: PLC0415
+
+        shutdown_tracing(app, app.state.tracer_provider)
+        logger.info("OpenTelemetry tracing shut down")
+    if getattr(app.state, "engine", None) is not None:
+        logger.info("Shutting down: draining database connection pool")
+        await app.state.engine.dispose()
+    # COPIER:PUBLIC-BEGIN
+    app.state.single_tenant_identity = None
+    # COPIER:PUBLIC-END
+    if getattr(app.state, "redis_client", None) is not None:
+        await app.state.redis_client.aclose()
+        cache_client.redis_client = None
+        app.state.redis_client = None
+        logger.info("Redis cache connection closed")
+    logger.info("Shutdown complete: all database connections closed")
 
 
 @asynccontextmanager
@@ -95,75 +203,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         logger.exception("Configuration validation failed")
         raise
 
-    # Startup: Initialize database engine and session maker
-    pool_config = PoolConfig(
-        size=settings.db_pool_size,
-        max_overflow=settings.db_max_overflow,
-        timeout=settings.db_pool_timeout,
-        recycle=settings.db_pool_recycle,
-        pre_ping=settings.db_pool_pre_ping,
-    )
-    app.state.engine = create_db_engine(
-        settings.database_url,
-        echo=settings.sqlalchemy_echo,
-        pool=pool_config,
-    )
-    app.state.async_session_maker = create_session_maker(app.state.engine)
-
-    # Validate database connectivity (fail fast)
     try:
-        async with app.state.engine.begin() as connection:
-            await connection.execute(text("SELECT 1"))
+        await _initialize_database(app)
+        await _initialize_optional_services(app)
+    except Exception:
+        await _shutdown_resources(app)
+        raise
 
-        # Sanitize URL before logging (remove credentials)
-        safe_url = str(settings.database_url).split("@")[-1]
-        logger.info("Database connection successful: %s", safe_url)
-    except Exception as exc:
-        db_url = settings.database_url
-        error_msg = f"Failed to connect to database on startup: {exc}. Check DATABASE_URL={db_url}"
-        raise RuntimeError(error_msg) from exc
+    # COPIER:PUBLIC-BEGIN
+    if getattr(app.state, "single_tenant_identity", None) is not None:
+        logger.info("Application running in single-tenant mode with shared default actor")
+    # COPIER:PUBLIC-END
 
-    # Initialize Socket.IO server (optional - requires no external services)
-    init_sio()
-    sio_app = get_sio_app()
-    app.mount("/ws", sio_app)
-    logger.info("socketio_mounted", extra={"path": "/ws/socket.io/"})
-
-    # Initialize Redis cache client (optional - graceful degradation).
-    # Enablement derives from REDIS_URL presence; an unset or unreachable
-    # Redis leaves cache operations as silent no-ops.
-    app.state.redis_client = await create_redis_client()
-    if app.state.redis_client is not None:
-        logger.info("Redis caching enabled")
-    else:
-        logger.warning("Redis caching disabled - cache operations will be no-ops")
-
-    # Initialize OpenTelemetry tracing (optional - requires the 'otel' extra).
-    # Imported lazily so the base install never needs opentelemetry.
-    if settings.otel_enabled:
-        from fastapi_template.core.tracing import setup_tracing  # noqa: PLC0415
-
-        app.state.tracer_provider = setup_tracing(app)
-        logger.info("OpenTelemetry tracing enabled")
-    else:
-        app.state.tracer_provider = None
-
-    yield
-
-    # Shutdown: Clean up resources
-    if app.state.tracer_provider is not None:
-        from fastapi_template.core.tracing import shutdown_tracing  # noqa: PLC0415
-
-        shutdown_tracing(app, app.state.tracer_provider)
-        logger.info("OpenTelemetry tracing shut down")
-    logger.info("Shutting down: draining database connection pool")
-    await app.state.engine.dispose()
-    if app.state.redis_client is not None:
-        await app.state.redis_client.aclose()
-        # Reset the DI global too, so get_redis()/RedisDep never inject a closed client.
-        cache_client.redis_client = None
-        logger.info("Redis cache connection closed")
-    logger.info("Shutdown complete: all database connections closed")
+    try:
+        yield
+    finally:
+        await _shutdown_resources(app)
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
@@ -308,6 +363,11 @@ app.add_middleware(AsyncRateLimitMiddleware)
 #
 # from fastapi_template.core.tenants import TenantIsolationMiddleware
 # app.add_middleware(TenantIsolationMiddleware)
+# COPIER:PUBLIC-BEGIN
+app.state.public_single_tenant_enabled = public_single_tenant_enabled()
+if app.state.public_single_tenant_enabled:
+    app.add_middleware(TenantIsolationMiddleware)
+# COPIER:PUBLIC-END
 
 # Authentication Middleware (DISABLED)
 # To enable authentication:

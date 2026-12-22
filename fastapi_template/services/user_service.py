@@ -48,6 +48,15 @@ async def get_user(session: AsyncSession, user_id: UUID) -> User | None:
     return result.scalar_one_or_none()
 
 
+async def get_user_by_kratos_identity_id(session: AsyncSession, identity_id: UUID) -> User | None:
+    """Resolve a verified Kratos identity to its application user record."""
+    start = time.perf_counter()
+    result = await session.execute(select(User).where(col(User.kratos_identity_id) == identity_id))
+    duration = time.perf_counter() - start
+    database_query_duration_seconds.labels(query_type="select").observe(duration)
+    return result.scalar_one_or_none()
+
+
 async def list_users(session: AsyncSession, offset: int = 0, limit: int = 100) -> list[User]:
     result = await session.execute(select(User).offset(offset).limit(limit))
     return list(result.scalars().all())

@@ -491,7 +491,11 @@ class TestTenantIsolationMiddleware:
         mock_response = MagicMock()
         mock_call_next = AsyncMock(return_value=mock_response)
 
-        with patch("fastapi_template.core.tenants.settings.enforce_tenant_isolation", False):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr("fastapi_template.core.tenants.settings.enforce_tenant_isolation", False)
+            # COPIER:PUBLIC-BEGIN
+            monkeypatch.setattr("fastapi_template.core.tenants.public_single_tenant_enabled", lambda: False)
+            # COPIER:PUBLIC-END
             response = await middleware.dispatch(mock_request, mock_call_next)
 
         assert response == mock_response

@@ -28,8 +28,9 @@ Copier variables (`copier.yaml`) gate features rather than change
 architecture: `auth_enabled`/`auth_provider` (Ory, Auth0, Keycloak, Cognito),
 `multi_tenant`, `storage_provider` (local, S3, Azure, GCS),
 `enable_metrics`, `enable_activity_logging`. In the runnable template the
-auth and tenant middleware are present but commented out in `main.py`;
-generation (or manual uncommenting) activates them.
+authenticated middleware examples remain commented out in `main.py`. Eligible
+auth-disabled generated projects register tenant middleware for the shared
+default actor; authenticated and explicitly isolated projects omit that path.
 
 ## Layering
 
@@ -126,13 +127,70 @@ Verified request flow for the active stack:
 3. **CORSMiddleware** — explicit method/header lists, configured origins
 4. Route handler, with dependencies injected
 
-**AuthMiddleware** (gated on `auth_enabled` — JWT validation for
-Ory/Auth0/Keycloak/Cognito, populates `request.state.user`) and
-**TenantIsolationMiddleware** (gated on `multi_tenant`, requires auth) ship
-commented out in `main.py`; generation or manual uncommenting activates
-them. Beware the reverse-execution rule when placing them: the narrative
-comments in `main.py` describe the *intended* order (logging → auth →
-tenant), which requires adding them in the opposite order.
+**AuthMiddleware** (JWT validation for Ory/Auth0/Keycloak/Cognito, populates
+`request.state.user`) remains a documented manual integration. Ordinary
+**TenantIsolationMiddleware** (gated on `multi_tenant`, requires auth) also
+remains a documented manual integration. Eligible generated auth-disabled
+single-tenant projects register that middleware automatically for their
+server-created shared actor. Beware the reverse-execution rule when placing
+authenticated middleware: the narrative comments in `main.py` describe the
+intended order (logging → auth → tenant), which requires adding them in the
+opposite order.
+
+### Auth-disabled single-tenant mode
+
+Fresh Copier output with `auth_enabled=false` and `multi_tenant=false` sets
+`PUBLIC_SINGLE_TENANT=true`, `AUTH_PROVIDER_TYPE=none`, and
+`ENFORCE_TENANT_ISOLATION=false`. Existing `.env` files are preserved by
+Copier updates, so an existing deployment must opt in explicitly (see below). Projects
+with authentication enabled or explicit tenant isolation do not contain the
+shared-actor service, startup wiring, tenant fallback, route checks, or its
+integration test.
+
+Public mode is active wherever the rendered `.env` file is loaded, such as a
+local `uv run` or pytest from the project root. Container, DevSpace and
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
+`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
+variables there.
+
+After migrations, startup uses a PostgreSQL transaction to insert a reserved
+unlinked user (`shared-actor@example.com`), a `Standalone workspace`, and one
+`MEMBER` relationship. A unique-email insert serializes concurrent workers;
+subsequent startups verify and reuse the same database IDs. Startup rejects
+missing, linked, renamed, elevated, or extra membership records without
+repairing them, and logs once for each successful application startup. Run
+`alembic upgrade head` before starting the app; startup fails on an unmigrated
+database.
+
+Every anonymous caller shares that actor and workspace. Reads are limited to
+the designated organization, and document upload is the only shared write.
+Organization creation and document deletion are denied. Middleware checks the
+full membership set on every request. Organization and membership list routes
+and organization detail recheck within a `REPEATABLE READ` request transaction;
+document upload and download do the same before database or storage access.
+The fixed organization filter keeps an in-flight response within the
+authorization snapshot even if another membership is granted concurrently.
+This mode is intended for local or standalone use and is unsuitable for
+multi-user deployments.
+
+`PUBLIC_SINGLE_TENANT=false` opts out in an eligible generated project.
+`multi_tenant=true` preserves isolated behavior and removes this code at
+generation. Complete Oathkeeper JWT trust settings disable the public path
+even when the provider is `none`; partial trust settings remain configuration
+errors. The shared actor provides tenant context, never an authenticated
+principal, so `CurrentUserDep` and other principal dependencies still require
+authentication middleware and a real user.
+
+An existing project cannot opt in by adding the key alone: builds generated with
+authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
+startup rejects unknown `.env` keys (`extra_forbidden`). First run
+`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
+`.copier-answers.yml`; otherwise regenerate the project), then add
+`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
+`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
+build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
+`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
+database after opting out.
 
 ### Standard endpoint dependencies
 
@@ -160,9 +218,10 @@ Global exception handlers in `main.py` guarantee a uniform error envelope:
 Three layers, each fail-closed:
 
 1. **Authentication** (`core/auth.py`) — JWT middleware + dependencies;
-   provider-agnostic via configuration. In the Ory deployment variant,
-   Oathkeeper terminates auth at the gateway and identity arrives via
-   headers (`CurrentUserFromHeaders`).
+   provider-agnostic via configuration. The Ory gateway variant has two
+   separate backend contracts: HTTP `CurrentUserFromHeaders` consumes
+   Oathkeeper identity headers, while the optional `AuthMiddleware` validates
+   bearer JWTs. Header dependencies are not JWT middleware.
 2. **Tenant isolation** (`core/tenants.py`) — deny by default: endpoints
    opt into tenant context via `TenantDep`; services apply
    `add_tenant_filter` to queries; public endpoints must be explicitly
@@ -211,7 +270,45 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
   serialization helpers. Optional by construction: no Redis → no-ops.
   Caching is not a data-classification boundary by default — see
   Invariant 10.
-- **Realtime** (`realtime/`) — Socket.IO (JWT-authenticated) mounted at
+
+### Oathkeeper identity and realtime tenant selection
+
+Browsers send the Ory session cookie to Oathkeeper. Its `id_token` mutator
+forwards a signed bearer JWT to FastAPI. The backend verifies that JWT against
+the dedicated `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER`, and
+`OATHKEEPER_AUDIENCE` settings. Complete gateway settings enable this verifier
+even when `AUTH_PROVIDER_TYPE=none`; partial settings fail configuration
+validation.
+
+For HTTP, `CurrentUserFromHeaders` receives the trusted Kratos identity UUID
+from `X-User-ID`. Only when `X-Selected-Org` is present does it resolve that
+identity to the application `User.id` (401 if unmapped) and check database
+membership; the principal's `id` is then `User.id`. Without a selection there is
+no lookup and `id` stays the `X-User-ID` value. This dependency remains distinct
+from `AuthMiddleware`, which is opt-in and does not activate globally.
+
+For Socket.IO, the browser sends `auth: { org_id }` when connecting to
+`/ws/socket.io/`. FastAPI takes identity from the gateway `Authorization:
+Bearer` header, requires an explicit UUID selector, resolves the verified
+Kratos subject to an application user, and checks membership before joining
+`org:<org_id>`. A JWT organization claim, query parameter, or HTTP selector
+cannot replace the Socket.IO payload. If a gateway header is present, it wins;
+invalid gateway credentials never fall back to a payload token.
+
+Direct non-browser clients may continue using `auth.token` through the
+configured provider verifier. Their room remains based on the verified
+token's `org_id`; a client payload override is ignored. A valid direct token
+without an organization is accepted without joining a tenant room.
+
+The Socket.IO saved session's `user_id` is the verified Kratos subject. The
+membership check and gateway connection audit's `user_id` are the resolved
+application user UUID. React's `SocketProvider` must pass the selected
+organization from `getSelectedOrganization()` in the handshake auth payload;
+that browser change belongs to the companion react-template ticket. Live
+Oathkeeper proxy upgrade forwarding and deployed signing metadata belong to
+fastapi-template#124.
+
+- **Realtime** (`realtime/`) — Socket.IO mounted at
   `/ws`; uses Redis pub/sub as the cross-process message manager when
   `REDIS_URL` is set, in-memory otherwise. Event payloads are typed
   contracts (`realtime/contracts.py`) and their JSON schemas are exposed via

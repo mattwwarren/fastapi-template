@@ -60,9 +60,18 @@ from sqlmodel import col
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 
-from fastapi_template.core.auth import CurrentUser
+from fastapi_template.core import auth as auth_module
 from fastapi_template.core.config import settings
 from fastapi_template.models.membership import Membership, MembershipRole
+
+# COPIER:PUBLIC-IMPORT-BEGIN
+from fastapi_template.services.single_tenant import (
+    SingleTenantIdentity,
+    SingleTenantInvariantError,
+    verify_single_tenant_identity,
+)
+
+# COPIER:PUBLIC-IMPORT-END
 
 LOGGER = logging.getLogger(__name__)
 
@@ -107,6 +116,42 @@ class TenantContext(BaseModel):
             True if tenant has valid organization_id and user_id
         """
         return bool(self.organization_id and self.user_id)
+
+
+# COPIER:PUBLIC-BEGIN
+class SharedTenantContext(TenantContext):
+    """Tenant context created only by the anonymous single-tenant path."""
+
+
+def public_single_tenant_enabled() -> bool:
+    """Return whether this generated application can use its shared actor."""
+    return (
+        settings.public_single_tenant
+        and not settings.enforce_tenant_isolation
+        and settings.auth_provider_type == auth_module.AuthProviderType.NONE
+        and not auth_module.gateway_trust_configured()
+    )
+
+
+async def revalidate_shared_tenant(session: AsyncSession, tenant: TenantContext) -> None:
+    """Verify the shared actor still has exactly its initialized MEMBER grant."""
+    if not isinstance(tenant, SharedTenantContext):
+        return
+
+    expected_identity = SingleTenantIdentity(
+        user_id=tenant.user_id,
+        organization_id=tenant.organization_id,
+    )
+    try:
+        await verify_single_tenant_identity(session, expected_identity)
+    except SingleTenantInvariantError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Shared tenant identity is no longer valid",
+        ) from exc
+
+
+# COPIER:PUBLIC-END
 
 
 async def _validate_user_org_access(
@@ -226,7 +271,7 @@ def _extract_org_id_from_query(request: Request) -> tuple[UUID | None, Response 
 
 async def _validate_tenant_context(
     request: Request,
-    current_user: CurrentUser,
+    current_user: auth_module.CurrentUser,
     session: AsyncSession | None = None,
 ) -> tuple[TenantContext | None, Response | None]:
     """Validate and extract tenant context for request.
@@ -310,6 +355,48 @@ async def _validate_tenant_context(
     return tenant_context, None
 
 
+# COPIER:PUBLIC-BEGIN
+async def _dispatch_shared_tenant_request(
+    request: Request,
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> Response:
+    current_user = getattr(request.state, "user", None)
+    if current_user:
+        tenant_context, error_response = await _validate_tenant_context(request, current_user)
+        if error_response:
+            return error_response
+        request.state.tenant = tenant_context
+        return await call_next(request)
+
+    identity = getattr(request.app.state, "single_tenant_identity", None)
+    if not isinstance(identity, SingleTenantIdentity):
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Shared tenant identity is not initialized"},
+        )
+
+    try:
+        async with request.app.state.async_session_maker() as temp_session:
+            verified_identity = await verify_single_tenant_identity(temp_session, identity)
+    except SingleTenantInvariantError:
+        LOGGER.exception("Shared tenant identity validation failed")
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": "Shared tenant identity is no longer valid"},
+        )
+
+    request.state.user = None
+    request.state.tenant = SharedTenantContext(
+        organization_id=verified_identity.organization_id,
+        user_id=verified_identity.user_id,
+        role=MembershipRole.MEMBER,
+    )
+    return await call_next(request)
+
+
+# COPIER:PUBLIC-END
+
+
 class TenantIsolationMiddleware(BaseHTTPMiddleware):
     """Middleware to enforce tenant isolation for multi-tenant applications.
 
@@ -351,14 +438,19 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
         Raises:
             Returns JSONResponse with 401/403 for tenant isolation failures
         """
-        # Skip tenant isolation if enforcement is disabled
-        if not settings.enforce_tenant_isolation:
-            LOGGER.debug("Tenant isolation enforcement disabled by configuration")
+        # Public endpoints don't require tenant isolation
+        if any(request.url.path.startswith(path) for path in PUBLIC_ENDPOINTS):
             request.state.tenant = None
             return await call_next(request)
 
-        # Public endpoints don't require tenant isolation
-        if any(request.url.path.startswith(path) for path in PUBLIC_ENDPOINTS):
+        # COPIER:PUBLIC-BEGIN
+        if public_single_tenant_enabled():
+            return await _dispatch_shared_tenant_request(request, call_next)
+        # COPIER:PUBLIC-END
+
+        # Skip tenant isolation if enforcement is disabled
+        if not settings.enforce_tenant_isolation:
+            LOGGER.debug("Tenant isolation enforcement disabled by configuration")
             request.state.tenant = None
             return await call_next(request)
 
@@ -417,6 +509,17 @@ def get_tenant_context(request: Request) -> TenantContext:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=missing_tenant_msg,
         )
+
+    # COPIER:PUBLIC-BEGIN
+    if isinstance(tenant, SharedTenantContext):
+        method = request.method.upper()
+        is_document_upload = method == "POST" and request.url.path == "/documents"
+        if method not in {"GET", "HEAD", "OPTIONS"} and not is_document_upload:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Shared tenant access does not allow this operation",
+            )
+    # COPIER:PUBLIC-END
     return tenant
 
 

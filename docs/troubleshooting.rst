@@ -7,6 +7,23 @@ Migrations not detecting tables
   Ensure the new model is imported in ``app/db/base.py``. Alembic uses
   ``SQLModel.metadata`` and will not see models that are not imported.
 
+Alembic cannot import the project package in the image
+  If ``alembic upgrade head`` fails with ``ModuleNotFoundError`` from
+  ``alembic/env.py``, run migrations from the generated project root. The
+  image uses ``/app`` as its working directory and copies the source package
+  there. ``alembic.ini`` sets ``prepend_sys_path = .`` so Alembic can import
+  the copied package without installing the project into the venv again.
+
+  A reachable Postgres database is required. Set ``DATABASE_URL`` to its
+  async connection URL; this example assumes service ``postgres`` is on the
+  Compose network ``test_default``:
+
+  .. code-block:: bash
+
+     docker run --rm --network test_default \
+       -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test \
+       test:latest /app/.venv/bin/alembic upgrade head
+
 "relation does not exist" in tests
   The test harness uses Alembic migrations. Confirm the migration exists and
   pytest-alembic runs without errors. Check the containerized Postgres logs.
@@ -20,5 +37,19 @@ Health endpoint hangs
   DB connection is healthy and the timeout setting is applied.
 
 Logging level mismatch
-  Logging is configured via ``app/core/logging.yaml`` only. If logs are too
-  noisy or too quiet, update the YAML file or provide an alternate config.
+  Set ``LOG_LEVEL`` in the service environment and restart the app. Uvicorn
+  reads it when loading the shipped ``<project_package>/core/logging.yaml``.
+
+Membership role enum errors in existing projects
+------------------------------------------------
+Projects generated before this fix may have stored ``OWNER``, ``ADMIN`` or
+``MEMBER`` in ``membership.role``. The corrected model reads lowercase role
+values, so those uppercase rows can fail to load. Back up the database and
+stop old application writers before running this one-off repair outside
+Alembic, then start the fixed application:
+
+.. code-block:: sql
+
+   UPDATE membership SET role = lower(role) WHERE role IN ('OWNER','ADMIN','MEMBER');
+
+Freshly generated projects do not need this repair.

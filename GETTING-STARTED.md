@@ -54,13 +54,25 @@ Maintainers can recover a failed or superseded publication by dispatching
 | `port` | int | 8000 | Development server port |
 | `auth_enabled` | bool | false | Enable authentication middleware |
 | `auth_provider` | string | none | Auth provider: none, ory, auth0, keycloak, cognito |
-| `multi_tenant` | bool | true | Enable multi-tenant isolation |
+| `multi_tenant` | bool | follows `auth_enabled` | Enable multi-tenant isolation |
 | `storage_provider` | string | local | Storage: local, s3, azure, gcs |
 | `cors_origins` | string | "http://localhost:3000" | CORS allowed origins |
 | `enable_metrics` | bool | true | Enable Prometheus metrics at /metrics |
 | `enable_activity_logging` | bool | true | Enable audit trail logging |
 
 ### Post-Generation Steps
+
+Auth-disabled projects with `multi_tenant=false` are configured for one shared
+MEMBER workspace. Every caller sees the same tenant, so use this mode only for local
+or standalone deployments, not multi-user services. Startup provisions the
+shared records after migrations. See [README.md](README.md#auth-disabled-single-tenant-generation)
+for its upload/read limits, opt-out setting and gateway behavior.
+
+Public mode is active wherever the rendered `.env` file is loaded, such as a
+local `uv run` or pytest from the project root. Container, DevSpace and
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
+`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
+variables there.
 
 After Copier generates your project:
 

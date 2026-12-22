@@ -12,11 +12,12 @@ Complete reference for all environment variables and feature configuration optio
 | `DEBUG` | bool | true | ❌ | Enable debug mode (NEVER in production) |
 | `DATABASE_URL` | str | (required) | ✅ | PostgreSQL async connection URL |
 | `ENVIRONMENT` | str | development | ❌ | Environment name (development, staging, production) |
-| `LOG_LEVEL` | str | info | ❌ | Logging level (debug, info, warning, error, critical) |
+| `LOG_LEVEL` | str | debug | ❌ | Logging level (debug, info, warning, error, critical) |
 | `LOG_FORMAT` | str | json | ❌ | Log output format (json or text) |
 | `STRUCTURED_LOGGING` | bool | true | ❌ | Include request context in logs |
 | `AUTH_PROVIDER_TYPE` | str | none | ❌ | Auth provider (none, ory, auth0, keycloak, cognito) |
-| `ENFORCE_TENANT_ISOLATION` | bool | true | ❌ | Enable multi-tenant isolation |
+| `ENFORCE_TENANT_ISOLATION` | bool | true (generated public mode: false) | ❌ | Enable tenant isolation |
+| `PUBLIC_SINGLE_TENANT` | bool | false (generated auth-disabled default: true) | ❌ | Enable shared-actor tenant context in eligible generated projects |
 | `ACTIVITY_LOGGING_ENABLED` | bool | true | ❌ | Enable audit trail logging |
 | `ACTIVITY_LOG_RETENTION_DAYS` | int | 90 | ❌ | Archive logs older than N days |
 | `METRICS_ENABLED` | bool | true | ❌ | Enable Prometheus metrics |
@@ -227,20 +228,52 @@ For detailed setup, see the [AWS Cognito documentation](https://docs.aws.amazon.
 
 Control whether your application supports single-tenant or multi-tenant isolation.
 
-### Single-Tenant Application (Default)
+### Auth-disabled generated single-tenant application
 
-For applications with a single organization:
+Fresh generation with authentication disabled and `multi_tenant=false` creates
+one shared MEMBER actor and workspace after migrations. Every caller shares
+that workspace. This is for local or standalone use and is not suitable for
+multi-user deployments.
 
 ```bash
 # .env
+PUBLIC_SINGLE_TENANT=true
 ENFORCE_TENANT_ISOLATION=false
-# Don't uncomment TenantIsolationMiddleware in fastapi_template/main.py
 ```
 
-**When to use**:
-- Single company/organization
-- Team collaboration tool with one workspace
-- SaaS with only your team as users
+Public mode is active wherever the rendered `.env` file is loaded, such as a
+local `uv run` or pytest from the project root. Container, DevSpace and
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
+`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
+variables there.
+
+The actor is looked up by `shared-actor@example.com`; its database IDs remain
+stable across restarts. Concurrent startup uses the unique email constraint.
+Callers can read the workspace and upload documents, but cannot create
+organizations or delete documents. A configured Oathkeeper trust set disables
+this mode even when `AUTH_PROVIDER_TYPE=none`. The actor supplies tenant
+context only; authenticated-principal dependencies still require
+authentication middleware and a real user.
+
+```bash
+curl -F 'file=@notes.txt' http://localhost:8000/documents
+curl http://localhost:8000/documents/DOCUMENT_ID
+```
+
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Setting `multi_tenant=true`
+explicitly retains isolation and omits the shared-actor code from generated
+projects. Existing `.env` files remain unchanged during Copier updates.
+
+An existing project cannot opt in by adding the key alone: builds generated with
+authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
+startup rejects unknown `.env` keys (`extra_forbidden`). First run
+`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
+`.copier-answers.yml`; otherwise regenerate the project), then add
+`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
+`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
+build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
+`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
+database after opting out.
 
 ---
 
@@ -486,8 +519,8 @@ curl http://localhost:8000/metrics
 - `db_query_duration_seconds` - Query duration
 
 **Logging levels**:
-- `debug` - All messages (development only)
-- `info` - General information (default)
+- `debug` - All messages (development default)
+- `info` - General information
 - `warning` - Warning messages
 - `error` - Error messages only
 - `critical` - Critical issues only

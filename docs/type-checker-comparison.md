@@ -51,7 +51,29 @@ This satisfies the ticket's three-way choice (parallel+non-blocking / scope-and-
 
 ## Follow-up
 
-A follow-up ticket, [#82](https://github.com/mattwwarren/fastapi-template/issues/82), will track:
-1. Fixing the 2 bucket-(a) findings (`permissions.py` return type, `settings.py` fixture `InitErrorDetails` literal).
-2. Optionally porting `mypy_path`/overrides to a `[tool.ty]` section to cut bucket-(b) noise.
-3. A re-triage trigger: `ty` reaching stable/1.0, or a fixed number of months elapsed.
+Ticket [#82](https://github.com/mattwwarren/fastapi-template/issues/82) fixed the two bucket-(a) findings below. The optional `[tool.ty]` configuration work remains deferred so this measurement isolates those fixes. The scheduled re-triage was due two calendar months after the 2026-09-27 report and was completed on 2026-12-21.
+
+### Rerun (2026-12-21)
+
+**Environment:** CPython 3.13.18, `mypy` 2.3.1, `ty` 0.0.84. Dependencies were synchronized with `uv sync --frozen`.
+
+**Commands and raw results:**
+- Before and after: `uv run mypy fastapi_template` → `Success: no issues found in 112 source files` (0 errors).
+- Before and after: `uv run --with ty==0.0.84 ty check fastapi_template/ --output-format concise` → 66 diagnostics before (66 errors, 0 warnings) and 61 after (61 errors, 0 warnings). The non-zero `ty` exit is its reported diagnostics; CI runs the same pin and package scope with `continue-on-error: true`.
+
+**Reconciled buckets:**
+- Before: (a) 5, (b) 58, (c) 3, total 66.
+- After: (a) 0, (b) 58, (c) 3, total 61.
+- All five fixed diagnostics were the two ticket defects: three `Depends` argument errors from `require_role() -> object`, and two errors for passing an untyped dict with an unsupported `msg` key as `InitErrorDetails`. After the fix, neither path has those diagnostics. `Settings.model_construct(**fields)` still has its separate pre-existing bucket-(b) diagnostic in `tests/fixtures/settings.py`.
+- No additional genuine bucket-(a) defect appeared in the rerun. The 58 bucket-(b) diagnostics remain known `mypy` suppressions, `mypy`-only configuration gaps, or documented checker limitations. The three bucket-(c) diagnostics remain the `Callable.__name__` accesses in `cache/decorator.py`; the previous report's findings in `core/auth.py`, `tests/integration/test_realtime_e2e.py` and `tests/unit/test_auth_unit.py` did not reproduce.
+
+**Representative residual causes:**
+1. `pyproject.toml` sets `mypy_path = "stubs"`; `stubs/slowapi/__init__.pyi:29` declares `storage_options: Mapping[str, object] | None`. `ty` does not use that mypy stub and reports three `dict[str, int]` calls against the upstream `str`-only signature.
+2. The mypy overrides for optional `azure.*`, `google.*` and `opentelemetry.*` imports are not portable to `ty`: five unresolved imports remain in `core/storage_providers.py` and seven in `core/tracing.py`.
+3. Seven SQLModel `model_config` assignments carry existing `# type: ignore[assignment]` comments for the metaclass typing gap. Other remaining clusters include `core/storage.py`'s lazy `Settings | None` access, FastAPI pagination variance, the `ParamSpec` cases in `db/retry.py` and `core/storage_providers.py`, and test-only Docker, migration and response-union types.
+
+**All residual diagnostics (file:line — rule):**
+- Bucket (b), 58: `api/organizations.py:86` and `api/users.py:93` — `invalid-return-type`; `core/activity_logging.py:283,301` — `invalid-assignment`; `core/storage.py:192,199,200,221,222,229 (2),247,248,255 (2),273,274` — `unresolved-attribute`; `core/storage_providers.py:96,99,104,106,107` — `unresolved-import`, `:228 (2)` — `invalid-type-form`; `core/tenants.py:163` — `invalid-return-type`; `core/tracing.py:20–26` — `unresolved-import`; `db/retry.py:116 (2)` — `invalid-type-form`; `main.py:288,293` — `invalid-argument-type`; `models/activity_log.py:79`, `models/document.py:113`, `models/membership.py:92`, `models/organization.py:66`, `models/shared.py:18,29`, `models/user.py:78` — `invalid-assignment`; `tests/conftest.py:413,427,461,470` — `unresolved-attribute`, `:665` — `invalid-argument-type`; `tests/fixtures/settings.py:117` — `invalid-argument-type`; `tests/integration/test_migrations.py:35` — `unresolved-attribute`; `tests/integration/test_race_conditions.py:73,135,215,283` — `unresolved-attribute`; `tests/unit/test_main_rate_limiting.py:96,142,150` — `invalid-argument-type`; `tests/unit/test_storage_optional_deps.py:54` — `unresolved-attribute`.
+- Bucket (c), 3: `cache/decorator.py:51,108,121` — `unresolved-attribute` for `__name__` on `Callable` values.
+
+**Recommendation:** keep `ty` parallel and non-blocking. The pinned run still reports 61 diagnostics after both newly identified defects are gone, while mypy remains clean. The CI step still says “Run ty (non-blocking)” and uses `continue-on-error: true`; `CLAUDE.md` also marks `ty` advisory and says known main-branch diagnostics do not block changes. Revisit the recommendation when `ty` reaches 1.0 or the mypy stub and override settings have equivalents in `[tool.ty]`.

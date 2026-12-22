@@ -63,7 +63,7 @@ auth_provider:
 multi_tenant:
   type: bool
   help: "Enable multi-tenant isolation? (Requires authentication)"
-  default: true
+  default: "{{ auth_enabled }}"
 
 storage_provider:
   type: str

@@ -124,7 +124,7 @@ def install_precommit() -> bool:
 
     git_path = shutil.which("git")
     dirs = _git_dirs(git_path) if git_path else None
-    if dirs is None:
+    if git_path is None or dirs is None:
         log_warning("Not a git repository - skipping pre-commit hook installation")
         log_warning("Run 'git init && pre-commit install' when you initialize your repo")
         return False
@@ -135,6 +135,14 @@ def install_precommit() -> bool:
         log_warning("Generated project is inside a git worktree - skipping pre-commit hook installation")
         log_warning("Pre-commit hooks are shared across all worktrees of this repository")
         log_warning("Run 'pre-commit install' from the main worktree when you're ready")
+        return False
+
+    top_level = _run_git(git_path, "rev-parse", "--show-toplevel")
+    top_level_path = top_level.stdout.removesuffix("\n")
+    if top_level.returncode != 0 or not top_level_path or Path(top_level_path).resolve() != Path.cwd().resolve():
+        log_warning(
+            "Generated project could not be confirmed as the Git top-level - skipping pre-commit hook installation"
+        )
         return False
 
     precommit_path = shutil.which("pre-commit")
