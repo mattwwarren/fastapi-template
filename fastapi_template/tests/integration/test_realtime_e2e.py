@@ -761,6 +761,74 @@ class TestGatewayRealtime:
         finally:
             await client.disconnect()
 
+    @pytest.mark.asyncio
+    async def test_authorization_header_is_ignored_without_gateway_trust(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        port, sio = gateway_server_stack
+        org_a, user_a, _org_b, _user_b = gateway_tenants
+        monkeypatch.setattr("fastapi_template.core.auth.settings.oathkeeper_jwks_url", None)
+        monkeypatch.setattr("fastapi_template.core.auth.settings.oathkeeper_issuer", None)
+        monkeypatch.setattr("fastapi_template.core.auth.settings.oathkeeper_audience", None)
+        direct_claims = {"sub": str(user_a.id), "org_id": str(org_a.id)}
+
+        with (
+            patch(
+                "fastapi_template.core.auth.verify_token",
+                new_callable=AsyncMock,
+                return_value=direct_claims,
+            ) as direct_verify,
+            patch("fastapi_template.core.auth.verify_gateway_token", new_callable=AsyncMock) as gateway_verify,
+        ):
+            client = await self._connect(
+                port,
+                auth={"token": "provider-token"},
+                headers={"Authorization": "Basic ignored-when-gateway-trust-is-absent"},
+            )
+        try:
+            sid = client.get_sid()
+            assert await sio.get_session(sid) == {"user_id": str(user_a.id), "org_id": str(org_a.id)}
+            assert _tenant_rooms(sio, sid) == [f"org:{org_a.id}"]
+            direct_verify.assert_awaited_once_with("provider-token")
+            gateway_verify.assert_not_awaited()
+        finally:
+            await client.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_configured_gateway_rejection_does_not_fall_back_to_direct_token(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        gateway_signer: GatewayTokenSigner,
+        mock_http_client_factory: MockHTTPClientFactory,
+    ) -> None:
+        port, sio = gateway_server_stack
+        org_a, user_a, _org_b, _user_b = gateway_tenants
+        assert user_a.id is not None
+        assert user_a.kratos_identity_id is not None
+        direct_claims = {"sub": str(user_a.id), "org_id": str(org_a.id)}
+        bad_gateway_token = gateway_signer.sign(
+            subject=user_a.kratos_identity_id,
+            claims={"aud": "wrong-audience"},
+        )
+        mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+        with (
+            patch("fastapi_template.core.auth.http_client", return_value=mock_client),
+            patch(
+                "fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=direct_claims
+            ) as direct_verify,
+        ):
+            await self._assert_namespace_rejected(
+                port,
+                sio,
+                auth={"token": "valid-provider-token"},
+                headers={"Authorization": f"Bearer {bad_gateway_token}"},
+            )
+        direct_verify.assert_not_awaited()
+
     @pytest.mark.parametrize(
         "auth",
         [

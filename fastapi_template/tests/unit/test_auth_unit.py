@@ -9,7 +9,6 @@ Tests the individual functions and edge cases not covered by integration tests:
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import logging
@@ -210,41 +209,6 @@ class TestGetJwksCached:
 
             # Should only have been called once
             assert mock_client.get.call_count == 1
-
-    @pytest.mark.asyncio
-    async def test_concurrent_cache_misses_publish_one_refresh(self) -> None:
-        jwks_url = "https://auth.example.com/.well-known/jwks.json"
-        mock_jwks = {"keys": [{"kid": "fresh-key", "kty": "RSA"}]}
-
-        with patch("fastapi_template.core.auth.http_client") as mock_http:
-            mock_client = AsyncMock()
-            mock_response = MagicMock()
-            mock_response.json.return_value = mock_jwks
-            mock_response.raise_for_status = MagicMock()
-            fetch_entered = asyncio.Event()
-            release_fetch = asyncio.Event()
-
-            async def suspended_get(_url: str) -> MagicMock:
-                fetch_entered.set()
-                await release_fetch.wait()
-                return mock_response
-
-            mock_client.get = AsyncMock(side_effect=suspended_get)
-            mock_client.__aenter__.return_value = mock_client
-            mock_client.__aexit__ = AsyncMock(return_value=None)
-            mock_http.return_value = mock_client
-
-            first = asyncio.create_task(get_jwks_cached(jwks_url))
-            second = asyncio.create_task(get_jwks_cached(jwks_url))
-            await fetch_entered.wait()
-            # Let the second caller run into the in-flight refresh before it completes.
-            for _ in range(5):
-                await asyncio.sleep(0)
-            release_fetch.set()
-            results = await asyncio.gather(first, second)
-
-        assert results == [mock_jwks, mock_jwks]
-        assert mock_client.get.call_count == 1
 
 
 class TestClearJwksCache:

@@ -29,7 +29,6 @@ Usage:
         return {"message": "Hello anonymous user"}
 """
 
-import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -70,7 +69,6 @@ JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour cache for JWKS
 _jwks_cache: dict[str, Any] | None = None
 _jwks_cache_url: str | None = None
 _jwks_cache_expires: datetime | None = None
-_jwks_cache_lock = asyncio.Lock()
 
 
 class AuthProviderType(StrEnum):
@@ -289,67 +287,52 @@ async def get_jwks_cached(jwks_url: str) -> dict[str, Any]:
     """
     global _jwks_cache, _jwks_cache_url, _jwks_cache_expires  # noqa: PLW0603
 
-    def cached_value() -> dict[str, Any] | None:
-        now = datetime.now(UTC)
-        if (
-            _jwks_cache is not None
-            and _jwks_cache_url == jwks_url
-            and _jwks_cache_expires is not None
-            and now < _jwks_cache_expires
-        ):
-            return _jwks_cache
-        return None
-
-    cached = cached_value()
-    if cached is not None:
+    now = datetime.now(UTC)
+    if (
+        _jwks_cache is not None
+        and _jwks_cache_url == jwks_url
+        and _jwks_cache_expires is not None
+        and now < _jwks_cache_expires
+    ):
         context = get_logging_context()
         LOGGER.debug("jwks_cache_hit", extra={**context, "jwks_url": jwks_url})
-        return cached
+        return _jwks_cache
 
-    # One refresh at a time. The second check prevents a slower caller from
-    # publishing an older fetch after another caller has refreshed this URL.
-    async with _jwks_cache_lock:
-        cached = cached_value()
-        if cached is not None:
-            context = get_logging_context()
-            LOGGER.debug("jwks_cache_hit", extra={**context, "jwks_url": jwks_url})
-            return cached
+    context = get_logging_context()
+    LOGGER.info("jwks_cache_miss", extra={**context, "jwks_url": jwks_url})
 
-        context = get_logging_context()
-        LOGGER.info("jwks_cache_miss", extra={**context, "jwks_url": jwks_url})
+    async with http_client(timeout=10.0) as client:
+        response = await client.get(jwks_url)
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError as err:
+            raise JWKSValidationError from err
 
-        async with http_client(timeout=10.0) as client:
-            response = await client.get(jwks_url)
-            response.raise_for_status()
-            try:
-                payload = response.json()
-            except ValueError as err:
-                raise JWKSValidationError from err
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("keys"), list)
+        or any(not isinstance(key, dict) for key in payload["keys"])
+    ):
+        raise JWKSValidationError
+    jwks = cast(dict[str, Any], payload)
 
-        if (
-            not isinstance(payload, dict)
-            or not isinstance(payload.get("keys"), list)
-            or any(not isinstance(key, dict) for key in payload["keys"])
-        ):
-            raise JWKSValidationError
-        jwks = cast(dict[str, Any], payload)
+    _jwks_cache = jwks
+    _jwks_cache_url = jwks_url
+    _jwks_cache_expires = datetime.now(UTC) + timedelta(seconds=JWKS_CACHE_TTL_SECONDS)
 
-        _jwks_cache = jwks
-        _jwks_cache_url = jwks_url
-        _jwks_cache_expires = datetime.now(UTC) + timedelta(seconds=JWKS_CACHE_TTL_SECONDS)
+    context = get_logging_context()
+    LOGGER.info(
+        "jwks_cached",
+        extra={
+            **context,
+            "jwks_url": jwks_url,
+            "key_count": len(jwks["keys"]),
+            "expires_at": _jwks_cache_expires.isoformat(),
+        },
+    )
 
-        context = get_logging_context()
-        LOGGER.info(
-            "jwks_cached",
-            extra={
-                **context,
-                "jwks_url": jwks_url,
-                "key_count": len(jwks["keys"]),
-                "expires_at": _jwks_cache_expires.isoformat(),
-            },
-        )
-
-        return jwks
+    return jwks
 
 
 def clear_jwks_cache() -> None:

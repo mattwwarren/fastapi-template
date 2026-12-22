@@ -53,6 +53,13 @@ def _reset_sio() -> Generator[None, None, None]:  # noqa: UP043
     server_mod._sio_app = None
 
 
+@pytest.fixture(autouse=True)
+def _configure_gateway_trust(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app_settings, "oathkeeper_jwks_url", "https://oathkeeper.example/jwks.json")
+    monkeypatch.setattr(app_settings, "oathkeeper_issuer", "https://oathkeeper.example/")
+    monkeypatch.setattr(app_settings, "oathkeeper_audience", "fastapi-template")
+
+
 # ---------------------------------------------------------------------------
 # Contract model tests
 # ---------------------------------------------------------------------------

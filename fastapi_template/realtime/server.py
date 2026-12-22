@@ -275,13 +275,14 @@ def _register_handlers(
         auth: dict[str, Any] | None = None,
     ) -> bool | None:
         """Handle client connection with JWT auth."""
-        has_authorization, authorization, duplicate_authorization = _authorization_from_environ(environ)
-        if has_authorization:
-            token = auth_core._extract_bearer_token(authorization) if not duplicate_authorization else None
-            if not token or any(character.isspace() for character in token):
-                _log_gateway_rejection(sid, "invalid_authorization")
-                return False
-            return await _connect_gateway(sid, sio, token, auth, session_maker)
+        if auth_core.gateway_trust_configured():
+            has_authorization, authorization, duplicate_authorization = _authorization_from_environ(environ)
+            if has_authorization:
+                token = auth_core._extract_bearer_token(authorization) if not duplicate_authorization else None
+                if not token or any(character.isspace() for character in token):
+                    _log_gateway_rejection(sid, "invalid_authorization")
+                    return False
+                return await _connect_gateway(sid, sio, token, auth, session_maker)
         return await _connect_direct(sid, sio, auth)
 
     @sio.event  # type: ignore[untyped-decorator]  # python-socketio ships no py.typed marker; AsyncServer.event() has no upstream type annotations
