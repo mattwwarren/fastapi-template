@@ -7,6 +7,23 @@ Migrations not detecting tables
   Ensure the new model is imported in ``app/db/base.py``. Alembic uses
   ``SQLModel.metadata`` and will not see models that are not imported.
 
+Alembic cannot import the project package in the image
+  If ``alembic upgrade head`` fails with ``ModuleNotFoundError`` from
+  ``alembic/env.py``, run migrations from the generated project root. The
+  image uses ``/app`` as its working directory and copies the source package
+  there. ``alembic.ini`` sets ``prepend_sys_path = .`` so Alembic can import
+  the copied package without installing the project into the venv again.
+
+  A reachable Postgres database is required. Set ``DATABASE_URL`` to its
+  async connection URL; this example assumes service ``postgres`` is on the
+  Compose network ``test_default``:
+
+  .. code-block:: bash
+
+     docker run --rm --network test_default \
+       -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test \
+       test:latest /app/.venv/bin/alembic upgrade head
+
 "relation does not exist" in tests
   The test harness uses Alembic migrations. Confirm the migration exists and
   pytest-alembic runs without errors. Check the containerized Postgres logs.
