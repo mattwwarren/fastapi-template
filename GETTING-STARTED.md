@@ -23,17 +23,26 @@ curl -s https://raw.githubusercontent.com/loft-sh/devspace/main/install.sh | bas
 
 ### Create a New Project
 
+Review the template source before using `--trust`; it allows Copier to execute
+task code from the template. Without `--data project_name=...`, Copier prompts
+for the human-readable project name and derives `project_slug` from it.
+
 ```bash
 # From GitHub (recommended)
-copier copy gh:mattwwarren/fastapi-template --vcs-ref copier my-new-service
+copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-new-service
 
 # Or with explicit options
-copier copy gh:mattwwarren/fastapi-template --vcs-ref copier my-new-service \
+copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-new-service \
   --data project_name="My API Service" \
   --data port=8001 \
   --data auth_enabled=true \
   --data auth_provider=ory
 ```
+
+The `copier` branch is published automatically after application CI and template
+validation pass for a `main` commit that is still current at publication time.
+Maintainers can recover a failed or superseded publication by dispatching
+**Publish Copier Template** from `main`; the same checks still apply.
 
 ### Configuration Options
 

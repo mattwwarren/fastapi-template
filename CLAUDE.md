@@ -113,8 +113,9 @@ See [PYTHON-PATTERNS.md](../PYTHON-PATTERNS.md) for coding standards
 This template uses a **runnable-first** architecture:
 
 - **Main branch** contains runnable Python code (`fastapi_template/`)
-- **`copier` branch** contains the Copier template (auto-generated on release)
-- Template variables (`{{ project_slug }}`) are generated at release time via GitHub Actions
+- **`copier` branch** contains the Copier template, generated from `main` after
+  application CI and template validation pass and a final check confirms the
+  source commit is still the current `main` tip
 
 ```bash
 # Development happens directly on the template (use --directory flag, no cd needed)
@@ -183,21 +184,27 @@ Use the built-in skills for worktree management:
 
 ```bash
 # Creating a new production project from the template
-copier copy gh:mattwwarren/fastapi-template --vcs-ref copier /path/to/my-new-service
+copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust /path/to/my-new-service
 
 # Updating an existing production instance with template changes
 cd /path/to/my-service
 copier update
 ```
 
+Review template source before using `--trust`; it allows Copier to execute
+template task code. Without `--data project_name=...`, Copier prompts for the
+human-readable project name and derives `project_slug` from it. A maintainer can
+recover a failed publication by dispatching **Publish Copier Template** from
+`main`; application CI, template validation, and freshness checks still apply.
+
 **Do NOT use Copier for:**
 - Development iteration on the template itself
 - Running tests during template development
 - Quick prototyping of new features
 
-### Testing Template Generation (Pre-Release)
+### Testing Template Generation (Before Merge)
 
-Before releasing, test that template generation works:
+Before merging, test that template generation works:
 
 ```bash
 # Generate templatized version
@@ -227,7 +234,8 @@ For development iteration:
 - Use git worktrees for parallel feature work
 
 For production instance creation:
-- Use copier copy gh:mattwwarren/fastapi-template --vcs-ref copier
+- Review template source before using --trust; it allows Copier to execute template task code.
+- Use copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust
 - Use copier update to sync existing instances
 ```
 

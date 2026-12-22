@@ -7,8 +7,9 @@ Documentation for deploying projects from the fastapi-template using the runnabl
 This template uses a **runnable-first** architecture:
 
 - **Main branch** contains runnable Python code (`fastapi_template/`)
-- **`copier` branch** contains the Copier template (auto-generated on release)
-- Template variables (`fastapi_template`) are generated at release time via GitHub Actions
+- **`copier` branch** contains the Copier template, generated from `main` after
+  application CI and template validation pass and a final check confirms the
+  source commit is still the current `main` tip
 
 This approach provides several benefits:
 - Developers can work directly on main branch with full IDE support
@@ -22,11 +23,15 @@ This approach provides several benefits:
 
 ### For External Users (Recommended)
 
-Generate a new project directly from the latest release:
+Generate a new project from the latest validated `main` snapshot:
+
+Review the template source before using `--trust`; it allows Copier to execute
+task code from the template. Without `--data project_name=...`, Copier prompts
+for the human-readable project name and derives `project_slug` from it.
 
 ```bash
 # Create a new service from the template
-copier copy gh:mattwwarren/fastapi-template --vcs-ref copier my-service
+copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-service
 
 # Answer the prompts for project configuration
 # Project name, auth settings, storage provider, etc.
@@ -95,7 +100,7 @@ uv run pytest
    cd ../fastapi-template-feature
    ```
 
-4. **Test template generation** (before release)
+4. **Test template generation** (before merge)
    ```bash
    # Generate templatized version
    ./scripts/templatize.sh
@@ -106,14 +111,17 @@ uv run pytest
    uv run pytest
    ```
 
-### Release Process
+### Automatic Publication and Recovery
 
-When a release is created:
+Every push to `main` starts independent application CI and template validation.
+Only after both pass does the serialized publisher compare live `main` with the
+validated commit and update `copier` using a lease on its previously observed
+tip. A failed check, stale source, or competing `copier` update leaves the
+published branch unchanged.
 
-1. GitHub Actions runs the templatization workflow
-2. The workflow generates `fastapi_template` variables from `fastapi_template/`
-3. The templatized version is pushed to the `copier` branch
-4. External users can then generate from `--vcs-ref copier`
+To recover a failed or superseded publication, a maintainer can dispatch
+**Publish Copier Template** from the `main` branch in GitHub Actions. The
+dispatch still runs both checks and the final `main` freshness check.
 
 ### File Structure
 

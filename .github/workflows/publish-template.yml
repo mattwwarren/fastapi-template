@@ -1,45 +1,40 @@
-# publish-template.yml - Publish templatized version to copier branch
-#
-# This workflow converts the runnable fastapi_template project into a
-# Copier template and pushes it to the "copier" branch.
-#
-# Users can then create new projects with:
-#   copier copy gh:mattwwarren/fastapi-template --vcs-ref copier
-#
-# Triggers:
-# - On release publish (automatically when you create a GitHub release)
-# - Manual dispatch (for testing or ad-hoc updates)
+# Publish the generated Copier branch after application CI and template
+# validation pass for each main push. Only the publish job is serialized, so
+# validation remains independent of publication concurrency. Dispatch from
+# main to recover a failed or superseded publication; it follows the same gates.
 
 name: Publish Copier Template
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       force_publish:
-        description: 'Force publish even if no changes detected'
+        description: 'Compatibility input; does not skip validation or freshness checks'
         required: false
         default: 'false'
         type: boolean
 
-concurrency:
-  group: publish-template
-  cancel-in-progress: false
-
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  # Run validation first to ensure template generates working projects
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   validate:
     uses: ./.github/workflows/validate-template.yml
 
-  publish-template:
+  publish:
     name: Templatize and Publish
+    needs: [ci, validate]
+    if: github.ref == 'refs/heads/main'
+    concurrency:
+      group: copier-publisher
+      cancel-in-progress: false
     permissions:
       contents: write
-    needs: validate  # Only publish after validation passes
     runs-on: ubuntu-latest
 
     steps:
@@ -48,31 +43,44 @@ jobs:
         with:
           fetch-depth: 0  # Full history for branch operations
 
-      - name: Set up Git identity
+      - name: Observe current copier branch
+        id: observe-copier
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          set +e
+          remote_ref=$(git ls-remote --exit-code --refs origin refs/heads/copier)
+          lookup_status=$?
+          set -e
+
+          if [ "$lookup_status" -eq 2 ]; then
+            echo "copier_sha=absent" >> "$GITHUB_OUTPUT"
+            echo "The copier branch does not exist yet; publication will create it only if it remains absent."
+            exit 0
+          fi
+
+          if [ "$lookup_status" -ne 0 ]; then
+            echo "ERROR: Could not observe refs/heads/copier (git ls-remote exit $lookup_status)." >&2
+            exit "$lookup_status"
+          fi
+
+          mapfile -t refs <<< "$remote_ref"
+          if [ "${#refs[@]}" -ne 1 ]; then
+            echo "ERROR: git ls-remote returned a malformed refs/heads/copier response." >&2
+            exit 1
+          fi
+          if [[ "${refs[0]}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})[[:space:]]refs/heads/copier$ ]]; then
+            copier_sha="${BASH_REMATCH[1]}"
+          else
+            echo "ERROR: git ls-remote returned a malformed refs/heads/copier response." >&2
+            exit 1
+          fi
+
+          echo "copier_sha=$copier_sha" >> "$GITHUB_OUTPUT"
 
       - name: Run templatize script
         run: |
           chmod +x ./scripts/templatize.sh
           ./scripts/templatize.sh .templatized
-
-      - name: Install uv
-        if: github.event_name == 'release'
-        uses: astral-sh/setup-uv@v7
-        with:
-          version: "0.12.19"
-
-      - name: Update version in templatized content
-        if: github.event_name == 'release'
-        run: |
-          VERSION="${{ github.ref_name }}"
-          VERSION="${VERSION#v}"  # Strip 'v' prefix if present
-
-          cd .templatized
-          uv version "$VERSION"
-          echo "Updated version to $VERSION"
 
       - name: Verify templatization output
         run: |
@@ -131,20 +139,23 @@ jobs:
           cat > /tmp/copier-content/README.md << 'EOF'
           # FastAPI Template (Copier Branch)
 
-          This branch contains the Copier template version of fastapi-template.
+          This branch contains the Copier template generated from the main branch.
 
           ## Usage
 
-          Create a new project from this template:
+          Review the template source before using `--trust`; that flag allows Copier
+          to execute task code from the template during generation. Without a
+          `project_name` value, Copier prompts for the human-readable project name
+          and derives `project_slug` from it.
 
           ```bash
-          copier copy gh:mattwwarren/fastapi-template --vcs-ref copier my-new-project
+          copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-project
           ```
 
           Or with specific options:
 
           ```bash
-          copier copy gh:mattwwarren/fastapi-template --vcs-ref copier my-new-project \
+          copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-project \
             --data project_name="My API Service" \
             --data auth_enabled=true \
             --data auth_provider=ory
@@ -154,82 +165,130 @@ jobs:
 
           See `copier.yaml` for all available configuration options.
 
-          ## Source
+          ## Source and updates
 
-          This branch is auto-generated from the main branch.
-          Do not edit this branch directly - make changes in main and they will be
-          published here automatically on release.
+          Every push to `main` starts application CI and template validation.
+          The publisher updates this branch only after both pass and a final check
+          confirms `main` still points to the validated source commit. Maintainers
+          can recover a failed or superseded publication by dispatching Publish
+          Copier Template from `main`; the same checks still apply.
+
+          This branch is generated. Do not edit it directly; make changes in `main`.
 
           See the [main branch](https://github.com/mattwwarren/fastapi-template) for
           development instructions and contribution guidelines.
           EOF
 
-      - name: Push to copier branch
+      - name: Configure copier branch repository
+        env:
+          TEMPLATE_PUBLISH_PAT: ${{ secrets.TEMPLATE_PUBLISH_PAT }}
         run: |
-          # Check if copier branch exists
-          if git ls-remote --heads origin copier | grep -q copier; then
-            echo "copier branch exists, will force-push update"
-          else
-            echo "copier branch does not exist, will create it"
-          fi
-
-          # Create orphan branch with templatized content
           cd /tmp/copier-content
 
-          git init
+          git init --initial-branch=copier
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
           git add -A
-          git commit -m "Update Copier template from release ${{ github.ref_name }}
+          git commit -m "Update Copier template from main
 
-          Auto-generated from main branch by publish-template workflow.
+          Auto-generated from main after application CI and template validation.
           Source commit: ${{ github.sha }}"
 
-          # Force push to copier branch
-          # Uses PAT with workflow scope (GITHUB_TOKEN cannot push workflow files)
-          git remote add origin "https://x-access-token:${{ secrets.TEMPLATE_PUBLISH_PAT }}@github.com/${{ github.repository }}.git"
-          git push --force origin HEAD:copier
+          git remote add origin "https://x-access-token:${TEMPLATE_PUBLISH_PAT}@github.com/${{ github.repository }}.git"
 
-          echo ""
-          echo "=== Successfully published to copier branch ==="
-          echo ""
-          echo "Users can now create projects with:"
-          echo "  copier copy gh:${{ github.repository }} --vcs-ref copier <project-name>"
-
-      - name: Tag copier branch with release version
-        if: github.event_name == 'release'
+      - name: Check source freshness and publish copier branch
+        id: publish-copier
+        working-directory: /tmp/copier-content
+        env:
+          COPIER_OBSERVED_SHA: ${{ steps.observe-copier.outputs.copier_sha }}
+        shell: bash
         run: |
-          cd /tmp/copier-content
+          echo "published=false" >> "$GITHUB_OUTPUT"
 
-          # Tag with the release version
-          git tag "${{ github.ref_name }}"
-          git push origin "${{ github.ref_name }}"
+          if [ -z "$COPIER_OBSERVED_SHA" ]; then
+            echo "ERROR: The copier branch observation output is missing." >&2
+            exit 1
+          fi
 
-          echo ""
-          echo "=== Tagged copier branch with ${{ github.ref_name }} ==="
-          echo ""
-          echo "Users can now use versioned templates:"
-          echo "  copier copy gh:${{ github.repository }} --vcs-ref ${{ github.ref_name }} <project-name>"
+          case "$COPIER_OBSERVED_SHA" in
+            absent)
+              expected_sha=""
+              ;;
+            *)
+              if [[ ! "$COPIER_OBSERVED_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+                echo "ERROR: The copier branch observation is malformed." >&2
+                exit 1
+              fi
+              expected_sha="$COPIER_OBSERVED_SHA"
+              ;;
+          esac
+
+          set +e
+          main_ref=$(git ls-remote --exit-code --refs origin refs/heads/main 2>/dev/null)
+          lookup_status=$?
+          set -e
+
+          if [ "$lookup_status" -ne 0 ]; then
+            echo "ERROR: Could not read refs/heads/main (git ls-remote exit $lookup_status)." >&2
+            exit "$lookup_status"
+          fi
+
+          mapfile -t refs <<< "$main_ref"
+          if [ "${#refs[@]}" -ne 1 ]; then
+            echo "ERROR: git ls-remote returned a malformed refs/heads/main response." >&2
+            exit 1
+          fi
+          if [[ "${refs[0]}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})[[:space:]]refs/heads/main$ ]]; then
+            current_main_sha="${BASH_REMATCH[1]}"
+          else
+            echo "ERROR: git ls-remote returned a malformed refs/heads/main response." >&2
+            exit 1
+          fi
+
+          if [ -z "$GITHUB_SHA" ]; then
+            echo "ERROR: GITHUB_SHA is missing; publication cannot verify its source." >&2
+            exit 1
+          fi
+
+          if [ "$current_main_sha" != "$GITHUB_SHA" ]; then
+            printf '::notice title=Copier publication skipped::Validated source %s is stale; current main is %s. No copier update was attempted.\n' \
+              "$GITHUB_SHA" "$current_main_sha"
+            {
+              echo "## Copier Template Publication Skipped"
+              echo
+              echo "The validated source is no longer current, so the copier branch was left unchanged."
+              echo
+              echo "- Validated source: `$GITHUB_SHA`"
+              echo "- Current main: `$current_main_sha`"
+              echo
+              echo "For recovery, dispatch Publish Copier Template from `main`; both checks and the freshness check still apply."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if ! git push --force-with-lease="refs/heads/copier:${expected_sha}" origin HEAD:refs/heads/copier; then
+            echo "ERROR: The leased copier branch update failed; no retry was attempted." >&2
+            exit 1
+          fi
+
+          echo "published=true" >> "$GITHUB_OUTPUT"
 
       - name: Summary
+        if: steps.publish-copier.outputs.published == 'true'
         run: |
-          echo "## Copier Template Published" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "The template has been published to the \`copier\` branch." >> $GITHUB_STEP_SUMMARY
-          if [[ "${{ github.event_name }}" == "release" ]]; then
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "**Version tag:** \`${{ github.ref_name }}\`" >> $GITHUB_STEP_SUMMARY
-          fi
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Usage" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
-          if [[ "${{ github.event_name }}" == "release" ]]; then
-            echo "copier copy gh:${{ github.repository }} --vcs-ref ${{ github.ref_name }} my-project" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "copier copy gh:${{ github.repository }} --vcs-ref copier my-project" >> $GITHUB_STEP_SUMMARY
-          fi
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Source commit: \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "## Copier Template Published" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Application CI and template validation passed, and main still matched the validated source before publication." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Usage" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Review the template source before using `--trust`; it allows Copier to execute template task code." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "```bash" >> "$GITHUB_STEP_SUMMARY"
+          echo "copier copy gh:${{ github.repository }} --vcs-ref copier --trust my-project" >> "$GITHUB_STEP_SUMMARY"
+          echo "```" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Without `--data project_name=...`, Copier prompts for the project name and derives the package slug." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Source commit: `${{ github.sha }}`" >> "$GITHUB_STEP_SUMMARY"
