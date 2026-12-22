@@ -94,6 +94,10 @@ devspace dev -p dev
 
 DevSpace defaults live in `devspace.yaml` and can be overridden via env vars:
 
+Local logging defaults to `debug`. Set `LOG_LEVEL` before starting DevSpace to
+change the log threshold; Uvicorn reads it when loading the shipped logging
+configuration.
+
 ```bash
 export CLUSTER_NAME=fastapi_template
 export NAMESPACE=warren-enterprises-ltd
@@ -101,7 +105,7 @@ export IMAGE_NAME=fastapi_template
 export IMAGE_TAG=dev
 export APP_NAME=fastapi_template
 export ENVIRONMENT=dev
-export LOG_LEVEL=info
+export LOG_LEVEL=debug
 export POSTGRES_DB=app
 export POSTGRES_USER=app
 export POSTGRES_PASSWORD=app
@@ -178,8 +182,8 @@ Logging is configured **only** via `fastapi_template/core/logging.yaml` and is E
 The runtime entrypoint (`scripts/start.sh`) uses `--log-config` and does not
 apply its own log level overrides.
 
-If you want a different verbosity, update `fastapi_template/core/logging.yaml` (or provide an
-alternate log config at startup).
+The default level is `debug`. Set `LOG_LEVEL` before startup to change the
+threshold; Uvicorn reads it while loading `fastapi_template/core/logging.yaml`.
 
 ## Database model behavior
 

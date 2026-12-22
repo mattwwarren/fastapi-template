@@ -12,7 +12,7 @@ Complete reference for all environment variables and feature configuration optio
 | `DEBUG` | bool | true | ❌ | Enable debug mode (NEVER in production) |
 | `DATABASE_URL` | str | (required) | ✅ | PostgreSQL async connection URL |
 | `ENVIRONMENT` | str | development | ❌ | Environment name (development, staging, production) |
-| `LOG_LEVEL` | str | info | ❌ | Logging level (debug, info, warning, error, critical) |
+| `LOG_LEVEL` | str | debug | ❌ | Logging level (debug, info, warning, error, critical) |
 | `LOG_FORMAT` | str | json | ❌ | Log output format (json or text) |
 | `STRUCTURED_LOGGING` | bool | true | ❌ | Include request context in logs |
 | `AUTH_PROVIDER_TYPE` | str | none | ❌ | Auth provider (none, ory, auth0, keycloak, cognito) |
@@ -519,8 +519,8 @@ curl http://localhost:8000/metrics
 - `db_query_duration_seconds` - Query duration
 
 **Logging levels**:
-- `debug` - All messages (development only)
-- `info` - General information (default)
+- `debug` - All messages (development default)
+- `info` - General information
 - `warning` - Warning messages
 - `error` - Error messages only
 - `critical` - Critical issues only

@@ -37,8 +37,8 @@ Health endpoint hangs
   DB connection is healthy and the timeout setting is applied.
 
 Logging level mismatch
-  Logging is configured via ``app/core/logging.yaml`` only. If logs are too
-  noisy or too quiet, update the YAML file or provide an alternate config.
+  Set ``LOG_LEVEL`` in the service environment and restart the app. Uvicorn
+  reads it when loading the shipped ``<project_package>/core/logging.yaml``.
 
 Membership role enum errors in existing projects
 ------------------------------------------------
