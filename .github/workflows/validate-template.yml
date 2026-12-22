@@ -54,6 +54,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Check runnable checkout for legacy deployment namespace
+        run: |
+          set -euo pipefail
+          legacy_namespace="$(printf '%s-%s-%s' warren enterprises ltd)"
+          if git grep -IlF "$legacy_namespace" -- .; then
+            exit 1
+          else
+            [[ $? -eq 1 ]]
+          fi
+
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
@@ -174,6 +184,17 @@ jobs:
         run: |
           set -euo pipefail
           root=/tmp/test-project
+          legacy_namespace="$(printf '%s-%s-%s' warren enterprises ltd)"
+          if grep -rIlF \
+            --exclude-dir=.git --exclude-dir=.venv --exclude-dir=.python \
+            --exclude-dir=__pycache__ --exclude-dir=.pytest_cache \
+            --exclude-dir=.mypy_cache --exclude-dir=.ruff_cache \
+            --exclude-dir=.cache --exclude-dir=.tox --exclude-dir=.nox \
+            --exclude-dir=node_modules -- "$legacy_namespace" "$root"; then
+            exit 1
+          else
+            [[ $? -eq 1 ]]
+          fi
 
           forbidden_paths=(
             .github/workflows/validate-template.yml
@@ -212,6 +233,7 @@ jobs:
             tests/docker-compose.yml
             test_project/main.py
             scripts/start.sh
+            scripts/devspace-defaults.sh
             scripts/devspace-banner.sh
             scripts/export-openapi.sh
             CLAUDE.md
@@ -376,6 +398,138 @@ jobs:
               raise SystemExit(f"Unexpected or missing Copier answer 'auth_provider': {answers.get('auth_provider')!r}")
           PY
 
+      - name: Check deployment defaults and shell inputs (${{ matrix.name }})
+        run: |
+          set -euo pipefail
+          cd /tmp/test-project
+          uv run --no-project --with pyyaml python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import tempfile
+          import yaml
+
+          root = Path.cwd()
+          label = "test-project"
+          config = yaml.safe_load((root / "devspace.yaml").read_text())
+          for name in ("CLUSTER_NAME", "NAMESPACE", "IMAGE_NAME"):
+              if config["vars"][name] != {"default": label, "source": "env"}:
+                  raise SystemExit(f"Unexpected DevSpace default for {name}: {config['vars'][name]!r}")
+          if config["name"] != label or config["images"]["app"]["image"] != "${IMAGE_NAME}" or config["dev"]["api"]["namespace"] != "${NAMESPACE}":
+              raise SystemExit("DevSpace naming or variable references changed unexpectedly")
+          if config["deployments"]["backend"]["helm"]["values"]["containers"][0]["image"] != "${runtime.images.app.image}:${runtime.images.app.tag}":
+              raise SystemExit("Backend deployment no longer uses the built image")
+          if "test_project/tests/integration/" not in config["pipelines"]["integration-tests"]["run"]:
+              raise SystemExit("DevSpace integration tests lost the underscored package path")
+
+          mcp_path = root / ".vscode/mcp.json"
+          if mcp_path.is_file():
+              env = json.loads(mcp_path.read_text())["servers"]["devspace"]["env"]
+              for name in ("CLUSTER_NAME", "NAMESPACE"):
+                  if env.get(name) != label:
+                      raise SystemExit(f"Unexpected MCP {name} default: {env.get(name)!r}")
+          helper = root / "scripts/devspace-defaults.sh"
+          bash = shutil.which("bash")
+          source_command = 'source "$1"; printf "%s\\n%s\\n%s\\n" "$CLUSTER_NAME" "$NAMESPACE" "$IMAGE_NAME"'
+          for overrides, expected in (
+              (None, [label, label, label]),
+              ({"CLUSTER_NAME": "", "NAMESPACE": "", "IMAGE_NAME": ""}, [label, label, label]),
+              ({"CLUSTER_NAME": "cluster-a", "NAMESPACE": "namespace-b", "IMAGE_NAME": "image-c"}, ["cluster-a", "namespace-b", "image-c"]),
+          ):
+              env = os.environ.copy()
+              for name in ("CLUSTER_NAME", "NAMESPACE", "IMAGE_NAME"):
+                  env.pop(name, None)
+              if overrides:
+                  env.update(overrides)
+              result = subprocess.run([bash, "--noprofile", "--norc", "-c", source_command, "_", str(helper)], env=env, capture_output=True, text=True, check=True)
+              if result.stdout.splitlines() != expected:
+                  raise SystemExit("Shared deployment defaults mishandled unset, empty, or explicit values")
+
+          for caller in ("k3d-up.sh", "k3d-down.sh", "ensure-db-secret.sh", "troubleshoot.sh"):
+            caller_path = root / "scripts" / caller
+            source = caller_path.read_text()
+            if "devspace-defaults.sh" not in source or any(value in source for value in ("fastapi_template", "NAMESPACE:-dev", "CLUSTER_NAME:-fastapi", "IMAGE_NAME:-fastapi")):
+                raise SystemExit(f"{caller} does not use shared deployment defaults cleanly")
+
+          with tempfile.TemporaryDirectory() as directory:
+              work = Path(directory)
+              path = work / "bin"
+              path.mkdir()
+              (path / "dirname").symlink_to(shutil.which("dirname"))
+              env = {**os.environ, "PATH": str(path)}
+              up = root / "scripts/k3d-up.sh"
+              for name in ("CLUSTER_NAME", "NAMESPACE", "IMAGE_NAME"):
+                  env.pop(name, None)
+              result = subprocess.run([bash, str(up)], cwd=work, env=env, capture_output=True, text=True)
+              if result.returncode == 0 or "k3d is required but not installed." not in result.stderr:
+                  raise SystemExit("Valid defaults did not reach the missing-k3d check")
+              (work / ".env").write_text("CLUSTER_NAME=bad.cluster\nNAMESPACE=bad_namespace\n")
+              cases = (("accepted-cluster", "accepted-namespace", "k3d is required but not installed."), ("invalid.cluster", "accepted-namespace", "Invalid cluster name"), ("accepted-cluster", "invalid_namespace", "Invalid namespace"))
+              for cluster, namespace, expected in cases:
+                  result = subprocess.run([bash, str(up), cluster, namespace], cwd=work, env=env, capture_output=True, text=True)
+                  if result.returncode == 0 or expected not in result.stderr:
+                      raise SystemExit(f"k3d-up did not validate positional names: {expected}")
+          PY
+
+      - name: Validate deployment slug rendering
+        if: matrix.name == 'default'
+        run: |
+          uv run --no-project --with pyyaml python - "$TEMPLATE_PATH" "$RUNNER_TEMP" <<'PY'
+          import json
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          import yaml
+
+          template = Path(sys.argv[1])
+          work = Path(tempfile.mkdtemp(prefix="deployment-slugs-", dir=Path(sys.argv[2])))
+          legacy_namespace = "-".join(("warren", "enterprises", "ltd"))
+
+          def check_no_legacy_namespace(root: Path) -> None:
+              result = subprocess.run(("grep", "-rIlF", "--exclude-dir=.git", "--exclude-dir=.venv", "--exclude-dir=.python", "--exclude-dir=node_modules", "--", legacy_namespace, str(root)), capture_output=True, text=True)
+              if result.returncode == 0:
+                  print(result.stdout, end="")
+                  raise SystemExit(1)
+              if result.returncode != 1:
+                  raise SystemExit(f"Generated source scan failed with grep status {result.returncode}.")
+
+          def render(name: str, slug: str, display: str) -> Path:
+              destination = work / name
+              result = subprocess.run(("copier", "copy", str(template), str(destination), "--vcs-ref", "HEAD", "--defaults", "--trust", "--skip-tasks", "--data", f"project_name={display}", "--data", f"project_slug={slug}"), capture_output=True, text=True)
+              if result.returncode:
+                  raise SystemExit(f"Valid slug {slug!r} was rejected:\n{result.stdout}\n{result.stderr}")
+              check_no_legacy_namespace(destination)
+              return destination
+
+          def assert_label(root: Path, expected: str) -> None:
+              config = yaml.safe_load((root / "devspace.yaml").read_text())
+              if config["name"] != expected or any(config["vars"][name] != {"default": expected, "source": "env"} for name in ("CLUSTER_NAME", "NAMESPACE", "IMAGE_NAME")):
+                  raise SystemExit(f"Unexpected DevSpace defaults for {expected!r}")
+              mcp_path = root / ".vscode/mcp.json"
+              if mcp_path.is_file() and any(json.loads(mcp_path.read_text())["servers"]["devspace"]["env"].get(name) != expected for name in ("CLUSTER_NAME", "NAMESPACE")):
+                  raise SystemExit(f"Unexpected MCP defaults for {expected!r}")
+
+          cases = (
+              ("custom", "Billing_API", "Independent Billing Display", "billing-api"),
+              ("single-character", "Z", "Single Character Display", "z"),
+              ("edge-underscores", "__Billing_API__", "Edge Separator Display", "billing-api"),
+              ("maximum-length", "a" * 63, "Maximum Label Display", "a" * 63),
+          )
+          for name, slug, display, expected in cases:
+              assert_label(render(name, slug, display), expected)
+
+          invalid_slugs = ("", "invalid.slug", "a" * 64)
+          expected_error = "Project slug must use ASCII letters, numbers, underscores, and hyphens"
+          for index, slug in enumerate(invalid_slugs):
+              destination = work / f"invalid-{index}"
+              result = subprocess.run(("copier", "copy", str(template), str(destination), "--vcs-ref", "HEAD", "--defaults", "--trust", "--skip-tasks", "--data", "project_name=Invalid Slug Display", "--data", f"project_slug={slug}"), capture_output=True, text=True)
+              if result.returncode == 0 or expected_error not in result.stdout + result.stderr:
+                  raise SystemExit(f"Invalid slug {slug!r} did not report the expected validation error")
+          PY
+
       - name: Update default project from previous Copier revision
         if: matrix.name == 'default'
         run: |
@@ -390,11 +544,19 @@ jobs:
 
           template, temp = Path(sys.argv[1]), Path(sys.argv[2])
           project = Path("/tmp/test-project")
+          legacy_namespace = "-".join(("warren", "enterprises", "ltd"))
           def run(*args, cwd=None, capture=False):
               result = subprocess.run(args, cwd=cwd, check=True, text=True, stdout=subprocess.PIPE if capture else None)
               return result.stdout if capture else ""
           def git(*args):
               return run("git", "-C", str(project), *args, capture=True)
+          def check_namespace(root):
+              result = subprocess.run(("grep", "-rIlF", "--exclude-dir=.git", "--exclude-dir=.venv", "--exclude-dir=.python", "--", legacy_namespace, str(root)), capture_output=True, text=True)
+              if result.returncode == 0:
+                  print(result.stdout, end="")
+                  raise SystemExit(1)
+              if result.returncode != 1:
+                  raise SystemExit(f"Generated source scan failed with grep status {result.returncode}.")
 
           if (project / "QUICKSTART.md").exists():
               raise SystemExit("QUICKSTART.md should be absent from the previous Copier revision")
@@ -410,6 +572,7 @@ jobs:
           shutil.copy2(project / ".copier-answers.yml", before_path)
           expected_commit = run("git", "-C", str(template), "describe", "--tags", "--always", "HEAD", capture=True).strip()
           run("copier", "update", "--defaults", "--trust", "--vcs-ref", "HEAD", cwd=project)
+          check_namespace(project)
           if git("ls-files", "-u") or list(project.rglob("*.rej")):
               raise SystemExit("copier update left unmerged entries or .rej files")
           for path in project.rglob("*"):
@@ -433,6 +596,7 @@ jobs:
 
           reference = Path(tempfile.mkdtemp(prefix="copier-reference-", dir=temp)) / "project"
           run("copier", "copy", str(template), str(reference), "--vcs-ref", "HEAD", "--defaults", "--trust", "--skip-tasks", "--data", "project_name=Test Project")
+          check_namespace(reference)
           if not (reference / "QUICKSTART.md").is_file():
               raise SystemExit("Fresh current-revision copy is missing QUICKSTART.md")
           excluded_dirs, excluded_files = {".git", ".venv"}, {".env", "uv.lock"}
@@ -509,6 +673,13 @@ jobs:
           tasks_before = (project / "_tasks.py").read_bytes()
 
           run("copier", "update", "--defaults", "--trust", "--vcs-ref", "v2.0.0", cwd=project)
+          legacy_namespace = "-".join(("warren", "enterprises", "ltd"))
+          matches = subprocess.run(("grep", "-rIlF", "--exclude-dir=.git", "--exclude-dir=.venv", "--exclude-dir=.python", "--", legacy_namespace, str(project)), capture_output=True, text=True)
+          if matches.returncode == 0:
+              print(matches.stdout, end="")
+              raise SystemExit(1)
+          if matches.returncode != 1:
+              raise SystemExit(f"Generated source scan failed with grep status {matches.returncode}.")
           answers = yaml.safe_load((project / ".copier-answers.yml").read_text())
           if answers.get("_commit") != "v2.0.0":
               raise SystemExit(f"legacy project did not advance to v2.0.0: {answers.get('_commit')!r}")
@@ -669,6 +840,4 @@ jobs:
       - name: Summary
         if: always()
         run: |
-          echo "## Validation: ${{ matrix.name }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Configuration: \`${{ matrix.data_args || 'defaults' }}\`" >> $GITHUB_STEP_SUMMARY
+          printf '## Validation: %s\n\nConfiguration: %s%s%s\n' "${{ matrix.name }}" '`' "${{ matrix.data_args || 'defaults' }}" '`' >> "$GITHUB_STEP_SUMMARY"

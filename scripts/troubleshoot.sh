@@ -5,8 +5,9 @@
 
 set -euo pipefail
 
-CLUSTER_NAME="${CLUSTER_NAME:-fastapi-template}"
-NAMESPACE="${NAMESPACE:-warren-enterprises-ltd}"
+source "$(dirname -- "${BASH_SOURCE[0]}")/devspace-defaults.sh"
+CLUSTER_NAME="${1:-${CLUSTER_NAME}}"
+NAMESPACE="${2:-${NAMESPACE}}"
 APP_PORT="${APP_PORT:-8000}"
 
 pass=0

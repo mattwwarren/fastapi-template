@@ -72,7 +72,7 @@ Agents must use **DevSpace service names**, not raw pod names:
 
 **Wrong:**
 ```bash
-kubectl get pods -n warren-enterprises-ltd
+kubectl get pods -n "${NAMESPACE}"
 ```
 
 **Correct:**
@@ -85,7 +85,7 @@ devspace run status
 
 **Wrong:**
 ```bash
-kubectl logs -f deployment/devspace-app -n warren-enterprises-ltd
+kubectl logs -f deployment/devspace-app -n "${NAMESPACE}"
 ```
 
 **Correct:**
@@ -98,7 +98,7 @@ devspace logs -f
 
 **Wrong:**
 ```bash
-kubectl exec -it devspace-app-abc123 -n warren-enterprises-ltd -- bash
+kubectl exec -it devspace-app-abc123 -n "${NAMESPACE}" -- bash
 ```
 
 **Correct:**
@@ -111,7 +111,7 @@ devspace enter --container api
 
 **Wrong:**
 ```bash
-k3d cluster create fastapi-template --port "8000:80@loadbalancer"
+k3d cluster create "${CLUSTER_NAME}" --port "8000:80@loadbalancer"
 ```
 
 **Correct:**

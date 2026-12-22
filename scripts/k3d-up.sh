@@ -6,8 +6,10 @@ if [ -f .env ]; then
   set -a; source .env; set +a
 fi
 
-cluster_name="${CLUSTER_NAME:-fastapi_template}"
-namespace="${NAMESPACE:-dev}"
+source "$(dirname -- "${BASH_SOURCE[0]}")/devspace-defaults.sh"
+
+cluster_name="${1:-${CLUSTER_NAME}}"
+namespace="${2:-${NAMESPACE}}"
 
 # Validate names (RFC 1123 DNS label: lowercase alphanumeric and hyphens only)
 validate_k8s_name() {
