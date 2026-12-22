@@ -75,8 +75,36 @@ for local development.
 
    .. rubric:: Security Settings
 
-   - ``ENFORCE_TENANT_ISOLATION`` - Enable multi-tenant isolation (default: ``true``)
+   - ``ENFORCE_TENANT_ISOLATION`` - Enforce tenant isolation (source default: ``true``; eligible generated auth-disabled default: ``false``)
+   - ``PUBLIC_SINGLE_TENANT`` - Enable shared-actor tenant context (eligible generated auth-disabled default: ``true``)
    - ``CORS_ALLOWED_ORIGINS`` - Allowed CORS origins (comma-separated)
+
+Auth-disabled generation with ``multi_tenant=false`` creates one shared MEMBER
+workspace after migrations. This mode is for local or standalone use and is
+not suitable for multi-user deployments. Callers can read the workspace and
+upload documents; organization creation and document deletion are denied.
+Set ``PUBLIC_SINGLE_TENANT=false`` to opt out. Explicit ``multi_tenant=true``
+omits the public implementation, and configured Oathkeeper trust disables it
+even when ``AUTH_PROVIDER_TYPE=none``. The shared actor does not satisfy
+dependencies that require an authenticated principal. See ``README.md`` for
+the credential-free upload and download example.
+
+Public mode is active wherever the rendered ``.env`` file is loaded, such as a
+local ``uv run`` or pytest from the project root. Container, DevSpace and
+Kubernetes deployments do not read ``.env``; set ``PUBLIC_SINGLE_TENANT=true``,
+``ENFORCE_TENANT_ISOLATION=false`` and ``AUTH_PROVIDER_TYPE=none`` as environment
+variables there.
+
+An existing project cannot opt in by adding the key alone: builds generated with
+authentication or ``multi_tenant=true`` do not define ``PUBLIC_SINGLE_TENANT``, and
+startup rejects unknown ``.env`` keys (``extra_forbidden``). First run
+``copier update --data auth_enabled=false --data multi_tenant=false`` (this needs a
+``.copier-answers.yml``; otherwise regenerate the project), then add
+``PUBLIC_SINGLE_TENANT=true`` and set ``ENFORCE_TENANT_ISOLATION=false`` and
+``AUTH_PROVIDER_TYPE=none``. Before switching to an authenticated or isolated
+build, or rolling back, remove ``PUBLIC_SINGLE_TENANT`` from ``.env`` and restore
+``ENFORCE_TENANT_ISOLATION=true``. The shared user and workspace rows remain in the
+database after opting out.
 
    .. rubric:: Feature Flags
 

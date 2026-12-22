@@ -51,7 +51,7 @@ copier copy gh:mattwwarren/fastapi-template --vcs-ref copier my-project \
 | `port` | int | 8000 | Development server port |
 | `auth_enabled` | bool | false | Enable authentication middleware |
 | `auth_provider` | choice | none | Auth provider: none, ory, auth0, keycloak, cognito |
-| `multi_tenant` | bool | true | Enable multi-tenant isolation |
+| `multi_tenant` | bool | follows `auth_enabled` | Enable multi-tenant isolation |
 | `storage_provider` | choice | local | Storage: local, s3, azure, gcs |
 | `cors_origins` | string | "http://localhost:3000" | CORS allowed origins |
 | `enable_metrics` | bool | true | Enable Prometheus /metrics endpoint |
@@ -124,6 +124,53 @@ Key values:
 - `APP_NAME`, `ENVIRONMENT`
 - `ENABLE_METRICS`, `SQLALCHEMY_ECHO`
 - Pagination defaults: `PAGINATION_PAGE_SIZE`, `PAGINATION_PAGE_SIZE_MAX`
+
+### Auth-disabled single-tenant generation
+
+When `auth_enabled=false` and `multi_tenant=false`, fresh generated projects
+are configured for public single-tenant mode. Every caller shares one workspace and acts
+as its default MEMBER. This mode suits local or standalone use; it is not
+suitable for multi-user deployments.
+
+Public mode is active wherever the rendered `.env` file is loaded, such as a
+local `uv run` or pytest from the project root. Container, DevSpace and
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
+`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
+variables there.
+
+After migrations run, startup creates the shared actor, workspace and MEMBER
+relationship. The reserved email `shared-actor@example.com` identifies the
+actor. Database-generated IDs stay stable across restarts. Concurrent workers
+coordinate through the unique email constraint. Startup logs the active mode;
+conflicting or partially provisioned records fail startup without being
+rewritten. Run `alembic upgrade head` before starting the app; startup fails on
+an unmigrated database.
+
+Callers can read the shared workspace and upload documents. They cannot create
+organizations or delete documents. For example:
+
+```bash
+curl -F 'file=@notes.txt' http://localhost:8000/documents
+curl http://localhost:8000/documents/DOCUMENT_ID
+```
+
+Set `PUBLIC_SINGLE_TENANT=false` to opt out in an eligible generated project.
+Choosing `multi_tenant=true` explicitly keeps tenant isolation enabled and
+omits the shared-actor implementation. Configured Oathkeeper gateway trust also
+disables public mode, even when `AUTH_PROVIDER_TYPE=none`. The shared actor
+provides tenant context only; dependencies requiring an authenticated principal
+still require authentication middleware and a real authenticated user.
+
+An existing project cannot opt in by adding the key alone: builds generated with
+authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
+startup rejects unknown `.env` keys (`extra_forbidden`). First run
+`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
+`.copier-answers.yml`; otherwise regenerate the project), then add
+`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
+`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
+build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
+`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
+database after opting out.
 
 ## Logging
 

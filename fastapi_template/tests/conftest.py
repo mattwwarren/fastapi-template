@@ -53,6 +53,11 @@ from fastapi_template.core.auth import (
 )
 from fastapi_template.core.config import settings as app_settings
 from fastapi_template.core.tenants import TenantContext
+
+# COPIER:PUBLIC-IMPORT-BEGIN
+from fastapi_template.core.tenants import TenantIsolationMiddleware as PublicTenantMiddleware
+
+# COPIER:PUBLIC-IMPORT-END
 from fastapi_template.db import session as db_session
 from fastapi_template.db.session import create_session_maker, get_session
 from fastapi_template.main import app
@@ -77,6 +82,28 @@ REDIS_PORT = 6379
 SOCKET_TIMEOUT_SECONDS = 1
 
 
+# COPIER:PUBLIC-BEGIN
+@pytest.fixture(autouse=True)
+def ordinary_app_stack(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+    """Run every test on the ordinary stack, whatever the ambient .env says.
+
+    A rendered public-mode .env makes main.py register TenantIsolationMiddleware
+    on the shared app at import time, so flipping settings is not enough. The
+    registration is removed for the test and the original list restored after,
+    which also discards middleware that client fixtures add. Modules that test
+    public mode opt out by overriding this fixture.
+    """
+    monkeypatch.setattr(app_settings, "public_single_tenant", False)
+    monkeypatch.setattr(app_settings, "enforce_tenant_isolation", True)
+    registered = list(app.user_middleware)
+    app.user_middleware = [m for m in registered if m.cls is not PublicTenantMiddleware]
+    app.middleware_stack = None
+    yield
+    app.user_middleware = registered
+    app.middleware_stack = None
+
+
+# COPIER:PUBLIC-END
 @dataclass
 class GatewayTokenSigner:
     """Ephemeral local signer and public JWKS for gateway authentication tests."""

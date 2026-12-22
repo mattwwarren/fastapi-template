@@ -180,6 +180,9 @@ class TestLifespanEvents:
         """Should validate configuration on startup."""
         mock_app = MagicMock()
         mock_app.state = MagicMock()
+        # COPIER:PUBLIC-BEGIN
+        mock_app.state.public_single_tenant_enabled = False
+        # COPIER:PUBLIC-END
 
         mock_engine = AsyncMock()
         mock_engine.begin = MagicMock()
