@@ -1,6 +1,6 @@
-# FastAPI Template
+# FastAPI Microservice
 
-A production-ready FastAPI microservice template with async database access, multi-tenant isolation, and comprehensive testing.
+A production-ready FastAPI microservice with async database access, multi-tenant isolation, and comprehensive testing.
 
 ## What you get
 
@@ -21,6 +21,7 @@ A production-ready FastAPI microservice template with async database access, mul
 - Docker
 - k3d, kubectl, and DevSpace (for the default local dev flow)
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 ## Create New Project from Template
 
 Use [Copier](https://copier.readthedocs.io/) to generate a new project:
@@ -77,6 +78,7 @@ checks still apply.
 
 **Missing template variables:**
 - Run `copier copy` without `--defaults` to see all prompts
+<!-- COPIER:MAINTAINER-END -->
 
 ---
 

@@ -1,11 +1,12 @@
 # Architecture
 
-This document describes how the FastAPI template is put together: the layering
+This document describes how the FastAPI project is put together: the layering
 rules, the request lifecycle, the cross-cutting subsystems, and the invariants
-that keep generated projects consistent. For "how do I run it" see
+that keep projects consistent. For "how do I run it" see
 [README.md](README.md); for "how do I add a feature" see
 [docs/howto_add_feature.rst](docs/howto_add_feature.rst).
 
+<!-- COPIER:MAINTAINER-BEGIN -->
 ## The template model: runnable-first
 
 The repository is **directly runnable Python** on `main`. There is no Jinja
@@ -31,6 +32,8 @@ architecture: `auth_enabled`/`auth_provider` (Ory, Auth0, Keycloak, Cognito),
 authenticated middleware examples remain commented out in `main.py`. Eligible
 auth-disabled generated projects register tenant middleware for the shared
 default actor; authenticated and explicitly isolated projects omit that path.
+
+<!-- COPIER:MAINTAINER-END -->
 
 ## Layering
 
@@ -303,10 +306,12 @@ without an organization is accepted without joining a tenant room.
 The Socket.IO saved session's `user_id` is the verified Kratos subject. The
 membership check and gateway connection audit's `user_id` are the resolved
 application user UUID. React's `SocketProvider` must pass the selected
-organization from `getSelectedOrganization()` in the handshake auth payload;
-that browser change belongs to the companion react-template ticket. Live
+organization from `getSelectedOrganization()` in the handshake auth payload.
+<!-- COPIER:MAINTAINER-BEGIN -->
+That browser change belongs to the companion react-template ticket. Live
 Oathkeeper proxy upgrade forwarding and deployed signing metadata belong to
 fastapi-template#124.
+<!-- COPIER:MAINTAINER-END -->
 
 - **Realtime** (`realtime/`) — Socket.IO mounted at
   `/ws`; uses Redis pub/sub as the cross-process message manager when
@@ -398,11 +403,15 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
 1. **Single Postgres driver in the runtime path.** The application talks to Postgres exclusively via `asyncpg` (`pyproject.toml`: `"asyncpg>=0.31.0"`, used through the async SQLAlchemy engine in `fastapi_template/db/`); `psycopg[binary]` is a dev-only dependency used solely by `fastapi_template/tests/conftest.py` for synchronous per-worker test-database setup. Keeping a single driver in the request path avoids two connection-pooling/error-handling models coexisting in production code. (Relates to Invariant 1.)
 2. **Generated primitives are refreshed via CLI, never hand-edited.** `alembic/CLAUDE.md` states migration files are generated artifacts, never hand-edited — use the migration-creator agent or `devspace run alembic-revision`, enforced by `.claude/settings.json` deny rules. Regenerating via `alembic revision --autogenerate` keeps the artifact in sync with `SQLModel.metadata` instead of drifting from hand-patches. (Extends Invariant 4.)
 3. **Dependency ceilings carry an expiry, not just a floor.** A ceiling must pin a `# Why:` comment naming the tracking issue and the condition that lifts it. A ceiling without a named tracking issue and removal condition becomes permanent by default. Historical example: `pyproject.toml`'s dev group pinned `"ruff>=0.15.22,<0.16"` (#49/#50) until #60 lifted it once the underlying PLR0917 sites in `tests/conftest.py` and the 0.16 Markdown formatter were handled.
+<!-- COPIER:MAINTAINER-BEGIN -->
 4. **Generated output is CI-regenerated, never hand-maintained.** Each push to `main` starts application CI and `.github/workflows/validate-template.yml` independently of publisher concurrency. After both pass, `.github/workflows/publish-template.yml` publishes only if live `main` still matches the validated commit, using a lease to protect the observed `copier` tip. Maintainers can recover a failed or superseded publication by dispatching the workflow from `main`; both checks and freshness verification still apply. Production instances track drift explicitly via `.copier-answers.yml`'s `_commit` field (see `INSTANCES.md`'s "Drift Checking" section) rather than silently diverging.
+<!-- COPIER:MAINTAINER-END -->
 
 ## 8. Anti-patterns
 
 1. **Adding a second synchronous Postgres driver to runtime code.** Do not import `psycopg` (or any sync driver) outside `fastapi_template/tests/`; runtime code goes through the async engine only. (Mirrors Principle 1; relates to Invariant 1.)
 2. **Hand-editing `alembic/versions/*.py`.** Enforced by `.claude/settings.json` deny rules; a hand-edited migration can pass locally while silently diverging from `SQLModel.metadata`, which `pytest-alembic` and `fastapi_template/tests/integration/test_migrations.py` exist to catch. (Mirrors Principle 2; extends Invariant 4.)
 3. **Bumping a dependency ceiling without a tracking issue or expiry condition.** State the reason and the issue that removes it — see Principle 3's ruff-ceiling history (#49/#50/#60) for the pattern. (Mirrors Principle 3.)
+<!-- COPIER:MAINTAINER-BEGIN -->
 4. **Hand-editing the generated `copier` branch or `.templatized/` output.** Both are build artifacts; direct edits are silently overwritten on the next publish and mask real drift instead of surfacing it through `validate-template.yml`. (Mirrors Principle 4.)
+<!-- COPIER:MAINTAINER-END -->

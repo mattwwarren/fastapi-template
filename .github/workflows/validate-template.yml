@@ -70,11 +70,20 @@ jobs:
       - name: Create local copier source branch
         run: |
           set -euo pipefail
-          template_path="$(mktemp -d "$RUNNER_TEMP/copier-template.XXXXXX")"
+          template_path="$(mktemp -d "$RUNNER_TEMP/copier template.XXXXXX")"
           cp -a .templatized/. "$template_path/"
           git -C "$template_path" init -q --initial-branch=copier
           git -C "$template_path" config user.name "Copier validation"
           git -C "$template_path" config user.email "copier-validation@example.invalid"
+
+          # Mirror the publication-only README so project generation exercises
+          # its Copier exclusion from a source path containing spaces.
+          cat > "$template_path/.github/README.md" <<'EOF'
+          # Copier publication notes
+
+          This file is only for the generated template branch. Run `copier copy`
+          after reviewing its setup instructions.
+          EOF
 
           if [ ! -f "$template_path/QUICKSTART.md" ]; then
             echo "ERROR: Templatized source is missing QUICKSTART.md."
@@ -160,6 +169,154 @@ jobs:
             --defaults --trust \
             --data project_name="Test Project" \
             ${{ matrix.data_args }}
+
+      - name: Check generated project output (${{ matrix.name }})
+        run: |
+          set -euo pipefail
+          root=/tmp/test-project
+
+          forbidden_paths=(
+            .github/workflows/validate-template.yml
+            .github/workflows/publish-template.yml
+            .github/README.md
+            .claude/TEMPLATE-TESTING.md
+            .claude/commands/ship-it.md
+            .claude/project-config.yaml
+            .copierignore
+            copier.yaml
+            _tasks.py
+            scripts/templatize.sh
+            tests/test_tasks.py
+            INSTANCES.md
+            docs/type-checker-comparison.md
+            .cw
+            .templatized
+          )
+          for path in "${forbidden_paths[@]}"; do
+            if [[ -e "$root/$path" || -L "$root/$path" ]]; then
+              echo "ERROR: generated project contains forbidden path: $path"
+              exit 1
+            fi
+          done
+
+          for pattern in "$root/.claude/cw-context.json*" "$root/.claude/review-verdict.*"; do
+            if compgen -G "$pattern" >/dev/null; then
+              echo "ERROR: generated project contains forbidden path matching: ${pattern#"$root/"}"
+              exit 1
+            fi
+          done
+
+          required_files=(
+            .github/workflows/ci.yml
+            .pre-commit-config.yaml
+            tests/docker-compose.yml
+            test_project/main.py
+            scripts/start.sh
+            scripts/devspace-banner.sh
+            scripts/export-openapi.sh
+            CLAUDE.md
+            AGENTS.md
+            README.md
+            GETTING-STARTED.md
+            TESTING_GUIDE.md
+            ARCHITECTURE.md
+            docs/copier_auth_configuration.md
+            docs/DEPLOYMENT.md
+            docs/TENANT_ISOLATION.md
+            docs/troubleshooting.rst
+            test_project/tests/conftest.py
+            test_project/tests/unit/test_config.py
+            .claude/agents/backend-implementer.md
+            .claude/shared/testing-philosophy.md
+            .claude/skills/implement/skill.md
+            .claude/README.md
+            .claude/RUFF-GUIDE.md
+          )
+          # The default leg copies the previous revision, which predates
+          # QUICKSTART.md; the update step checks that copier update adds it.
+          if [[ "${{ matrix.name }}" != "default" ]]; then
+            required_files+=(QUICKSTART.md)
+          fi
+          for path in "${required_files[@]}"; do
+            if [[ ! -s "$root/$path" ]]; then
+              echo "ERROR: generated project is missing required nonempty file: $path"
+              exit 1
+            fi
+          done
+
+          if [[ ! -s "$root/.env" ]] || ! cmp -s "$root/dotenv.example" "$root/.env"; then
+            echo "ERROR: generated .env is missing or does not match dotenv.example"
+            exit 1
+          fi
+
+          if ! grep -Fq '## Conventions' "$root/AGENTS.md"; then
+            echo "ERROR: generated AGENTS.md is missing project conventions"
+            exit 1
+          fi
+          if ! grep -Fq '## Key Patterns Enforced' "$root/CLAUDE.md"; then
+            echo "ERROR: generated CLAUDE.md is missing key patterns"
+            exit 1
+          fi
+          if ! grep -Fq '## Layering' "$root/ARCHITECTURE.md"; then
+            echo "ERROR: generated ARCHITECTURE.md is missing layering guidance"
+            exit 1
+          fi
+          if ! grep -Fq '## Quickstart (local)' "$root/README.md"; then
+            echo "ERROR: generated README.md is missing the local quickstart"
+            exit 1
+          fi
+          if ! grep -Fq 'name = "test_project"' "$root/pyproject.toml" || \
+             ! grep -Fq 'test_project/main.py' "$root/GETTING-STARTED.md"; then
+            echo "ERROR: generated package references were not rendered"
+            exit 1
+          fi
+
+          deny_rules="$(jq -er '.permissions.deny[]' "$root/.claude/settings.json")"
+          for required_rule in \
+            'Edit alembic/versions/**' \
+            'Write alembic/versions/**' \
+            'Bash(kubectl apply*)' \
+            'Bash(kubectl delete*)' \
+            'Bash(k3d cluster create*)' \
+            'Bash(helm install*)' \
+            'Bash(docker build*)'; do
+            if ! grep -Fxq "$required_rule" <<< "$deny_rules"; then
+              echo "ERROR: generated settings are missing required deny rule: $required_rule"
+              exit 1
+            fi
+          done
+
+          forbidden_text='(^|[^[:alnum:]_])((validate-template|publish-template)\.yml|TEMPLATE-TESTING|Template[[:space:]]+variables|runnable-first|Testing[[:space:]]+Template[[:space:]]+Generation|copier[[:space:]]+copy|Copier[[:space:]]+Branch|Validate[[:space:]]+\(\*\)|branch[[:space:]]+protection|templatize\.sh|\.templatized|copier\.yaml|_tasks\.py|INSTANCES\.md|type-checker-comparison\.md|template-maintainer|COPIER:MAINTAINER-(BEGIN|END))([^[:alnum:]_]|$)'
+          mapfile -d '' generated_files < <(
+            find "$root" \
+              -type d \( \
+                -name .git -o -name .venv -o -name .python -o -name __pycache__ -o \
+                -name .pytest_cache -o -name .mypy_cache -o -name .ruff_cache -o \
+                -name .cache -o -name .tox -o -name .nox -o -name node_modules \
+              \) -prune -o -type f -print0
+          )
+          if [[ ${#generated_files[@]} -eq 0 ]]; then
+            echo "ERROR: generated project has no files to scan"
+            exit 1
+          fi
+
+          leak_found=false
+          for file in "${generated_files[@]}"; do
+            if grep -HnI -iE -- "$forbidden_text" "$file"; then
+              leak_found=true
+            else
+              grep_status=$?
+              if [[ $grep_status -ne 1 ]]; then
+                echo "ERROR: text scan failed for $file with grep status $grep_status"
+                exit "$grep_status"
+              fi
+            fi
+          done
+          if [[ "$leak_found" == true ]]; then
+            echo "ERROR: generated project contains template-maintenance text"
+            exit 1
+          fi
+          echo "Generated project output contains project files and guidance only."
 
       - name: Verify generated Copier answers (${{ matrix.name }})
         run: |
@@ -291,6 +448,74 @@ jobs:
           updated, fresh = files(project), files(reference)
           if updated.keys() != fresh.keys() or any(updated.get(name) != fresh.get(name) for name in updated.keys() | fresh.keys()):
               raise SystemExit("copier update differs from a fresh HEAD copy (file set or file contents)")
+          PY
+
+      # Existing projects were generated by revisions that ran `python3 _tasks.py`.
+      # copier update re-renders that old revision with the current _exclude, so the
+      # previous revision here carries the legacy copier.yaml settings.
+      - name: Update a project from a legacy-configured revision
+        if: matrix.name == 'default'
+        run: |
+          uv run --no-project --with pyyaml python - "$TEMPLATE_PATH" "$RUNNER_TEMP" <<'PY'
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import yaml
+
+          template, temp = Path(sys.argv[1]), Path(sys.argv[2])
+          work =Path(tempfile.mkdtemp(prefix="copier-legacy-", dir=temp))
+          source, project = work / "template", work / "project"
+
+          def run(*args, cwd=None):
+              subprocess.run(args, cwd=cwd, check=True)
+          def git(repo, *args):
+              identity = ("-c", "user.name=Copier validation", "-c", "user.email=copier-validation@example.invalid")
+              return subprocess.run(("git", *identity, "-C", str(repo), *args), check=True, text=True, stdout=subprocess.PIPE).stdout
+          def commit(repo, message):
+              git(repo, "add", "-A")
+              git(repo, "commit", "-q", "-m", message)
+
+          shutil.copytree(template, source, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+          current_config = (source / "copier.yaml").read_text()
+          legacy_exclude = [
+              ".claude/project-config.yaml", ".claude/cw-context.json*", ".claude/review-verdict.*",
+              "scripts/templatize.sh", "tests/test_tasks.py", ".git", ".git/**",
+              ".templatized", ".templatized/**", "REMEDIATION-STATUS.md", "REVERSE-SYNC-QUICK-START.md",
+          ]
+          # Edit the text: legacy revisions render copier.yaml into the project, so
+          # a YAML re-dump would change how Jinja reads it.
+          legacy_config = current_config
+          for key, block in (
+              ("_exclude", "".join(f'  - "{entry}"\n' for entry in legacy_exclude)),
+              ("_tasks", '  - "python3 _tasks.py"\n'),
+          ):
+              legacy_config, count = re.subn(rf"(?m)^{key}:\n(?:  .*\n)+", lambda _: f"{key}:\n{block}", legacy_config)
+              if count != 1:
+                  raise SystemExit(f"expected one {key} block in copier.yaml, replaced {count}")
+          (source / "copier.yaml").write_text(legacy_config)
+          git(source, "init", "-q")
+          commit(source, "Legacy template revision")
+          git(source, "tag", "v1.0.0")
+          (source / "copier.yaml").write_text(current_config)
+          commit(source, "Current template revision")
+          git(source, "tag", "v2.0.0")
+
+          run("copier", "copy", str(source), str(project), "--vcs-ref", "v1.0.0", "--defaults", "--trust", "--data", "project_name=Test Project")
+          git(project, "init", "-q")
+          commit(project, "Commit untouched generated project")
+          tasks_before = (project / "_tasks.py").read_bytes()
+
+          run("copier", "update", "--defaults", "--trust", "--vcs-ref", "v2.0.0", cwd=project)
+          answers = yaml.safe_load((project / ".copier-answers.yml").read_text())
+          if answers.get("_commit") != "v2.0.0":
+              raise SystemExit(f"legacy project did not advance to v2.0.0: {answers.get('_commit')!r}")
+          if git(project, "ls-files", "-u") or list(project.rglob("*.rej")):
+              raise SystemExit("legacy project update left unmerged entries or .rej files")
+          if not (project / "_tasks.py").is_file() or (project / "_tasks.py").read_bytes() != tasks_before:
+              raise SystemExit("legacy project update removed or changed the existing _tasks.py")
           PY
 
       - name: Install dependencies

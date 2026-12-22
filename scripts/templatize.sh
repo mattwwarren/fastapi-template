@@ -429,6 +429,101 @@ while IFS= read -r -d '' file; do
     fi
 done < <(find "${OUTPUT_DIR}" -type f \( -name '*.py' -o -name '*.md' -o -name '*.rst' \) -print0)
 
+# Drop template-maintainer-only sections from staged project copies. These
+# files stay useful to contributors in the source tree while project output
+# keeps only reusable setup, architecture, and lint guidance.
+MAINTAINER_MARKED_FILES=(
+    "CLAUDE.md"
+    "ARCHITECTURE.md"
+    "README.md"
+    "GETTING-STARTED.md"
+    "QUICKSTART.md"
+    ".claude/README.md"
+    ".claude/RUFF-GUIDE.md"
+    "pyproject.toml"
+    ".gitignore"
+)
+
+for relative_path in "${MAINTAINER_MARKED_FILES[@]}"; do
+    file="${OUTPUT_DIR}/${relative_path}"
+    [[ -f "${file}" ]] || continue
+
+    case "${file}" in
+        *.md) begin_marker='<!-- COPIER:MAINTAINER-BEGIN -->'; end_marker='<!-- COPIER:MAINTAINER-END -->' ;;
+        *) begin_marker='# COPIER:MAINTAINER-BEGIN'; end_marker='# COPIER:MAINTAINER-END' ;;
+    esac
+
+    file_tmp="${file}.tmp"
+    final_byte="$(tail -c 1 "${file}" | od -An -t x1 | tr -d '[:space:]')"
+    awk -v begin_marker="${begin_marker}" -v end_marker="${end_marker}" -v file="${relative_path}" '
+        $0 == begin_marker {
+            if (inside) {
+                printf "%s:%d: nested maintainer marker\n", file, NR > "/dev/stderr"
+                invalid = 1
+            } else {
+                inside = 1
+            }
+            next
+        }
+        $0 == end_marker {
+            if (!inside) {
+                printf "%s:%d: unmatched maintainer end marker\n", file, NR > "/dev/stderr"
+                invalid = 1
+            } else {
+                inside = 0
+            }
+            next
+        }
+        !inside { print }
+        END {
+            if (inside) {
+                printf "%s:%d: unmatched maintainer begin marker\n", file, NR > "/dev/stderr"
+                invalid = 1
+            }
+            if (invalid) {
+                exit 1
+            }
+        }
+    ' "${file}" > "${file_tmp}"
+    if [[ "${final_byte}" != "0a" && -s "${file_tmp}" ]]; then
+        truncate -s -1 "${file_tmp}"
+    fi
+    mv "${file_tmp}" "${file}"
+done
+
+# The source settings guard includes staging-only paths. Keep the project
+# migration and cluster protections while removing only those two rules.
+SETTINGS_FILE="${OUTPUT_DIR}/.claude/settings.json"
+if [[ -f "${SETTINGS_FILE}" ]]; then
+    settings_tmp="${SETTINGS_FILE}.tmp"
+    awk '
+        function trim(value) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            return value
+        }
+        {
+            entry = trim($0)
+            if (entry == "\"Edit .templatized/alembic/versions/**\",") {
+                edit_count++
+                next
+            }
+            if (entry == "\"Write .templatized/alembic/versions/**\",") {
+                write_count++
+                next
+            }
+            print
+        }
+        END {
+            if (edit_count != 1 || write_count != 1) {
+                printf "settings.json: expected one staging-only migration rule pair, found Edit=%d Write=%d\n", edit_count, write_count > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "${SETTINGS_FILE}" > "${settings_tmp}"
+    mv "${settings_tmp}" "${SETTINGS_FILE}"
+fi
+
 # Step 5: Normalize and verify Jinja2 templated files
 echo -e "${GREEN}[5/6] Preparing and verifying Jinja2 templated files...${NC}"
 

@@ -62,11 +62,13 @@ extend-exclude = ["stubs", "alembic/versions/*", "*.md"]
 select = ["E", "F", "I", "N", "UP", "B", "SIM", "PL", "RUF", "ANN", "S", "W", "EM", "TRY", "A", "ARG", "C90", "PT", "RSE", "RET"]
 
 [tool.ruff.lint.isort]
+# COPIER:MAINTAINER-BEGIN
 # This looks hardcoded to the source repo's package name, but it isn't:
 # templatize.sh's blanket sed over pyproject.toml rewrites this value to the
 # generated slug, so import grouping stays correct after templatization
 # (without it, isort falls back to alphabetical-only grouping, which can
 # mis-sort first-party imports once the package name changes).
+# COPIER:MAINTAINER-END
 known-first-party = ["fastapi_template"]
 
 [tool.ruff.lint.flake8-annotations]
@@ -94,9 +96,11 @@ max-complexity = 10
 # PT009 allows raw assert statements which are appropriate for pytest
 # PLR2004 allows magic numbers in test assertions (expected counts, etc.)
 "fastapi_template/tests/**" = ["S", "PT009", "PLR2004", "ARG002", "TRY002"]
+# COPIER:MAINTAINER-BEGIN
 # S101 allows raw assert statements in the template-maintainer test suite
 # S603 allows subprocess-without-shell for real git/pre-commit binary calls
 "tests/**" = ["S101", "S603"]
+# COPIER:MAINTAINER-END
 # PLC0415 allows late imports for optional dependencies (azure, aws, gcs)
 "fastapi_template/core/storage.py" = ["PLC0415"]
 
