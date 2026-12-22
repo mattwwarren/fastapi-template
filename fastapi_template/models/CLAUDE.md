@@ -41,12 +41,17 @@ id: UUID = Field(sa_column=Column(PGUUID(as_uuid=True), primary_key=True, server
 
 ## Timestamps
 
-DB-managed, never set in Python:
+Database-managed, never set in Python. Both fields receive their insert values from PostgreSQL; the
+`updated_at` trigger advances the value on every update, including direct SQL updates:
 
 ```python
 created_at: datetime = Field(sa_column_kwargs={"server_default": sa.func.now()})
-updated_at: datetime = Field(sa_column_kwargs={"server_default": sa.func.now(), "onupdate": sa.func.now()})
+updated_at: datetime = Field(sa_column_kwargs={"server_default": sa.func.now()})
 ```
+
+For a new timestamped table, generate and apply its table migration locally, then autogenerate a
+trigger migration and ship both migrations together. The trigger guard in the integration suite
+checks that every timestamped table has the database trigger.
 
 ## Field Validators
 
