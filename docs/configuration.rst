@@ -131,6 +131,13 @@ build, or rolling back, remove ``PUBLIC_SINGLE_TENANT`` from ``.env`` and restor
 ``ENFORCE_TENANT_ISOLATION=true``. The shared user and workspace rows remain in the
 database after opting out.
 
+Copier records the Git template source, selected revision, and remembered
+answers in the generated ``.copier-answers.yml``. Commit this file with the
+project. Generate from a Git-backed template to track its revision, then run
+``copier update --defaults --trust --vcs-ref <tag-or-commit>`` from a clean
+working tree using a trusted, versioned template. Projects without
+``.copier-answers.yml`` must be regenerated before they can be updated.
+
    .. rubric:: Feature Flags
 
    - ``ENABLE_METRICS`` - Enable Prometheus metrics (default: ``true``)

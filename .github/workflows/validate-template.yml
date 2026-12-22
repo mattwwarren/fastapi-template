@@ -17,6 +17,8 @@ on:
     branches: [main]
     paths:
       - 'copier.yaml'
+      - '{{_copier_conf.answers_file}}'
+      - '.github/workflows/validate-template.yml'
       - '_tasks.py'
       - 'tests/test_tasks.py'
       - 'scripts/templatize.sh'
@@ -67,19 +69,47 @@ jobs:
 
       - name: Create local copier source branch
         run: |
-          cd .templatized
-          git init -q --initial-branch=copier
-          git add -A
-          git -c user.name="Copier validation" \
-            -c user.email="copier-validation@example.invalid" \
-            commit -q -m "Validate generated Copier source"
+          set -euo pipefail
+          template_path="$(mktemp -d "$RUNNER_TEMP/copier-template.XXXXXX")"
+          cp -a .templatized/. "$template_path/"
+          git -C "$template_path" init -q --initial-branch=copier
+          git -C "$template_path" config user.name "Copier validation"
+          git -C "$template_path" config user.email "copier-validation@example.invalid"
 
-          if [ "$(git branch --show-current)" != "copier" ]; then
+          if [ ! -f "$template_path/QUICKSTART.md" ]; then
+            echo "ERROR: Templatized source is missing QUICKSTART.md."
+            exit 1
+          fi
+
+          git -C "$template_path" add -A
+          git -C "$template_path" rm --cached --quiet -- QUICKSTART.md
+          git -C "$template_path" commit -q -m "Create previous Copier template revision"
+          git -C "$template_path" tag v1.0.0
+          previous_revision="$(git -C "$template_path" rev-parse 'v1.0.0^{commit}')"
+
+          git -C "$template_path" add -- QUICKSTART.md
+          git -C "$template_path" commit -q -m "Add QUICKSTART.md to current Copier template revision"
+          current_revision="$(git -C "$template_path" rev-parse HEAD)"
+
+          if [ "$previous_revision" = "$current_revision" ]; then
+            echo "ERROR: Previous and current Copier template revisions are identical."
+            exit 1
+          fi
+          if git -C "$template_path" cat-file -e 'v1.0.0:QUICKSTART.md' 2>/dev/null; then
+            echo "ERROR: Previous Copier revision unexpectedly contains QUICKSTART.md."
+            exit 1
+          fi
+          if ! git -C "$template_path" cat-file -e 'HEAD:QUICKSTART.md'; then
+            echo "ERROR: Current Copier revision is missing QUICKSTART.md."
+            exit 1
+          fi
+
+          if [ "$(git -C "$template_path" branch --show-current)" != "copier" ]; then
             echo "ERROR: Generated Copier source is not on the copier branch."
             exit 1
           fi
 
-          tree_files=$(git ls-tree -r --name-only HEAD)
+          tree_files=$(git -C "$template_path" ls-tree -r --name-only HEAD)
           for required in copier.yaml .github/workflows/ci.yml; do
             if ! grep -Fxq "$required" <<< "$tree_files"; then
               echo "ERROR: Generated Copier source is missing $required."
@@ -98,12 +128,17 @@ jobs:
             exit 1
           fi
 
+          {
+            echo "TEMPLATE_PATH=$template_path"
+            echo "COPIER_PREVIOUS_REF=v1.0.0"
+          } >> "$GITHUB_ENV"
+
       - name: Install Copier
         run: pipx install copier
 
       - name: Verify missing copier ref fails
         run: |
-          if copier copy .templatized /tmp/missing-ref-project \
+          if copier copy "$TEMPLATE_PATH" /tmp/missing-ref-project \
             --vcs-ref missing-ref-does-not-exist \
             --defaults --trust \
             --data project_name="Missing Ref"; then
@@ -114,11 +149,149 @@ jobs:
 
       - name: Generate project (${{ matrix.name }})
         run: |
-          copier copy .templatized /tmp/test-project \
-            --vcs-ref copier \
+          set -euo pipefail
+          vcs_ref=HEAD
+          if [[ "${{ matrix.name }}" == "default" ]]; then
+            vcs_ref="$COPIER_PREVIOUS_REF"
+          fi
+
+          copier copy "$TEMPLATE_PATH" /tmp/test-project \
+            --vcs-ref "$vcs_ref" \
             --defaults --trust \
             --data project_name="Test Project" \
             ${{ matrix.data_args }}
+
+      - name: Verify generated Copier answers (${{ matrix.name }})
+        run: |
+          set -euo pipefail
+          case "${{ matrix.name }}" in
+            default) expected_auth=false; expected_provider=; expected_multi=false ;;
+            auth-single-tenant) expected_auth=true; expected_provider=ory; expected_multi=false ;;
+            auth-disabled-isolated) expected_auth=false; expected_provider=; expected_multi=true ;;
+            auth-ory) expected_auth=true; expected_provider=ory; expected_multi=true ;;
+            auth-auth0) expected_auth=true; expected_provider=auth0; expected_multi=true ;;
+          esac
+          vcs_ref=HEAD
+          if [[ "${{ matrix.name }}" == "default" ]]; then
+            vcs_ref="$COPIER_PREVIOUS_REF"
+          fi
+          expected_commit="$(git -C "$TEMPLATE_PATH" describe --tags --always "$vcs_ref")"
+
+          cd /tmp/test-project
+          TEMPLATE_PATH="$TEMPLATE_PATH" EXPECTED_COMMIT="$expected_commit" \
+            EXPECTED_AUTH_ENABLED="$expected_auth" EXPECTED_AUTH_PROVIDER="$expected_provider" \
+            EXPECTED_MULTI_TENANT="$expected_multi" \
+            uv run --no-project --with pyyaml python - <<'PY'
+          import os
+          from pathlib import Path
+          import yaml
+
+          root = Path.cwd()
+          answers_path = root / ".copier-answers.yml"
+          if not answers_path.is_file():
+              raise SystemExit("Generated project is missing .copier-answers.yml")
+
+          answers = yaml.safe_load(answers_path.read_text())
+          if not isinstance(answers, dict):
+              raise SystemExit(".copier-answers.yml must contain a YAML mapping")
+          unexpected = sorted(path.name for path in root.iterdir() if path.name.startswith("{{") or "_copier_conf" in path.name or path.name == ".copier-answers.yml.jinja")
+          if unexpected:
+              raise SystemExit(f"Generated project has unresolved Copier filenames: {unexpected}")
+          expected = {
+              "_src_path": os.environ["TEMPLATE_PATH"],
+              "_commit": os.environ["EXPECTED_COMMIT"],
+              "project_name": "Test Project",
+              "project_slug": "test_project",
+              "description": "A FastAPI microservice",
+              "port": 8000,
+              "auth_enabled": os.environ["EXPECTED_AUTH_ENABLED"] == "true",
+              "multi_tenant": os.environ["EXPECTED_MULTI_TENANT"] == "true",
+              "storage_provider": "local",
+              "cors_origins": "http://localhost:3000",
+              "enable_metrics": True,
+              "enable_activity_logging": True,
+          }
+          for key, value in expected.items():
+              if key not in answers or type(answers[key]) is not type(value) or answers[key] != value:
+                  raise SystemExit(f"Unexpected or missing Copier answer {key!r}: {answers.get(key)!r}")
+          provider = os.environ["EXPECTED_AUTH_PROVIDER"]
+          if provider and (type(answers.get("auth_provider")) is not str or answers["auth_provider"] != provider):
+              raise SystemExit(f"Unexpected or missing Copier answer 'auth_provider': {answers.get('auth_provider')!r}")
+          PY
+
+      - name: Update default project from previous Copier revision
+        if: matrix.name == 'default'
+        run: |
+          uv run --no-project --with pyyaml python - "$TEMPLATE_PATH" "$RUNNER_TEMP" <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import yaml
+
+          template, temp = Path(sys.argv[1]), Path(sys.argv[2])
+          project = Path("/tmp/test-project")
+          def run(*args, cwd=None, capture=False):
+              result = subprocess.run(args, cwd=cwd, check=True, text=True, stdout=subprocess.PIPE if capture else None)
+              return result.stdout if capture else ""
+          def git(*args):
+              return run("git", "-C", str(project), *args, capture=True)
+
+          if (project / "QUICKSTART.md").exists():
+              raise SystemExit("QUICKSTART.md should be absent from the previous Copier revision")
+          git("init", "-q")
+          git("config", "user.name", "Copier validation")
+          git("config", "user.email", "copier-validation@example.invalid")
+          git("add", "-A")
+          git("commit", "-q", "-m", "Commit untouched generated project")
+          if git("status", "--porcelain"):
+              raise SystemExit("Generated project is not clean before copier update")
+
+          before_path = temp / "copier-answers-before-update.yml"
+          shutil.copy2(project / ".copier-answers.yml", before_path)
+          expected_commit = run("git", "-C", str(template), "describe", "--tags", "--always", "HEAD", capture=True).strip()
+          run("copier", "update", "--defaults", "--trust", "--vcs-ref", "HEAD", cwd=project)
+          if git("ls-files", "-u") or list(project.rglob("*.rej")):
+              raise SystemExit("copier update left unmerged entries or .rej files")
+          for path in project.rglob("*"):
+              if ".git" not in path.parts and ".venv" not in path.parts and path.is_file():
+                  try:
+                      if any(line.startswith(("<<<<<<< ", ">>>>>>> ")) for line in path.read_text().splitlines()):
+                          raise SystemExit(f"copier update left conflict markers in {path}")
+                  except UnicodeDecodeError:
+                      pass
+
+          before = yaml.safe_load(before_path.read_text())
+          after = yaml.safe_load((project / ".copier-answers.yml").read_text())
+          if before.get("_src_path") != str(template) or after.get("_src_path") != before.get("_src_path"):
+              raise SystemExit("copier update changed or lost _src_path")
+          if before.get("_commit") == after.get("_commit") or after.get("_commit") != expected_commit:
+              raise SystemExit(f"copier update did not advance _commit to {expected_commit!r}")
+          if {k: v for k, v in before.items() if k != "_commit"} != {k: v for k, v in after.items() if k != "_commit"}:
+              raise SystemExit("copier update changed user answers")
+          if not (project / "QUICKSTART.md").is_file():
+              raise SystemExit("copier update did not add QUICKSTART.md")
+
+          reference = Path(tempfile.mkdtemp(prefix="copier-reference-", dir=temp)) / "project"
+          run("copier", "copy", str(template), str(reference), "--vcs-ref", "HEAD", "--defaults", "--trust", "--skip-tasks", "--data", "project_name=Test Project")
+          if not (reference / "QUICKSTART.md").is_file():
+              raise SystemExit("Fresh current-revision copy is missing QUICKSTART.md")
+          excluded_dirs, excluded_files = {".git", ".venv"}, {".env", "uv.lock"}
+          def files(root):
+              found = {}
+              for base, dirs, names in os.walk(root):
+                  dirs[:] = [name for name in dirs if name not in excluded_dirs]
+                  for name in names:
+                      if name not in excluded_files:
+                          path = Path(base) / name
+                          found[path.relative_to(root).as_posix()] = path.read_bytes()
+              return found
+          updated, fresh = files(project), files(reference)
+          if updated.keys() != fresh.keys() or any(updated.get(name) != fresh.get(name) for name in updated.keys() | fresh.keys()):
+              raise SystemExit("copier update differs from a fresh HEAD copy (file set or file contents)")
+          PY
 
       - name: Install dependencies
         run: cd /tmp/test-project && uv sync
