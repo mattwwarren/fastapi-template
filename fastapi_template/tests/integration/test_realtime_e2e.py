@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import socket as stdlib_socket
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Generator, Mapping
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
@@ -21,7 +23,9 @@ from uuid import UUID, uuid4
 import pytest
 import socketio
 import uvicorn
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI
+from multidict import CIMultiDict
 from socketio.exceptions import ConnectionError as SocketIOConnectionError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
@@ -133,6 +137,123 @@ async def _connect_client(port: int, org_id: str) -> socketio.AsyncClient:
 
 def _tenant_rooms(sio: socketio.AsyncServer, sid: str) -> list[str]:
     return [room for room in sio.rooms(sid) if room.startswith("org:")]
+
+
+@dataclass(frozen=True)
+class _RejectionSeed:
+    signer: GatewayTokenSigner
+    org_a: str
+    org_b: str
+    subject_a: UUID
+    subject_b: UUID
+
+
+@dataclass(frozen=True)
+class _Attempt:
+    headers: Mapping[str, str]
+    auth: dict[str, Any] | None
+    query: str = ""
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _selecting(auth: dict[str, Any] | None) -> Callable[[_RejectionSeed], _Attempt]:
+    """A valid identity for user A sending the given auth payload."""
+    return lambda seed: _Attempt(_bearer(seed.signer.sign(subject=seed.subject_a)), auth)
+
+
+def _with_token(
+    claims: dict[str, Any] | None = None,
+    token_headers: dict[str, Any] | None = None,
+) -> Callable[[_RejectionSeed], _Attempt]:
+    """A valid selection sent with a defective token for user A."""
+    return lambda seed: _Attempt(
+        _bearer(seed.signer.sign(subject=seed.subject_a, claims=claims, headers=token_headers)),
+        {"org_id": seed.org_a},
+    )
+
+
+def _with_authorization(value: str) -> Callable[[_RejectionSeed], _Attempt]:
+    return lambda seed: _Attempt({"Authorization": value}, {"org_id": seed.org_a})
+
+
+def _duplicate_authorization(seed: _RejectionSeed) -> _Attempt:
+    value = f"Bearer {seed.signer.sign(subject=seed.subject_a)}"
+    # A plain dict is folded into one header by the client; a multidict sends both.
+    headers = CIMultiDict([("Authorization", value), ("Authorization", value)])
+    return _Attempt(headers, {"org_id": seed.org_a})
+
+
+def _forged_signature_with_payload_token(seed: _RejectionSeed) -> _Attempt:
+    forger = replace(seed.signer, private_key=rsa.generate_private_key(public_exponent=65537, key_size=2048))
+    return _Attempt(
+        _bearer(forger.sign(subject=seed.subject_a)),
+        {"token": "provider-token", "org_id": seed.org_a},
+    )
+
+
+# case id -> (attempt builder, socket rejection reason, token verifier reason)
+_GATEWAY_REJECTIONS: dict[str, tuple[Callable[[_RejectionSeed], _Attempt], str, str | None]] = {
+    "no-credentials": (lambda _seed: _Attempt({}, None), "no_auth", None),
+    "no-auth-payload": (_selecting(None), "missing_org_id", None),
+    "no-org-id": (_selecting({}), "missing_org_id", None),
+    "empty-org-id": (_selecting({"org_id": ""}), "invalid_org_id", None),
+    "non-string-org-id": (_selecting({"org_id": 123}), "invalid_org_id", None),
+    "malformed-org-id": (_selecting({"org_id": "not-a-uuid"}), "invalid_org_id", None),
+    "nonmember": (
+        lambda seed: _Attempt(_bearer(seed.signer.sign(subject=seed.subject_b)), {"org_id": seed.org_a}),
+        "not_member",
+        None,
+    ),
+    "single-membership-without-selector": (
+        lambda seed: _Attempt(_bearer(seed.signer.sign(subject=seed.subject_b)), None),
+        "missing_org_id",
+        None,
+    ),
+    "org-claim-cannot-select": (
+        lambda seed: _Attempt(_bearer(seed.signer.sign(subject=seed.subject_b, claims={"org_id": seed.org_b})), None),
+        "missing_org_id",
+        None,
+    ),
+    "query-and-http-selector-cannot-select": (
+        lambda seed: _Attempt(
+            {**_bearer(seed.signer.sign(subject=seed.subject_b)), "X-Selected-Org": seed.org_b},
+            None,
+            query=f"?org_id={seed.org_b}",
+        ),
+        "missing_org_id",
+        None,
+    ),
+    "unknown-identity": (
+        lambda seed: _Attempt(_bearer(seed.signer.sign(subject=uuid4())), {"org_id": seed.org_a}),
+        "unknown_identity",
+        None,
+    ),
+    "non-bearer-scheme": (_with_authorization("Basic dXNlcjpwYXNz"), "invalid_authorization", None),
+    "empty-bearer": (_with_authorization("Bearer "), "invalid_authorization", None),
+    "bearer-with-two-values": (_with_authorization("Bearer one two"), "invalid_authorization", None),
+    "duplicate-authorization": (_duplicate_authorization, "invalid_authorization", None),
+    "forged-signature-with-payload-token": (
+        _forged_signature_with_payload_token,
+        "invalid_token",
+        "invalid_signature",
+    ),
+    "expired": (
+        _with_token(claims={"exp": int((datetime.now(UTC) - timedelta(hours=1)).timestamp())}),
+        "invalid_token",
+        "expired",
+    ),
+    "wrong-issuer": (_with_token(claims={"iss": "https://wrong.example/"}), "invalid_token", "invalid_issuer"),
+    "wrong-audience": (_with_token(claims={"aud": "wrong-audience"}), "invalid_token", "invalid_audience"),
+    "missing-kid": (_with_token(token_headers={"kid": ""}), "invalid_token", "missing_kid"),
+    "unknown-kid": (_with_token(token_headers={"kid": "unknown-key"}), "invalid_token", "unknown_kid"),
+}
+
+
+def _logged_reasons(caplog: pytest.LogCaptureFixture, event: str) -> list[str]:
+    return [record.__dict__["reason"] for record in caplog.records if record.message == event]
 
 
 class _EventCollector:
@@ -442,7 +563,7 @@ class TestGatewayRealtime:
         port: int,
         *,
         auth: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
         query: str = "",
         client: socketio.AsyncClient | None = None,
     ) -> socketio.AsyncClient:
@@ -463,7 +584,7 @@ class TestGatewayRealtime:
         sio: socketio.AsyncServer,
         *,
         auth: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
         query: str = "",
     ) -> None:
         """Assert the handler refused the namespace and left no authenticated state.
@@ -549,46 +670,59 @@ class TestGatewayRealtime:
         finally:
             await client_b.disconnect()
 
+    @pytest.fixture
+    def gateway_jwks_http(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        mock_http_client_factory: MockHTTPClientFactory,
+    ) -> Generator[None]:
+        """Serve the signer's public JWKS over the mocked HTTP transport."""
+        mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+        with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+            yield
+
+    @pytest.mark.parametrize("case", list(_GATEWAY_REJECTIONS))
+    @pytest.mark.usefixtures("gateway_jwks_http")
     @pytest.mark.asyncio
-    async def test_gateway_rejects_nonmember_and_missing_selector_on_mounted_path(
+    async def test_gateway_rejects_on_mounted_path_for_the_credential_reason(
         self,
         gateway_server_stack: tuple[int, socketio.AsyncServer],
         gateway_tenants: tuple[Organization, User, Organization, User],
         gateway_signer: GatewayTokenSigner,
-        mock_http_client_factory: MockHTTPClientFactory,
+        caplog: pytest.LogCaptureFixture,
+        case: str,
     ) -> None:
-        port, _sio = gateway_server_stack
-        org_a, _user_a, org_b, user_b = gateway_tenants
+        port, sio = gateway_server_stack
+        org_a, user_a, org_b, user_b = gateway_tenants
         assert org_a.id is not None
+        assert org_b.id is not None
+        assert user_a.kratos_identity_id is not None
         assert user_b.kratos_identity_id is not None
-        mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
-        with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
-            with pytest.raises(SocketIOConnectionError):
-                await self._connect_gateway(
-                    port,
-                    gateway_signer.sign(subject=user_b.kratos_identity_id),
-                    str(org_a.id),
-                )
-            with pytest.raises(SocketIOConnectionError):
-                await self._connect_gateway(port, gateway_signer.sign(subject=user_b.kratos_identity_id), None)
-            with pytest.raises(SocketIOConnectionError):
-                await self._connect_gateway(
-                    port,
-                    gateway_signer.sign(claims={"aud": "wrong-audience"}),
-                    str(org_a.id),
-                )
-            with pytest.raises(SocketIOConnectionError):
-                await self._connect_gateway(port, None, None)
-            with pytest.raises(SocketIOConnectionError):
-                await self._connect(
-                    port,
-                    auth={},
-                    headers={
-                        "Authorization": f"Bearer {gateway_signer.sign(subject=user_b.kratos_identity_id)}",
-                        "X-Selected-Org": str(org_a.id),
-                    },
-                    query=f"?org_id={org_b.id}",
-                )
+        build, reason, token_reason = _GATEWAY_REJECTIONS[case]
+        attempt = build(
+            _RejectionSeed(
+                signer=gateway_signer,
+                org_a=str(org_a.id),
+                org_b=str(org_b.id),
+                subject_a=user_a.kratos_identity_id,
+                subject_b=user_b.kratos_identity_id,
+            )
+        )
+        direct_claims = {"sub": str(user_a.id), "org_id": str(org_a.id)}
+        with (
+            patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=direct_claims),
+        ):
+            await self._assert_namespace_rejected(
+                port, sio, auth=attempt.auth, headers=attempt.headers, query=attempt.query
+            )
+            assert _logged_reasons(caplog, "socketio_connect_rejected") == [reason]
+            assert _logged_reasons(caplog, "gateway_token_rejected") == ([token_reason] if token_reason else [])
+
+            # Known-good connection on the same stack: the endpoint and keys work.
+            known_good = await self._connect_gateway(
+                port, gateway_signer.sign(subject=user_a.kratos_identity_id), str(org_a.id)
+            )
+            await known_good.disconnect()
 
     @pytest.mark.asyncio
     async def test_direct_token_joins_claim_room_and_ignores_payload_org(
