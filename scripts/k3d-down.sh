@@ -6,7 +6,9 @@ if [ -f .env ]; then
   set -a; source .env; set +a
 fi
 
-cluster_name="${CLUSTER_NAME:-fastapi-template}"
+source "$(dirname -- "${BASH_SOURCE[0]}")/devspace-defaults.sh"
+
+cluster_name="${1:-${CLUSTER_NAME}}"
 
 if ! command -v k3d >/dev/null 2>&1; then
   echo "k3d is required but not installed." >&2

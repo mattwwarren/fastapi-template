@@ -6,7 +6,7 @@
         "${workspaceFolder}/../mcp-servers/devspace-mcp/server.sh"
       ],
       "env": {
-        "NAMESPACE": "warren-enterprises-ltd",
+        "NAMESPACE": "fastapi-template",
         "CLUSTER_NAME": "fastapi-template"
       }
     }

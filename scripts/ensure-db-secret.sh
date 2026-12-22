@@ -5,7 +5,8 @@ set -euo pipefail
 # Creates postgres-secret in the namespace if it doesn't exist
 # Uses cryptographically secure random password
 
-NAMESPACE="${NAMESPACE:-warren-enterprises-ltd}"
+source "$(dirname -- "${BASH_SOURCE[0]}")/devspace-defaults.sh"
+NAMESPACE="${1:-${NAMESPACE}}"
 SECRET_NAME="postgres-secret"
 
 # Check if secret already exists

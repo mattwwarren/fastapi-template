@@ -32,6 +32,18 @@ DevSpace cannot find pods
   Confirm the image selector matches the Helm chart label and that the build
   step ran. The default selector uses ``app.kubernetes.io/name=devspace-app``.
 
+DevSpace targets the wrong cluster or namespace
+  The project slug supplies default cluster, namespace and image names:
+  lowercase, underscores changed to hyphens, and edge separators removed. Set
+  DNS-safe overrides to target existing resources; verify ``CLUSTER_NAME``
+  before teardown because ``devspace run k3d-down`` deletes that cluster.
+
+  .. code-block:: bash
+
+     export CLUSTER_NAME=my-existing-cluster
+     export NAMESPACE=my-existing-namespace
+     export IMAGE_NAME=my-api
+
 Health endpoint hangs
   The health endpoint enforces a short DB timeout. If it hangs, ensure the
   DB connection is healthy and the timeout setting is applied.

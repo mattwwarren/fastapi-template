@@ -1,15 +1,15 @@
 version: v2beta1
-name: "fastapi-template"
+name: &deployment_label "fastapi-template"
 
 vars:
   CLUSTER_NAME:
-    default: "fastapi-template"
+    default: *deployment_label
     source: env
   NAMESPACE:
-    default: warren-enterprises-ltd
+    default: *deployment_label
     source: env
   IMAGE_NAME:
-    default: "fastapi-template"
+    default: *deployment_label
     source: env
   APP_NAME:
     default: "fastapi-template"
@@ -51,7 +51,7 @@ pipelines:
         create_deployments backend
       else
         # Standalone: requires 'devspace run init' first to create cluster
-        bash scripts/devspace-banner.sh STANDALONE fastapi-template "Deploying: backend + postgres"
+        bash scripts/devspace-banner.sh STANDALONE "${CLUSTER_NAME}" "Deploying: backend + postgres"
         build_images --all
         create_deployments --all
       fi
@@ -62,7 +62,7 @@ pipelines:
         start_dev api
       else
         # Standalone: requires 'devspace run init' first to create cluster
-        bash scripts/devspace-banner.sh STANDALONE fastapi-template "Dev services: all"
+        bash scripts/devspace-banner.sh STANDALONE "${CLUSTER_NAME}" "Dev services: all"
         build_images --all
         create_deployments --all
         start_dev --all
@@ -79,7 +79,7 @@ pipelines:
           -- sh -lc 'uv run pytest fastapi_template/tests/integration/ -v --tb=short'
       else
         # Standalone: requires 'devspace run init' first to create cluster
-        bash scripts/devspace-banner.sh STANDALONE fastapi-template "Running: integration tests"
+        bash scripts/devspace-banner.sh STANDALONE "${CLUSTER_NAME}" "Running: integration tests"
         build_images --all
         create_deployments --all
         kubectl wait --for=condition=ready pod -l app=postgres \
@@ -121,7 +121,9 @@ commands:
         # Clear cache so DevSpace picks up new context
         rm -f .devspace/cache.yaml
         # Create cluster
-        bash scripts/k3d-up.sh
+        if ! bash scripts/k3d-up.sh "${CLUSTER_NAME}" "${NAMESPACE}"; then
+          exit 1
+        fi
         export KUBECONFIG="$(k3d kubeconfig write ${CLUSTER_NAME})"
         kubectl config use-context "k3d-${CLUSTER_NAME}"
         # Wait for cluster to be ready
@@ -132,7 +134,7 @@ commands:
           sleep 1
         done
         kubectl create namespace "${NAMESPACE}" 2>/dev/null || true
-        bash scripts/ensure-db-secret.sh
+        bash scripts/ensure-db-secret.sh "${NAMESPACE}"
         echo ""
         echo "Cluster ${CLUSTER_NAME} ready."
         echo "Next: run 'devspace deploy' or 'devspace dev'"
@@ -169,7 +171,7 @@ commands:
     args:
       - -c
       - |
-        bash scripts/k3d-down.sh
+        bash scripts/k3d-down.sh "${CLUSTER_NAME}"
         rm -f .devspace/cache.yaml
         echo "Cache cleared"
   status:
@@ -219,7 +221,7 @@ commands:
     args:
       - -c
       - |
-        bash scripts/troubleshoot.sh
+        bash scripts/troubleshoot.sh "${CLUSTER_NAME}" "${NAMESPACE}"
 
 
 # Deployment definitions

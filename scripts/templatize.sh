@@ -111,6 +111,7 @@ echo "  Copied $(find "${OUTPUT_DIR}" -type f | wc -l) files"
 # Use hex codes in sed pattern to avoid brace interpretation issues
 TEMPLATE_VAR='{{ project_slug }}'
 SED_REPLACEMENT='\x7B\x7B project_slug \x7D\x7D'
+DNS_LABEL_REPLACEMENT="{{ (project_slug | lower | replace('_', '-')).strip('-') }}"
 
 # Step 2: Replace fastapi_template references in Python files FIRST (before rename)
 # This avoids dealing with curly braces in paths
@@ -210,6 +211,21 @@ if [[ -f "${OUTPUT_DIR}/devspace.yaml" ]]; then
         sed -i "s/fastapi_template/${SED_REPLACEMENT}/g" "${OUTPUT_DIR}/devspace.yaml"
         echo "  Updated: devspace.yaml"
     fi
+    sed -i "/^name: / s@fastapi-template@${DNS_LABEL_REPLACEMENT}@" "${OUTPUT_DIR}/devspace.yaml"
+fi
+
+# Keep the source checkout runnable while deriving generated deployment names
+# from the effective Copier slug.
+if [[ -f "${OUTPUT_DIR}/scripts/devspace-defaults.sh" ]]; then
+    sed -i "/^DEFAULT_DEPLOYMENT_LABEL=/ s@fastapi-template@${DNS_LABEL_REPLACEMENT}@" \
+        "${OUTPUT_DIR}/scripts/devspace-defaults.sh"
+fi
+
+if [[ -f "${OUTPUT_DIR}/.vscode/mcp.json" ]]; then
+    sed -i \
+        -e '/"NAMESPACE":/ s@fastapi-template@'"${DNS_LABEL_REPLACEMENT}"'@' \
+        -e '/"CLUSTER_NAME":/ s@fastapi-template@'"${DNS_LABEL_REPLACEMENT}"'@' \
+        "${OUTPUT_DIR}/.vscode/mcp.json"
 fi
 
 # .pre-commit-config.yaml - mypy args reference the package

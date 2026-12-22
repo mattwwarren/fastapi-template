@@ -104,16 +104,18 @@ devspace build
 devspace dev -p dev
 ```
 
-DevSpace defaults live in `devspace.yaml` and can be overridden via env vars:
+Project slug sets cluster, namespace, and image defaults (lowercase, underscores
+to hyphens, edge separators trimmed). Use DNS-safe overrides for existing
+resources and check `CLUSTER_NAME` before teardown.
 
 Local logging defaults to `debug`. Set `LOG_LEVEL` before starting DevSpace to
 change the log threshold; Uvicorn reads it when loading the shipped logging
 configuration.
 
 ```bash
-export CLUSTER_NAME=fastapi_template
-export NAMESPACE=warren-enterprises-ltd
-export IMAGE_NAME=fastapi_template
+export CLUSTER_NAME=my-existing-cluster
+export NAMESPACE=my-existing-namespace
+export IMAGE_NAME=my-api
 export IMAGE_TAG=dev
 export APP_NAME=fastapi_template
 export ENVIRONMENT=dev
