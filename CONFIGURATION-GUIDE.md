@@ -16,7 +16,8 @@ Complete reference for all environment variables and feature configuration optio
 | `LOG_FORMAT` | str | json | ❌ | Log output format (json or text) |
 | `STRUCTURED_LOGGING` | bool | true | ❌ | Include request context in logs |
 | `AUTH_PROVIDER_TYPE` | str | none | ❌ | Auth provider (none, ory, auth0, keycloak, cognito) |
-| `ENFORCE_TENANT_ISOLATION` | bool | true | ❌ | Enable multi-tenant isolation |
+| `ENFORCE_TENANT_ISOLATION` | bool | true (generated public mode: false) | ❌ | Enable tenant isolation |
+| `PUBLIC_SINGLE_TENANT` | bool | false (generated auth-disabled default: true) | ❌ | Enable shared-actor tenant context in eligible generated projects |
 | `ACTIVITY_LOGGING_ENABLED` | bool | true | ❌ | Enable audit trail logging |
 | `ACTIVITY_LOG_RETENTION_DAYS` | int | 90 | ❌ | Archive logs older than N days |
 | `METRICS_ENABLED` | bool | true | ❌ | Enable Prometheus metrics |
@@ -227,20 +228,35 @@ For detailed setup, see the [AWS Cognito documentation](https://docs.aws.amazon.
 
 Control whether your application supports single-tenant or multi-tenant isolation.
 
-### Single-Tenant Application (Default)
+### Auth-disabled generated single-tenant application
 
-For applications with a single organization:
+Fresh generation with authentication disabled and `multi_tenant=false` creates
+one shared MEMBER actor and workspace after migrations. Every caller shares
+that workspace. This is for local or standalone use and is not suitable for
+multi-user deployments.
 
 ```bash
 # .env
+PUBLIC_SINGLE_TENANT=true
 ENFORCE_TENANT_ISOLATION=false
-# Don't uncomment TenantIsolationMiddleware in fastapi_template/main.py
 ```
 
-**When to use**:
-- Single company/organization
-- Team collaboration tool with one workspace
-- SaaS with only your team as users
+The actor is looked up by `shared-actor@example.com`; its database IDs remain
+stable across restarts. Concurrent startup uses the unique email constraint.
+Callers can read the workspace and upload documents, but cannot create
+organizations or delete documents. A configured Oathkeeper trust set disables
+this mode even when `AUTH_PROVIDER_TYPE=none`. The actor supplies tenant
+context only; authenticated-principal dependencies still require
+authentication middleware and a real user.
+
+```bash
+curl -F 'file=@notes.txt' http://localhost:8000/documents
+curl http://localhost:8000/documents/DOCUMENT_ID
+```
+
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Setting `multi_tenant=true`
+explicitly retains isolation and omits the shared-actor code from generated
+projects. Existing `.env` files remain unchanged during Copier updates.
 
 ---
 

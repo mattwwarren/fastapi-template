@@ -25,8 +25,9 @@ Copier variables (`copier.yaml`) gate features rather than change
 architecture: `auth_enabled`/`auth_provider` (Ory, Auth0, Keycloak, Cognito),
 `multi_tenant`, `storage_provider` (local, S3, Azure, GCS),
 `enable_metrics`, `enable_activity_logging`. In the runnable template the
-auth and tenant middleware are present but commented out in `main.py`;
-generation (or manual uncommenting) activates them.
+authenticated middleware examples remain commented out in `main.py`. Eligible
+auth-disabled generated projects register tenant middleware for the shared
+default actor; authenticated and explicitly isolated projects omit that path.
 
 ## Layering
 
@@ -123,13 +124,51 @@ Verified request flow for the active stack:
 3. **CORSMiddleware** — explicit method/header lists, configured origins
 4. Route handler, with dependencies injected
 
-**AuthMiddleware** (gated on `auth_enabled` — JWT validation for
-Ory/Auth0/Keycloak/Cognito, populates `request.state.user`) and
-**TenantIsolationMiddleware** (gated on `multi_tenant`, requires auth) ship
-commented out in `main.py`; generation or manual uncommenting activates
-them. Beware the reverse-execution rule when placing them: the narrative
-comments in `main.py` describe the *intended* order (logging → auth →
-tenant), which requires adding them in the opposite order.
+**AuthMiddleware** (JWT validation for Ory/Auth0/Keycloak/Cognito, populates
+`request.state.user`) remains a documented manual integration. Ordinary
+**TenantIsolationMiddleware** (gated on `multi_tenant`, requires auth) also
+remains a documented manual integration. Eligible generated auth-disabled
+single-tenant projects register that middleware automatically for their
+server-created shared actor. Beware the reverse-execution rule when placing
+authenticated middleware: the narrative comments in `main.py` describe the
+intended order (logging → auth → tenant), which requires adding them in the
+opposite order.
+
+### Auth-disabled single-tenant mode
+
+Fresh Copier output with `auth_enabled=false` and `multi_tenant=false` sets
+`PUBLIC_SINGLE_TENANT=true`, `AUTH_PROVIDER_TYPE=none`, and
+`ENFORCE_TENANT_ISOLATION=false`. Existing `.env` files are preserved by
+Copier updates, so an existing deployment must opt in explicitly. Projects
+with authentication enabled or explicit tenant isolation do not contain the
+shared-actor service, startup wiring, tenant fallback, route checks, or its
+integration test.
+
+After migrations, startup uses a PostgreSQL transaction to insert a reserved
+unlinked user (`shared-actor@example.com`), a `Standalone workspace`, and one
+`MEMBER` relationship. A unique-email insert serializes concurrent workers;
+subsequent startups verify and reuse the same database IDs. Startup rejects
+missing, linked, renamed, elevated, or extra membership records without
+repairing them, and logs once for each successful application startup.
+
+Every anonymous caller shares that actor and workspace. Reads are limited to
+the designated organization, and document upload is the only shared write.
+Organization creation and document deletion are denied. Middleware checks the
+full membership set on every request. Organization and membership list routes
+and organization detail recheck within a `REPEATABLE READ` request transaction;
+document upload and download do the same before database or storage access.
+The fixed organization filter keeps an in-flight response within the
+authorization snapshot even if another membership is granted concurrently.
+This mode is intended for local or standalone use and is unsuitable for
+multi-user deployments.
+
+`PUBLIC_SINGLE_TENANT=false` opts out in an eligible generated project.
+`multi_tenant=true` preserves isolated behavior and removes this code at
+generation. Complete Oathkeeper JWT trust settings disable the public path
+even when the provider is `none`; partial trust settings remain configuration
+errors. The shared actor provides tenant context, never an authenticated
+principal, so `CurrentUserDep` and other principal dependencies still require
+authentication middleware and a real user.
 
 ### Standard endpoint dependencies
 

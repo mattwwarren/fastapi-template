@@ -75,8 +75,19 @@ for local development.
 
    .. rubric:: Security Settings
 
-   - ``ENFORCE_TENANT_ISOLATION`` - Enable multi-tenant isolation (default: ``true``)
+   - ``ENFORCE_TENANT_ISOLATION`` - Enforce tenant isolation (source default: ``true``; eligible generated auth-disabled default: ``false``)
+   - ``PUBLIC_SINGLE_TENANT`` - Enable shared-actor tenant context (eligible generated auth-disabled default: ``true``)
    - ``CORS_ALLOWED_ORIGINS`` - Allowed CORS origins (comma-separated)
+
+Auth-disabled generation with ``multi_tenant=false`` creates one shared MEMBER
+workspace after migrations. This mode is for local or standalone use and is
+not suitable for multi-user deployments. Callers can read the workspace and
+upload documents; organization creation and document deletion are denied.
+Set ``PUBLIC_SINGLE_TENANT=false`` to opt out. Explicit ``multi_tenant=true``
+omits the public implementation, and configured Oathkeeper trust disables it
+even when ``AUTH_PROVIDER_TYPE=none``. The shared actor does not satisfy
+dependencies that require an authenticated principal. See ``README.md`` for
+the credential-free upload and download example.
 
    .. rubric:: Feature Flags
 

@@ -82,17 +82,40 @@ curl http://localhost:8000/docs
 
 ---
 
-### Multi-Tenant Isolation
+### Tenant mode
 
-**Default**: Enabled (`ENFORCE_TENANT_ISOLATION=true`)
+Fresh auth-disabled projects default to one public workspace
+(`PUBLIC_SINGLE_TENANT=true`, `ENFORCE_TENANT_ISOLATION=false`). Every caller
+acts as the same MEMBER. Use this only for local or standalone deployments;
+it is not suitable for multi-user deployments. Startup creates the reserved
+shared user, workspace and membership after migrations and reuses their stable
+database IDs on restart.
 
-**What this does**:
+Callers can read the workspace and upload documents. Organization creation and
+document deletion are denied. Example without credentials:
+
+```bash
+curl -F 'file=@notes.txt' http://localhost:8000/documents
+curl http://localhost:8000/documents/DOCUMENT_ID
+```
+
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Selecting `multi_tenant=true`
+explicitly keeps tenant isolation enabled and omits the shared-actor code.
+Complete Oathkeeper gateway trust also disables public mode, even with
+`AUTH_PROVIDER_TYPE=none`. The shared actor does not satisfy dependencies that
+require an authenticated principal.
+
+For authenticated multi-tenant deployments, set `ENFORCE_TENANT_ISOLATION=true`
+and enable authentication middleware.
+
+**Tenant isolation**:
+
 - Prevents User A from accessing Organization B's data
 - Enforces tenant context from JWT claims
 - Applies WHERE clauses to all database queries
 - Protects documents, users, memberships, and custom data
 
-**Note**: Multi-tenant isolation requires authentication to be enabled for full functionality.
+Multi-tenant isolation requires authentication for full functionality.
 
 For details, see [docs/TENANT_ISOLATION.md](docs/TENANT_ISOLATION.md)
 
@@ -278,7 +301,7 @@ Before deploying to production, verify all items:
 - [ ] Set `DEBUG=false` in `.env`
 - [ ] Set `SECRET_KEY` to a random 32+ character value (don't commit to git)
 - [ ] Enable authentication: uncomment AuthMiddleware
-- [ ] Enable tenant isolation if using multi-tenant: uncomment TenantIsolationMiddleware
+- [ ] Enable tenant isolation and authentication if using multi-tenant deployments
 - [ ] Configure external PostgreSQL database (not local)
 - [ ] Configure external storage (S3, Azure, GCS - not local filesystem)
 - [ ] Set up SSL/TLS (use nginx reverse proxy)

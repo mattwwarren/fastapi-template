@@ -51,7 +51,7 @@ copier copy gh:mattwwarren/fastapi-template --vcs-ref copier my-project \
 | `port` | int | 8000 | Development server port |
 | `auth_enabled` | bool | false | Enable authentication middleware |
 | `auth_provider` | choice | none | Auth provider: none, ory, auth0, keycloak, cognito |
-| `multi_tenant` | bool | true | Enable multi-tenant isolation |
+| `multi_tenant` | bool | follows `auth_enabled` | Enable multi-tenant isolation |
 | `storage_provider` | choice | local | Storage: local, s3, azure, gcs |
 | `cors_origins` | string | "http://localhost:3000" | CORS allowed origins |
 | `enable_metrics` | bool | true | Enable Prometheus /metrics endpoint |
@@ -124,6 +124,35 @@ Key values:
 - `APP_NAME`, `ENVIRONMENT`
 - `ENABLE_METRICS`, `SQLALCHEMY_ECHO`
 - Pagination defaults: `PAGINATION_PAGE_SIZE`, `PAGINATION_PAGE_SIZE_MAX`
+
+### Auth-disabled single-tenant generation
+
+When `auth_enabled=false` and `multi_tenant=false`, fresh generated projects
+start in public single-tenant mode. Every caller shares one workspace and acts
+as its default MEMBER. This mode suits local or standalone use; it is not
+suitable for multi-user deployments.
+
+After migrations run, startup creates the shared actor, workspace and MEMBER
+relationship. The reserved email `shared-actor@example.com` identifies the
+actor. Database-generated IDs stay stable across restarts. Concurrent workers
+coordinate through the unique email constraint. Startup logs the active mode;
+conflicting or partially provisioned records fail startup without being
+rewritten.
+
+Callers can read the shared workspace and upload documents. They cannot create
+organizations or delete documents. For example:
+
+```bash
+curl -F 'file=@notes.txt' http://localhost:8000/documents
+curl http://localhost:8000/documents/DOCUMENT_ID
+```
+
+Set `PUBLIC_SINGLE_TENANT=false` to opt out in an eligible generated project.
+Choosing `multi_tenant=true` explicitly keeps tenant isolation enabled and
+omits the shared-actor implementation. Configured Oathkeeper gateway trust also
+disables public mode, even when `AUTH_PROVIDER_TYPE=none`. The shared actor
+provides tenant context only; dependencies requiring an authenticated principal
+still require authentication middleware and a real authenticated user.
 
 ## Logging
 

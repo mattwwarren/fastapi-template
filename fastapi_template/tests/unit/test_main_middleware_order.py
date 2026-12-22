@@ -8,9 +8,21 @@ from __future__ import annotations
 
 import importlib
 
-from fastapi.middleware.cors import CORSMiddleware
+# COPIER:PUBLIC-IMPORT-BEGIN
+from collections.abc import Callable
 
+import pytest
+
+# COPIER:PUBLIC-IMPORT-END
 from fastapi_template import main as main_module
+
+# COPIER:PUBLIC-IMPORT-BEGIN
+from fastapi_template.core import auth as auth_module
+from fastapi_template.core import config as config_module
+from fastapi_template.core import tenants as tenants_module
+from fastapi_template.core.config import Settings
+
+# COPIER:PUBLIC-IMPORT-END
 from fastapi_template.core.logging import LoggingMiddleware
 
 
@@ -27,5 +39,66 @@ def test_active_middleware_executes_logging_then_ratelimit_then_cors() -> None:
     assert [m.cls for m in fresh_main.app.user_middleware] == [
         LoggingMiddleware,
         fresh_main.AsyncRateLimitMiddleware,
-        CORSMiddleware,
+        main_module.CORSMiddleware,
     ]
+
+
+# COPIER:PUBLIC-BEGIN
+def test_public_single_tenant_stack_isolated_from_gateway_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    """Only the eligible generated mode registers tenant middleware."""
+    original_app = main_module.app
+    settings_modules = (config_module, auth_module, tenants_module, main_module)
+    original_settings = tuple(module.settings for module in settings_modules)
+
+    def install_settings(candidate: Settings) -> None:
+        for module in settings_modules:
+            monkeypatch.setattr(module, "settings", candidate)
+
+    try:
+        ordinary_settings = test_settings_factory(
+            public_single_tenant=False,
+            enforce_tenant_isolation=True,
+            auth_provider_type="none",
+            oathkeeper_jwks_url=None,
+            oathkeeper_issuer=None,
+            oathkeeper_audience=None,
+        )
+        install_settings(ordinary_settings)
+        ordinary_main = importlib.reload(main_module)
+        assert tenants_module.TenantIsolationMiddleware not in [m.cls for m in ordinary_main.app.user_middleware]
+
+        public_settings = test_settings_factory(
+            public_single_tenant=True,
+            enforce_tenant_isolation=False,
+            auth_provider_type="none",
+            oathkeeper_jwks_url=None,
+            oathkeeper_issuer=None,
+            oathkeeper_audience=None,
+        )
+        install_settings(public_settings)
+        public_main = importlib.reload(main_module)
+        assert tenants_module.TenantIsolationMiddleware in [m.cls for m in public_main.app.user_middleware]
+        assert tenants_module.public_single_tenant_enabled() is True
+
+        gateway_settings = test_settings_factory(
+            public_single_tenant=True,
+            enforce_tenant_isolation=False,
+            auth_provider_type="none",
+            oathkeeper_jwks_url="https://gateway.test/jwks.json",
+            oathkeeper_issuer="https://gateway.test/",
+            oathkeeper_audience="template-test",
+        )
+        install_settings(gateway_settings)
+        gateway_main = importlib.reload(main_module)
+        assert tenants_module.TenantIsolationMiddleware not in [m.cls for m in gateway_main.app.user_middleware]
+        assert tenants_module.public_single_tenant_enabled() is False
+    finally:
+        main_module.app = original_app
+        for module, original in zip(settings_modules, original_settings, strict=True):
+            monkeypatch.setattr(module, "settings", original)
+
+
+# COPIER:PUBLIC-END

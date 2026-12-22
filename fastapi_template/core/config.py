@@ -196,6 +196,13 @@ class Settings(BaseSettings):
             "severe data leak vulnerabilities."
         ),
     )
+    # COPIER:PUBLIC-BEGIN
+    public_single_tenant: bool = Field(
+        default=False,
+        alias="PUBLIC_SINGLE_TENANT",
+        description="Enable the generated shared-actor single-tenant mode",
+    )
+    # COPIER:PUBLIC-END
 
     # Logging configuration
     request_id_header: str = Field(

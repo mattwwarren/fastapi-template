@@ -139,6 +139,18 @@ echo -e "${GREEN}[3/6] Renaming package directory...${NC}"
 mv "${OUTPUT_DIR}/fastapi_template" "${OUTPUT_DIR}/${TEMPLATE_VAR}"
 echo "  Renamed: fastapi_template/ -> ${TEMPLATE_VAR}/"
 
+# Keep the single-tenant implementation and real-app acceptance test out of
+# authenticated and explicitly isolated generated projects.
+for conditional_file in \
+    "${TEMPLATE_VAR}/services/single_tenant.py" \
+    "${TEMPLATE_VAR}/tests/integration/test_public_single_tenant.py"; do
+    source_path="${OUTPUT_DIR}/${conditional_file}"
+    if [[ -f "${source_path}" ]]; then
+        target_path="${OUTPUT_DIR}/${conditional_file%/*}/{% if not auth_enabled and not multi_tenant %}${conditional_file##*/}{% endif %}"
+        mv "${source_path}" "${target_path}"
+    fi
+done
+
 # Step 4: Update configuration files at project root
 echo -e "${GREEN}[4/6] Updating configuration files...${NC}"
 
@@ -276,6 +288,21 @@ if [[ -f "${OUTPUT_DIR}/dotenv.example" ]]; then
         sed -i "s/fastapi_template/${SED_REPLACEMENT}/g" "${OUTPUT_DIR}/dotenv.example"
         echo "  Updated: dotenv.example"
     fi
+
+    # Fresh eligible projects opt into the generated shared-actor path. An
+    # existing .env remains untouched by _tasks.py during template updates.
+    env_tmp="${OUTPUT_DIR}/dotenv.example.tmp"
+    awk '
+        /^ENFORCE_TENANT_ISOLATION=true$/ {
+            print "ENFORCE_TENANT_ISOLATION={{ \"false\" if not auth_enabled and not multi_tenant else \"true\" }}"
+            print "{% if not auth_enabled and not multi_tenant %}"
+            print "PUBLIC_SINGLE_TENANT=true"
+            print "{% endif %}"
+            next
+        }
+        { print }
+    ' "${OUTPUT_DIR}/dotenv.example" > "${env_tmp}"
+    mv "${env_tmp}" "${OUTPUT_DIR}/dotenv.example"
 fi
 
 # k8s/ directory - wrap Go template syntax in Jinja2 raw blocks
@@ -293,6 +320,62 @@ if [[ -d "${OUTPUT_DIR}/k8s" ]]; then
     done < <(find "${OUTPUT_DIR}/k8s" -type f \( -name "*.yaml" -o -name "*.yml" \) -print0 2>/dev/null)
     echo "  Wrapped ${K8S_COUNT} k8s files with Jinja2 raw blocks"
 fi
+
+# Convert source-safe markers to Copier blocks after package-name replacement.
+# The runnable source keeps ordinary Python comments; only the template copy
+# contains these Jinja conditionals.
+while IFS= read -r -d '' file; do
+    if grep -q '^[[:space:]]*# COPIER:PUBLIC-' "${file}" 2>/dev/null; then
+        if grep -q '^# COPIER:PUBLIC-IMPORT-' "${file}" 2>/dev/null; then
+            import_tmp="${file}.tmp"
+            awk '
+                /^# COPIER:PUBLIC-IMPORT-BEGIN$/ {
+                    pending_blank_lines = 0
+                    in_public_import_block = 1
+                    block_uses_pytest = 0
+                    print
+                    next
+                }
+                /^# COPIER:PUBLIC-IMPORT-END$/ {
+                    pending_blank_lines = 0
+                    print
+                    if (block_uses_pytest) {
+                        print ""
+                    }
+                    in_public_import_block = 0
+                    next
+                }
+                /^$/ {
+                    pending_blank_lines++
+                    next
+                }
+                {
+                    if (in_public_import_block && $0 == "import pytest") {
+                        block_uses_pytest = 1
+                    }
+                    while (pending_blank_lines > 0) {
+                        print ""
+                        pending_blank_lines--
+                    }
+                    print
+                }
+                END {
+                    while (pending_blank_lines > 0) {
+                        print ""
+                        pending_blank_lines--
+                    }
+                }
+            ' "${file}" > "${import_tmp}"
+            mv "${import_tmp}" "${file}"
+        fi
+        sed -i \
+            -e 's|^[[:space:]]*# COPIER:PUBLIC-BEGIN$|{% if not auth_enabled and not multi_tenant %}|' \
+            -e 's|^[[:space:]]*# COPIER:PUBLIC-END$|{% endif %}|' \
+            -e 's|^[[:space:]]*# COPIER:PUBLIC-IMPORT-BEGIN$|{% if not auth_enabled and not multi_tenant %}|' \
+            -e 's|^[[:space:]]*# COPIER:PUBLIC-IMPORT-END$|{% endif %}|' \
+            "${file}"
+    fi
+done < <(find "${OUTPUT_DIR}" -type f \( -name '*.py' -o -name '*.md' -o -name '*.rst' \) -print0)
 
 # Step 5: Verify Jinja2 templated files are preserved
 echo -e "${GREEN}[5/6] Verifying Jinja2 templated files...${NC}"

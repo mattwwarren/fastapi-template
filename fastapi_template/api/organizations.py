@@ -8,10 +8,10 @@ from fastapi_pagination.ext.sqlalchemy import apaginate
 from sqlalchemy import select, text
 from sqlmodel import col
 
+from fastapi_template.core import tenants as tenant_core
 from fastapi_template.core.activity_logging import ActivityAction, log_activity_decorator
 from fastapi_template.core.pagination import ParamsDep
 from fastapi_template.core.permissions import RequireAdmin, RequireOwner
-from fastapi_template.core.tenants import TenantDep
 from fastapi_template.db.session import SessionDep
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import (
@@ -39,7 +39,7 @@ router = APIRouter(prefix="/organizations", tags=["organizations"])
 async def create_org(
     payload: OrganizationCreate,
     session: SessionDep,
-    tenant: TenantDep,
+    tenant: tenant_core.TenantDep,
 ) -> OrganizationRead:
     organization = await create_organization(session, payload)
     if organization.id is None:
@@ -66,14 +66,23 @@ async def create_org(
 async def list_orgs(
     session: SessionDep,
     params: ParamsDep,
-    tenant: TenantDep,
+    tenant: tenant_core.TenantDep,
 ) -> Page[OrganizationRead]:
     await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+    # COPIER:PUBLIC-BEGIN
+    is_shared_tenant = isinstance(tenant, tenant_core.SharedTenantContext)
+    if is_shared_tenant:
+        await tenant_core.revalidate_shared_tenant(session, tenant)
+    # COPIER:PUBLIC-END
     statement = (
         select(Organization)
         .where(col(Organization.id).in_(user_org_ids_stmt(tenant.user_id)))
         .order_by(col(Organization.created_at))
     )
+    # COPIER:PUBLIC-BEGIN
+    if is_shared_tenant:
+        statement = statement.where(col(Organization.id) == tenant.organization_id)
+    # COPIER:PUBLIC-END
     page = await apaginate(session, statement, params)
     organizations = page.items
     organization_ids = [org.id for org in organizations]
@@ -91,8 +100,19 @@ async def list_orgs(
 async def get_org(
     organization_id: UUID,
     session: SessionDep,
-    tenant: TenantDep,
+    tenant: tenant_core.TenantDep,
 ) -> OrganizationRead:
+    # COPIER:PUBLIC-BEGIN
+    is_shared_tenant = isinstance(tenant, tenant_core.SharedTenantContext)
+    if is_shared_tenant:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        await tenant_core.revalidate_shared_tenant(session, tenant)
+        if organization_id != tenant.organization_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Organization not found",
+            )
+    # COPIER:PUBLIC-END
     organization = await get_organization(session, organization_id, user_id=tenant.user_id)
     if not organization:
         raise HTTPException(
@@ -111,7 +131,7 @@ async def update_org(
     organization_id: UUID,
     payload: OrganizationUpdate,
     session: SessionDep,
-    tenant: TenantDep,
+    tenant: tenant_core.TenantDep,
     role_check: RequireAdmin,  # noqa: ARG001
 ) -> OrganizationRead:
     """Update organization settings.
@@ -136,7 +156,7 @@ async def update_org(
 async def delete_org(
     organization_id: UUID,
     session: SessionDep,
-    tenant: TenantDep,
+    tenant: tenant_core.TenantDep,
     role_check: RequireOwner,  # noqa: ARG001
 ) -> None:
     """Delete organization and all associated data.
