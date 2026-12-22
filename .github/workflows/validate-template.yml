@@ -579,7 +579,7 @@ jobs:
           for name, slug, display, expected in cases:
               assert_label(render(name, slug, display), expected)
 
-          invalid_slugs = ("", "invalid.slug", "a" * 64)
+          invalid_slugs = ("", "___", "invalid.slug", "a" * 64)
           expected_error = "Project slug must use ASCII letters, numbers, underscores, and hyphens"
           for index, slug in enumerate(invalid_slugs):
               destination = work / f"invalid-{index}"
