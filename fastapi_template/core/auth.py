@@ -29,22 +29,23 @@ Usage:
         return {"message": "Hello anonymous user"}
 """
 
+import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar
+from typing import Annotated, Any, ClassVar, cast
 from uuid import UUID
 
 import httpx
 import jwt
-from sqlalchemy.ext.asyncio import AsyncSession
-
-if TYPE_CHECKING:
-    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-
+import jwt.algorithms
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from fastapi import Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 
@@ -53,6 +54,7 @@ from fastapi_template.core.http_client import http_client
 from fastapi_template.core.logging import get_logging_context
 from fastapi_template.db.session import get_session
 from fastapi_template.services.membership_service import is_user_member
+from fastapi_template.services.user_service import get_user_by_kratos_identity_id
 
 LOGGER = logging.getLogger(__name__)
 
@@ -68,6 +70,7 @@ JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour cache for JWKS
 _jwks_cache: dict[str, Any] | None = None
 _jwks_cache_url: str | None = None
 _jwks_cache_expires: datetime | None = None
+_jwks_cache_lock = asyncio.Lock()
 
 
 class AuthProviderType(StrEnum):
@@ -78,6 +81,23 @@ class AuthProviderType(StrEnum):
     AUTH0 = "auth0"
     KEYCLOAK = "keycloak"
     COGNITO = "cognito"
+
+
+class GatewayTokenFailure(StrEnum):
+    TRUST_NOT_CONFIGURED = "trust_not_configured"
+    MALFORMED = "malformed_token"
+    INVALID_ALGORITHM = "invalid_algorithm"
+    MISSING_KID = "missing_kid"
+    INVALID_JWKS = "invalid_jwks"
+    UNKNOWN_KID = "unknown_kid"
+    INVALID_KEY = "invalid_key"
+    EXPIRED = "expired"
+    INVALID_ISSUER = "invalid_issuer"
+    INVALID_AUDIENCE = "invalid_audience"
+    MISSING_CLAIM = "missing_claim"
+    INVALID_SIGNATURE = "invalid_signature"
+    INVALID = "invalid_token"
+    INVALID_SUBJECT = "invalid_subject"
 
 
 class CurrentUser(BaseModel):
@@ -117,7 +137,48 @@ class TokenHeaderResult(BaseModel):
 
     success: bool
     kid: str | None = None
+    algorithm: str | None = None
     error_type: str | None = None
+
+
+@dataclass(frozen=True)
+class JWTDecodePolicy:
+    """Optional issuer, audience, and required claims for shared JWT decoding."""
+
+    issuer: str | None = None
+    audience: str | None = None
+    required_claims: tuple[str, ...] = ()
+    gateway_mode: bool = False
+
+
+class GatewayVerificationError(ValueError):
+    """Internal failure carrying a fixed, sanitized gateway reason code."""
+
+    def __init__(self, reason: GatewayTokenFailure | str) -> None:
+        self.reason = reason.value if isinstance(reason, GatewayTokenFailure) else reason
+        super().__init__()
+
+
+def _gateway_error(reason: GatewayTokenFailure) -> GatewayVerificationError:
+    return GatewayVerificationError(reason)
+
+
+class JWKSValidationError(ValueError):
+    """Raised when a JWKS response does not have the expected outer shape."""
+
+
+def _gateway_trust_values() -> tuple[str | None, str | None, str | None]:
+    """Return gateway trust settings without consulting provider settings."""
+    return (
+        getattr(settings, "oathkeeper_jwks_url", None),
+        getattr(settings, "oathkeeper_issuer", None),
+        getattr(settings, "oathkeeper_audience", None),
+    )
+
+
+def gateway_trust_configured() -> bool:
+    """Whether all settings needed to validate Oathkeeper tokens are present."""
+    return all(isinstance(value, str) and bool(value.strip()) for value in _gateway_trust_values())
 
 
 def _extract_bearer_token(authorization_header: str | None) -> str | None:
@@ -228,45 +289,67 @@ async def get_jwks_cached(jwks_url: str) -> dict[str, Any]:
     """
     global _jwks_cache, _jwks_cache_url, _jwks_cache_expires  # noqa: PLW0603
 
-    now = datetime.now(UTC)
+    def cached_value() -> dict[str, Any] | None:
+        now = datetime.now(UTC)
+        if (
+            _jwks_cache is not None
+            and _jwks_cache_url == jwks_url
+            and _jwks_cache_expires is not None
+            and now < _jwks_cache_expires
+        ):
+            return _jwks_cache
+        return None
 
-    # Return cached JWKS if valid
-    if (
-        _jwks_cache is not None
-        and _jwks_cache_url == jwks_url
-        and _jwks_cache_expires is not None
-        and now < _jwks_cache_expires
-    ):
+    cached = cached_value()
+    if cached is not None:
         context = get_logging_context()
         LOGGER.debug("jwks_cache_hit", extra={**context, "jwks_url": jwks_url})
-        return _jwks_cache
+        return cached
 
-    # Fetch fresh JWKS
-    context = get_logging_context()
-    LOGGER.info("jwks_cache_miss", extra={**context, "jwks_url": jwks_url})
+    # One refresh at a time. The second check prevents a slower caller from
+    # publishing an older fetch after another caller has refreshed this URL.
+    async with _jwks_cache_lock:
+        cached = cached_value()
+        if cached is not None:
+            context = get_logging_context()
+            LOGGER.debug("jwks_cache_hit", extra={**context, "jwks_url": jwks_url})
+            return cached
 
-    async with http_client(timeout=10.0) as client:
-        response = await client.get(jwks_url)
-        response.raise_for_status()
-        jwks = response.json()
+        context = get_logging_context()
+        LOGGER.info("jwks_cache_miss", extra={**context, "jwks_url": jwks_url})
 
-    # Update cache
-    _jwks_cache = jwks
-    _jwks_cache_url = jwks_url
-    _jwks_cache_expires = now + timedelta(seconds=JWKS_CACHE_TTL_SECONDS)
+        async with http_client(timeout=10.0) as client:
+            response = await client.get(jwks_url)
+            response.raise_for_status()
+            try:
+                payload = response.json()
+            except ValueError as err:
+                raise JWKSValidationError from err
 
-    context = get_logging_context()
-    LOGGER.info(
-        "jwks_cached",
-        extra={
-            **context,
-            "jwks_url": jwks_url,
-            "key_count": len(jwks.get("keys", [])),
-            "expires_at": _jwks_cache_expires.isoformat(),
-        },
-    )
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("keys"), list)
+            or any(not isinstance(key, dict) for key in payload["keys"])
+        ):
+            raise JWKSValidationError
+        jwks = cast(dict[str, Any], payload)
 
-    return jwks
+        _jwks_cache = jwks
+        _jwks_cache_url = jwks_url
+        _jwks_cache_expires = datetime.now(UTC) + timedelta(seconds=JWKS_CACHE_TTL_SECONDS)
+
+        context = get_logging_context()
+        LOGGER.info(
+            "jwks_cached",
+            extra={
+                **context,
+                "jwks_url": jwks_url,
+                "key_count": len(jwks["keys"]),
+                "expires_at": _jwks_cache_expires.isoformat(),
+            },
+        )
+
+        return jwks
 
 
 def clear_jwks_cache() -> None:
@@ -494,9 +577,30 @@ async def _fetch_jwks_for_cognito(jwks_url: str) -> JWKSFetchResult:
             extra={**context, "jwks_url": jwks_url, "status_code": e.response.status_code},
         )
         return JWKSFetchResult(success=False, error_type="http_status_error")
+    except JWKSValidationError:
+        context = get_logging_context()
+        LOGGER.warning("cognito_jwks_invalid", extra=context)
+        return JWKSFetchResult(success=False, error_type="invalid_jwks")
 
 
-def _extract_token_kid(token: str) -> TokenHeaderResult:
+def _extract_token_header(token: str) -> TokenHeaderResult:
+    """Read unverified JWT header values without using them as trust inputs."""
+    try:
+        unverified_header = jwt.get_unverified_header(token)
+    except jwt.InvalidTokenError:
+        return TokenHeaderResult(success=False, error_type="decode_error")
+    if not isinstance(unverified_header, dict):
+        return TokenHeaderResult(success=False, error_type="decode_error")
+    kid = unverified_header.get("kid")
+    algorithm = unverified_header.get("alg")
+    return TokenHeaderResult(
+        success=True,
+        kid=kid if isinstance(kid, str) else None,
+        algorithm=algorithm if isinstance(algorithm, str) else None,
+    )
+
+
+def _extract_token_kid(token: str, *, log_provider_errors: bool = True) -> TokenHeaderResult:
     """Extract key ID (kid) from JWT token header.
 
     Args:
@@ -505,21 +609,26 @@ def _extract_token_kid(token: str) -> TokenHeaderResult:
     Returns:
         TokenHeaderResult with success status and kid or error info
     """
-    try:
-        unverified_header = jwt.get_unverified_header(token)
-        kid = unverified_header.get("kid")
-        if not kid:
+    header_result = _extract_token_header(token)
+    if not header_result.success:
+        if log_provider_errors:
+            context = get_logging_context()
+            LOGGER.warning("cognito_token_decode_error", extra=context)
+        return header_result
+    if not header_result.kid:
+        if log_provider_errors:
             context = get_logging_context()
             LOGGER.warning("cognito_token_missing_kid", extra=context)
-            return TokenHeaderResult(success=False, error_type="missing_kid")
-        return TokenHeaderResult(success=True, kid=kid)
-    except jwt.DecodeError:
-        context = get_logging_context()
-        LOGGER.warning("cognito_token_decode_error", extra=context)
-        return TokenHeaderResult(success=False, error_type="decode_error")
+        return TokenHeaderResult(success=False, algorithm=header_result.algorithm, error_type="missing_kid")
+    return header_result
 
 
-def _find_public_key_in_jwks(jwks: dict[str, Any], kid: str) -> "RSAPublicKey | None":
+def _find_public_key_in_jwks(
+    jwks: dict[str, Any],
+    kid: str,
+    *,
+    log_provider_errors: bool = True,
+) -> RSAPublicKey | None:
     """Find and parse public key from JWKS by key ID.
 
     Args:
@@ -533,26 +642,32 @@ def _find_public_key_in_jwks(jwks: dict[str, Any], kid: str) -> "RSAPublicKey | 
         if key.get("kid") == kid:
             try:
                 # JWKS keys from auth providers are always public keys
-                return jwt.algorithms.RSAAlgorithm.from_jwk(key)  # type: ignore[return-value]
-            except (ValueError, KeyError):
-                context = get_logging_context()
-                LOGGER.warning(
-                    "cognito_jwk_parse_error",
-                    extra={**context, "kid": kid},
-                    exc_info=True,
-                )
+                return cast(RSAPublicKey, jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(key)))
+            except (ValueError, KeyError, TypeError, jwt.PyJWTError):
+                if log_provider_errors:
+                    context = get_logging_context()
+                    LOGGER.warning(
+                        "cognito_jwk_parse_error",
+                        extra={**context, "kid": kid},
+                        exc_info=True,
+                    )
                 continue
 
-    context = get_logging_context()
-    available_kids = [k.get("kid") for k in jwks.get("keys", [])]
-    LOGGER.warning(
-        "cognito_key_not_found",
-        extra={**context, "kid": kid, "available_kids": available_kids},
-    )
+    if log_provider_errors:
+        context = get_logging_context()
+        available_kids = [k.get("kid") for k in jwks.get("keys", [])]
+        LOGGER.warning(
+            "cognito_key_not_found",
+            extra={**context, "kid": kid, "available_kids": available_kids},
+        )
     return None
 
 
-def _decode_jwt_with_key(token: str, public_key: "RSAPublicKey") -> dict[str, Any] | None:
+def _decode_jwt_with_key(
+    token: str,
+    public_key: RSAPublicKey,
+    policy: JWTDecodePolicy | None = None,
+) -> dict[str, Any] | None:
     """Decode and verify JWT token with public key.
 
     Args:
@@ -562,23 +677,38 @@ def _decode_jwt_with_key(token: str, public_key: "RSAPublicKey") -> dict[str, An
     Returns:
         Decoded claims if valid, None if invalid
     """
+    options = {"require": list(policy.required_claims)} if policy and policy.required_claims else None
+    decode_kwargs: dict[str, Any] = {
+        "algorithms": ["RS256"],
+        "issuer": policy.issuer if policy and policy.issuer is not None else settings.auth_provider_issuer,
+        "leeway": TOKEN_EXPIRY_LEEWAY_SECONDS,
+    }
+    if policy and policy.audience is not None:
+        decode_kwargs["audience"] = policy.audience
+    if options is not None:
+        decode_kwargs["options"] = options
+
     try:
         decoded = jwt.decode(
             token,
             public_key,
-            algorithms=["RS256"],
-            issuer=settings.auth_provider_issuer,
-            leeway=TOKEN_EXPIRY_LEEWAY_SECONDS,
+            **decode_kwargs,
         )
     except jwt.ExpiredSignatureError:
+        if policy and policy.gateway_mode:
+            raise
         context = get_logging_context()
         LOGGER.info("cognito_token_expired", extra=context)
         return None
     except jwt.InvalidTokenError:
+        if policy and policy.gateway_mode:
+            raise
         context = get_logging_context()
         LOGGER.info("cognito_token_invalid", extra=context, exc_info=True)
         return None
     else:
+        if policy and policy.gateway_mode:
+            return decoded
         context = get_logging_context()
         context.update({"validation_method": "cognito_jwks", "subject": decoded.get("sub")})
         LOGGER.info("token_validated", extra=context)
@@ -638,6 +768,145 @@ async def _verify_token_remote_cognito(token: str) -> dict[str, Any] | None:
     return _decode_jwt_with_key(token, public_key)
 
 
+def _log_gateway_rejection(reason: str) -> None:
+    context = _gateway_logging_context()
+    LOGGER.warning(
+        "gateway_token_rejected",
+        extra={**context, "validation_method": "oathkeeper_jwks", "reason": reason},
+    )
+
+
+def _gateway_logging_context() -> dict[str, str]:
+    request_id = get_logging_context().get("request_id")
+    return {"request_id": request_id} if request_id is not None else {}
+
+
+def _gateway_trust_config() -> tuple[str, str, str]:
+    values = _gateway_trust_values()
+    if not all(isinstance(value, str) and value.strip() for value in values):
+        raise _gateway_error(GatewayTokenFailure.TRUST_NOT_CONFIGURED)
+    jwks_url, issuer, audience = values
+    if not isinstance(jwks_url, str) or not isinstance(issuer, str) or not isinstance(audience, str):
+        raise _gateway_error(GatewayTokenFailure.TRUST_NOT_CONFIGURED)
+    return jwks_url, issuer, audience
+
+
+def _gateway_key_id(token: str) -> str:
+    header = _extract_token_header(token)
+    if not header.success:
+        raise _gateway_error(GatewayTokenFailure.MALFORMED)
+    if header.algorithm != "RS256":
+        raise _gateway_error(GatewayTokenFailure.INVALID_ALGORITHM)
+    if not header.kid:
+        raise _gateway_error(GatewayTokenFailure.MISSING_KID)
+    return header.kid
+
+
+def _log_gateway_jwks_fetch_failure(
+    jwks_url: str,
+    reason: str,
+    status_code: int | None = None,
+) -> None:
+    context = _gateway_logging_context()
+    details: dict[str, Any] = {**context, "reason": reason, "jwks_url": jwks_url}
+    if status_code is not None:
+        details["status_code"] = status_code
+    LOGGER.error("gateway_jwks_fetch_failed", extra=details)
+
+
+async def _fetch_gateway_jwks(jwks_url: str) -> dict[str, Any] | None:
+    try:
+        return await get_jwks_cached(jwks_url)
+    except httpx.RequestError:
+        _log_gateway_jwks_fetch_failure(jwks_url, "request_error")
+    except httpx.HTTPStatusError as err:
+        _log_gateway_jwks_fetch_failure(jwks_url, "http_status_error", err.response.status_code)
+    except JWKSValidationError as err:
+        raise _gateway_error(GatewayTokenFailure.INVALID_JWKS) from err
+    return None
+
+
+def _gateway_public_key(jwks: dict[str, Any], kid: str) -> RSAPublicKey:
+    matching_keys = [key for key in jwks["keys"] if key.get("kid") == kid]
+    if not matching_keys:
+        raise _gateway_error(GatewayTokenFailure.UNKNOWN_KID)
+    key = matching_keys[0]
+    if key.get("kty") != "RSA" or key.get("alg") not in (None, "RS256") or key.get("use") not in (None, "sig"):
+        raise _gateway_error(GatewayTokenFailure.INVALID_KEY)
+    public_key = _find_public_key_in_jwks(jwks, kid, log_provider_errors=False)
+    if public_key is None:
+        raise _gateway_error(GatewayTokenFailure.INVALID_KEY)
+    return public_key
+
+
+def _gateway_decode_failure_reason(error: jwt.PyJWTError) -> str:
+    reason_by_error = (
+        (jwt.ExpiredSignatureError, "expired"),
+        (jwt.InvalidIssuerError, "invalid_issuer"),
+        (jwt.InvalidAudienceError, "invalid_audience"),
+        (jwt.MissingRequiredClaimError, "missing_claim"),
+        (jwt.InvalidSignatureError, "invalid_signature"),
+        (jwt.InvalidAlgorithmError, "invalid_algorithm"),
+        (jwt.InvalidKeyError, "invalid_key"),
+        (jwt.DecodeError, "malformed_token"),
+    )
+    for error_type, reason in reason_by_error:
+        if isinstance(error, error_type):
+            return reason
+    return "invalid_token"
+
+
+def _decode_gateway_claims(
+    token: str,
+    public_key: RSAPublicKey,
+    issuer: str,
+    audience: str,
+) -> dict[str, Any]:
+    policy = JWTDecodePolicy(
+        issuer=issuer,
+        audience=audience,
+        required_claims=("exp", "iss", "aud", "sub"),
+        gateway_mode=True,
+    )
+    try:
+        claims = _decode_jwt_with_key(token, public_key, policy)
+    except jwt.PyJWTError as err:
+        reason = GatewayTokenFailure(_gateway_decode_failure_reason(err))
+        raise _gateway_error(reason) from None
+    if claims is None:
+        raise _gateway_error(GatewayTokenFailure.INVALID)
+    subject = claims.get("sub")
+    if not isinstance(subject, str):
+        raise _gateway_error(GatewayTokenFailure.INVALID_SUBJECT)
+    try:
+        claims["sub"] = str(UUID(subject))
+    except ValueError:
+        raise _gateway_error(GatewayTokenFailure.INVALID_SUBJECT) from None
+    return claims
+
+
+async def verify_gateway_token(token: str) -> dict[str, Any] | None:
+    """Verify gateway identity without provider fallback or organization claims."""
+    try:
+        jwks_url, issuer, audience = _gateway_trust_config()
+        kid = _gateway_key_id(token)
+        jwks = await _fetch_gateway_jwks(jwks_url)
+        if jwks is None:
+            return None
+        public_key = _gateway_public_key(jwks, kid)
+        claims = _decode_gateway_claims(token, public_key, issuer, audience)
+    except GatewayVerificationError as err:
+        _log_gateway_rejection(err.reason)
+        return None
+
+    context = _gateway_logging_context()
+    LOGGER.info(
+        "token_validated",
+        extra={**context, "validation_method": "oathkeeper_jwks", "subject": claims["sub"]},
+    )
+    return claims
+
+
 async def verify_token(token: str) -> dict[str, Any] | None:
     """Verify JWT token and return decoded claims.
 
@@ -694,7 +963,11 @@ async def verify_token(token: str) -> dict[str, Any] | None:
     return None
 
 
-def _extract_user_from_claims(claims: dict[str, Any]) -> CurrentUser:
+def _extract_user_from_claims(
+    claims: dict[str, Any],
+    *,
+    include_organization: bool = True,
+) -> CurrentUser:
     """Extract CurrentUser from JWT claims.
 
     Maps standard JWT claims and custom claims to CurrentUser model.
@@ -729,7 +1002,7 @@ def _extract_user_from_claims(claims: dict[str, Any]) -> CurrentUser:
 
     # Organization/tenant ID (custom claim)
     org_id: UUID | None = None
-    org_id_str = claims.get("org_id") or claims.get("organization_id")
+    org_id_str = claims.get("org_id") or claims.get("organization_id") if include_organization else None
     if org_id_str:
         try:
             org_id = UUID(org_id_str)
@@ -775,7 +1048,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         token = _extract_bearer_token(auth_header)
 
         # If auth is disabled, skip validation
-        if settings.auth_provider_type == AuthProviderType.NONE:
+        gateway_mode = gateway_trust_configured()
+        if settings.auth_provider_type == AuthProviderType.NONE and not gateway_mode:
             request.state.user = None
             return await call_next(request)
 
@@ -794,7 +1068,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 content={"detail": msg},
             )
 
-        claims = await verify_token(token)
+        claims = await verify_gateway_token(token) if gateway_mode else await verify_token(token)
         if not claims:
             msg = "Invalid or expired token"
             return JSONResponse(
@@ -804,23 +1078,34 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         # Extract user from claims
         try:
-            current_user = _extract_user_from_claims(claims)
+            current_user = _extract_user_from_claims(claims, include_organization=not gateway_mode)
             request.state.user = current_user
 
             # Log authentication success with user context
-            context = get_logging_context()
-            LOGGER.debug(
-                "user_authenticated",
-                extra={
-                    **context,
-                    "user_id": str(current_user.id),
-                    "email": current_user.email,
-                    "organization_id": (str(current_user.organization_id) if current_user.organization_id else None),
-                },
-            )
+            context = _gateway_logging_context() if gateway_mode else get_logging_context()
+            if gateway_mode:
+                LOGGER.debug(
+                    "user_authenticated",
+                    extra={**context, "subject": str(current_user.id)},
+                )
+            else:
+                LOGGER.debug(
+                    "user_authenticated",
+                    extra={
+                        **context,
+                        "user_id": str(current_user.id),
+                        "email": current_user.email,
+                        "organization_id": (
+                            str(current_user.organization_id) if current_user.organization_id else None
+                        ),
+                    },
+                )
         except TokenValidationError as err:
-            context = get_logging_context()
-            context["error"] = str(err)
+            context = _gateway_logging_context() if gateway_mode else get_logging_context()
+            if gateway_mode:
+                context["validation_reason"] = "invalid_principal"
+            else:
+                context["error"] = str(err)
             LOGGER.warning("token_validation_failed", extra=context)
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -968,12 +1253,22 @@ async def get_user_from_headers(
     Raises:
         HTTPException: 403 if user is not a member of selected organization
     """
-    user_id, email, organization_id = parsed_headers
+    kratos_identity_id, email, organization_id = parsed_headers
+
+    user = await get_user_by_kratos_identity_id(session, kratos_identity_id)
+    if user is None or user.id is None:
+        msg = "Unknown user identity"
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
+    user_id = user.id
 
     # Validate organization membership if org is selected
     if organization_id is not None:
-        # CRITICAL: Validate user is actually a member of this organization
-        is_member = await is_user_member(session, user_id, organization_id)
+        is_member = await authorize_selected_organization(
+            session,
+            user_id,
+            organization_id,
+            source="X-Selected-Org",
+        )
         if not is_member:
             msg = "User is not a member of the selected organization"
             raise HTTPException(
@@ -981,21 +1276,32 @@ async def get_user_from_headers(
                 detail=msg,
             )
 
-        # Log organization selection for audit trail (debug level to reduce noise)
-        LOGGER.debug(
-            "organization_selected",
-            extra={
-                "user_id": str(user_id),
-                "organization_id": str(organization_id),
-                "source": "X-Selected-Org",
-            },
-        )
-
     return CurrentUser(
         id=user_id,
         email=email,
         organization_id=organization_id,
     )
+
+
+async def authorize_selected_organization(
+    session: AsyncSession,
+    user_id: UUID,
+    organization_id: UUID,
+    *,
+    source: str,
+) -> bool:
+    """Check membership for a selected organization and audit successful selection."""
+    is_member = await is_user_member(session, user_id, organization_id)
+    if is_member:
+        LOGGER.debug(
+            "organization_selected",
+            extra={
+                "user_id": str(user_id),
+                "organization_id": str(organization_id),
+                "source": source,
+            },
+        )
+    return is_member
 
 
 # Type alias for dependency injection

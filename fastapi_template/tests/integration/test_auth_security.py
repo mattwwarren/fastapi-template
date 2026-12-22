@@ -6,17 +6,19 @@ and authentication bypass prevention.
 
 from __future__ import annotations
 
+import logging
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import jwt
 import pytest
-from httpx import ASGITransport, AsyncClient, Request, RequestError, Response
+from fastapi import FastAPI, HTTPException, Request
+from httpx import ASGITransport, AsyncClient, RequestError, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
@@ -27,10 +29,16 @@ from fastapi_template.core.auth import (
     TokenValidationError,
     _extract_bearer_token,
     _extract_user_from_claims,
+    get_user_from_headers,
 )
+from fastapi_template.core.config import settings as app_settings
 from fastapi_template.db.session import get_session
 from fastapi_template.main import app
 from fastapi_template.models.organization import Organization
+from fastapi_template.models.user import User
+
+if TYPE_CHECKING:
+    from fastapi_template.tests.conftest import GatewayTokenSigner, MockHTTPClientFactory
 
 # Test constants
 VALID_USER_ID = str(uuid4())
@@ -853,3 +861,101 @@ class TestAuthHelperFunctions:
         }
         with pytest.raises(TokenValidationError, match="Invalid user ID format"):
             _extract_user_from_claims(claims)
+
+
+@pytest.mark.integration
+class TestGatewayJWTValidation:
+    @pytest.mark.asyncio
+    async def test_real_middleware_uses_gateway_trust_and_does_not_authorize_org_claim(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        mock_http_client_factory: MockHTTPClientFactory,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        gateway_app = FastAPI()
+        gateway_app.add_middleware(AuthMiddleware)
+
+        @gateway_app.get("/protected")
+        async def protected(request: Request) -> dict[str, Any]:
+            user = request.state.user
+            return {
+                "id": str(user.id),
+                "email": user.email,
+                "organization_id": str(user.organization_id) if user.organization_id else None,
+            }
+
+        transport = ASGITransport(app=gateway_app)
+        mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+        with (
+            patch("fastapi_template.core.auth.http_client", return_value=mock_client),
+            patch(
+                "fastapi_template.core.auth.get_logging_context",
+                return_value={"request_id": "request-123", "user_id": "ambient-user", "org_id": "ambient-org"},
+            ),
+        ):
+            async with AsyncClient(transport=transport, base_url="http://test") as http:
+                token = gateway_signer.sign(
+                    subject=UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+                    claims={"email": VALID_USER_EMAIL, "org_id": VALID_ORG_ID},
+                )
+                response = await http.get("/protected", headers={"Authorization": f"Bearer {token}"})
+                assert response.status_code == HTTPStatus.OK
+                assert response.json() == {
+                    "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                    "email": VALID_USER_EMAIL,
+                    "organization_id": None,
+                }
+
+                token_without_email = gateway_signer.sign(
+                    subject=UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+                    excluded_claims={"email"},
+                )
+                missing_email = await http.get(
+                    "/protected",
+                    headers={"Authorization": f"Bearer {token_without_email}"},
+                )
+                assert missing_email.status_code == HTTPStatus.UNAUTHORIZED
+        gateway_auth_events = [
+            record
+            for record in caplog.records
+            if record.message in {"token_validated", "user_authenticated", "token_validation_failed"}
+        ]
+        assert gateway_auth_events
+        assert all(getattr(record, "request_id", None) == "request-123" for record in gateway_auth_events)
+        assert all(not hasattr(record, "user_id") and not hasattr(record, "org_id") for record in gateway_auth_events)
+        assert app_settings.oathkeeper_jwks_url == gateway_signer.jwks_url
+
+    @pytest.mark.asyncio
+    async def test_header_dependency_resolves_kratos_identity_before_membership(
+        self,
+        session: AsyncSession,
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.DEBUG)
+        organization, user = await tenant_factory(
+            "Header Gateway Organization",
+            "Header Gateway User",
+            "header_gateway@example.com",
+            kratos_identity_id=UUID("cccccccc-cccc-cccc-cccc-cccccccccccc"),
+        )
+        assert organization.id is not None
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+        principal = await get_user_from_headers(
+            (user.kratos_identity_id, user.email, organization.id),
+            session,
+        )
+        assert principal.id == user.id
+        assert principal.id != user.kratos_identity_id
+        assert any(
+            record.message == "organization_selected"
+            and getattr(record, "user_id", None) == str(user.id)
+            and getattr(record, "source", None) == "X-Selected-Org"
+            for record in caplog.records
+        )
+
+        with pytest.raises(HTTPException) as error:
+            await get_user_from_headers((user.id, user.email, organization.id), session)
+        assert error.value.status_code == HTTPStatus.UNAUTHORIZED

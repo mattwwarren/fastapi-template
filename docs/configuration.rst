@@ -47,6 +47,20 @@ for local development.
    - ``AUTH_PROVIDER_ISSUER`` - Expected JWT issuer
    - ``JWT_ALGORITHM`` - JWT signing algorithm (default: ``RS256``)
    - ``JWT_PUBLIC_KEY`` - Public key for JWT validation
+   - ``OATHKEEPER_JWKS_URL`` - Public JWKS endpoint for gateway-signed JWTs
+   - ``OATHKEEPER_ISSUER`` - Expected issuer for gateway JWTs
+   - ``OATHKEEPER_AUDIENCE`` - Expected audience for gateway JWTs
+
+   Configure all three Oathkeeper settings together. They are independent of
+   ``AUTH_PROVIDER_TYPE`` and enable gateway JWT verification even when that
+   provider is ``none``. Browser Socket.IO clients send the Ory session cookie
+   to Oathkeeper; FastAPI verifies the forwarded bearer JWT and requires
+   ``auth: { org_id }`` in the Socket.IO handshake. The selected organization
+   is checked against application-user membership before the socket joins its
+   tenant room. Direct clients can still use ``auth.token`` through the
+   configured provider verifier. See ``ARCHITECTURE.md`` for credential
+   precedence and the distinction between the saved Kratos subject and the
+   application user ID used for membership.
 
    .. rubric:: Storage Settings
 

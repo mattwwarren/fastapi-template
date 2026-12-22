@@ -124,7 +124,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         raise RuntimeError(error_msg) from exc
 
     # Initialize Socket.IO server (optional - requires no external services)
-    init_sio()
+    init_sio(app.state.async_session_maker)
     sio_app = get_sio_app()
     app.mount("/ws", sio_app)
     logger.info("socketio_mounted", extra={"path": "/ws/socket.io/"})

@@ -520,3 +520,55 @@ class TestOtelConfig:
 
         with pytest.raises(ValidationError):
             Settings()
+
+
+class TestOathkeeperGatewayConfig:
+    def test_gateway_trust_can_be_absent_or_complete_with_provider_disabled(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        absent = test_settings_factory()
+        assert absent.validate_config() == []
+
+        complete = test_settings_factory(
+            oathkeeper_jwks_url="https://oathkeeper.example/.well-known/jwks.json",
+            oathkeeper_issuer="https://oathkeeper.example/",
+            oathkeeper_audience="fastapi-template",
+        )
+        assert complete.auth_provider_type == "none"
+        assert complete.validate_config() == []
+
+    @pytest.mark.parametrize(
+        "settings_overrides",
+        [
+            {"oathkeeper_jwks_url": "", "oathkeeper_issuer": "", "oathkeeper_audience": ""},
+            {"oathkeeper_jwks_url": "https://oathkeeper.example/jwks.json"},
+            {"oathkeeper_issuer": "https://oathkeeper.example/", "oathkeeper_audience": "fastapi-template"},
+        ],
+    )
+    def test_gateway_trust_rejects_blank_or_partial_groups_even_with_auth_disabled(
+        self,
+        test_settings_factory: Callable[..., Settings],
+        settings_overrides: dict[str, str],
+    ) -> None:
+        settings = test_settings_factory(**settings_overrides)
+        with pytest.raises(ConfigurationError, match="OATHKEEPER_JWKS_URL"):
+            settings.validate_config()
+
+    def test_gateway_trust_does_not_replace_provider_configuration(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        settings = test_settings_factory(
+            auth_provider_type="ory",
+            auth_provider_url="https://ory.example/",
+            auth_provider_issuer="https://ory.example/",
+            oathkeeper_jwks_url="https://oathkeeper.example/jwks.json",
+            oathkeeper_issuer="https://oathkeeper.example/",
+            oathkeeper_audience="fastapi-template",
+        )
+        assert settings.auth_provider_type == "ory"
+        assert settings.auth_provider_url == "https://ory.example/"
+        assert settings.validate_config() == [
+            "JWT_PUBLIC_KEY not configured - will use remote validation (slower, more network calls)"
+        ]

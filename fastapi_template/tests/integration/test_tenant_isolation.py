@@ -38,58 +38,6 @@ NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
 
 
 @pytest.fixture
-async def org_a_with_user_a(session: AsyncSession) -> tuple[Organization, User]:
-    """Organization A with User A as a member.
-
-    Represents Tenant A in multi-tenant scenario.
-    """
-    # Create Organization A
-    org_a = Organization(name="Organization A")
-    session.add(org_a)
-    await session.flush()
-
-    # Create User A
-    user_a = User(name="User A", email="user_a@example.com")
-    session.add(user_a)
-    await session.flush()
-
-    # Create membership: User A → Organization A
-    assert user_a.id is not None
-    assert org_a.id is not None
-    membership_a = Membership(user_id=user_a.id, organization_id=org_a.id)
-    session.add(membership_a)
-
-    await session.commit()
-    return org_a, user_a
-
-
-@pytest.fixture
-async def org_b_with_user_b(session: AsyncSession) -> tuple[Organization, User]:
-    """Organization B with User B as a member.
-
-    Represents Tenant B in multi-tenant scenario.
-    """
-    # Create Organization B
-    org_b = Organization(name="Organization B")
-    session.add(org_b)
-    await session.flush()
-
-    # Create User B
-    user_b = User(name="User B", email="user_b@example.com")
-    session.add(user_b)
-    await session.flush()
-
-    # Create membership: User B → Organization B
-    assert user_b.id is not None
-    assert org_b.id is not None
-    membership_b = Membership(user_id=user_b.id, organization_id=org_b.id)
-    session.add(membership_b)
-
-    await session.commit()
-    return org_b, user_b
-
-
-@pytest.fixture
 async def org_c_without_user(session: AsyncSession) -> Organization:
     """Organization C with no members.
 

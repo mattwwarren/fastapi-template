@@ -96,6 +96,16 @@ AUTH_PROVIDER_TYPE=none
 # JWT_ALGORITHM=RS256
 # JWT_PUBLIC_KEY=-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA...\n-----END PUBLIC KEY-----
 
+# --- Oathkeeper gateway JWT trust (configure all three together) ---
+# Browser clients send their Ory session cookie to Oathkeeper. The gateway's
+# id_token mutator forwards a signed bearer JWT to FastAPI for HTTP middleware
+# or Socket.IO verification. These settings are independent of AUTH_PROVIDER_TYPE.
+# OATHKEEPER_JWKS_URL=https://oathkeeper.example.com/.well-known/jwks.json
+# OATHKEEPER_ISSUER=https://oathkeeper.example.com/
+# OATHKEEPER_AUDIENCE=fastapi-template
+# Socket.IO also requires auth: { org_id }; membership is checked in Postgres.
+# Direct non-browser clients can continue using auth.token.
+
 # --- Ory Hydra Configuration ---
 # AUTH_PROVIDER_TYPE=ory
 # AUTH_PROVIDER_URL=https://your-ory-instance.com
