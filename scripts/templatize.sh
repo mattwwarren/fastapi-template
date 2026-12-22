@@ -295,12 +295,14 @@ if [[ -f "${OUTPUT_DIR}/dotenv.example" ]]; then
     awk '
         /^ENFORCE_TENANT_ISOLATION=true$/ {
             print "ENFORCE_TENANT_ISOLATION={{ \"false\" if not auth_enabled and not multi_tenant else \"true\" }}"
-            print "{% if not auth_enabled and not multi_tenant %}"
-            print "PUBLIC_SINGLE_TENANT=true"
-            print "{% endif %}"
+            prefix = "{% if not auth_enabled and not multi_tenant %}PUBLIC_SINGLE_TENANT=true\n{% endif %}"
             next
         }
-        { print }
+        {
+            print prefix $0
+            prefix = ""
+        }
+        END { printf "%s", prefix }
     ' "${OUTPUT_DIR}/dotenv.example" > "${env_tmp}"
     mv "${env_tmp}" "${OUTPUT_DIR}/dotenv.example"
 fi
@@ -368,12 +370,55 @@ while IFS= read -r -d '' file; do
             ' "${file}" > "${import_tmp}"
             mv "${import_tmp}" "${file}"
         fi
-        sed -i \
-            -e 's|^[[:space:]]*# COPIER:PUBLIC-BEGIN$|{% if not auth_enabled and not multi_tenant %}|' \
-            -e 's|^[[:space:]]*# COPIER:PUBLIC-END$|{% endif %}|' \
-            -e 's|^[[:space:]]*# COPIER:PUBLIC-IMPORT-BEGIN$|{% if not auth_enabled and not multi_tenant %}|' \
-            -e 's|^[[:space:]]*# COPIER:PUBLIC-IMPORT-END$|{% endif %}|' \
-            "${file}"
+        # Prefix each tag to the following line instead of giving it a line of
+        # its own, so neither branch of the conditional renders extra newlines.
+        # This avoids global Jinja whitespace options such as trim_blocks,
+        # which also eat the newlines after raw blocks in unrelated files.
+        # Separator blank lines around a block are placed so they render once:
+        #   - before END: dropped when blank lines or EOF follow the block
+        #   - before BEGIN: moved inside the block in the same cases
+        join_tmp="${file}.tmp"
+        awk '
+            function flush() {
+                while (blanks > 0) {
+                    print prefix
+                    prefix = ""
+                    blanks--
+                }
+            }
+            # True when blank lines or end of file follow the END marker.
+            function separated(end_line) {
+                return end_line == NR || line[end_line + 1] == ""
+            }
+            { line[NR] = $0 }
+            END {
+                begin = "^[[:space:]]*# COPIER:PUBLIC-(IMPORT-)?BEGIN$"
+                finish = "^[[:space:]]*# COPIER:PUBLIC-(IMPORT-)?END$"
+                for (i = 1; i <= NR; i++) {
+                    if (line[i] == "") {
+                        blanks++
+                    } else if (line[i] ~ begin) {
+                        for (j = i + 1; j <= NR && line[j] !~ finish; j++) {}
+                        inside = separated(j)
+                        if (!inside) flush()
+                        prefix = prefix "{% if not auth_enabled and not multi_tenant %}"
+                        if (inside) flush()
+                    } else if (line[i] ~ finish) {
+                        if (separated(i)) blanks = 0
+                        flush()
+                        prefix = prefix "{% endif %}"
+                    } else {
+                        flush()
+                        print prefix line[i]
+                        prefix = ""
+                    }
+                }
+                flush()
+                printf "%s", prefix
+            }
+        ' "${file}" > "${join_tmp}"
+        cat "${join_tmp}" > "${file}"
+        rm "${join_tmp}"
     fi
 done < <(find "${OUTPUT_DIR}" -type f \( -name '*.py' -o -name '*.md' -o -name '*.rst' \) -print0)
 

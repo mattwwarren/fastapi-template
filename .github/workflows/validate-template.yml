@@ -75,6 +75,12 @@ jobs:
       - name: Install dependencies
         run: cd /tmp/test-project && uv sync
 
+      - name: Generated CI workflow is valid YAML
+        run: |
+          cd /tmp/test-project
+          uv run --with pyyaml python -c \
+            'import pathlib, yaml; yaml.safe_load(pathlib.Path(".github/workflows/ci.yml").read_text())'
+
       - name: Validate generated single-tenant selection
         run: |
           cd /tmp/test-project
