@@ -301,14 +301,23 @@ uv run alembic upgrade head
 ### 4. Start Application
 
 ```bash
-# Production server with uvicorn
-uv run uvicorn fastapi_template.main:app \
+# Direct Uvicorn invocation. For nginx on this host, trust its loopback peer.
+FORWARDED_ALLOW_IPS=127.0.0.1 uv run uvicorn fastapi_template.main:app \
   --host 0.0.0.0 \
   --port 8000 \
   --workers 4 \
   --access-log \
   --log-level info
 ```
+
+Direct Uvicorn invocation uses Uvicorn's own `127.0.0.1,::1` allowlist when
+`FORWARDED_ALLOW_IPS` is unset. The `scripts/start.sh` entrypoint instead
+defaults this value to `10.42.0.0/16` for the K3s/K3d pod network and passes it
+explicitly. That script default trusts every reachable pod in that range. In a
+shared or production cluster, restrict network access to trusted ingress and
+set `FORWARDED_ALLOW_IPS` to the actual proxy addresses or CIDRs. Configure
+the edge proxy to remove or overwrite untrusted forwarded headers. Setting the
+value to `*` trusts every peer to provide forwarded client addresses.
 
 ### 5. Configure Reverse Proxy (nginx)
 
