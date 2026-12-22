@@ -237,8 +237,16 @@ class TestStorageProviderFactory:
         at the Settings level, not in the factory function. This is correct
         behavior - configuration errors should be caught during initialization.
         """
-        with pytest.raises(ValidationError, match="storage_provider"):
+        with pytest.raises(ValidationError, match="storage_provider") as exc_info:
             test_settings_factory(storage_provider="invalid_provider")
+
+        errors = exc_info.value.errors()
+        assert len(errors) == 1
+        error = errors[0]
+        assert error["type"] == "enum"
+        assert error["loc"] == ("storage_provider",)
+        assert error["input"] == "invalid_provider"
+        assert error["msg"]
 
     def test_factory_returns_correct_provider_local(self, test_settings_factory: Callable[..., Settings]) -> None:
         """Factory should return local storage service for LOCAL provider."""

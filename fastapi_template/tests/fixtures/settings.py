@@ -19,6 +19,7 @@ from collections.abc import Callable
 
 import pytest
 from pydantic import ValidationError
+from pydantic_core import InitErrorDetails
 
 from fastapi_template.core.config import Settings
 from fastapi_template.core.storage import StorageProvider
@@ -96,19 +97,17 @@ def test_settings_factory() -> Callable[..., Settings]:
                 try:
                     fields["storage_provider"] = StorageProvider(provider)
                 except ValueError as err:
-                    error_msg = str(err)
                     # Raise ValidationError matching Pydantic's format
                     error_title = "Settings"
                     raise ValidationError.from_exception_data(
                         error_title,
                         [
-                            {
-                                "type": "enum",
-                                "loc": ("storage_provider",),
-                                "msg": error_msg,
-                                "input": provider,
-                                "ctx": {"expected": "a valid StorageProvider"},
-                            }
+                            InitErrorDetails(
+                                type="enum",
+                                loc=("storage_provider",),
+                                input=provider,
+                                ctx={"expected": "a valid StorageProvider"},
+                            ),
                         ],
                     ) from err
 

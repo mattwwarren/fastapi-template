@@ -124,7 +124,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         raise RuntimeError(error_msg) from exc
 
     # Initialize Socket.IO server (optional - requires no external services)
-    init_sio()
+    init_sio(app.state.async_session_maker)
     sio_app = get_sio_app()
     app.mount("/ws", sio_app)
     logger.info("socketio_mounted", extra={"path": "/ws/socket.io/"})
@@ -355,6 +355,23 @@ app.add_middleware(LoggingMiddleware)
 # These provide consistent error responses across the entire API
 
 
+def _validation_details(
+    exc: RequestValidationError | ValidationError,
+) -> list[dict[str, object]]:
+    """Return validation details without rejected input or exception context.
+
+    Only each error's location, message, and type are exposed to callers.
+    """
+    return [
+        {
+            "loc": list(error["loc"]),
+            "msg": error["msg"],
+            "type": error["type"],
+        }
+        for error in exc.errors()
+    ]
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(
     request: Request,  # noqa: ARG001 - Required by FastAPI signature
@@ -362,8 +379,9 @@ async def validation_exception_handler(
 ) -> JSONResponse:
     """Handle Pydantic validation errors from request payloads.
 
-    Returns structured 422 response with detailed validation error information.
-    FastAPI uses RequestValidationError for request body validation failures.
+    Return location, message, and type for each error, omitting rejected input
+    and exception context. FastAPI uses RequestValidationError for request body
+    validation failures.
     """
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -371,7 +389,7 @@ async def validation_exception_handler(
             "status_code": status.HTTP_422_UNPROCESSABLE_CONTENT,
             "error_code": "VALIDATION_ERROR",
             "message": "Request validation failed",
-            "details": exc.errors(),
+            "details": _validation_details(exc),
         },
     )
 
@@ -383,8 +401,9 @@ async def pydantic_validation_exception_handler(
 ) -> JSONResponse:
     """Handle Pydantic validation errors from internal model validation.
 
-    Returns structured 422 response with detailed validation error information.
-    This catches ValidationError raised in service layer or business logic.
+    Return location, message, and type for each error, omitting rejected input
+    and exception context. This catches ValidationError raised in the service
+    layer or business logic.
     """
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -392,7 +411,7 @@ async def pydantic_validation_exception_handler(
             "status_code": status.HTTP_422_UNPROCESSABLE_CONTENT,
             "error_code": "VALIDATION_ERROR",
             "message": "Data validation failed",
-            "details": exc.errors(),
+            "details": _validation_details(exc),
         },
     )
 

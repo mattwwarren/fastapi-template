@@ -6,8 +6,8 @@ error responses across the API.
 
 from __future__ import annotations
 
+import json
 from http import HTTPStatus
-from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -23,9 +23,33 @@ from fastapi_template.main import (
     validation_exception_handler,
     value_error_exception_handler,
 )
+from fastapi_template.models.user import MAX_NAME_LENGTH, UserCreate
 
-if TYPE_CHECKING:
-    pass
+
+def _invalid_user_validation() -> tuple[ValidationError, str, str]:
+    invalid_email = "rejected-invalid-email"
+    invalid_name = "RejectedSensitiveName-" + ("x" * MAX_NAME_LENGTH)
+
+    with pytest.raises(ValidationError) as exc_info:
+        UserCreate(email=invalid_email, name=invalid_name)
+
+    errors = exc_info.value.errors()
+    assert len(errors) == 2
+    assert [error["loc"] for error in errors] == [("email",), ("name",)]
+    context = errors[1].get("ctx")
+    assert isinstance(context, dict)
+    assert isinstance(context.get("error"), ValueError)
+    return exc_info.value, invalid_email, invalid_name
+
+
+def _expected_details(
+    validation_error: ValidationError,
+    prefix: tuple[str, ...] = (),
+) -> list[dict[str, object]]:
+    return [
+        {"loc": [*prefix, *error["loc"]], "msg": error["msg"], "type": error["type"]}
+        for error in validation_error.errors()
+    ]
 
 
 class TestValidationExceptionHandler:
@@ -35,22 +59,24 @@ class TestValidationExceptionHandler:
     async def test_returns_422_with_details(self) -> None:
         """Should return 422 with validation error details."""
         mock_request = MagicMock()
-        exc = RequestValidationError(
-            errors=[
-                {
-                    "loc": ["body", "email"],
-                    "msg": "value is not a valid email address",
-                    "type": "value_error.email",
-                }
-            ]
-        )
+        validation_error, invalid_email, invalid_name = _invalid_user_validation()
+        errors = validation_error.errors()
+        request_errors = [{**error, "loc": ("body", *error["loc"])} for error in errors]
+        exc = RequestValidationError(errors=request_errors)
 
         response = await validation_exception_handler(mock_request, exc)
 
         assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
-        body = bytes(response.body).decode()
-        assert "VALIDATION_ERROR" in body
-        assert "Request validation failed" in body
+        body = json.loads(bytes(response.body))
+        assert body == {
+            "status_code": HTTPStatus.UNPROCESSABLE_ENTITY,
+            "error_code": "VALIDATION_ERROR",
+            "message": "Request validation failed",
+            "details": _expected_details(validation_error, ("body",)),
+        }
+        assert all(set(detail) == {"loc", "msg", "type"} for detail in body["details"])
+        response_text = bytes(response.body).decode()
+        assert not any(value in response_text for value in (invalid_email, invalid_name))
 
 
 class TestPydanticValidationExceptionHandler:
@@ -60,8 +86,23 @@ class TestPydanticValidationExceptionHandler:
     async def test_returns_422_with_details(self) -> None:
         """Should return 422 with validation error details."""
         mock_request = MagicMock()
+        validation_error, invalid_email, invalid_name = _invalid_user_validation()
 
-        # Create a proper validation error
+        response = await pydantic_validation_exception_handler(mock_request, validation_error)
+
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        body = json.loads(bytes(response.body))
+        assert body == {
+            "status_code": HTTPStatus.UNPROCESSABLE_ENTITY,
+            "error_code": "VALIDATION_ERROR",
+            "message": "Data validation failed",
+            "details": _expected_details(validation_error),
+        }
+        assert all(set(detail) == {"loc", "msg", "type"} for detail in body["details"])
+        response_text = bytes(response.body).decode()
+        assert not any(value in response_text for value in (invalid_email, invalid_name))
+
+        # Keep a focused input-redaction case for a serializable Pydantic error.
         error = InitErrorDetails(
             type=PydanticCustomError("value_error", "Invalid value"),
             loc=("field",),
@@ -72,9 +113,14 @@ class TestPydanticValidationExceptionHandler:
         response = await pydantic_validation_exception_handler(mock_request, exc)
 
         assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
-        body = bytes(response.body).decode()
-        assert "VALIDATION_ERROR" in body
-        assert "Data validation failed" in body
+        body = json.loads(bytes(response.body))
+        assert body == {
+            "status_code": HTTPStatus.UNPROCESSABLE_ENTITY,
+            "error_code": "VALIDATION_ERROR",
+            "message": "Data validation failed",
+            "details": [{"loc": ["field"], "msg": "Invalid value", "type": "value_error"}],
+        }
+        assert "bad_value" not in bytes(response.body).decode()
 
 
 class TestValueErrorExceptionHandler:

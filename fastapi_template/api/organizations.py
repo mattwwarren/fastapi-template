@@ -5,7 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, status
 from fastapi_pagination import Page, create_page
 from fastapi_pagination.ext.sqlalchemy import apaginate
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlmodel import col
 
 from fastapi_template.core.activity_logging import ActivityAction, log_activity_decorator
@@ -21,6 +21,7 @@ from fastapi_template.models.organization import (
     OrganizationUpdate,
 )
 from fastapi_template.models.shared import UserInfo
+from fastapi_template.services.membership_service import user_org_ids_stmt
 from fastapi_template.services.organization_service import (
     create_organization,
     delete_organization,
@@ -52,8 +53,7 @@ async def create_org(
         role=MembershipRole.OWNER,
     )
     session.add(membership)
-
-    await session.commit()
+    await session.flush()
 
     # Return actual users (including the auto-created OWNER membership)
     users = await list_users_for_organization(session, organization.id)
@@ -66,8 +66,15 @@ async def create_org(
 async def list_orgs(
     session: SessionDep,
     params: ParamsDep,
+    tenant: TenantDep,
 ) -> Page[OrganizationRead]:
-    page = await apaginate(session, select(Organization).order_by(col(Organization.created_at)), params)
+    await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+    statement = (
+        select(Organization)
+        .where(col(Organization.id).in_(user_org_ids_stmt(tenant.user_id)))
+        .order_by(col(Organization.created_at))
+    )
+    page = await apaginate(session, statement, params)
     organizations = page.items
     organization_ids = [org.id for org in organizations]
     users_by_org = await list_users_for_organizations(session, organization_ids)
@@ -118,7 +125,6 @@ async def update_org(
             detail="Organization not found",
         )
     updated = await update_organization(session, organization, payload)
-    await session.commit()
     users = await list_users_for_organization(session, organization_id)
     response = OrganizationRead.model_validate(updated)
     response.users = [UserInfo.model_validate(user) for user in users]
@@ -147,4 +153,3 @@ async def delete_org(
             detail="Organization not found",
         )
     await delete_organization(session, organization)
-    await session.commit()

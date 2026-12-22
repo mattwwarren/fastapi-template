@@ -7,20 +7,26 @@ prevent data conflicts between parallel test runs.
 
 import asyncio
 import contextlib
+import json
 import os
 import socket
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated, Any
 from unittest.mock import AsyncMock, MagicMock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import filelock
+import jwt
+import jwt.algorithms
 import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Depends, Request
 from httpx import ASGITransport, AsyncClient
 from psycopg import sql
@@ -38,7 +44,14 @@ from sqlmodel import SQLModel, col
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
-from fastapi_template.core.auth import AuthMiddleware, CurrentUser, _parse_user_headers, get_user_from_headers
+from fastapi_template.core.auth import (
+    AuthMiddleware,
+    CurrentUser,
+    _parse_user_headers,
+    clear_jwks_cache,
+    get_user_from_headers,
+)
+from fastapi_template.core.config import settings as app_settings
 from fastapi_template.core.tenants import TenantContext
 from fastapi_template.db import session as db_session
 from fastapi_template.db.session import create_session_maker, get_session
@@ -56,10 +69,127 @@ from fastapi_template.tests.fixtures.settings import (  # noqa: F401
     test_settings_with_storage,
 )
 
+MockHTTPClientFactory = Callable[..., MagicMock]
+
 # Port constants
 POSTGRES_PORT = 5432
 REDIS_PORT = 6379
 SOCKET_TIMEOUT_SECONDS = 1
+
+
+@dataclass
+class GatewayTokenSigner:
+    """Ephemeral local signer and public JWKS for gateway authentication tests."""
+
+    private_key: rsa.RSAPrivateKey
+    public_jwks: dict[str, Any]
+    jwks_url: str
+    issuer: str
+    audience: str
+
+    def sign(
+        self,
+        *,
+        subject: UUID | str | None = None,
+        claims: dict[str, Any] | None = None,
+        excluded_claims: set[str] | None = None,
+        headers: dict[str, Any] | None = None,
+    ) -> str:
+        token_claims: dict[str, Any] = {
+            "sub": str(subject or uuid4()),
+            "iss": self.issuer,
+            "aud": self.audience,
+            "iat": int(datetime.now(UTC).timestamp()),
+            "exp": int((datetime.now(UTC) + timedelta(hours=1)).timestamp()),
+        }
+        if claims:
+            token_claims.update(claims)
+        for name in excluded_claims or set():
+            token_claims.pop(name, None)
+        token_headers = {"kid": "gateway-test-key", "alg": "RS256"}
+        if headers:
+            token_headers.update(headers)
+        return jwt.encode(token_claims, self.private_key, algorithm="RS256", headers=token_headers)
+
+
+@pytest.fixture
+def gateway_signer(monkeypatch: pytest.MonkeyPatch) -> Generator[GatewayTokenSigner]:
+    """Provide locally signed gateway JWTs and a matching ephemeral public JWKS."""
+    clear_jwks_cache()
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk.update({"kid": "gateway-test-key", "alg": "RS256", "use": "sig"})
+    signer = GatewayTokenSigner(
+        private_key=private_key,
+        public_jwks={"keys": [jwk]},
+        jwks_url="https://oathkeeper.test/.well-known/jwks.json",
+        issuer="https://oathkeeper.test/",
+        audience="fastapi-template-test",
+    )
+    monkeypatch.setattr(app_settings, "oathkeeper_jwks_url", signer.jwks_url)
+    monkeypatch.setattr(app_settings, "oathkeeper_issuer", signer.issuer)
+    monkeypatch.setattr(app_settings, "oathkeeper_audience", signer.audience)
+    yield signer
+    clear_jwks_cache()
+
+
+@pytest.fixture
+def tenant_factory(
+    session: AsyncSession,
+) -> Callable[..., Awaitable[tuple[Organization, User]]]:
+    """Create and commit one tenant membership seed using the shared session."""
+
+    async def create_tenant(
+        organization_name: str,
+        user_name: str,
+        email: str,
+        *,
+        kratos_identity_id: UUID | None = None,
+        additional_organization_ids: list[UUID] | None = None,
+    ) -> tuple[Organization, User]:
+        organization = Organization(name=organization_name)
+        user = User(name=user_name, email=email, kratos_identity_id=kratos_identity_id)
+        session.add_all([organization, user])
+        await session.flush()
+        assert organization.id is not None
+        assert user.id is not None
+        session.add(Membership(user_id=user.id, organization_id=organization.id))
+        for organization_id in additional_organization_ids or []:
+            session.add(Membership(user_id=user.id, organization_id=organization_id))
+        await session.commit()
+        return organization, user
+
+    return create_tenant
+
+
+@pytest.fixture
+async def org_a_with_user_a(
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+) -> tuple[Organization, User]:
+    return await tenant_factory("Organization A", "User A", "user_a@example.com")
+
+
+@pytest.fixture
+async def org_b_with_user_b(
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+) -> tuple[Organization, User]:
+    return await tenant_factory("Organization B", "User B", "user_b@example.com")
+
+
+def _coordination_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Directory shared by this test session's xdist workers, and only by them.
+
+    Under xdist each worker's basetemp is ``pytest-N/popen-gwX``, so its parent
+    ``pytest-N`` is unique to the session. Without xdist the basetemp is
+    ``pytest-N`` itself, and its parent is the machine-wide
+    ``/tmp/pytest-of-<user>`` shared by every run; coordination files there
+    (e.g. a saved Postgres port) leak into later runs and point them at a dead
+    container.
+    """
+    basetemp = tmp_path_factory.getbasetemp()
+    return basetemp.parent if os.environ.get("PYTEST_XDIST_WORKER") else basetemp
+
+
 DOCKER_TIMEOUT_SECONDS = 30.0
 DOCKER_PAUSE_SECONDS = 0.5
 
@@ -87,7 +217,7 @@ def docker_compose_project_name(tmp_path_factory: pytest.TempPathFactory) -> str
         A consistent project name like "pytest_abc123" shared across all workers
     """
     # Get root tmp dir shared across workers
-    root_tmp = tmp_path_factory.getbasetemp().parent
+    root_tmp = _coordination_dir(tmp_path_factory)
     lock_file = root_tmp / "docker_project.lock"
     name_file = root_tmp / "docker_project_name.txt"
 
@@ -135,7 +265,7 @@ def docker_services(  # noqa: PLR0913 - pytest fixture params can't be restructu
     docker_compose = DockerComposeExecutor(docker_compose_command, docker_compose_file, docker_compose_project_name)
 
     # Get root tmp dir shared across workers
-    root_tmp = tmp_path_factory.getbasetemp().parent
+    root_tmp = _coordination_dir(tmp_path_factory)
     lock_file = root_tmp / "docker_startup.lock"
     ready_file = root_tmp / "docker_ready.txt"
     refcount_file = root_tmp / "docker_refcount.txt"
@@ -270,7 +400,7 @@ def database_url(
         Database URL for test Postgres instance
     """
     # Get root tmp dir shared across workers for coordination files
-    root_tmp = tmp_path_factory.getbasetemp().parent
+    root_tmp = _coordination_dir(tmp_path_factory)
     lock_file = root_tmp / "postgres.lock"
     port_file = root_tmp / "postgres_port.txt"
 
@@ -283,9 +413,14 @@ def database_url(
             port = docker_services.port_for("postgres", POSTGRES_PORT)  # type: ignore[attr-defined]
 
             def is_responsive() -> bool:
+                # A bare TCP connect is not enough: Docker's port proxy accepts
+                # on the host port before Postgres in the container is ready
+                # (and the image restarts the server after initdb), so only a
+                # real login proves the server can take connections.
+                conn_str = f"host={docker_ip} port={port} user=app password=app dbname=postgres"
                 try:
-                    socket.create_connection((docker_ip, port), timeout=SOCKET_TIMEOUT_SECONDS).close()
-                except OSError:
+                    psycopg.connect(conn_str, connect_timeout=SOCKET_TIMEOUT_SECONDS).close()
+                except psycopg.OperationalError:
                     return False
                 return True
 
@@ -844,7 +979,7 @@ async def default_auth_user_in_org(
 
 
 @pytest.fixture
-def mock_http_client_factory() -> Generator[Any]:
+def mock_http_client_factory() -> MockHTTPClientFactory:
     """Factory for creating properly configured mock HTTP clients.
 
     Creates mock HTTP clients that correctly implement the async context manager
@@ -908,4 +1043,4 @@ def mock_http_client_factory() -> Generator[Any]:
 
         return mock_client
 
-    return _create_mock  # type: ignore[return-value]
+    return _create_mock
