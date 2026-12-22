@@ -447,12 +447,6 @@ jobs:
               if result.stdout.splitlines() != expected:
                   raise SystemExit("Shared deployment defaults mishandled unset, empty, or explicit values")
 
-          for caller in ("k3d-up.sh", "k3d-down.sh", "ensure-db-secret.sh", "troubleshoot.sh"):
-            caller_path = root / "scripts" / caller
-            source = caller_path.read_text()
-            if "devspace-defaults.sh" not in source or any(value in source for value in ("fastapi_template", "NAMESPACE:-dev", "CLUSTER_NAME:-fastapi", "IMAGE_NAME:-fastapi")):
-                raise SystemExit(f"{caller} does not use shared deployment defaults cleanly")
-
           with tempfile.TemporaryDirectory() as directory:
               work = Path(directory)
               path = work / "bin"
@@ -471,6 +465,62 @@ jobs:
                   result = subprocess.run([bash, str(up), cluster, namespace], cwd=work, env=env, capture_output=True, text=True)
                   if result.returncode == 0 or expected not in result.stderr:
                       raise SystemExit(f"k3d-up did not validate positional names: {expected}")
+
+          # Run every caller against logging stubs (never real cluster tools) and
+          # check the names each one resolves from defaults, .env and arguments.
+          with tempfile.TemporaryDirectory() as directory:
+              work = Path(directory)
+              path = work / "bin"
+              path.mkdir()
+              for tool in ("dirname", "grep", "head", "openssl", "rm", "seq", "tr"):
+                  (path / tool).symlink_to(shutil.which(tool))
+              log = work / "calls.log"
+              for tool, status in (("k3d", "true"), ("kubectl", '[[ "$1 $2" != "get secret" ]]')):
+                  stub = path / tool
+                  stub.write_text(f'#!{bash}\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n{status}\n')
+                  stub.chmod(0o755)
+              env = {**os.environ, "PATH": str(path), "STUB_LOG": str(log)}
+              for name in ("CLUSTER_NAME", "NAMESPACE", "IMAGE_NAME"):
+                  env.pop(name, None)
+
+              def calls(script, args):
+                  log.write_text("")
+                  result = subprocess.run([bash, str(root / "scripts" / script), *args], cwd=work, env=env, capture_output=True, text=True)
+                  if script != "troubleshoot.sh" and result.returncode:
+                      raise SystemExit(f"{script} failed against stub tools: {result.stderr}")
+                  return log.read_text().splitlines(), result.stdout
+
+              def check(script, args, cluster, namespace):
+                  logged, output = calls(script, args)
+                  expected = {
+                      "k3d-up.sh": [f"cluster create {cluster} ", f"create namespace {namespace}"],
+                      "k3d-down.sh": [f"cluster delete {cluster}", f"config delete-context k3d-{cluster}", f"config delete-cluster k3d-{cluster}", f"config delete-user admin@k3d-{cluster}"],
+                      "ensure-db-secret.sh": [f"get secret postgres-secret -n {namespace}", f"create secret generic postgres-secret --namespace={namespace} "],
+                      "troubleshoot.sh": [f"get namespace {namespace}", f"get pods -n {namespace} --no-headers", f"get svc -n {namespace} --no-headers"],
+                  }[script]
+                  for call in expected:
+                      # A trailing space marks a prefix; otherwise the whole call must match.
+                      if not any(line.startswith(call) if call.endswith(" ") else line == call for line in logged):
+                          raise SystemExit(f"{script} {args} did not run {call!r}: {logged}")
+                  if script == "troubleshoot.sh" and (f"Cluster '{cluster}' not found" not in output or f"expected 'k3d-{cluster}'" not in output):
+                      raise SystemExit(f"troubleshoot.sh {args} did not diagnose cluster {cluster!r}")
+
+              positional = {
+                  "k3d-up.sh": ["arg-cluster", "arg-namespace"],
+                  "k3d-down.sh": ["arg-cluster"],
+                  "ensure-db-secret.sh": ["arg-namespace"],
+                  "troubleshoot.sh": ["arg-cluster", "arg-namespace"],
+              }
+              for script in positional:
+                  check(script, [], label, label)
+              (work / ".env").write_text("CLUSTER_NAME=dotenv-cluster\nNAMESPACE=dotenv-namespace\n")
+              for script, args in positional.items():
+                  # Only the direct k3d scripts load .env.
+                  if script in ("k3d-up.sh", "k3d-down.sh"):
+                      check(script, [], "dotenv-cluster", "dotenv-namespace")
+                  else:
+                      check(script, [], label, label)
+                  check(script, args, "arg-cluster", "arg-namespace")
           PY
 
       - name: Validate deployment slug rendering
