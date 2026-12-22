@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 from http import HTTPStatus
 from pathlib import Path
@@ -17,13 +18,16 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 
 def _start_script_arguments(tmp_path: Path, forwarded_allow_ips: str | None) -> list[str]:
-    """Capture the arguments passed by start.sh to uv."""
-    uv_stub = tmp_path / "uv"
-    uv_stub.write_text("#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n", encoding="utf-8")
-    uv_stub.chmod(uv_stub.stat().st_mode | 0o100)
+    """Capture the arguments passed by start.sh to Uvicorn.
+
+    start.sh execs the container image's Uvicorn by absolute path, so this runs
+    a copy of the script with only that path replaced by an argument printer.
+    """
+    uvicorn_stub = tmp_path / "uvicorn"
+    uvicorn_stub.write_text("#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n", encoding="utf-8")
+    uvicorn_stub.chmod(uvicorn_stub.stat().st_mode | 0o100)
 
     child_env = os.environ.copy()
-    child_env["PATH"] = os.pathsep.join((str(tmp_path), child_env.get("PATH", "")))
     child_env["HOST"] = "127.0.0.1"
     child_env["PORT"] = "9001"
     child_env["PROJECT_SLUG"] = "example_api"
@@ -36,8 +40,16 @@ def _start_script_arguments(tmp_path: Path, forwarded_allow_ips: str | None) -> 
         None,
     )
     assert project_root is not None, "Could not find project root containing scripts/start.sh"
+    script = (project_root / "scripts" / "start.sh").read_text(encoding="utf-8")
+    image_command = "exec /app/.venv/bin/uvicorn "
+    assert image_command in script, "start.sh must exec the image's Uvicorn by absolute path"
+    script_copy = tmp_path / "start.sh"
+    script_copy.write_text(
+        script.replace(image_command, f"exec {shlex.quote(str(uvicorn_stub))} "),
+        encoding="utf-8",
+    )
     result = subprocess.run(
-        ["/bin/sh", "scripts/start.sh"],
+        ["/bin/sh", str(script_copy)],
         cwd=project_root,
         env=child_env,
         capture_output=True,
@@ -70,8 +82,6 @@ def test_start_script_passes_proxy_options_and_allowlist(
     assert arguments.count("--proxy-headers") == 1
     assert arguments.count("--forwarded-allow-ips") == 1
     assert arguments == [
-        "run",
-        "uvicorn",
         "example_api.main:app",
         "--host",
         "127.0.0.1",
