@@ -12,6 +12,26 @@ Quick Start
 2. Edit values as needed for your environment
 3. The application loads settings automatically on startup
 
+Uvicorn Proxy Trust
+-------------------
+
+``FORWARDED_ALLOW_IPS`` is a server startup setting read by Uvicorn, not an
+application ``Settings`` field. The ``scripts/start.sh`` entrypoint enables
+proxy headers and passes this value to Uvicorn. When unset, the script trusts
+the K3s/K3d pod network ``10.42.0.0/16``. Set a comma-separated list of trusted
+proxy IP addresses or CIDRs to use a different range. An explicitly empty
+value disables trust in forwarded headers:
+
+.. code-block:: sh
+
+   export FORWARDED_ALLOW_IPS="192.0.2.4, 198.51.100.0/24"
+   sh scripts/start.sh
+
+Set this variable in the API container environment before it starts, or export
+it in the shell that runs ``scripts/start.sh``. The application reads ``.env``
+after the Uvicorn process has started, so a value in ``.env`` arrives too late
+to configure Uvicorn's startup option.
+
 Environment Variables
 ---------------------
 
