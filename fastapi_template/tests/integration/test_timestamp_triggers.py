@@ -122,8 +122,15 @@ async def test_timestamped_tables_have_enabled_update_triggers(session: AsyncSes
 
         trigger = matches[0]
         definition = " ".join(str(trigger["trigger_definition"]).upper().split())
-        if trigger["trigger_enabled"] not in {"O", "A"}:
-            mismatches.append(f"{table_schema}.{table_name}: trigger is not enabled for ordinary writes")
+        raw_trigger_enabled = trigger["trigger_enabled"]
+        trigger_enabled = (
+            raw_trigger_enabled.decode("ascii") if isinstance(raw_trigger_enabled, bytes) else raw_trigger_enabled
+        )
+        if trigger_enabled not in {"O", "A"}:
+            mismatches.append(
+                f"{table_schema}.{table_name}: trigger is not enabled for ordinary writes "
+                f"(tgenabled={raw_trigger_enabled!r}, type={type(raw_trigger_enabled).__name__})"
+            )
         if trigger["function_name"] != "set_updated_at":
             mismatches.append(f"{table_schema}.{table_name}: trigger does not call set_updated_at()")
         if re.search(r"\bBEFORE UPDATE ON\b", definition) is None:
