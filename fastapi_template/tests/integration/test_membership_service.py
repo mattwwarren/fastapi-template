@@ -8,10 +8,13 @@ bypassing the API layer to achieve better coverage of:
 - Edge cases
 """
 
+from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlmodel import SQLModel, col, select
 
 from fastapi_template.core.config import settings
 from fastapi_template.core.metrics import active_memberships_gauge, memberships_created_total
@@ -154,6 +157,83 @@ class TestListMemberships:
 
 class TestCreateMembership:
     """Test create_membership service function."""
+
+    @pytest.mark.asyncio
+    async def test_orm_and_database_defaults_store_member_value(
+        self,
+        session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        """ORM and database defaults both persist and load the lowercase value."""
+        organization, orm_user = await tenant_factory(
+            f"Default Role Org {uuid4()}", "ORM User", f"orm-{uuid4()}@example.com"
+        )
+        database_user = User(name="Database User", email=f"database-{uuid4()}@example.com")
+        session.add(database_user)
+        await session.flush()
+        assert organization.id is not None
+        assert orm_user.id is not None
+        assert database_user.id is not None
+        table = SQLModel.metadata.tables["membership"]
+        await session.execute(sa.insert(table).values(user_id=database_user.id, organization_id=organization.id))
+        await session.commit()
+
+        async with session_maker() as read_session:
+            stored = await read_session.execute(
+                sa.select(table.c.user_id, sa.cast(table.c.role, sa.String())).where(
+                    table.c.organization_id == organization.id,
+                    table.c.user_id.in_([orm_user.id, database_user.id]),
+                )
+            )
+            loaded = (
+                await read_session.scalars(
+                    select(Membership).where(col(Membership.organization_id) == organization.id)
+                )
+            ).all()
+
+        assert {user_id: role for user_id, role in stored} == {
+            orm_user.id: "member",
+            database_user.id: "member",
+        }
+        assert {membership.user_id: membership.role for membership in loaded} == {
+            orm_user.id: MembershipRole.MEMBER,
+            database_user.id: MembershipRole.MEMBER,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", [MembershipRole.OWNER, MembershipRole.ADMIN])
+    async def test_explicit_role_round_trips_as_lowercase_value(
+        self,
+        session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+        role: MembershipRole,
+    ) -> None:
+        """Explicit ORM assignments persist lowercase values and reload unchanged."""
+        organization, _ = await tenant_factory(
+            f"Explicit Role Org {uuid4()}", "Default User", f"default-{uuid4()}@example.com"
+        )
+        role_user = User(name=f"{role.name.title()} User", email=f"{role.value}-{uuid4()}@example.com")
+        session.add(role_user)
+        await session.flush()
+        assert organization.id is not None
+        assert role_user.id is not None
+        table = SQLModel.metadata.tables["membership"]
+        session.add(Membership(user_id=role_user.id, organization_id=organization.id, role=role))
+        await session.commit()
+
+        async with session_maker() as read_session:
+            stored_role = await read_session.scalar(
+                sa.select(sa.cast(table.c.role, sa.String())).where(table.c.user_id == role_user.id)
+            )
+            loaded_membership = await read_session.scalar(
+                select(Membership).where(col(Membership.user_id) == role_user.id)
+            )
+
+        assert stored_role == role.value
+        assert loaded_membership is not None
+        assert loaded_membership.role is role
 
     @pytest.mark.asyncio
     async def test_create_membership_success(self, session: AsyncSession) -> None:

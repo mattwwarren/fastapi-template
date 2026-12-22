@@ -39,3 +39,17 @@ Health endpoint hangs
 Logging level mismatch
   Logging is configured via ``app/core/logging.yaml`` only. If logs are too
   noisy or too quiet, update the YAML file or provide an alternate config.
+
+Membership role enum errors in existing projects
+------------------------------------------------
+Projects generated before this fix may have stored ``OWNER``, ``ADMIN`` or
+``MEMBER`` in ``membership.role``. The corrected model reads lowercase role
+values, so those uppercase rows can fail to load. Back up the database and
+stop old application writers before running this one-off repair outside
+Alembic, then start the fixed application:
+
+.. code-block:: sql
+
+   UPDATE membership SET role = lower(role) WHERE role IN ('OWNER','ADMIN','MEMBER');
+
+Freshly generated projects do not need this repair.

@@ -8,8 +8,8 @@ from typing import ClassVar
 from uuid import UUID
 
 import sqlalchemy as sa
-from pydantic import ConfigDict
 from sqlmodel import Field, SQLModel
+from sqlmodel.main import SQLModelConfig
 
 from fastapi_template.models.base import TimestampedTable
 
@@ -47,9 +47,14 @@ class MembershipBase(SQLModel):
     role: MembershipRole = Field(
         default=MembershipRole.MEMBER,
         sa_column=sa.Column(
-            sa.Enum(MembershipRole, name="membership_role", native_enum=False),
+            sa.Enum(
+                MembershipRole,
+                name="membership_role",
+                native_enum=False,
+                values_callable=lambda e: [m.value for m in e],
+            ),
             nullable=False,
-            server_default="member",
+            server_default=MembershipRole.MEMBER.value,
         ),
     )
 
@@ -88,5 +93,4 @@ class MembershipRead(MembershipBase):
     created_at: datetime
     updated_at: datetime
 
-    # SQLModel expects SQLModelConfig but accepts ConfigDict at runtime
-    model_config: ClassVar[ConfigDict] = ConfigDict(from_attributes=True)  # type: ignore[assignment]
+    model_config: ClassVar[SQLModelConfig] = SQLModelConfig(from_attributes=True)
