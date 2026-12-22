@@ -53,61 +53,48 @@ def test_active_middleware_executes_logging_then_ratelimit_then_cors() -> None:
 
 
 # COPIER:PUBLIC-BEGIN
-def test_public_single_tenant_stack_isolated_from_gateway_settings(
+@pytest.mark.parametrize(
+    ("mode", "tenant_registered"),
+    [
+        # (public opt-in, isolation enforced, gateway trust configured)
+        ((False, True, False), False),
+        ((True, False, False), True),
+        ((True, False, True), False),
+    ],
+    ids=["ordinary", "public", "gateway"],
+)
+def test_middleware_stack_for_tenant_mode(
+    mode: tuple[bool, bool, bool],
+    tenant_registered: bool,
     monkeypatch: pytest.MonkeyPatch,
     test_settings_factory: Callable[..., Settings],
 ) -> None:
-    """Only the eligible generated mode registers tenant middleware."""
+    """Only the eligible generated mode registers tenant middleware, in position."""
+    public_single_tenant, enforce_isolation, gateway_configured = mode
     original_app = main_module.app
-    settings_modules = (config_module, auth_module, tenants_module, main_module)
-    original_settings = tuple(module.settings for module in settings_modules)
-
-    def install_settings(candidate: Settings) -> None:
-        for module in settings_modules:
-            monkeypatch.setattr(module, "settings", candidate)
+    candidate = test_settings_factory(
+        public_single_tenant=public_single_tenant,
+        enforce_tenant_isolation=enforce_isolation,
+        auth_provider_type="none",
+        oathkeeper_jwks_url="https://gateway.test/jwks.json" if gateway_configured else None,
+        oathkeeper_issuer="https://gateway.test/" if gateway_configured else None,
+        oathkeeper_audience="template-test" if gateway_configured else None,
+    )
+    for module in (config_module, auth_module, tenants_module, main_module):
+        monkeypatch.setattr(module, "settings", candidate)
 
     try:
-        ordinary_settings = test_settings_factory(
-            public_single_tenant=False,
-            enforce_tenant_isolation=True,
-            auth_provider_type="none",
-            oathkeeper_jwks_url=None,
-            oathkeeper_issuer=None,
-            oathkeeper_audience=None,
-        )
-        install_settings(ordinary_settings)
-        ordinary_main = importlib.reload(main_module)
-        assert tenants_module.TenantIsolationMiddleware not in [m.cls for m in ordinary_main.app.user_middleware]
-
-        public_settings = test_settings_factory(
-            public_single_tenant=True,
-            enforce_tenant_isolation=False,
-            auth_provider_type="none",
-            oathkeeper_jwks_url=None,
-            oathkeeper_issuer=None,
-            oathkeeper_audience=None,
-        )
-        install_settings(public_settings)
-        public_main = importlib.reload(main_module)
-        assert tenants_module.TenantIsolationMiddleware in [m.cls for m in public_main.app.user_middleware]
-        assert tenants_module.public_single_tenant_enabled() is True
-
-        gateway_settings = test_settings_factory(
-            public_single_tenant=True,
-            enforce_tenant_isolation=False,
-            auth_provider_type="none",
-            oathkeeper_jwks_url="https://gateway.test/jwks.json",
-            oathkeeper_issuer="https://gateway.test/",
-            oathkeeper_audience="template-test",
-        )
-        install_settings(gateway_settings)
-        gateway_main = importlib.reload(main_module)
-        assert tenants_module.TenantIsolationMiddleware not in [m.cls for m in gateway_main.app.user_middleware]
-        assert tenants_module.public_single_tenant_enabled() is False
+        fresh_main = importlib.reload(main_module)
+        tenant_stack = [tenants_module.TenantIsolationMiddleware] if tenant_registered else []
+        assert [m.cls for m in fresh_main.app.user_middleware] == [
+            LoggingMiddleware,
+            *tenant_stack,
+            fresh_main.AsyncRateLimitMiddleware,
+            main_module.CORSMiddleware,
+        ]
+        assert tenants_module.public_single_tenant_enabled() is tenant_registered
     finally:
         main_module.app = original_app
-        for module, original in zip(settings_modules, original_settings, strict=True):
-            monkeypatch.setattr(module, "settings", original)
 
 
 # COPIER:PUBLIC-END
