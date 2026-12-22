@@ -1,7 +1,8 @@
 # validate-template.yml - Validate template generation with different configurations
 #
 # This workflow ensures that templates generate working projects across
-# all supported configuration combinations (auth providers, features).
+# all supported configuration combinations (auth providers, features). The
+# publisher reuses it for every main run after application CI starts.
 #
 # Runs on:
 # - Push to main (when template-related files change)
@@ -64,12 +65,57 @@ jobs:
           chmod +x ./scripts/templatize.sh
           ./scripts/templatize.sh .templatized
 
+      - name: Create local copier source branch
+        run: |
+          cd .templatized
+          git init -q --initial-branch=copier
+          git add -A
+          git -c user.name="Copier validation" \
+            -c user.email="copier-validation@example.invalid" \
+            commit -q -m "Validate generated Copier source"
+
+          if [ "$(git branch --show-current)" != "copier" ]; then
+            echo "ERROR: Generated Copier source is not on the copier branch."
+            exit 1
+          fi
+
+          tree_files=$(git ls-tree -r --name-only HEAD)
+          for required in copier.yaml .github/workflows/ci.yml; do
+            if ! grep -Fxq "$required" <<< "$tree_files"; then
+              echo "ERROR: Generated Copier source is missing $required."
+              exit 1
+            fi
+          done
+
+          for excluded in .github/workflows/publish-template.yml .github/workflows/validate-template.yml uv.lock; do
+            if grep -Fxq "$excluded" <<< "$tree_files"; then
+              echo "ERROR: Generated Copier source unexpectedly contains $excluded."
+              exit 1
+            fi
+          done
+          if grep -Eq '(^|/)(uv\.lock|\.venv(/|$))' <<< "$tree_files"; then
+            echo "ERROR: Generated Copier source contains a lock file or virtual environment."
+            exit 1
+          fi
+
       - name: Install Copier
         run: pipx install copier
+
+      - name: Verify missing copier ref fails
+        run: |
+          if copier copy .templatized /tmp/missing-ref-project \
+            --vcs-ref missing-ref-does-not-exist \
+            --defaults --trust \
+            --data project_name="Missing Ref"; then
+            echo "ERROR: Copier accepted a missing source ref."
+            exit 1
+          fi
+          echo "Copier rejected the missing source ref as expected."
 
       - name: Generate project (${{ matrix.name }})
         run: |
           copier copy .templatized /tmp/test-project \
+            --vcs-ref copier \
             --defaults --trust \
             --data project_name="Test Project" \
             ${{ matrix.data_args }}

@@ -18,8 +18,11 @@ which features ship enabled.
   `publish-template.yml` GitHub Actions workflow) rewrites `fastapi_template`
   to `{{ project_slug }}` and publishes.
 - Production instances are generated with
-  `copier copy gh:mattwwarren/fastapi-template --vcs-ref copier` and kept in
-  sync via `copier update`.
+  `copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust` and
+  kept in sync via `copier update`. Review the template source before using
+  `--trust`, which allows Copier to execute template task code. Copier prompts
+  for `project_name` unless supplied with `--data project_name=...`, then
+  derives `project_slug` from it.
 
 Copier variables (`copier.yaml`) gate features rather than change
 architecture: `auth_enabled`/`auth_provider` (Ory, Auth0, Keycloak, Cognito),
@@ -395,7 +398,7 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
 1. **Single Postgres driver in the runtime path.** The application talks to Postgres exclusively via `asyncpg` (`pyproject.toml`: `"asyncpg>=0.31.0"`, used through the async SQLAlchemy engine in `fastapi_template/db/`); `psycopg[binary]` is a dev-only dependency used solely by `fastapi_template/tests/conftest.py` for synchronous per-worker test-database setup. Keeping a single driver in the request path avoids two connection-pooling/error-handling models coexisting in production code. (Relates to Invariant 1.)
 2. **Generated primitives are refreshed via CLI, never hand-edited.** `alembic/CLAUDE.md` states migration files are generated artifacts, never hand-edited — use the migration-creator agent or `devspace run alembic-revision`, enforced by `.claude/settings.json` deny rules. Regenerating via `alembic revision --autogenerate` keeps the artifact in sync with `SQLModel.metadata` instead of drifting from hand-patches. (Extends Invariant 4.)
 3. **Dependency ceilings carry an expiry, not just a floor.** A ceiling must pin a `# Why:` comment naming the tracking issue and the condition that lifts it. A ceiling without a named tracking issue and removal condition becomes permanent by default. Historical example: `pyproject.toml`'s dev group pinned `"ruff>=0.15.22,<0.16"` (#49/#50) until #60 lifted it once the underlying PLR0917 sites in `tests/conftest.py` and the 0.16 Markdown formatter were handled.
-4. **Generated output is CI-regenerated, never hand-maintained.** The `copier` branch is produced by `scripts/templatize.sh` and republished by `.github/workflows/publish-template.yml`; `.github/workflows/validate-template.yml` regenerates and boots the template across the supported config matrix on every relevant push/PR. Production instances track drift explicitly via `.copier-answers.yml`'s `_commit` field (see `INSTANCES.md`'s "Drift Checking" section) rather than silently diverging.
+4. **Generated output is CI-regenerated, never hand-maintained.** Each push to `main` starts application CI and `.github/workflows/validate-template.yml` independently of publisher concurrency. After both pass, `.github/workflows/publish-template.yml` publishes only if live `main` still matches the validated commit, using a lease to protect the observed `copier` tip. Maintainers can recover a failed or superseded publication by dispatching the workflow from `main`; both checks and freshness verification still apply. Production instances track drift explicitly via `.copier-answers.yml`'s `_commit` field (see `INSTANCES.md`'s "Drift Checking" section) rather than silently diverging.
 
 ## 8. Anti-patterns
 

@@ -25,6 +25,10 @@ A production-ready FastAPI microservice template with async database access, mul
 
 Use [Copier](https://copier.readthedocs.io/) to generate a new project:
 
+Review the template source before using `--trust`; it allows Copier to execute
+task code from the template. Without `--data project_name=...`, Copier prompts
+for the human-readable project name and derives `project_slug` from it.
+
 ### Quick Start
 
 ```bash
@@ -32,14 +36,20 @@ Use [Copier](https://copier.readthedocs.io/) to generate a new project:
 pipx install copier
 
 # Generate project with defaults
-copier copy gh:mattwwarren/fastapi-template --vcs-ref copier my-project
+copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-project
 
 # Generate with custom options
-copier copy gh:mattwwarren/fastapi-template --vcs-ref copier my-project \
+copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-project \
   --data project_name="My API Service" \
   --data auth_enabled=true \
   --data auth_provider=ory
 ```
+
+Each push to `main` runs application CI and template validation. The `copier`
+branch updates only when both pass and a final check confirms `main` still
+matches the validated commit. Maintainers can recover a failed or superseded
+publication by dispatching **Publish Copier Template** from `main`; the same
+checks still apply.
 
 ### Available Variables
 

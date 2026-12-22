@@ -1,7 +1,7 @@
 # ci.yml - CI workflow for running pre-commit checks and tests
 #
-# This workflow runs on all PRs to main and ensures code quality
-# through pre-commit hooks and the full test suite.
+# This workflow runs on pushes and PRs to main and can be reused by the Copier
+# publisher to require application checks before publishing a template.
 #
 # Tests use pytest-docker which automatically starts Postgres via
 # tests/docker-compose.yml - no k3d/DevSpace needed in CI.
@@ -9,6 +9,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
