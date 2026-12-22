@@ -157,9 +157,10 @@ Global exception handlers in `main.py` guarantee a uniform error envelope:
 Three layers, each fail-closed:
 
 1. **Authentication** (`core/auth.py`) — JWT middleware + dependencies;
-   provider-agnostic via configuration. In the Ory deployment variant,
-   Oathkeeper terminates auth at the gateway and identity arrives via
-   headers (`CurrentUserFromHeaders`).
+   provider-agnostic via configuration. The Ory gateway variant has two
+   separate backend contracts: HTTP `CurrentUserFromHeaders` consumes
+   Oathkeeper identity headers, while the optional `AuthMiddleware` validates
+   bearer JWTs. Header dependencies are not JWT middleware.
 2. **Tenant isolation** (`core/tenants.py`) — deny by default: endpoints
    opt into tenant context via `TenantDep`; services apply
    `add_tenant_filter` to queries; public endpoints must be explicitly
@@ -208,7 +209,45 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
   serialization helpers. Optional by construction: no Redis → no-ops.
   Caching is not a data-classification boundary by default — see
   Invariant 10.
-- **Realtime** (`realtime/`) — Socket.IO (JWT-authenticated) mounted at
+
+### Oathkeeper identity and realtime tenant selection
+
+Browsers send the Ory session cookie to Oathkeeper. Its `id_token` mutator
+forwards a signed bearer JWT to FastAPI. The backend verifies that JWT against
+the dedicated `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER`, and
+`OATHKEEPER_AUDIENCE` settings. Complete gateway settings enable this verifier
+even when `AUTH_PROVIDER_TYPE=none`; partial settings fail configuration
+validation.
+
+For HTTP, `CurrentUserFromHeaders` receives the trusted Kratos identity UUID
+from `X-User-ID`. Only when `X-Selected-Org` is present does it resolve that
+identity to the application `User.id` (401 if unmapped) and check database
+membership; the principal's `id` is then `User.id`. Without a selection there is
+no lookup and `id` stays the `X-User-ID` value. This dependency remains distinct
+from `AuthMiddleware`, which is opt-in and does not activate globally.
+
+For Socket.IO, the browser sends `auth: { org_id }` when connecting to
+`/ws/socket.io/`. FastAPI takes identity from the gateway `Authorization:
+Bearer` header, requires an explicit UUID selector, resolves the verified
+Kratos subject to an application user, and checks membership before joining
+`org:<org_id>`. A JWT organization claim, query parameter, or HTTP selector
+cannot replace the Socket.IO payload. If a gateway header is present, it wins;
+invalid gateway credentials never fall back to a payload token.
+
+Direct non-browser clients may continue using `auth.token` through the
+configured provider verifier. Their room remains based on the verified
+token's `org_id`; a client payload override is ignored. A valid direct token
+without an organization is accepted without joining a tenant room.
+
+The Socket.IO saved session's `user_id` is the verified Kratos subject. The
+membership check and gateway connection audit's `user_id` are the resolved
+application user UUID. React's `SocketProvider` must pass the selected
+organization from `getSelectedOrganization()` in the handshake auth payload;
+that browser change belongs to the companion react-template ticket. Live
+Oathkeeper proxy upgrade forwarding and deployed signing metadata belong to
+fastapi-template#124.
+
+- **Realtime** (`realtime/`) — Socket.IO mounted at
   `/ws`; uses Redis pub/sub as the cross-process message manager when
   `REDIS_URL` is set, in-memory otherwise. Event payloads are typed
   contracts (`realtime/contracts.py`) and their JSON schemas are exposed via

@@ -105,6 +105,21 @@ class Settings(BaseSettings):
         alias="AUTH_PROVIDER_ISSUER",
         description="Expected token issuer (iss claim) for JWT validation",
     )
+    oathkeeper_jwks_url: str | None = Field(
+        default=None,
+        alias="OATHKEEPER_JWKS_URL",
+        description="Public JWKS endpoint used to verify Oathkeeper id_token JWTs",
+    )
+    oathkeeper_issuer: str | None = Field(
+        default=None,
+        alias="OATHKEEPER_ISSUER",
+        description="Expected issuer for Oathkeeper id_token JWTs",
+    )
+    oathkeeper_audience: str | None = Field(
+        default=None,
+        alias="OATHKEEPER_AUDIENCE",
+        description="Expected audience for Oathkeeper id_token JWTs",
+    )
     jwt_algorithm: str = Field(
         default="RS256",
         alias="JWT_ALGORITHM",
@@ -325,6 +340,14 @@ class Settings(BaseSettings):
 
     def _validate_auth_config(self, errors: list[str], warnings: list[str]) -> None:
         """Validate authentication configuration."""
+        gateway_values = (self.oathkeeper_jwks_url, self.oathkeeper_issuer, self.oathkeeper_audience)
+        if any(value is not None for value in gateway_values) and not all(
+            isinstance(value, str) and bool(value.strip()) for value in gateway_values
+        ):
+            errors.append(
+                "OATHKEEPER_JWKS_URL, OATHKEEPER_ISSUER, and OATHKEEPER_AUDIENCE must be configured together"
+            )
+
         if self.auth_provider_type == "none":
             return
 
