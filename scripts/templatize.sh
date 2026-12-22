@@ -151,6 +151,38 @@ for conditional_file in \
     fi
 done
 
+# Keep ordinary auth/client tests independent of the generated public-mode
+# .env. The public single-tenant acceptance test uses a real production app and
+# does not request these shared client fixtures, so it still exercises the
+# rendered public settings unchanged.
+generated_test_conftest="${OUTPUT_DIR}/${TEMPLATE_VAR}/tests/conftest.py"
+if [[ -f "${generated_test_conftest}" ]]; then
+    conftest_tmp="${generated_test_conftest}.tmp"
+    awk '
+        /^SOCKET_TIMEOUT_SECONDS = 1$/ {
+            print
+            if (!inserted) {
+                print ""
+                print "# COPIER:PUBLIC-BEGIN"
+                print "@pytest.fixture(autouse=True)"
+                print "def ordinary_stack_settings(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:"
+                print "    \"\"\"Keep shared auth clients on the ordinary stack in generated public mode.\"\"\""
+                print "    client_fixtures = {\"client\", \"client_bypass_auth\", \"authenticated_client\"}"
+                print "    if client_fixtures.isdisjoint(request.fixturenames):"
+                print "        return"
+                print "    monkeypatch.setattr(app_settings, \"public_single_tenant\", False)"
+                print "    monkeypatch.setattr(app_settings, \"enforce_tenant_isolation\", True)"
+                print "# COPIER:PUBLIC-END"
+                inserted = 1
+            }
+            next
+        }
+        { print }
+        END { if (!inserted) exit 1 }
+    ' "${generated_test_conftest}" > "${conftest_tmp}"
+    mv "${conftest_tmp}" "${generated_test_conftest}"
+fi
+
 # Step 4: Update configuration files at project root
 echo -e "${GREEN}[4/6] Updating configuration files...${NC}"
 
