@@ -6,7 +6,7 @@ port="${PORT:-8000}"
 project_slug="${PROJECT_SLUG:-fastapi_template}"
 forwarded_allow_ips="${FORWARDED_ALLOW_IPS-10.42.0.0/16}"
 
-exec uv run uvicorn "${project_slug}.main:app" \
+exec /app/.venv/bin/uvicorn "${project_slug}.main:app" \
   --host "${host}" \
   --port "${port}" \
   --proxy-headers \
