@@ -311,6 +311,11 @@ class Settings(BaseSettings):
         return value
 
     @property
+    def logging_level_name(self) -> str:
+        """Return the normalized logging level name used by ``logging.yaml``."""
+        return self.log_level.strip().upper()
+
+    @property
     def cors_allowed_origins(self) -> list[str]:
         """Get parsed list of allowed CORS origins.
 

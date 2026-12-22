@@ -133,6 +133,13 @@ done < <(find "${OUTPUT_DIR}/fastapi_template" -name "*.py" -print0 2>/dev/null)
 
 echo "  Updated ${PY_COUNT} Python files in package"
 
+# The logging YAML holds an ext:// reference to the package settings singleton.
+LOGGING_CONFIG="${OUTPUT_DIR}/fastapi_template/core/logging.yaml"
+if [[ -f "${LOGGING_CONFIG}" ]]; then
+    sed -i "s/fastapi_template/${SED_REPLACEMENT}/g" "${LOGGING_CONFIG}"
+    echo "  Updated: fastapi_template/core/logging.yaml"
+fi
+
 # Step 3: Rename fastapi_template/ to {{ project_slug }}/
 echo -e "${GREEN}[3/6] Renaming package directory...${NC}"
 
