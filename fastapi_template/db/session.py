@@ -64,6 +64,9 @@ def create_db_engine(
         echo: Echo SQL statements to logs
         pool: Connection pool configuration (uses defaults if not specified)
 
+    Bound parameter values are hidden from SQLAlchemy statement logs and
+    formatted exceptions.
+
     Returns:
         Configured async SQLAlchemy engine
 
@@ -79,6 +82,7 @@ def create_db_engine(
     return create_async_engine(
         database_url,
         echo=echo,
+        hide_parameters=True,
         pool_size=pool_config.size,
         max_overflow=pool_config.max_overflow,
         pool_timeout=pool_config.timeout,
