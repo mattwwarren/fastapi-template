@@ -12,7 +12,7 @@ a critical security boundary. These tests ensure:
 
 from collections.abc import AsyncGenerator
 from http import HTTPStatus
-from typing import cast
+from typing import assert_type, cast
 from uuid import UUID
 
 import pytest
@@ -21,6 +21,7 @@ from fastapi_pagination import add_pagination
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 
@@ -32,6 +33,9 @@ from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
+from fastapi_template.services.organization_service import (
+    list_users_for_organizations as service_list_users_for_organizations,
+)
 
 # Test constants
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
@@ -305,6 +309,7 @@ class TestQueryFilterVerification:
         stmt_filtered = add_tenant_filter(
             stmt, tenant_context, cast(ColumnElement[UUID], col(Document.organization_id))
         )
+        assert_type(stmt_filtered, Select[tuple[Document]])
 
         # Execute and verify
         result = await session.execute(stmt_filtered)
@@ -525,7 +530,7 @@ class TestScopedLists:
         session.add(Membership(user_id=user_a.id, organization_id=org_c_without_user.id))
         await session.commit()
         headers = {"X-Test-User-ID": str(user_a.id), "X-Test-Org-ID": str(org_a.id)}
-        real_lookup = organizations_api.list_users_for_organizations
+        real_lookup = service_list_users_for_organizations
         expansion_reached = False
 
         async def revoke_and_expand(

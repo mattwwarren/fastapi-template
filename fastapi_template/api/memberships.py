@@ -10,10 +10,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import col
 
 from fastapi_template.core import tenants as tenant_core
-from fastapi_template.core.activity_logging import ActivityAction, log_activity_decorator
+from fastapi_template.core.activity_logging import log_activity_decorator
 from fastapi_template.core.pagination import ParamsDep
 from fastapi_template.core.permissions import RequireAdmin, RequireOwner
 from fastapi_template.db.session import SessionDep
+from fastapi_template.models.activity_log import ActivityAction
 from fastapi_template.models.membership import (
     Membership,
     MembershipCreate,
@@ -89,7 +90,8 @@ async def list_memberships_endpoint(
     if is_shared_tenant:
         statement = statement.where(col(Membership.organization_id) == tenant.organization_id)
     # COPIER:PUBLIC-END
-    return await apaginate(session, statement, params)
+    page: Page[MembershipRead] = await apaginate(session, statement, params)
+    return page
 
 
 @router.patch("/{membership_id}", response_model=MembershipRead)

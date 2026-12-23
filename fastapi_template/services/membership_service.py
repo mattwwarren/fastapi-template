@@ -104,7 +104,10 @@ async def delete_membership(session: AsyncSession, membership: Membership) -> in
     # Use explicit DELETE statement to get rowcount for race condition handling.
     # AsyncSession.execute() is typed as returning Result, but a DML statement yields a
     # CursorResult at runtime — cast to read .rowcount without an attr-defined ignore.
-    result = cast(CursorResult, await session.execute(delete(Membership).where(col(Membership.id) == membership.id)))
+    result = cast(
+        CursorResult[tuple[object, ...]],
+        await session.execute(delete(Membership).where(col(Membership.id) == membership.id)),
+    )
     await session.flush()
 
     # Only decrement gauge if we actually deleted a row

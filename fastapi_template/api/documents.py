@@ -35,7 +35,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 
 from fastapi_template.core import tenants as tenant_core
-from fastapi_template.core.activity_logging import ActivityAction, log_activity_decorator
+from fastapi_template.core.activity_logging import log_activity_decorator
 from fastapi_template.core.config import settings
 from fastapi_template.core.metrics import (
     database_query_duration_seconds,
@@ -48,6 +48,7 @@ from fastapi_template.core.storage import (
     get_storage_service,
 )
 from fastapi_template.db.session import SessionDep
+from fastapi_template.models.activity_log import ActivityAction
 from fastapi_template.models.document import Document, DocumentRead
 
 router = APIRouter(prefix="/documents", tags=["documents"])

@@ -42,9 +42,9 @@ def test_settings_factory() -> Callable[..., Settings]:
         Callable that accepts keyword arguments for Settings fields
     """
 
-    def _factory(**overrides: dict) -> Settings:
+    def _factory(**overrides: object) -> Settings:
         # Build field dictionary with test defaults
-        fields = {
+        fields: dict[str, object] = {
             "database_url": "postgresql+asyncpg://app:app@localhost:5432/app_test",
             "environment": "test",
             "log_level": "debug",

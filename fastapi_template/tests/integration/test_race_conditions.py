@@ -2,6 +2,7 @@
 
 import asyncio
 from http import HTTPStatus
+from typing import Any
 
 import pytest
 from httpx import AsyncClient, Response
@@ -293,8 +294,8 @@ async def test_concurrent_membership_deletion(
 @pytest.mark.asyncio
 async def test_role_check_during_role_change(
     authenticated_client: AsyncClient,
-    test_user: dict,
-    test_organization: dict,
+    test_user: dict[str, Any],
+    test_organization: dict[str, Any],
 ) -> None:
     """Test that permission checks are consistent during role changes.
 

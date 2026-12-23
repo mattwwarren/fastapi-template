@@ -185,7 +185,7 @@ Run these commands to verify readiness:
 ```bash
 # Code quality checks
 uv run ruff check .              # Expected: 0 violations
-uv run mypy .                    # Expected: 0 errors
+uv run mypy .                    # Expected: 0 errors; pyproject.toml enables strict mode
 
 # Test suite
 uv run pytest -v                 # Expected: 152/152 passing

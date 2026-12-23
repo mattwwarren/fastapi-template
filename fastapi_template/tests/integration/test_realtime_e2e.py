@@ -61,7 +61,8 @@ def _find_free_port() -> int:
     """Find a free TCP port on localhost."""
     with stdlib_socket.socket(stdlib_socket.AF_INET, stdlib_socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+        port: int = s.getsockname()[1]
+        return port
 
 
 def _build_server_app(redis_url: str) -> tuple[socketio.ASGIApp, socketio.AsyncServer]:

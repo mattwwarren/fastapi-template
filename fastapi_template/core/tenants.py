@@ -203,7 +203,7 @@ def _extract_org_id_from_jwt(current_user: object) -> UUID | None:
         UUID if found in JWT claims, None otherwise
     """
     if hasattr(current_user, "organization_id") and current_user.organization_id:
-        organization_id = current_user.organization_id
+        organization_id: UUID = current_user.organization_id
         LOGGER.debug("Extracted tenant from JWT claims: %s", str(organization_id))
         return organization_id
     return None
@@ -360,7 +360,7 @@ async def _dispatch_shared_tenant_request(
     request: Request,
     call_next: Callable[[Request], Awaitable[Response]],
 ) -> Response:
-    current_user = getattr(request.state, "user", None)
+    current_user: auth_module.CurrentUser | None = getattr(request.state, "user", None)
     if current_user:
         tenant_context, error_response = await _validate_tenant_context(request, current_user)
         if error_response:
@@ -455,7 +455,7 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         # Get authenticated user from AuthMiddleware
-        current_user = getattr(request.state, "user", None)
+        current_user: auth_module.CurrentUser | None = getattr(request.state, "user", None)
         if not current_user:
             missing_auth_msg = "Authentication required for tenant-isolated endpoint"
             LOGGER.warning("Tenant isolation check failed: no authenticated user")
@@ -502,7 +502,7 @@ def get_tenant_context(request: Request) -> TenantContext:
             # User has been verified as member of this organization
             ...
     """
-    tenant = getattr(request.state, "tenant", None)
+    tenant: TenantContext | None = getattr(request.state, "tenant", None)
     if not tenant:
         missing_tenant_msg = "Tenant context required but not available"
         raise HTTPException(
@@ -527,11 +527,11 @@ def get_tenant_context(request: Request) -> TenantContext:
 TenantDep = Annotated[TenantContext, Depends(get_tenant_context)]
 
 
-def add_tenant_filter(
-    statement: Select,
+def add_tenant_filter[RowT: tuple[object, ...]](
+    statement: Select[RowT],
     tenant: TenantContext,
     organization_column: ColumnElement[UUID],
-) -> Select:
+) -> Select[RowT]:
     """Add tenant isolation filter to SQLAlchemy query.
 
     This helper ensures all queries are scoped to the current tenant's organization.

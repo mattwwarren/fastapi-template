@@ -318,8 +318,10 @@ class AsyncRateLimitMiddleware(BaseHTTPMiddleware):
         )
         if exception_handler is not None and exc is not None:
             if iscoroutinefunction(exception_handler):
-                return await exception_handler(request, exc)
-            return exception_handler(request, exc)
+                async_response: Response = await exception_handler(request, exc)
+                return async_response
+            sync_response: Response = exception_handler(request, exc)
+            return sync_response
 
         response = await call_next(request)
         if should_inject_headers:

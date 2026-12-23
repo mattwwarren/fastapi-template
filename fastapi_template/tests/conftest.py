@@ -42,7 +42,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel, col
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
 from fastapi_template.core.auth import (
@@ -97,7 +97,8 @@ def ordinary_app_stack(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     monkeypatch.setattr(app_settings, "public_single_tenant", False)
     monkeypatch.setattr(app_settings, "enforce_tenant_isolation", True)
     registered = list(app.user_middleware)
-    app.user_middleware = [m for m in registered if m.cls is not PublicTenantMiddleware]
+    public_tenant_middleware_cls: object = PublicTenantMiddleware
+    app.user_middleware = [m for m in registered if m.cls is not public_tenant_middleware_cls]
     app.middleware_stack = None
     yield
     app.user_middleware = registered
@@ -614,7 +615,7 @@ class TestAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(
         self,
         request: Request,
-        call_next: Any,  # noqa: ANN401
+        call_next: RequestResponseEndpoint,
     ) -> Response:
         """Inject test user and tenant context into request state.
 
@@ -731,7 +732,8 @@ async def client_bypass_auth(
     app.middleware_stack = None
 
     # Remove AuthMiddleware if present and add TestAuthMiddleware that injects test user
-    app.user_middleware = [m for m in app.user_middleware if m.cls != AuthMiddleware]
+    auth_middleware_cls: object = AuthMiddleware
+    app.user_middleware = [m for m in app.user_middleware if m.cls != auth_middleware_cls]
     app.add_middleware(TestAuthMiddleware)
 
     # Need to rebuild the middleware stack
@@ -858,7 +860,8 @@ async def client(
     app.middleware_stack = None
 
     # Remove AuthMiddleware if present and add TestAuthMiddleware that injects test user
-    app.user_middleware = [m for m in app.user_middleware if m.cls != AuthMiddleware]
+    auth_middleware_cls: object = AuthMiddleware
+    app.user_middleware = [m for m in app.user_middleware if m.cls != auth_middleware_cls]
     app.add_middleware(TestAuthMiddleware)
 
     # Need to rebuild the middleware stack
@@ -895,7 +898,9 @@ async def test_user(client: AsyncClient) -> dict[str, Any]:
         },
     )
     assert response.status_code == HTTPStatus.CREATED
-    return response.json()
+    user_data = response.json()
+    assert isinstance(user_data, dict)
+    return user_data
 
 
 @pytest.fixture
@@ -910,13 +915,15 @@ async def test_organization(client: AsyncClient) -> dict[str, Any]:
         json={"name": "Test Organization"},
     )
     assert response.status_code == HTTPStatus.CREATED
-    return response.json()
+    organization_data = response.json()
+    assert isinstance(organization_data, dict)
+    return organization_data
 
 
 @pytest.fixture
 async def multiple_users(client: AsyncClient) -> list[dict[str, Any]]:
     """Create multiple test users with varying data."""
-    users = []
+    users: list[dict[str, Any]] = []
     for i in range(3):
         response = await client.post(
             "/users",
@@ -926,7 +933,9 @@ async def multiple_users(client: AsyncClient) -> list[dict[str, Any]]:
             },
         )
         assert response.status_code == HTTPStatus.CREATED
-        users.append(response.json())
+        user_data = response.json()
+        assert isinstance(user_data, dict)
+        users.append(user_data)
     return users
 
 

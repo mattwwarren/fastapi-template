@@ -16,7 +16,8 @@ import fastapi_template.tests.conftest as test_conftest
 
 
 def _project_name(testrun_uid: str) -> str:
-    return inspect.unwrap(test_conftest.docker_compose_project_name)(testrun_uid=testrun_uid)
+    project_name: str = inspect.unwrap(test_conftest.docker_compose_project_name)(testrun_uid=testrun_uid)
+    return project_name
 
 
 def _services_generator(
@@ -27,7 +28,7 @@ def _services_generator(
     docker_cleanup: str | Sequence[str] = "down --volumes",
 ) -> Generator[Services]:
     docker_services = inspect.unwrap(test_conftest.docker_services)
-    return docker_services(
+    services: Generator[Services] = docker_services(
         docker_compose_command="docker compose",
         docker_compose_file="docker-compose.yml",
         docker_compose_project_name=project_name,
@@ -35,6 +36,7 @@ def _services_generator(
         docker_cleanup=docker_cleanup,
         tmp_path_factory=tmp_path_factory,
     )
+    return services
 
 
 def _finish_services(generator: Generator[Services]) -> None:

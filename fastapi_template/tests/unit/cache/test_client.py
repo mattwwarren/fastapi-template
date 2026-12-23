@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import typing
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, ClassVar, Literal, NamedTuple, NewType, TypedDict, TypeVar
@@ -13,7 +14,8 @@ import pytest
 import typing_extensions
 from pydantic import BaseModel, JsonValue, computed_field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
-from redis.asyncio import Redis
+from redis.asyncio import BlockingConnectionPool, Redis
+from redis.asyncio.connection import ConnectionPoolInterface
 
 from fastapi_template.cache import client as cache_client
 from fastapi_template.cache.client import (
@@ -378,15 +380,18 @@ class _SafeStructuredProjection(BaseModel):
 
 
 def _hits(resource_type: str) -> float:
-    return cache_hits_total.labels(resource_type=resource_type)._value.get()
+    value: float = cache_hits_total.labels(resource_type=resource_type)._value.get()
+    return value
 
 
 def _misses(resource_type: str) -> float:
-    return cache_misses_total.labels(resource_type=resource_type)._value.get()
+    value: float = cache_misses_total.labels(resource_type=resource_type)._value.get()
+    return value
 
 
 def _errors(resource_type: str, operation: str) -> float:
-    return cache_errors_total.labels(resource_type=resource_type, operation=operation)._value.get()
+    value: float = cache_errors_total.labels(resource_type=resource_type, operation=operation)._value.get()
+    return value
 
 
 # --------------------------------------------------------------------------- #
@@ -396,7 +401,7 @@ class TestCreateRedisClient:
     async def test_returns_none_when_url_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_url", None)
         from_url = MagicMock()
-        monkeypatch.setattr(cache_client.BlockingConnectionPool, "from_url", from_url)
+        monkeypatch.setattr(BlockingConnectionPool, "from_url", from_url)
 
         result = await create_redis_client()
 
@@ -407,7 +412,7 @@ class TestCreateRedisClient:
     async def test_returns_client_when_ping_succeeds(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_url", "redis://user:pw@localhost:6379/0")
         pool = object()
-        monkeypatch.setattr(cache_client.BlockingConnectionPool, "from_url", MagicMock(return_value=pool))
+        monkeypatch.setattr(BlockingConnectionPool, "from_url", MagicMock(return_value=pool))
         fake_client = AsyncMock()
         from_pool = MagicMock(return_value=fake_client)
         monkeypatch.setattr("fastapi_template.cache.client.Redis.from_pool", from_pool)
@@ -425,7 +430,7 @@ class TestCreateRedisClient:
     async def test_returns_none_when_ping_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_url", "redis://localhost:6379/0")
         pool = object()
-        monkeypatch.setattr(cache_client.BlockingConnectionPool, "from_url", MagicMock(return_value=pool))
+        monkeypatch.setattr(BlockingConnectionPool, "from_url", MagicMock(return_value=pool))
         fake_client = AsyncMock()
         fake_client.ping.side_effect = ConnectionError("boom")
         from_pool = MagicMock(return_value=fake_client)
@@ -444,7 +449,7 @@ class TestCreateRedisClient:
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_pool_timeout", 42)
         pool = object()
         from_url = MagicMock(return_value=pool)
-        monkeypatch.setattr(cache_client.BlockingConnectionPool, "from_url", from_url)
+        monkeypatch.setattr(BlockingConnectionPool, "from_url", from_url)
         from_pool = MagicMock(return_value=AsyncMock())
         monkeypatch.setattr("fastapi_template.cache.client.Redis.from_pool", from_pool)
 
@@ -473,7 +478,9 @@ class TestCreateRedisClient:
 
         assert client is not None
         try:
-            decoded = client.connection_pool.get_encoder().decode(b"payload")
+            connection_pool: ConnectionPoolInterface = client.connection_pool
+            decode: Callable[[bytes], str | bytes] = connection_pool.get_encoder().decode
+            decoded = decode(b"payload")
             assert isinstance(decoded, str) is expected_decode_responses
         finally:
             await client.aclose()
