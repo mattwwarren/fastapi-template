@@ -20,7 +20,7 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator
 from functools import cache
-from typing import TYPE_CHECKING, Annotated, ForwardRef, Literal, TypeAliasType, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, ForwardRef, Literal, TypeAliasType, TypeVar, get_args, get_origin
 from uuid import UUID
 
 import typing_extensions
@@ -155,6 +155,9 @@ def _child_annotations(annotation: object) -> list[object]:
         return [annotation.__value__]
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
         return _model_field_annotations(annotation)
+    if isinstance(annotation, TypeVar):
+        # An unparametrized generic serializes through whichever of these is set.
+        return [annotation.__bound__, *annotation.__constraints__, annotation.__default__]
 
     origin = get_origin(annotation)
     args = get_args(annotation)
@@ -181,8 +184,8 @@ def _pii_refusal_reason(model_class: type[BaseModel]) -> str | None:
 
     while pending:
         annotation = pending.popleft()
-        # Classes and type aliases are the nodes that can recur; expand each once.
-        if isinstance(annotation, (type, *_TYPE_ALIASES)):
+        # Classes, type variables and type aliases can recur; expand each once.
+        if isinstance(annotation, (type, TypeVar, *_TYPE_ALIASES)):
             if annotation in visited:
                 continue
             visited.add(annotation)

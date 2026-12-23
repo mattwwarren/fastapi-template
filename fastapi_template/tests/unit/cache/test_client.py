@@ -173,6 +173,26 @@ class _ComputedPiiWrapper(BaseModel):
         return _PiiSample(id=1, ssn="nested-secret")
 
 
+class _BoundGeneric[T: _PiiSample](BaseModel):
+    item: T
+
+
+class _ConstrainedGeneric[T: (_Sample, _PiiSample)](BaseModel):
+    item: T
+
+
+class _DefaultGeneric[T = _PiiSample](BaseModel):
+    item: T
+
+
+class _ForwardBoundGeneric[T: "_Sample"](BaseModel):
+    item: T
+
+
+class _UnboundGeneric[T](BaseModel):
+    item: T
+
+
 def _hits(resource_type: str) -> float:
     return cache_hits_total.labels(resource_type=resource_type)._value.get()
 
@@ -503,6 +523,32 @@ class TestCacheSetPiiEnforcement:
             await cache_set(redis_mock, "user", "computed", _ComputedPiiWrapper())
 
         redis_mock.set.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _BoundGeneric.model_validate({"item": {"id": 1, "ssn": "nested-secret"}}),
+            _ConstrainedGeneric.model_validate({"item": {"id": 1, "name": "safe arm"}}),
+            _DefaultGeneric.model_validate({"item": {"id": 1, "ssn": "nested-secret"}}),
+        ],
+        ids=["bound", "constraints", "default"],
+    )
+    async def test_type_variable_naming_pii_model_is_refused(self, redis_mock: AsyncMock, wrapper: BaseModel) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "typevar", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_string_type_variable_bound_is_refused_as_unresolved(self, redis_mock: AsyncMock) -> None:
+        wrapper: BaseModel = _ForwardBoundGeneric.model_validate({"item": {"id": 1, "name": "a"}})
+
+        with pytest.raises(CachePiiViolationError, match="could not be resolved"):
+            await cache_set(redis_mock, "user", "forward-bound", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_unbound_type_variable_caches_normally(self, redis_mock: AsyncMock) -> None:
+        assert await cache_set(redis_mock, "user", "unbound", _UnboundGeneric(item=1)) is True
 
     async def test_unmarked_nested_projection_caches_normally(self, redis_mock: AsyncMock) -> None:
         projection = _SafeProjection(payload=_Sample(id=4, name="redacted"))
