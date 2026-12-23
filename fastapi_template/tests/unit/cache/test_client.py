@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import typing_extensions
-from pydantic import BaseModel
+from pydantic import BaseModel, computed_field
 
 from fastapi_template.cache import client as cache_client
 from fastapi_template.cache.client import (
@@ -163,6 +163,14 @@ class _RecursiveAliasWrapper(BaseModel):
 
 class _SafeAliasWrapper(BaseModel):
     tree: _SafeTree
+
+
+class _ComputedPiiWrapper(BaseModel):
+    # computed_field wraps a plain method in a property itself; stacking
+    # @property under it is something mypy cannot type.
+    @computed_field
+    def owner(self) -> _PiiSample:
+        return _PiiSample(id=1, ssn="nested-secret")
 
 
 def _hits(resource_type: str) -> float:
@@ -489,6 +497,12 @@ class TestCacheSetPiiEnforcement:
 
     async def test_recursive_safe_type_alias_caches_normally(self, redis_mock: AsyncMock) -> None:
         assert await cache_set(redis_mock, "user", "tree", _SafeAliasWrapper(tree=[[1]])) is True
+
+    async def test_computed_field_returning_pii_model_is_refused(self, redis_mock: AsyncMock) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "computed", _ComputedPiiWrapper())
+
+        redis_mock.set.assert_not_called()
 
     async def test_unmarked_nested_projection_caches_normally(self, redis_mock: AsyncMock) -> None:
         projection = _SafeProjection(payload=_Sample(id=4, name="redacted"))

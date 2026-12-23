@@ -137,7 +137,10 @@ def _model_field_annotations(model_class: type[BaseModel]) -> list[object]:
         raise_errors=False, _parent_namespace_depth=0
     ):
         raise _UnresolvedAnnotationError
-    return [field.annotation for field in model_class.model_fields.values()]
+    return [
+        *(field.annotation for field in model_class.model_fields.values()),
+        *(computed.return_type for computed in model_class.model_computed_fields.values()),
+    ]
 
 
 def _is_marked(annotation: object) -> bool:
