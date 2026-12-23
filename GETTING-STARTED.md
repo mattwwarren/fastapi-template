@@ -166,10 +166,9 @@ DevSpace builds Dockerfile target `dev` with locked development dependencies,
 including Ruff. Final target `runtime` keeps `UV_NO_DEV=1` and omits them.
 Rebuild after Dockerfile or dependency changes with `devspace build`, then restart `devspace dev`; parent workspaces supplying this image must select target `dev`.
 
-Both DevSpace spellings take one positional message; `--` is optional. Locally use `uv run`:
+The DevSpace revision command takes one positional message; `--` is optional. Locally use `uv run`:
 
 ```bash
-devspace run alembic:revision -- "add <model>"
 devspace run alembic-revision -- "add <model>"
 uv run alembic revision --autogenerate -m "add <model>"
 ```

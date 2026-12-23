@@ -13,8 +13,7 @@ Checklist for adding a new resource:
 
 3. Generate a migration
    - Locally: ``uv run alembic revision --autogenerate -m "add <model>"``.
-   - In DevSpace: ``devspace run alembic:revision -- "add <model>"`` (or
-     ``devspace run alembic-revision -- "add <model>"``).
+   - In DevSpace: ``devspace run alembic-revision -- "add <model>"``.
    - See `GETTING-STARTED.md` for the optional Ruff post-write hook and direct
      revision-format check.
    - Review the migration and ensure constraints/indexes are included.

@@ -139,13 +139,13 @@ commands:
         echo ""
         echo "Cluster ${CLUSTER_NAME} ready."
         echo "Next: run 'devspace deploy' or 'devspace dev'"
-  alembic-revision: &alembic_revision
+  alembic-revision:
     description: "Generate an Alembic migration with a positional message (optional -- separator)"
     command: bash
     args:
       - -c
       - |
-        usage='Usage: devspace run {alembic:revision|alembic-revision} [--] "your message"'
+        usage='Usage: devspace run alembic-revision [--] "your message"'
         if [ "$1" = "--" ]; then
           shift
         fi
@@ -159,7 +159,6 @@ commands:
           --label-selector "app.kubernetes.io/name=devspace-app" \
           -- sh -lc 'uv run alembic revision --autogenerate -m "$1"' _ "$1"
       - --
-  "alembic:revision": *alembic_revision
   alembic-upgrade:
     description: "Run Alembic migrations against the dev cluster"
     command: bash

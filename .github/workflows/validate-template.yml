@@ -567,10 +567,12 @@ jobs:
           uv run --no-project --with pyyaml python - <<'PY'
           import json
           import os
-          from pathlib import Path
+          import re
           import shutil
           import subprocess
           import tempfile
+          from pathlib import Path
+
           import yaml
 
           root = Path.cwd()
@@ -583,6 +585,16 @@ jobs:
               raise SystemExit("DevSpace naming or variable references changed unexpectedly")
           if config["images"]["app"].get("target") != "dev":
               raise SystemExit("Generated DevSpace app image must select the dev Dockerfile target")
+          command_name_pattern = re.compile(r"^(([a-z0-9][a-z0-9\-_]*[a-z0-9])|([a-z0-9]))$")
+          command_names = config.get("commands", {})
+          if not isinstance(command_names, dict):
+              raise SystemExit("Generated DevSpace commands must be a mapping")
+          invalid_command_names = [
+              name for name in command_names
+              if not isinstance(name, str) or command_name_pattern.fullmatch(name) is None
+          ]
+          if invalid_command_names:
+              raise SystemExit(f"Generated DevSpace command names are invalid: {invalid_command_names!r}")
           if config["deployments"]["backend"]["helm"]["values"]["containers"][0]["image"] != "${runtime.images.app.image}:${runtime.images.app.tag}":
               raise SystemExit("Backend deployment no longer uses the built image")
           if "test_project/tests/integration/" not in config["pipelines"]["integration-tests"]["run"]:
@@ -689,10 +701,18 @@ jobs:
                   check(script, args, "arg-cluster", "arg-namespace")
 
           def check_revision_commands():
-              usage = 'Usage: devspace run {alembic:revision|alembic-revision} [--] "your message"'
-              aliases = ("alembic:revision", "alembic-revision")
-              commands = [config.get("commands", {}).get(name) for name in aliases]
-              if commands[0] != commands[1] or commands[0]["description"] != "Generate an Alembic migration with a positional message (optional -- separator)" or usage not in commands[0]["args"][1]:
+              usage = 'Usage: devspace run alembic-revision [--] "your message"'
+              command_name = "alembic-revision"
+              command = config.get("commands", {}).get(command_name)
+              if not isinstance(command, dict):
+                  raise SystemExit("DevSpace revision command is missing")
+              args = command.get("args")
+              if (
+                  command.get("description") != "Generate an Alembic migration with a positional message (optional -- separator)"
+                  or not isinstance(args, list)
+                  or len(args) < 2
+                  or usage not in args[1]
+              ):
                   raise SystemExit("DevSpace revision command has an unexpected Bash argument vector or usage message")
               bash = shutil.which("bash")
               with tempfile.TemporaryDirectory() as directory:
@@ -700,29 +720,29 @@ jobs:
                   path.mkdir()
                   log = path / "calls.bin"
                   stub = path / "devspace"
+                  # NUL-delimit each argument so a split message cannot look intact in the log.
                   stub.write_text(f'#!{bash}\nprintf "%s\\000" "$@" > "$STUB_LOG"\nexit "$DEVSPACE_EXIT_CODE"\n')
                   stub.chmod(0o755)
                   env = {**os.environ, "PATH": str(path), "STUB_LOG": str(log), "NAMESPACE": "test-namespace"}
 
-                  def calls(alias, arguments, status=0):
+                  def calls(arguments, status=0):
                       log.write_bytes(b"")
-                      result = subprocess.run([bash, *config["commands"][alias]["args"], *arguments], cwd=root, env={**env, "DEVSPACE_EXIT_CODE": str(status)}, capture_output=True)
+                      result = subprocess.run([bash, *args, *arguments], cwd=root, env={**env, "DEVSPACE_EXIT_CODE": str(status)}, capture_output=True)
                       return result, log.read_bytes().split(b"\0")[:-1]
 
-                  def check(alias, arguments, message, status=0):
-                      result, recorded = calls(alias, arguments, status)
+                  def check(arguments, message, status=0):
+                      result, recorded = calls(arguments, status)
                       expected = [b"enter", b"--container", b"api", b"--namespace", b"test-namespace", b"--label-selector", b"app.kubernetes.io/name=devspace-app", b"--", b"sh", b"-lc", b'uv run alembic revision --autogenerate -m "$1"', b"_", message.encode()]
                       if result.returncode != status or recorded != expected:
-                          raise SystemExit(f"{alias} did not preserve the revision message as one argument: {result.stderr!r}, {recorded!r}")
+                          raise SystemExit(f"{command_name} did not preserve the revision message as one argument: {result.stderr!r}, {recorded!r}")
 
-                  for alias in aliases:
-                      for arguments, message in ((["--", "x"], "x"), (["a multiword message"], "a multiword message"), (["x"], "x")):
-                          check(alias, arguments, message)
-                      check(alias, ["failed container command"], "failed container command", status=23)
-                      for arguments in ([], [""], ["--"]):
-                          result, recorded = calls(alias, arguments)
-                          if result.returncode != 1 or result.stderr.decode() != usage + "\n" or recorded:
-                              raise SystemExit(f"{alias} did not reject an empty message before entering DevSpace")
+                  for arguments, message in ((["--", "x"], "x"), (["a multiword message"], "a multiword message"), (["x"], "x")):
+                      check(arguments, message)
+                  check(["failed container command"], "failed container command", status=23)
+                  for arguments in ([], [""], ["--"]):
+                      result, recorded = calls(arguments)
+                      if result.returncode != 1 or result.stderr.decode() != usage + "\n" or recorded:
+                          raise SystemExit(f"{command_name} did not reject an empty message before entering DevSpace")
 
           check_revision_commands()
           PY
