@@ -47,14 +47,13 @@ Usage:
 
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Annotated, Any
+from typing import Annotated, Protocol, Self
 from uuid import UUID
 
 from fastapi import Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -527,7 +526,13 @@ def get_tenant_context(request: Request) -> TenantContext:
 TenantDep = Annotated[TenantContext, Depends(get_tenant_context)]
 
 
-def add_tenant_filter[StatementT: Select[Any]](
+class _TenantFilterStatement(Protocol):
+    """SQLAlchemy statement shape needed to add a tenant predicate."""
+
+    def where(self, *whereclause: ColumnElement[bool]) -> Self: ...
+
+
+def add_tenant_filter[StatementT: _TenantFilterStatement](
     statement: StatementT,
     tenant: TenantContext,
     organization_column: ColumnElement[UUID],

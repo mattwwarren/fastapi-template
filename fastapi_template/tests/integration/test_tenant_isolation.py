@@ -26,7 +26,7 @@ from sqlmodel import col
 
 from fastapi_template.api import organizations as organizations_api
 from fastapi_template.api.routes import router as api_router
-from fastapi_template.core.tenants import TenantContext, add_tenant_filter
+from fastapi_template.core.tenants import TenantContext, _TenantFilterStatement, add_tenant_filter
 from fastapi_template.db.session import get_session
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
@@ -38,6 +38,16 @@ from fastapi_template.services.organization_service import (
 
 # Test constants
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+
+
+def _assert_tenant_filter_preserves_statement_type[StatementT: _TenantFilterStatement](
+    statement: StatementT,
+    tenant: TenantContext,
+    organization_column: ColumnElement[UUID],
+) -> StatementT:
+    filtered_statement = add_tenant_filter(statement, tenant, organization_column)
+    assert_type(filtered_statement, StatementT)
+    return filtered_statement
 
 
 @pytest.fixture
@@ -305,8 +315,13 @@ class TestQueryFilterVerification:
 
         # Apply filter to query
         stmt = select(Document)
-        stmt_filtered = add_tenant_filter(
+        stmt_filtered = _assert_tenant_filter_preserves_statement_type(
             stmt, tenant_context, cast(ColumnElement[UUID], col(Document.organization_id))
+        )
+        _assert_tenant_filter_preserves_statement_type(
+            select(col(Document.filename), col(Document.content_type)),
+            tenant_context,
+            cast(ColumnElement[UUID], col(Document.organization_id)),
         )
 
         # Execute and verify
