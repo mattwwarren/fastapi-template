@@ -27,6 +27,7 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Depends, FastAPI, Request
 from httpx import ASGITransport, AsyncClient
@@ -138,6 +139,21 @@ def gateway_signer(monkeypatch: pytest.MonkeyPatch) -> Generator[GatewayTokenSig
     monkeypatch.setattr(app_settings, "oathkeeper_audience", signer.audience)
     yield signer
     clear_jwks_cache()
+
+
+@pytest.fixture
+def rsa_key_pair_factory() -> Callable[[], tuple[rsa.RSAPrivateKey, str]]:
+    """Generate independent signing keys with their PEM-encoded public halves."""
+
+    def create_key_pair() -> tuple[rsa.RSAPrivateKey, str]:
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public_pem = private_key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return private_key, public_pem.decode()
+
+    return create_key_pair
 
 
 @pytest.fixture
