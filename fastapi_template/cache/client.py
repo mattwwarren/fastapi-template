@@ -17,6 +17,7 @@ path -- mirroring the "REDIS_URL absent -> feature disabled" convention that
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from collections import deque
 from collections.abc import AsyncGenerator
@@ -209,6 +210,33 @@ def _child_annotations(annotation: object) -> list[object]:
     return children
 
 
+def _resolve_alias_reference(reference: str | ForwardRef, module_name: str) -> object:
+    """Evaluate a name or expression written as a string inside a type alias value.
+
+    Recursive aliases such as ``pydantic.JsonValue`` can only refer to
+    themselves this way. Only the alias's own module namespace is used.
+    """
+
+    def holder() -> None: ...
+
+    text = reference.__forward_arg__ if isinstance(reference, ForwardRef) else reference
+    holder.__annotations__ = {"return": text}
+    try:
+        namespace = vars(sys.modules[module_name])
+        return get_type_hints(holder, globalns=namespace, include_extras=True)["return"]
+    except Exception as exc:  # evaluating an expression can raise anything
+        raise _UnresolvedAnnotationError from exc
+
+
+def _reference_module(annotation: object, inherited: str | None) -> str | None:
+    """Return the module that string references under ``annotation`` belong to."""
+    if isinstance(annotation, _TYPE_ALIASES):
+        return annotation.__module__
+    if isinstance(annotation, (type, TypeVar, NewType)):
+        return None
+    return inherited
+
+
 def _is_marked(annotation: object) -> bool:
     return isinstance(annotation, type) and issubclass(annotation, BaseModel) and getattr(annotation, "pii", False)
 
@@ -222,16 +250,24 @@ def _pii_refusal_reason(model_class: type[BaseModel]) -> str | None:
     models and pydantic dataclasses, field types of dataclasses, TypedDicts and
     NamedTuples (including generic arguments inherited from their bases),
     containers and unions, type aliases, ``NewType`` and type variable bounds,
-    constraints and defaults. An annotation that cannot be resolved is a
-    refusal, never a pass. Each root result is cached only after its complete
+    constraints and defaults. Strings inside a type alias value are resolved
+    against the alias's module; elsewhere, including a string type variable
+    bound or constraint, they are unresolved. An annotation that cannot be
+    resolved is a refusal, never a pass. Each root result is cached only after its complete
     walk, which keeps recursive schemas from publishing provisional results
     for other model types.
     """
-    pending: deque[object] = deque([model_class])
+    # Each entry carries the module for string references, set inside alias values.
+    pending: deque[tuple[object, str | None]] = deque([(model_class, None)])
     visited: set[object] = set()
 
     while pending:
-        annotation = pending.popleft()
+        annotation, module_name = pending.popleft()
+        if module_name is not None and isinstance(annotation, str | ForwardRef):
+            try:
+                annotation = _resolve_alias_reference(annotation, module_name)
+            except _UnresolvedAnnotationError:
+                return _UNRESOLVED_REFUSAL
         # Classes, type variables and type aliases can recur; expand each once.
         if isinstance(annotation, (type, TypeVar, *_TYPE_ALIASES)):
             if annotation in visited:
@@ -240,9 +276,11 @@ def _pii_refusal_reason(model_class: type[BaseModel]) -> str | None:
             if _is_marked(annotation):
                 return _PII_REFUSAL
         try:
-            pending.extend(_child_annotations(annotation))
+            children = _child_annotations(annotation)
         except (_UnresolvedAnnotationError, NameError, AttributeError):
             return _UNRESOLVED_REFUSAL
+        child_module = _reference_module(annotation, module_name)
+        pending.extend((child, child_module) for child in children)
 
     return None
 

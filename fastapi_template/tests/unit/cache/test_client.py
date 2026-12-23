@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import typing_extensions
-from pydantic import BaseModel, computed_field
+from pydantic import BaseModel, JsonValue, computed_field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from fastapi_template.cache import client as cache_client
@@ -145,6 +145,32 @@ _ExtensionsUserList = _ExtensionsAliasType("_ExtensionsUserList", list[UserRead]
 
 class _ExtensionsAliasWrapper(BaseModel):
     users: _ExtensionsUserList
+
+
+# Aliases that name themselves by string, the shape of pydantic.JsonValue.
+type _PiiStringTree = list["_PiiStringTree"] | dict[str, "_PiiSample"]
+type _SafeStringTree = list["_SafeStringTree"] | int
+_PiiStringExpression = _ExtensionsAliasType("_PiiStringExpression", "list[_PiiStringExpression] | _PiiSample")
+
+
+class _PiiStringTreeWrapper(BaseModel):
+    tree: _PiiStringTree
+
+
+class _PiiStringExpressionWrapper(BaseModel):
+    tree: _PiiStringExpression
+
+
+class _SafeStringTreeWrapper(BaseModel):
+    tree: _SafeStringTree
+
+
+class _JsonDictWrapper(BaseModel):
+    data: dict[str, JsonValue]
+
+
+class _JsonWrapper(BaseModel):
+    x: JsonValue
 
 
 class _ListAliasWrapper(BaseModel):
@@ -674,6 +700,49 @@ class TestCacheSetPiiEnforcement:
 
     async def test_recursive_safe_type_alias_caches_normally(self, redis_mock: AsyncMock) -> None:
         assert await cache_set(redis_mock, "user", "tree", _SafeAliasWrapper(tree=[[1]])) is True
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [_PiiStringTreeWrapper(tree=[]), _PiiStringExpressionWrapper(tree=[])],
+        ids=["string-reference", "string-expression"],
+    )
+    async def test_string_recursive_alias_reaching_pii_model_is_refused(
+        self, redis_mock: AsyncMock, wrapper: BaseModel
+    ) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "string-alias", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _JsonDictWrapper(data={"a": [1, {"b": None}]}),
+            _JsonWrapper(x={"a": "b"}),
+            _SafeStringTreeWrapper(tree=[[1]]),
+        ],
+        ids=["json-value-dict", "json-value", "string-recursive"],
+    )
+    async def test_string_recursive_safe_alias_caches_normally(
+        self, redis_mock: AsyncMock, wrapper: BaseModel
+    ) -> None:
+        assert await cache_set(redis_mock, "user", "json", wrapper) is True
+
+    async def test_alias_reference_outside_its_module_is_refused(self, redis_mock: AsyncMock) -> None:
+        class _LocalLeaf(BaseModel):
+            value: int
+
+        local_alias = _ExtensionsAliasType("local_alias", list["_LocalLeaf"])
+
+        class _LocalAliasWrapper(BaseModel):
+            items: local_alias
+
+        _LocalAliasWrapper.model_rebuild(_types_namespace={"local_alias": local_alias, "_LocalLeaf": _LocalLeaf})
+
+        with pytest.raises(CachePiiViolationError, match="could not be resolved"):
+            await cache_set(redis_mock, "user", "local-alias", _LocalAliasWrapper(items=[]))
+
+        redis_mock.set.assert_not_called()
 
     async def test_computed_field_returning_pii_model_is_refused(self, redis_mock: AsyncMock) -> None:
         with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):

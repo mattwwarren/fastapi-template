@@ -333,8 +333,9 @@ The guard also walks declared types recursively. It follows:
 - fields of dataclasses, `TypedDict`s and `NamedTuple`s, including generic
   arguments they inherit (`class UserPage(Page[User])`);
 - containers (both sides of `dict`), unions and `Annotated`;
-- type aliases (`type X = ...` and `TypeAliasType`), including generic and
-  recursive ones, and `NewType`;
+- type aliases (`type X = ...` and `TypeAliasType`), generic and recursive ones
+  too, among them string self-references as in `pydantic.JsonValue`, and
+  `NewType`;
 - the bound, constraints and default of an unparametrized type variable.
 
 It rejects a wrapper based on its schema even when a nested field is empty or
@@ -346,7 +347,10 @@ does not repeat on later cache writes for that schema.
 The guard fails closed. It rebuilds an incomplete nested model before reading
 it, and if a forward reference or string annotation still cannot be resolved
 (for example, a name local to a function), it refuses the write. Declare such
-types at module level so they can be resolved.
+types at module level so they can be resolved. Strings inside a type alias value
+are looked up in the alias's own module. A string type variable bound or
+constraint (`class Box[T: "User"]`) is always refused: reference the class object
+directly.
 
 Only declared types are inspected, never field values. A marked instance held in
 a field declared as `Any` or as an unmarked base class is not detected, and
