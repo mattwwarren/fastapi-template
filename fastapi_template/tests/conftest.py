@@ -7,10 +7,11 @@ prevent data conflicts between parallel test runs.
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import socket
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -203,22 +204,24 @@ async def org_b_with_user_b(
     return await tenant_factory("Organization B", "User B", "user_b@example.com")
 
 
-def _coordination_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Directory shared by this test session's xdist workers, and only by them.
+def _coordination_dir(tmp_path_factory: pytest.TempPathFactory, project_name: str) -> Path:
+    """Return this pytest run's shared Compose coordination directory.
 
-    Under xdist each worker's basetemp is ``pytest-N/popen-gwX``, so its parent
-    ``pytest-N`` is unique to the session. Without xdist the basetemp is
-    ``pytest-N`` itself, and its parent is the machine-wide
-    ``/tmp/pytest-of-<user>`` shared by every run; coordination files there
-    (e.g. a saved Postgres port) leak into later runs and point them at a dead
-    container.
+    xdist workers share the parent of their ``popen-gwX`` basetemp. Serial runs
+    use their own basetemp. A child keyed by the run's Compose project name
+    keeps markers and locks isolated even when a basetemp is reused.
     """
     basetemp = tmp_path_factory.getbasetemp()
-    return basetemp.parent if os.environ.get("PYTEST_XDIST_WORKER") else basetemp
+    run_root = basetemp.parent if os.environ.get("PYTEST_XDIST_WORKER") else basetemp
+    coordination_dir = run_root / project_name
+    coordination_dir.mkdir(parents=True, exist_ok=True)
+    return coordination_dir
 
 
 DOCKER_TIMEOUT_SECONDS = 30.0
 DOCKER_PAUSE_SECONDS = 0.5
+# Written by database_url and removed by docker_services' last worker.
+POSTGRES_PORT_FILENAME = "postgres_port.txt"
 
 
 # =============================================================================
@@ -227,36 +230,18 @@ DOCKER_PAUSE_SECONDS = 0.5
 
 
 @pytest.fixture(scope="session")
-def docker_compose_project_name(tmp_path_factory: pytest.TempPathFactory) -> str:
-    """Generate a consistent Docker project name shared across all xdist workers.
+def docker_compose_project_name(testrun_uid: str) -> str:
+    """Return a safe, deterministic Compose name shared by this pytest run.
 
-    By default, pytest-docker uses os.getpid() for the project name, which causes
-    each xdist worker to create its own Docker network. This exhausts Docker's
-    default address pool (~16 networks) when running with many parallel workers.
-
-    This fixture uses FileLock to coordinate: the first worker generates a project
-    name and saves it to a shared file; subsequent workers read from that file.
-
-    Args:
-        tmp_path_factory: pytest temp path factory for cross-worker coordination
+    pytest-xdist supplies one run ID to every worker and a fresh ID to each
+    serial invocation. Hashing it avoids Compose naming failures from custom
+    IDs while keeping every worker on the same project.
 
     Returns:
-        A consistent project name like "pytest_abc123" shared across all workers
+        A lowercase project name that satisfies Docker Compose naming rules.
     """
-    # Get root tmp dir shared across workers
-    root_tmp = _coordination_dir(tmp_path_factory)
-    lock_file = root_tmp / "docker_project.lock"
-    name_file = root_tmp / "docker_project_name.txt"
-
-    with filelock.FileLock(lock_file):
-        if name_file.exists():
-            # Another worker already generated the name - read it
-            return name_file.read_text().strip()
-        # First worker - generate a unique project name based on the shared tmp dir
-        # Use the tmp dir basename which is consistent across workers (pytest-XXX)
-        project_name = f"pytest_{root_tmp.name}"
-        name_file.write_text(project_name)
-        return project_name
+    run_id_hash = hashlib.sha256(testrun_uid.encode("utf-8")).hexdigest()
+    return f"pytest_{run_id_hash[:32]}"
 
 
 @pytest.fixture(scope="session")
@@ -265,25 +250,24 @@ def docker_services(  # noqa: PLR0913 - pytest fixture params can't be restructu
     docker_compose_command: str,
     docker_compose_file: str,
     docker_compose_project_name: str,
-    docker_setup: str,
-    docker_cleanup: str,
+    docker_setup: str | Sequence[str],
+    docker_cleanup: str | Sequence[str],
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Generator[Services]:
-    """Start Docker Compose services with xdist-safe coordination.
+    """Start Compose once and reference-count workers in this pytest run.
 
-    This fixture overrides pytest-docker's docker_services to add FileLock
-    coordination. Only the first worker starts Docker Compose; other workers
-    wait for the startup file marker and then connect to the existing container.
+    Only the first worker starts Docker Compose. Workers register after startup
+    succeeds, and the last worker removes readiness, port and count markers.
 
-    Uses reference counting to track active workers - the last worker to finish
-    performs the cleanup.
+    A failed startup leaves no worker registration. A failed final cleanup still
+    invalidates the run's markers so a later run cannot reuse them.
 
     Args:
         docker_compose_command: Docker compose command (e.g., "docker compose")
         docker_compose_file: Path to docker-compose.yml
         docker_compose_project_name: Shared project name across workers
-        docker_setup: Docker setup command (e.g., "up --build --wait")
-        docker_cleanup: Docker cleanup command (e.g., "down -v")
+        docker_setup: One Docker setup command or a sequence of commands
+        docker_cleanup: One Docker cleanup command or a sequence of commands
         tmp_path_factory: pytest temp path factory for cross-worker coordination
 
     Yields:
@@ -291,45 +275,43 @@ def docker_services(  # noqa: PLR0913 - pytest fixture params can't be restructu
     """
     docker_compose = DockerComposeExecutor(docker_compose_command, docker_compose_file, docker_compose_project_name)
 
-    # Get root tmp dir shared across workers
-    root_tmp = _coordination_dir(tmp_path_factory)
-    lock_file = root_tmp / "docker_startup.lock"
-    ready_file = root_tmp / "docker_ready.txt"
-    refcount_file = root_tmp / "docker_refcount.txt"
+    coordination_dir = _coordination_dir(tmp_path_factory, docker_compose_project_name)
+    lock_file = coordination_dir / "docker_startup.lock"
+    ready_file = coordination_dir / "docker_ready.txt"
+    refcount_file = coordination_dir / "docker_refcount.txt"
+    port_file = coordination_dir / POSTGRES_PORT_FILENAME
 
-    # Startup: increment refcount and start Docker if first worker
+    # Start Compose before registering this worker, so failed setup is retryable.
     with filelock.FileLock(lock_file):
-        # Increment reference count
-        count = int(refcount_file.read_text()) if refcount_file.exists() else 0
-        count += 1
-        refcount_file.write_text(str(count))
-
         if not ready_file.exists():
-            # First worker - start Docker
             if docker_setup:
                 setup_commands = [docker_setup] if isinstance(docker_setup, str) else docker_setup
                 for setup_cmd in setup_commands:
                     docker_compose.execute(setup_cmd)
             ready_file.write_text("ready")
 
+        count = int(refcount_file.read_text()) if refcount_file.exists() else 0
+        refcount_file.write_text(str(count + 1))
+
     # All workers can now use the services
     yield Services(docker_compose)
 
-    # Teardown: decrement refcount and cleanup if last worker
+    # Only the last registered worker cleans Compose up and invalidates markers.
     with filelock.FileLock(lock_file):
         count = int(refcount_file.read_text()) if refcount_file.exists() else 1
         count -= 1
-        refcount_file.write_text(str(count))
-
         if count == 0:
-            # Last worker - clean up Docker
-            if docker_cleanup:
-                cleanup_commands = [docker_cleanup] if isinstance(docker_cleanup, str) else docker_cleanup
-                for cleanup_cmd in cleanup_commands:
-                    docker_compose.execute(cleanup_cmd)
-            # Clean up marker files for next test run
-            ready_file.unlink(missing_ok=True)
-            refcount_file.unlink(missing_ok=True)
+            try:
+                if docker_cleanup:
+                    cleanup_commands = [docker_cleanup] if isinstance(docker_cleanup, str) else docker_cleanup
+                    for cleanup_cmd in cleanup_commands:
+                        docker_compose.execute(cleanup_cmd)
+            finally:
+                ready_file.unlink(missing_ok=True)
+                port_file.unlink(missing_ok=True)
+                refcount_file.unlink(missing_ok=True)
+        else:
+            refcount_file.write_text(str(count))
 
 
 # =============================================================================
@@ -398,6 +380,7 @@ def drop_database_if_exists(host: str, port: int, db_name: str) -> None:
 def database_url(
     docker_ip: str,
     docker_services: object,
+    docker_compose_project_name: str,
     worker_id: str,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Generator[str]:
@@ -405,6 +388,8 @@ def database_url(
 
     Uses FileLock to ensure only one worker starts Docker Compose.
     All workers share the same Postgres container but get separate databases.
+    The port cache shares docker_services' run directory and is removed by its
+    last worker.
 
     For pytest-xdist compatibility, creates a separate database for each worker:
     - master (no xdist): app_test
@@ -426,10 +411,9 @@ def database_url(
     Yields:
         Database URL for test Postgres instance
     """
-    # Get root tmp dir shared across workers for coordination files
-    root_tmp = _coordination_dir(tmp_path_factory)
-    lock_file = root_tmp / "postgres.lock"
-    port_file = root_tmp / "postgres_port.txt"
+    coordination_dir = _coordination_dir(tmp_path_factory, docker_compose_project_name)
+    lock_file = coordination_dir / "postgres.lock"
+    port_file = coordination_dir / POSTGRES_PORT_FILENAME
 
     with filelock.FileLock(lock_file):
         if port_file.exists():
