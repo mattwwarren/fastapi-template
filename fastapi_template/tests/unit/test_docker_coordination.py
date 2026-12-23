@@ -49,6 +49,14 @@ def _set_basetemp(monkeypatch: pytest.MonkeyPatch, basetemp: Path) -> None:
     monkeypatch.setattr(pytest.TempPathFactory, "getbasetemp", getbasetemp)
 
 
+def test_pytest_resolves_the_run_scoped_project_fixture(request: pytest.FixtureRequest, testrun_uid: str) -> None:
+    # Ask pytest rather than calling the function, so a lost override that lets
+    # pytest-docker's own fixture take over fails here.
+    project_name = request.getfixturevalue("docker_compose_project_name")
+
+    assert project_name == f"pytest_{hashlib.sha256(testrun_uid.encode('utf-8')).hexdigest()[:32]}"
+
+
 def test_project_name_and_coordination_path_are_run_scoped(
     tmp_path: Path,
     tmp_path_factory: pytest.TempPathFactory,
