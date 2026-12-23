@@ -138,6 +138,30 @@ project. Generate from a Git-backed template to track its revision, then run
 working tree using a trusted, versioned template. Projects without
 ``.copier-answers.yml`` must be regenerated before they can be updated.
 
+GitHub Actions for Nested Projects
+----------------------------------
+
+GitHub loads workflows only from repository-root ``.github/workflows/``.
+Nested ``api/`` generation keeps ``api/.github/workflows/ci.yml`` as a
+reference, but GitHub does not run it. Setup reports this and prints root
+workflow filters without changing the parent; if tasks did not run, use:
+
+.. code-block:: yaml
+
+   "on":
+     push:
+       branches: [main]
+       paths: ["api/**"]
+     pull_request:
+       branches: [main]
+       paths: ["api/**"]
+
+Use a dedicated root workflow to keep unrelated checks running; path filters
+skip the whole workflow. Keep/add jobs, set job-level
+``defaults.run.working-directory: api`` for commands, and adjust cache and
+artifact paths separately. See GitHub's `path filters <https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#filter-pattern-cheat-sheet>`_
+and `job working-directory <https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_iddefaultsrun>`_ docs.
+
    .. rubric:: Feature Flags
 
    - ``ENABLE_METRICS`` - Enable Prometheus metrics (default: ``true``)

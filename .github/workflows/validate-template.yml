@@ -176,6 +176,49 @@ jobs:
       - name: Install Copier
         run: pipx install copier
 
+      - name: Verify nested generation reports root workflow filters
+        if: matrix.name == 'default'
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          nested_parent="$(mktemp -d "$RUNNER_TEMP/nested-parent.XXXXXX")"
+          root_workflow="$nested_parent/.github/workflows/ci.yml"
+          mkdir -p "$(dirname "$root_workflow")"
+          cat > "$root_workflow" <<'YAML'
+          name: Parent CI
+          on:
+            push:
+          YAML
+          git -C "$nested_parent" init -q
+          task_output="$RUNNER_TEMP/nested-copy-output.txt"
+          PATH="$(dirname "$(command -v copier)"):/usr/bin:/bin" copier copy "$TEMPLATE_PATH" "$nested_parent/services/api" \
+            --vcs-ref HEAD --defaults --trust \
+            --data project_name="Nested Validation Project" \
+            --data project_slug=nested_validation_project \
+            > "$task_output" 2>&1
+
+          uv run --no-project --with pyyaml python - "$task_output" "$nested_parent" <<'PY'
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          repository = Path(sys.argv[2])
+          output = Path(sys.argv[1]).read_text()
+          assert output.count("```yaml\n") == 1
+          snippet = output.split("```yaml\n", 1)[1].split("\n```", 1)[0]
+          workflow = yaml.safe_load(snippet)
+          expected_event = {"branches": ["main"], "paths": ["services/api/**"]}
+          assert workflow == {"on": {event: expected_event for event in ("push", "pull_request")}}
+          assert "repository-root .github/workflows/" in output
+          assert (repository / "services/api/.github/workflows/ci.yml").is_file()
+          guide = (repository / "services/api/GETTING-STARTED.md").read_text()
+          assert "GitHub loads workflow files only from the repository-root" in guide
+          assert (repository / ".github/workflows/ci.yml").read_bytes() == (
+              b"name: Parent CI\non:\n  push:\n"
+          )
+          PY
+
       - name: Verify missing copier ref fails
         run: |
           unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT

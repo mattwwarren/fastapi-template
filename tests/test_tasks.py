@@ -1,16 +1,27 @@
 """Tests for the copier post-generation tasks in _tasks.py."""
 
 import importlib.util
+import json
 import shutil
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
+from typing import NamedTuple
 
 import pytest
 
 TASKS_PATH = Path(__file__).resolve().parent.parent / "_tasks.py"
 GIT = shutil.which("git")
+NESTED_CI_NOTICE = "The generated .github/workflows/ci.yml is inside a project subdirectory"
+ROOT_WORKFLOW_PATH_FILTER_COUNT = 2
+
+
+class NestedProjectCase(NamedTuple):
+    nested_parts: tuple[str, ...]
+    expected_filter: str
+    linked_worktree: bool
+    root_workflow_exists: bool
 
 
 def _load_tasks_module() -> ModuleType:
@@ -284,6 +295,91 @@ def test_git_dirs_differs_for_linked_worktree(
     assert Path(git_dir).resolve() != Path(common_dir).resolve()
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        NestedProjectCase(("api",), "api/**", False, True),
+        NestedProjectCase(("services", "quoted directory's api"), "services/quoted directory's api/**", False, True),
+        NestedProjectCase(("services", "glob[1]?*+!", "api"), r"services/glob\[1\]\?\*\+\!/api/**", False, True),
+        NestedProjectCase(("services", "api"), "services/api/**", True, True),
+        NestedProjectCase(("api",), "api/**", False, False),
+    ],
+    ids=["api", "spaces-and-quote", "literal-glob-characters", "linked-worktree", "missing-parent-workflow"],
+)
+def test_main_reports_root_workflow_filters_for_nested_projects(
+    case: NestedProjectCase,
+    tasks: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    nested_parts = case.nested_parts
+    expected_filter = case.expected_filter
+    linked_worktree = case.linked_worktree
+    root_workflow_exists = case.root_workflow_exists
+    if linked_worktree:
+        _, parent = _init_repo_with_worktree(tmp_path)
+    else:
+        parent = _init_repo(tmp_path / "parent")
+    root_workflow = parent / ".github" / "workflows" / "ci.yml"
+    root_bytes = b"name: Parent CI\non:\n  push:\n"
+    if root_workflow_exists:
+        root_workflow.parent.mkdir(parents=True)
+        root_workflow.write_bytes(root_bytes)
+
+    project = parent.joinpath(*nested_parts)
+    project.mkdir(parents=True)
+    nested_workflow = project / ".github" / "workflows" / "ci.yml"
+    nested_workflow.parent.mkdir(parents=True)
+    nested_bytes = b"name: Nested CI reference\non:\n  push:\n"
+    nested_workflow.write_bytes(nested_bytes)
+
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(tasks.shutil, "which", _which_without("uv", "pre-commit"))
+
+    exit_code = tasks.main()
+
+    output = capsys.readouterr().out
+    assert exit_code == 0
+    assert output.count(NESTED_CI_NOTICE) == 1
+    assert "repository-root .github/workflows/" in output
+    assert output.count(f"paths: [{json.dumps(expected_filter)}]") == ROOT_WORKFLOW_PATH_FILTER_COUNT
+    assert '"on":' in output
+    assert str(parent) not in output
+    if root_workflow_exists:
+        assert root_workflow.read_bytes() == root_bytes
+    else:
+        assert not root_workflow.exists()
+    assert nested_workflow.read_bytes() == nested_bytes
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["git-root", "linked-worktree-root", "standalone-directory", "git-missing"],
+)
+def test_main_does_not_report_nested_ci_without_a_nested_git_prefix(
+    location: str,
+    tasks: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if location == "linked-worktree-root":
+        _, root = _init_repo_with_worktree(tmp_path)
+    elif location == "git-root":
+        root = _init_repo(tmp_path)
+    else:
+        root = tmp_path
+    monkeypatch.chdir(root)
+    missing = ("uv", "pre-commit", "git") if location == "git-missing" else ("uv", "pre-commit")
+    monkeypatch.setattr(tasks.shutil, "which", _which_without(*missing))
+
+    exit_code = tasks.main()
+
+    assert exit_code == 0
+    assert NESTED_CI_NOTICE not in capsys.readouterr().out
+
+
 def test_main_summary_warns_when_hooks_not_installed(
     tasks: ModuleType,
     tmp_path: Path,
@@ -295,9 +391,11 @@ def test_main_summary_warns_when_hooks_not_installed(
 
     exit_code = tasks.main()
 
-    summary = capsys.readouterr().out.split("Step 4/4")[-1]
+    output = capsys.readouterr().out
+    summary = output.split("Step 4/4")[-1]
     assert exit_code == 0
     assert "Pre-commit hooks are not installed" in summary
+    assert NESTED_CI_NOTICE not in output
 
 
 def test_main_summary_confirms_when_hooks_installed(

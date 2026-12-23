@@ -5,6 +5,7 @@ This script runs automatically after copier generates a new project.
 It handles initial setup tasks that would otherwise be manual.
 """
 
+import json
 import shutil
 import subprocess
 import sys
@@ -103,6 +104,40 @@ def _run_git(git_path: str, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(args=[git_path, *args], returncode=1, stdout="", stderr="")
 
 
+def _report_nested_ci() -> None:
+    """Print root-workflow path filters when setup runs below a Git root."""
+    git_path = shutil.which("git")
+    if git_path is None:
+        return
+
+    prefix_result = _run_git(git_path, "rev-parse", "--show-prefix")
+    if prefix_result.returncode != 0:
+        return
+
+    prefix = prefix_result.stdout.removesuffix("\n")
+    if not prefix:
+        return
+
+    glob_special_chars = frozenset(r"\*+?[]!")
+    escaped_prefix = "".join(
+        f"\\{character}" if character in glob_special_chars else character for character in prefix
+    )
+    path_filter = json.dumps(f"{escaped_prefix}**")
+
+    log_warning(
+        "The generated .github/workflows/ci.yml is inside a project subdirectory, so GitHub ignores it. "
+        "GitHub loads workflows only from the repository-root .github/workflows/ directory. "
+        "Add these filters to a root workflow:"
+    )
+    print("```yaml")
+    print('"on":')
+    for event in ("push", "pull_request"):
+        print(f"  {event}:")
+        print("    branches: [main]")
+        print(f"    paths: [{path_filter}]")
+    print("```")
+
+
 def _git_dirs(git_path: str) -> tuple[str, str] | None:
     """Return (git-dir, git-common-dir) for the cwd, or None if not a git work tree."""
     git_dir = _run_git(git_path, "rev-parse", "--git-dir")
@@ -191,6 +226,7 @@ def main() -> int:
     print("Your project is ready for development!")
     if not hooks_installed:
         log_warning("Pre-commit hooks are not installed yet - see Step 3 above to finish setup")
+    _report_nested_ci()
 
     # Always return 0 - failures are expected (no database, etc.)
     # and should not prevent copier from completing successfully
