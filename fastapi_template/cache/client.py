@@ -40,7 +40,7 @@ from uuid import UUID
 
 import typing_extensions
 from fastapi import Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 from pydantic.dataclasses import is_pydantic_dataclass
 from redis.asyncio import BlockingConnectionPool, Redis
 
@@ -293,7 +293,7 @@ async def cache_get[T: "BaseModel"](  # noqa: PLR0913 - explicit tenant threadin
     *,
     tenant: TenantContext | None = None,
     organization_id: UUID | str | None = None,
-) -> T | dict | list | None:
+) -> T | JsonValue | None:
     """Get a value from cache with graceful degradation.
 
     Returns ``None`` on cache miss, deserialization failure, Redis error, or a
@@ -311,7 +311,7 @@ async def cache_get[T: "BaseModel"](  # noqa: PLR0913 - explicit tenant threadin
         organization_id: Explicit organization id for key scoping.
 
     Returns:
-        The cached value (model, dict, or list) or ``None``.
+        The cached value (model or JSON-compatible value) or ``None``.
     """
     if not redis:
         return None

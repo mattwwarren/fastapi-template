@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import enum
 from datetime import datetime
-from typing import ClassVar
 from uuid import UUID
 
 import sqlalchemy as sa
 from sqlmodel import Field, SQLModel
-from sqlmodel.main import SQLModelConfig
 
 from fastapi_template.models.base import TimestampedTable
 
@@ -92,5 +90,3 @@ class MembershipRead(MembershipBase):
     id: UUID
     created_at: datetime
     updated_at: datetime
-
-    model_config: ClassVar[SQLModelConfig] = SQLModelConfig(from_attributes=True)

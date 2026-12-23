@@ -1043,6 +1043,7 @@ jobs:
             exit 1
           fi
           uv run --no-project --with pyyaml python - <<'PY'
+          import tomllib
           from pathlib import Path
           import yaml
 
@@ -1082,6 +1083,10 @@ jobs:
           mypy_args = mypy_hooks[0].get("args")
           if mypy_hooks[0].get("entry") != "uv run mypy" or not isinstance(mypy_args, list) or mypy_args != ["test_project"]:
               raise SystemExit("Generated mypy hook has a missing or stale package target")
+
+          mypy_config = tomllib.loads(Path("pyproject.toml").read_text()).get("tool", {}).get("mypy", {})
+          if mypy_config.get("strict") is not True:
+              raise SystemExit("Generated mypy config must enable strict mode")
 
           api_containers = [
               container

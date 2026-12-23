@@ -548,7 +548,8 @@ class AzureBlobStorageService:
             storage_error = f"Failed to upload to Azure Blob Storage: {e}"
             raise StorageError(storage_error) from e
         else:
-            return blob_client.url
+            url: str = blob_client.url
+            return url
 
     async def download(
         self,
@@ -575,12 +576,14 @@ class AzureBlobStorageService:
 
         try:
             download_stream = await blob_client.download_blob()
-            return await download_stream.readall()
+            content: bytes = await download_stream.readall()
         except AzureResourceNotFoundError:
             return None
         except Exception as e:
             storage_error = f"Failed to download from Azure Blob Storage: {e}"
             raise StorageError(storage_error) from e
+        else:
+            return content
 
     async def delete(
         self,
@@ -956,7 +959,8 @@ class GCSStorageService:
             storage_error = f"Failed to upload to Google Cloud Storage: {e}"
             raise StorageError(storage_error) from e
         else:
-            return blob.public_url
+            url: str = blob.public_url
+            return url
 
     async def download(
         self,
@@ -984,12 +988,14 @@ class GCSStorageService:
             if not exists:
                 return None
 
-            return await asyncio.to_thread(blob.download_as_bytes)
+            content: bytes = await asyncio.to_thread(blob.download_as_bytes)
         except NotFound:
             return None
         except Exception as e:
             storage_error = f"Failed to download from Google Cloud Storage: {e}"
             raise StorageError(storage_error) from e
+        else:
+            return content
 
     async def delete(
         self,
@@ -1049,7 +1055,7 @@ class GCSStorageService:
         blob = self.bucket.blob(blob_name)
 
         try:
-            return await asyncio.to_thread(
+            url: str = await asyncio.to_thread(
                 blob.generate_signed_url,
                 expiration=timedelta(seconds=expiry_seconds),
                 method="GET",
@@ -1057,3 +1063,5 @@ class GCSStorageService:
         except Exception as e:
             storage_error = f"Failed to generate GCS signed URL: {e}"
             raise StorageError(storage_error) from e
+        else:
+            return url

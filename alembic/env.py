@@ -1,6 +1,7 @@
 """Alembic environment configuration for async migrations."""
 
 from asyncio.runners import run
+from collections.abc import Callable
 from logging.config import fileConfig
 
 from alembic import context
@@ -96,7 +97,8 @@ def do_run_migrations(connection: Connection) -> None:
     with context.begin_transaction():
         triggers = _updated_at_triggers_for_connection(connection)
         trigger_identities.update(trigger.identity for trigger in triggers)
-        registry.clear()
+        clear_registry: Callable[[], None] = registry.clear
+        clear_registry()
         register_entities(triggers, entity_types=[PGTrigger])
         context.run_migrations()
 

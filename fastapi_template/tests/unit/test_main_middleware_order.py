@@ -14,6 +14,8 @@ from collections.abc import Callable
 import pytest
 
 # COPIER:PUBLIC-IMPORT-END
+from fastapi.middleware.cors import CORSMiddleware
+
 from fastapi_template import main as main_module
 
 # COPIER:PUBLIC-IMPORT-BEGIN
@@ -39,7 +41,7 @@ def test_active_middleware_executes_logging_then_ratelimit_then_cors() -> None:
     assert [m.cls for m in fresh_main.app.user_middleware] == [
         LoggingMiddleware,
         fresh_main.AsyncRateLimitMiddleware,
-        main_module.CORSMiddleware,
+        CORSMiddleware,
     ]
 
 
@@ -81,7 +83,7 @@ def test_middleware_stack_for_tenant_mode(
             LoggingMiddleware,
             *tenant_stack,
             fresh_main.AsyncRateLimitMiddleware,
-            main_module.CORSMiddleware,
+            CORSMiddleware,
         ]
         assert tenants_module.public_single_tenant_enabled() is tenant_registered
     finally:

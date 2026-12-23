@@ -10,11 +10,12 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col
 
-from fastapi_template.core.activity_logging import ActivityAction, log_activity_decorator
+from fastapi_template.core.activity_logging import log_activity_decorator
 from fastapi_template.core.auth import CurrentUserFromHeaders
 from fastapi_template.core.background_tasks import send_welcome_email_task
 from fastapi_template.core.pagination import ParamsDep
 from fastapi_template.db.session import SessionDep
+from fastapi_template.models.activity_log import ActivityAction
 from fastapi_template.models.shared import OrganizationInfo
 from fastapi_template.models.user import User, UserCreate, UserRead, UserUpdate
 from fastapi_template.services.user_service import (

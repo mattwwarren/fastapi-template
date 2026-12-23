@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 
 from fastapi_template.cache.exceptions import CacheSerializationError
 
@@ -27,7 +27,7 @@ def serialize(value: BaseModel) -> str:
     return value.model_dump_json()
 
 
-def deserialize[T: BaseModel](data: str | bytes, model_class: type[T] | None = None) -> T | dict | list:
+def deserialize[T: BaseModel](data: str | bytes, model_class: type[T] | None = None) -> T | JsonValue:
     """Deserialize a JSON string into a Python object.
 
     Args:
@@ -36,7 +36,7 @@ def deserialize[T: BaseModel](data: str | bytes, model_class: type[T] | None = N
         model_class: Optional Pydantic model class for typed validation.
 
     Returns:
-        A ``model_class`` instance when supplied, otherwise a dict/list.
+        A ``model_class`` instance when supplied, otherwise a JSON-compatible value.
 
     Raises:
         CacheSerializationError: If the data is not valid JSON or fails
@@ -45,7 +45,9 @@ def deserialize[T: BaseModel](data: str | bytes, model_class: type[T] | None = N
     try:
         if model_class is not None and issubclass(model_class, BaseModel):
             return model_class.model_validate_json(data)
-        return json.loads(data)
+        value: JsonValue = json.loads(data)
     except Exception as exc:
         msg = f"Failed to deserialize cached value: {exc}"
         raise CacheSerializationError(msg) from exc
+    else:
+        return value
