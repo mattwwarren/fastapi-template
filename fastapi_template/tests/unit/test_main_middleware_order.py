@@ -8,10 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-# COPIER:PUBLIC-IMPORT-BEGIN
 import pytest
-
-# COPIER:PUBLIC-IMPORT-END
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -33,7 +30,9 @@ def _middleware_classes(application: FastAPI) -> list[object]:
     return classes
 
 
+@pytest.mark.parametrize("enable_metrics", [False, True], ids=["without-metrics", "with-metrics"])
 def test_active_middleware_executes_logging_then_ratelimit_then_cors(
+    enable_metrics: bool,
     test_settings_factory: Callable[..., Settings],
 ) -> None:
     """Starlette executes middleware in reverse of add order.
@@ -41,7 +40,7 @@ def test_active_middleware_executes_logging_then_ratelimit_then_cors(
     Factory instances own their middleware registration; no module reload or
     global application surgery is needed.
     """
-    application = main_module.create_app(test_settings_factory())
+    application = main_module.create_app(test_settings_factory(enable_metrics=enable_metrics))
     assert _middleware_classes(application) == [
         LoggingMiddleware,
         main_module.AsyncRateLimitMiddleware,
