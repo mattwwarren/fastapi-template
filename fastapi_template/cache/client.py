@@ -22,6 +22,7 @@ from collections import deque
 from collections.abc import AsyncGenerator
 from dataclasses import is_dataclass
 from functools import cache
+from types import get_original_bases
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -158,13 +159,19 @@ def _model_annotations(model_class: type[BaseModel]) -> list[object]:
 
 
 def _class_annotations(cls: type) -> list[object]:
-    """Return the field types of a model, dataclass, TypedDict or NamedTuple."""
+    """Return the field types of a model, dataclass, TypedDict or NamedTuple.
+
+    For all but models, the original bases are included too: an inherited
+    hint keeps the bare type variable, and only a base such as ``Page[X]``
+    names the argument. Pydantic models substitute it into their fields.
+    """
     if issubclass(cls, BaseModel):
         return _model_annotations(cls)
     is_named_tuple = issubclass(cls, tuple) and hasattr(cls, "_fields")
     if not (is_named_tuple or is_dataclass(cls) or typing_extensions.is_typeddict(cls)):
         return []
     annotations: list[object] = list(get_type_hints(cls, include_extras=True).values())
+    annotations.extend(get_original_bases(cls))
     if is_pydantic_dataclass(cls):
         computed_fields = cls.__pydantic_decorators__.computed_fields.values()
         annotations.extend(computed.info.return_type for computed in computed_fields)
@@ -213,9 +220,10 @@ def _pii_refusal_reason(model_class: type[BaseModel]) -> str | None:
     This walks schema annotations rather than field values, so empty or
     inactive fields still count. It follows field and computed field types of
     models and pydantic dataclasses, field types of dataclasses, TypedDicts and
-    NamedTuples, containers and unions, type aliases, ``NewType`` and type
-    variable bounds, constraints and defaults. An annotation that cannot be
-    resolved is a refusal, never a pass. Each root result is cached only after its complete
+    NamedTuples (including generic arguments inherited from their bases),
+    containers and unions, type aliases, ``NewType`` and type variable bounds,
+    constraints and defaults. An annotation that cannot be resolved is a
+    refusal, never a pass. Each root result is cached only after its complete
     walk, which keeps recursive schemas from publishing provisional results
     for other model types.
     """

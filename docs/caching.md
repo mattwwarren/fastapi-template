@@ -330,7 +330,8 @@ The guard also walks declared types recursively. It follows:
 
 - fields and `@computed_field` return types of nested Pydantic models and
   Pydantic dataclasses;
-- fields of dataclasses, `TypedDict`s and `NamedTuple`s;
+- fields of dataclasses, `TypedDict`s and `NamedTuple`s, including generic
+  arguments they inherit (`class UserPage(Page[User])`);
 - containers (both sides of `dict`), unions and `Annotated`;
 - type aliases (`type X = ...` and `TypeAliasType`), including generic and
   recursive ones, and `NewType`;

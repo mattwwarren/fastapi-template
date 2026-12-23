@@ -395,7 +395,8 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
     `pii: ClassVar[bool] = True` is refused by `cache_set` (and so by
     `@cached`), as is any wrapper whose declared field types reach a marked
     model through nested models, computed fields, containers, unions, type
-    aliases, type variables, dataclasses, `TypedDict`s or `NamedTuple`s. A
+    aliases, type variables, dataclasses, `TypedDict`s or `NamedTuple`s (with
+    the generic arguments they inherit). A
     declared type that cannot be resolved is refused too. Field values are not
     inspected (`docs/caching.md` lists what that misses). The schema-based
     decision is cached per concrete model type, so empty fields still count.

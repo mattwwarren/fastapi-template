@@ -5,7 +5,7 @@ from __future__ import annotations
 import typing
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, ClassVar, Literal, NamedTuple, NewType, TypedDict
+from typing import Annotated, ClassVar, Literal, NamedTuple, NewType, TypedDict, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
@@ -219,6 +219,89 @@ class _ComputedPiiDataclass:
     @computed_field
     def owner(self) -> _PiiSample:
         return _PiiSample(id=1, ssn="nested-secret")
+
+
+@dataclass
+class _Page[T]:
+    items: list[T]
+
+
+class _PiiPage(_Page[_PiiSample]):
+    pass
+
+
+class _DeepPiiPage(_PiiPage):
+    pass
+
+
+class _SafePage(_Page[_Sample]):
+    pass
+
+
+@pydantic_dataclass
+class _PydanticPage[T]:
+    items: list[T]
+
+
+class _PiiPydanticPage(_PydanticPage[_PiiSample]):
+    pass
+
+
+# This module stringifies annotations, so pydantic resolves an inherited
+# TypedDict's type variable by name: it has to be a module global.
+ItemT = TypeVar("ItemT")
+
+
+class _TypedPage[ItemT](TypedDict):
+    items: list[ItemT]
+
+
+class _PiiTypedPage(_TypedPage[_PiiSample]):
+    pass
+
+
+class _TuplePage[T](NamedTuple):
+    items: list[T]
+
+
+class _PiiTuplePage(_TuplePage[_PiiSample]):
+    pass
+
+
+class _MiddlePage[U](_Page[U]):
+    pass
+
+
+class _ForwardedPiiPage(_MiddlePage[_PiiSample]):
+    pass
+
+
+class _InheritedDataclassWrapper(BaseModel):
+    payload: _PiiPage
+
+
+class _DeepInheritedWrapper(BaseModel):
+    payload: _DeepPiiPage
+
+
+class _InheritedPydanticDataclassWrapper(BaseModel):
+    payload: _PiiPydanticPage
+
+
+class _InheritedTypedDictWrapper(BaseModel):
+    payload: _PiiTypedPage
+
+
+class _InheritedNamedTupleWrapper(BaseModel):
+    payload: _PiiTuplePage
+
+
+class _ForwardedArgumentWrapper(BaseModel):
+    payload: _ForwardedPiiPage
+
+
+class _InheritedSafeWrapper(BaseModel):
+    payload: _SafePage
 
 
 _PiiNewType = NewType("_PiiNewType", _PiiSample)
@@ -643,6 +726,31 @@ class TestCacheSetPiiEnforcement:
             await cache_set(redis_mock, "user", "structured", wrapper)
 
         redis_mock.set.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _InheritedDataclassWrapper.model_validate({"payload": {"items": []}}),
+            _DeepInheritedWrapper.model_validate({"payload": {"items": []}}),
+            _InheritedPydanticDataclassWrapper.model_validate({"payload": {"items": []}}),
+            _InheritedTypedDictWrapper.model_validate({"payload": {"items": []}}),
+            _InheritedNamedTupleWrapper.model_validate({"payload": [[]]}),
+            _ForwardedArgumentWrapper.model_validate({"payload": {"items": []}}),
+        ],
+        ids=["dataclass", "multi-level", "pydantic-dataclass", "typed-dict", "named-tuple", "forwarded-argument"],
+    )
+    async def test_inherited_generic_argument_naming_pii_model_is_refused(
+        self, redis_mock: AsyncMock, wrapper: BaseModel
+    ) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "inherited", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_inherited_safe_generic_argument_caches_normally(self, redis_mock: AsyncMock) -> None:
+        wrapper = _InheritedSafeWrapper.model_validate({"payload": {"items": []}})
+
+        assert await cache_set(redis_mock, "user", "inherited-safe", wrapper) is True
 
     async def test_unresolvable_dataclass_hint_is_refused(self, redis_mock: AsyncMock) -> None:
         class _LocalRecord(BaseModel):
