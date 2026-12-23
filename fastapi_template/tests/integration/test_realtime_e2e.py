@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import socket as stdlib_socket
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Generator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -99,8 +100,8 @@ def _build_server_app(redis_url: str) -> tuple[socketio.ASGIApp, socketio.AsyncS
     return sio_asgi, sio
 
 
-async def _start_server(app: ASGIApp, port: int) -> tuple[uvicorn.Server, asyncio.Task[None]]:
-    """Start uvicorn in a background task, wait until it is accepting."""
+def _launch_server(app: ASGIApp, port: int) -> tuple[uvicorn.Server, asyncio.Task[None]]:
+    """Start uvicorn and return its owned task before waiting for readiness."""
     config = uvicorn.Config(
         app,
         host="127.0.0.1",
@@ -109,22 +110,109 @@ async def _start_server(app: ASGIApp, port: int) -> tuple[uvicorn.Server, asynci
     )
     server = uvicorn.Server(config)
     task = asyncio.create_task(server.serve())
-
-    # Wait for the server to start accepting connections
-    for _ in range(200):
-        if server.started:
-            break
-        await asyncio.sleep(0.05)
-    else:
-        msg = "uvicorn did not start in time"
-        raise RuntimeError(msg)
-
     return server, task
 
 
-async def _connect_client(port: int, org_id: str) -> socketio.AsyncClient:
+async def _wait_for_server(server: uvicorn.Server, task: asyncio.Task[None]) -> None:
+    """Wait for startup while surfacing a server task that stopped early."""
+    # Wait for the server to start accepting connections
+    for _ in range(200):
+        if server.started:
+            return
+        if task.done():
+            await task
+            msg = "uvicorn stopped before startup completed"
+            raise RuntimeError(msg)
+        await asyncio.sleep(0.05)
+    msg = "uvicorn did not start in time"
+    raise RuntimeError(msg)
+
+
+async def _close_redis_manager(manager: socketio.AsyncRedisManager) -> None:
+    """Stop this manager's listener and close only its owned Redis handles."""
+    listener = vars(manager).get("thread")
+    try:
+        if listener is not None:
+            if not isinstance(listener, asyncio.Task):
+                msg = "AsyncRedisManager thread is not an asyncio task"
+                raise TypeError(msg)
+            listener.cancel()
+            with suppress(asyncio.CancelledError):
+                await listener
+            assert listener.done()
+    finally:
+        redis = manager.redis
+        pubsub = manager.pubsub
+        try:
+            if pubsub is not None:
+                await pubsub.aclose()
+        finally:
+            manager.pubsub = None
+            try:
+                if redis is not None:
+                    await redis.aclose()
+            finally:
+                manager.redis = None
+                if listener is not None:
+                    manager.thread = None
+
+
+async def _shutdown_socketio(sio: socketio.AsyncServer) -> None:
+    """Shut down Socket.IO before releasing its Redis manager resources."""
+    try:
+        await sio.shutdown()
+    finally:
+        if isinstance(sio.manager, socketio.AsyncRedisManager):
+            await _close_redis_manager(sio.manager)
+
+
+async def _stop_server(
+    sio: socketio.AsyncServer,
+    server: uvicorn.Server,
+    task: asyncio.Task[None],
+) -> None:
+    """Close Socket.IO resources, then ask Uvicorn to exit and join its task."""
+    try:
+        await _shutdown_socketio(sio)
+    finally:
+        server.should_exit = True
+        await task
+
+
+async def _close_clients(clients: list[socketio.AsyncClient]) -> None:
+    """Disconnect every registered client even if one cleanup fails."""
+    errors: list[Exception] = []
+    for client in reversed(clients):
+        client.reconnection = False
+        reconnect_task = client._reconnect_task
+        if reconnect_task is not None:
+            if not reconnect_task.done():
+                reconnect_task.cancel()
+            try:
+                with suppress(asyncio.CancelledError):
+                    await reconnect_task
+            except Exception as exc:
+                errors.append(exc)
+
+        try:
+            await client.disconnect()
+            assert not client.connected
+        except Exception as exc:
+            errors.append(exc)
+
+    if errors:
+        message = "client cleanup failed"
+        raise ExceptionGroup(message, errors)
+
+
+async def _connect_client(
+    port: int,
+    org_id: str,
+    clients: list[socketio.AsyncClient],
+) -> socketio.AsyncClient:
     """Connect a Socket.IO client to the test server, joining an org room."""
-    client = socketio.AsyncClient(logger=False, engineio_logger=False)
+    client = socketio.AsyncClient(logger=False, engineio_logger=False, reconnection=False)
+    clients.append(client)
     await client.connect(
         f"http://127.0.0.1:{port}",
         socketio_path="socket.io",
@@ -133,6 +221,70 @@ async def _connect_client(port: int, org_id: str) -> socketio.AsyncClient:
         wait_timeout=EVENT_TIMEOUT,
     )
     return client
+
+
+@asynccontextmanager
+async def _gateway_stack(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[tuple[int, socketio.AsyncServer]]:
+    """Run the production Socket.IO app and restore the gateway globals on any exit."""
+    previous_server = realtime_server._sio
+    previous_app = realtime_server._sio_app
+    sio: socketio.AsyncServer | None = None
+    server: uvicorn.Server | None = None
+    task: asyncio.Task[None] | None = None
+    try:
+        sio_instance, sio_app = realtime_server.init_sio(session_maker)
+        sio = sio_instance
+        mounted_app = FastAPI()
+        mounted_app.mount("/ws", sio_app)
+        port = _find_free_port()
+        server, task = _launch_server(mounted_app, port)
+        await _wait_for_server(server, task)
+        yield port, sio_instance
+    finally:
+        try:
+            if sio is not None and server is not None and task is not None:
+                await _stop_server(sio, server, task)
+            elif sio is not None:
+                await _shutdown_socketio(sio)
+        finally:
+            realtime_server._sio = previous_server
+            realtime_server._sio_app = previous_app
+
+
+@asynccontextmanager
+async def _server_stack(redis_url: str) -> AsyncIterator[tuple[int, socketio.AsyncServer, asyncio.Task[None]]]:
+    """Run the minimal Redis-backed app and stop it on any exit."""
+    port = _find_free_port()
+    app, sio = _build_server_app(redis_url)
+    server, task = _launch_server(app, port)
+    try:
+        await _wait_for_server(server, task)
+        yield port, sio, task
+    finally:
+        await _stop_server(sio, server, task)
+
+
+@asynccontextmanager
+async def _emitter_stack(redis_url: str) -> AsyncIterator[socketio.AsyncServer]:
+    """Provide a write-only emitter and release its Redis handles on any exit."""
+    manager = socketio.AsyncRedisManager(redis_url, write_only=True)
+    emitter = socketio.AsyncServer(async_mode="asgi", client_manager=manager)
+    try:
+        yield emitter
+    finally:
+        await _shutdown_socketio(emitter)
+
+
+@asynccontextmanager
+async def _client_list() -> AsyncIterator[list[socketio.AsyncClient]]:
+    """Provide a client registry and disconnect every entry on any exit."""
+    clients: list[socketio.AsyncClient] = []
+    try:
+        yield clients
+    finally:
+        await _close_clients(clients)
 
 
 def _tenant_rooms(sio: socketio.AsyncServer, sid: str) -> list[str]:
@@ -300,28 +452,37 @@ class TestRealtimeRoundTrip:
         """Redis transport tests do not use the database."""
 
     @pytest.fixture
-    async def server_stack(self, redis_url: str) -> AsyncGenerator[tuple[int, socketio.AsyncServer], None]:  # noqa: UP043
-        """Start a test Socket.IO server backed by Redis."""
-        port = _find_free_port()
-        app, sio = _build_server_app(redis_url)
-        server, task = await _start_server(app, port)
-        yield port, sio
-        server.should_exit = True
-        await task
+    async def managed_clients(
+        self,
+        server_stack: tuple[int, socketio.AsyncServer],
+    ) -> AsyncGenerator[list[socketio.AsyncClient]]:
+        """Register clients before connection so every exit path closes them."""
+        _ = server_stack
+        async with _client_list() as clients:
+            yield clients
 
     @pytest.fixture
-    async def emitter(self, redis_url: str) -> socketio.AsyncServer:
+    async def server_stack(self, redis_url: str) -> AsyncGenerator[tuple[int, socketio.AsyncServer], None]:  # noqa: UP043
+        """Start a test Socket.IO server backed by Redis."""
+        async with _server_stack(redis_url) as (port, sio, _task):
+            yield port, sio
+
+    @pytest.fixture
+    async def emitter(self, redis_url: str) -> AsyncGenerator[socketio.AsyncServer]:
         """Create a write-only emitter backed by the same Redis."""
-        mgr = socketio.AsyncRedisManager(redis_url, write_only=True)
-        return socketio.AsyncServer(async_mode="asgi", client_manager=mgr)
+        async with _emitter_stack(redis_url) as emitter:
+            yield emitter
 
     async def test_emitter_to_client_round_trip(
-        self, server_stack: tuple[int, socketio.AsyncServer], emitter: socketio.AsyncServer
+        self,
+        server_stack: tuple[int, socketio.AsyncServer],
+        emitter: socketio.AsyncServer,
+        managed_clients: list[socketio.AsyncClient],
     ) -> None:
         """Event emitted by write-only server reaches a connected client via Redis."""
         port, _sio = server_stack
         org_id = uuid4()
-        client = await _connect_client(port, str(org_id))
+        client = await _connect_client(port, str(org_id), managed_clients)
 
         collector = _EventCollector()
         client.on(TASK_COMPLETED, collector.handler(TASK_COMPLETED))
@@ -352,10 +513,11 @@ class TestRealtimeRoundTrip:
         received = TaskCompletedEvent.model_validate(data)
         assert received == event
 
-        await client.disconnect()
-
     async def test_tenant_isolation(
-        self, server_stack: tuple[int, socketio.AsyncServer], emitter: socketio.AsyncServer
+        self,
+        server_stack: tuple[int, socketio.AsyncServer],
+        emitter: socketio.AsyncServer,
+        managed_clients: list[socketio.AsyncClient],
     ) -> None:
         """Events for org A do NOT reach clients connected to org B."""
         port, _sio = server_stack
@@ -363,8 +525,8 @@ class TestRealtimeRoundTrip:
         org_b_id = uuid4()
 
         # Client A in org A, Client B in org B
-        client_a = await _connect_client(port, str(org_a_id))
-        client_b = await _connect_client(port, str(org_b_id))
+        client_a = await _connect_client(port, str(org_a_id), managed_clients)
+        client_b = await _connect_client(port, str(org_b_id), managed_clients)
 
         collector_a = _EventCollector()
         collector_b = _EventCollector()
@@ -396,16 +558,16 @@ class TestRealtimeRoundTrip:
         await collector_b.wait_none()
         assert len(collector_b.events) == 0
 
-        await client_a.disconnect()
-        await client_b.disconnect()
-
     async def test_multiple_events(
-        self, server_stack: tuple[int, socketio.AsyncServer], emitter: socketio.AsyncServer
+        self,
+        server_stack: tuple[int, socketio.AsyncServer],
+        emitter: socketio.AsyncServer,
+        managed_clients: list[socketio.AsyncClient],
     ) -> None:
         """Multiple event types are delivered correctly."""
         port, _sio = server_stack
         org_id = uuid4()
-        client = await _connect_client(port, str(org_id))
+        client = await _connect_client(port, str(org_id), managed_clients)
 
         collector = _EventCollector()
         client.on(TASK_STATUS_CHANGED, collector.handler(TASK_STATUS_CHANGED))
@@ -446,15 +608,16 @@ class TestRealtimeRoundTrip:
         assert TaskStatusEvent.model_validate(collector.events[0][1]) == status_event
         assert TaskCompletedEvent.model_validate(collector.events[1][1]) == completed_event
 
-        await client.disconnect()
-
     async def test_pydantic_serialization_round_trip(
-        self, server_stack: tuple[int, socketio.AsyncServer], emitter: socketio.AsyncServer
+        self,
+        server_stack: tuple[int, socketio.AsyncServer],
+        emitter: socketio.AsyncServer,
+        managed_clients: list[socketio.AsyncClient],
     ) -> None:
         """Pydantic model_dump(mode='json') payloads deserialize correctly on client."""
         port, _sio = server_stack
         org_id = uuid4()
-        client = await _connect_client(port, str(org_id))
+        client = await _connect_client(port, str(org_id), managed_clients)
 
         collector = _EventCollector()
         client.on(TASK_FAILED, collector.handler(TASK_FAILED))
@@ -479,12 +642,15 @@ class TestRealtimeRoundTrip:
         received = TaskFailedEvent.model_validate(data)
         assert received == original
 
-        await client.disconnect()
-
-    async def test_no_auth_rejected(self, server_stack: tuple[int, socketio.AsyncServer]) -> None:
+    async def test_no_auth_rejected(
+        self,
+        server_stack: tuple[int, socketio.AsyncServer],
+        managed_clients: list[socketio.AsyncClient],
+    ) -> None:
         """Client without auth token is rejected."""
         port, _sio = server_stack
-        client = socketio.AsyncClient(logger=False, engineio_logger=False)
+        client = socketio.AsyncClient(logger=False, engineio_logger=False, reconnection=False)
+        managed_clients.append(client)
         with pytest.raises(SocketIOConnectionError):
             await client.connect(
                 f"http://127.0.0.1:{port}",
@@ -493,30 +659,211 @@ class TestRealtimeRoundTrip:
                 wait_timeout=EVENT_TIMEOUT,
             )
 
+    @pytest.mark.asyncio
+    async def test_failed_second_connection_keeps_both_clients_registered(
+        self,
+        server_stack: tuple[int, socketio.AsyncServer],
+        managed_clients: list[socketio.AsyncClient],
+    ) -> None:
+        """A failed later connection still leaves every client under fixture cleanup."""
+        port, _sio = server_stack
+        first = await _connect_client(port, "first-tenant", managed_clients)
+
+        with pytest.raises(SocketIOConnectionError):
+            await _connect_client(_find_free_port(), "unreachable-tenant", managed_clients)
+
+        assert first.connected
+        assert len(managed_clients) == 2
+
+
+@pytest.mark.integration
+class TestRealtimeTeardown:
+    """The test-owned stacks release every task, connection and global they acquire."""
+
+    @pytest.fixture(autouse=True)
+    def reset_db(self) -> None:
+        """Teardown tests do not use the database."""
+
+    @pytest.fixture(autouse=True)
+    async def default_auth_user_in_org(self) -> None:
+        """Teardown tests do not use the database."""
+
+    async def test_early_exit_stops_server_stack_and_releases_listener(
+        self,
+        redis_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An error inside the server stack still joins both tasks and closes the Redis handles."""
+        message = "early exit"
+        entered: list[tuple[socketio.AsyncServer, asyncio.Task[None], asyncio.Task[None]]] = []
+        spies: list[AsyncMock] = []
+
+        async def _fail_inside_stack() -> None:
+            async with _server_stack(redis_url) as (port, sio, task), _client_list() as clients:
+                await _connect_client(port, str(uuid4()), clients)
+                manager = sio.manager
+                for _ in range(200):
+                    if manager.pubsub is not None and manager.pubsub.subscribed:
+                        break
+                    await asyncio.sleep(0.05)
+                assert manager.pubsub is not None
+                assert manager.pubsub.subscribed
+                listener = manager.thread
+                assert not listener.done()
+                for target, name in ((sio, "shutdown"), (manager.pubsub, "aclose"), (manager.redis, "aclose")):
+                    spy = AsyncMock(wraps=getattr(target, name))
+                    monkeypatch.setattr(target, name, spy)
+                    spies.append(spy)
+                entered.append((sio, task, listener))
+                raise RuntimeError(message)
+
+        with pytest.raises(RuntimeError, match=message):
+            await _fail_inside_stack()
+
+        [(sio, task, listener)] = entered
+        assert task.done()
+        assert listener.done()
+        shutdown, pubsub_close, redis_close = spies
+        shutdown.assert_awaited_once_with()
+        pubsub_close.assert_awaited_once_with()
+        redis_close.assert_awaited_once_with()
+        assert sio.manager.pubsub is None
+        assert sio.manager.redis is None
+
+    async def test_early_exit_releases_write_only_emitter(
+        self,
+        redis_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A publisher has Redis handles but no listener, and both handles are closed."""
+        message = "early exit"
+        entered: list[socketio.AsyncServer] = []
+        spies: list[AsyncMock] = []
+
+        async def _fail_inside_stack() -> None:
+            async with _emitter_stack(redis_url) as emitter:
+                await emitter.emit(TASK_COMPLETED, {}, room=f"org:{uuid4()}")
+                manager = emitter.manager
+                assert manager.redis is not None
+                assert manager.pubsub is not None
+                assert "thread" not in vars(manager)
+                for target, name in ((emitter, "shutdown"), (manager.pubsub, "aclose"), (manager.redis, "aclose")):
+                    spy = AsyncMock(wraps=getattr(target, name))
+                    monkeypatch.setattr(target, name, spy)
+                    spies.append(spy)
+                entered.append(emitter)
+                raise RuntimeError(message)
+
+        with pytest.raises(RuntimeError, match=message):
+            await _fail_inside_stack()
+
+        [emitter] = entered
+        shutdown, pubsub_close, redis_close = spies
+        shutdown.assert_awaited_once_with()
+        pubsub_close.assert_awaited_once_with()
+        redis_close.assert_awaited_once_with()
+        assert emitter.manager.pubsub is None
+        assert emitter.manager.redis is None
+
+    async def test_shutdown_accepts_uninitialized_redis_manager(self, redis_url: str) -> None:
+        """A manager that never connected has nothing to close."""
+        manager = socketio.AsyncRedisManager(redis_url)
+        sio = socketio.AsyncServer(async_mode="asgi", client_manager=manager)
+
+        with patch.object(sio, "shutdown", wraps=sio.shutdown) as shutdown:
+            await _shutdown_socketio(sio)
+
+        shutdown.assert_awaited_once_with()
+        assert manager.redis is None
+        assert manager.pubsub is None
+        assert "thread" not in vars(manager)
+
+    async def test_shutdown_accepts_in_memory_manager(self) -> None:
+        """A server without Redis only needs the Socket.IO shutdown."""
+        sio = socketio.AsyncServer(async_mode="asgi")
+
+        with patch.object(sio, "shutdown", wraps=sio.shutdown) as shutdown:
+            await _shutdown_socketio(sio)
+
+        shutdown.assert_awaited_once_with()
+
+    async def test_early_exit_stops_gateway_stack_and_restores_globals(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An error inside the stack still stops the server and restores the globals."""
+        previous_server, previous_app = object(), object()
+        monkeypatch.setattr(realtime_server, "_sio", previous_server)
+        monkeypatch.setattr(realtime_server, "_sio_app", previous_app)
+        message = "early exit"
+        entered: list[socketio.AsyncServer] = []
+
+        async def _fail_inside_stack() -> None:
+            async with _gateway_stack(session_maker) as (_port, sio):
+                entered.append(sio)
+                assert realtime_server._sio is sio
+                assert realtime_server._sio_app is not previous_app
+                raise RuntimeError(message)
+
+        with (
+            patch(f"{__name__}._stop_server", wraps=_stop_server) as stop_server,
+            pytest.raises(RuntimeError, match=message),
+        ):
+            await _fail_inside_stack()
+
+        stop_server.assert_awaited_once()
+        assert stop_server.await_args is not None
+        stopped_sio, _server, task = stop_server.await_args.args
+        assert entered == [stopped_sio]
+        assert task.done()
+        assert realtime_server._sio is previous_server
+        assert realtime_server._sio_app is previous_app
+
+    async def test_early_exit_disconnects_every_registered_client(self, redis_url: str) -> None:
+        """An error inside the registry still disconnects every client, reconnection disabled."""
+        message = "early exit"
+        entered: list[socketio.AsyncClient] = []
+
+        async def _fail_inside_registry(port: int) -> None:
+            async with _client_list() as clients:
+                await _connect_client(port, str(uuid4()), clients)
+                await _connect_client(port, str(uuid4()), clients)
+                assert [client.connected for client in clients] == [True, True]
+                entered.extend(clients)
+                raise RuntimeError(message)
+
+        # The server stays up, so only the registry can have disconnected the clients.
+        async with _server_stack(redis_url) as (port, _sio, _task):
+            with pytest.raises(RuntimeError, match=message):
+                await _fail_inside_registry(port)
+
+            assert [client.connected for client in entered] == [False, False]
+            assert [client.reconnection for client in entered] == [False, False]
+
 
 @pytest.mark.integration
 class TestGatewayRealtime:
     """Exercise the production connect handler through the mounted FastAPI path."""
+
+    @pytest.fixture(autouse=True)
+    async def manage_clients(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+    ) -> AsyncGenerator[None]:
+        """Register connection attempts before connect and close all clients after."""
+        _ = gateway_server_stack
+        async with _client_list() as clients:
+            self._managed_clients = clients
+            yield
 
     @pytest.fixture
     async def gateway_server_stack(
         self,
         session_maker: async_sessionmaker[AsyncSession],
     ) -> AsyncGenerator[tuple[int, socketio.AsyncServer]]:
-        previous_server = realtime_server._sio
-        previous_app = realtime_server._sio_app
-        sio, sio_app = realtime_server.init_sio(session_maker)
-        mounted_app = FastAPI()
-        mounted_app.mount("/ws", sio_app)
-        port = _find_free_port()
-        server, task = await _start_server(mounted_app, port)
-        try:
-            yield port, sio
-        finally:
-            server.should_exit = True
-            await task
-            realtime_server._sio = previous_server
-            realtime_server._sio_app = previous_app
+        async with _gateway_stack(session_maker) as stack:
+            yield stack
 
     @pytest.fixture
     async def gateway_tenants(
@@ -567,7 +914,10 @@ class TestGatewayRealtime:
         query: str = "",
         client: socketio.AsyncClient | None = None,
     ) -> socketio.AsyncClient:
-        client = client or socketio.AsyncClient(logger=False, engineio_logger=False)
+        if client is None:
+            client = socketio.AsyncClient(logger=False, engineio_logger=False, reconnection=False)
+        client.reconnection = False
+        self._managed_clients.append(client)
         await client.connect(
             f"http://127.0.0.1:{port}{query}",
             socketio_path="ws/socket.io",

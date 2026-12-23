@@ -1,11 +1,34 @@
 """Tests for health check endpoints including error path coverage."""
 
+from collections.abc import Generator
 from http import HTTPStatus
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.exc import DatabaseError, OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from fastapi_template.db.session import get_session
+from fastapi_template.main import app
+
+
+@pytest.fixture
+def failing_health_execute(
+    client: AsyncClient,
+    session: AsyncSession,
+) -> Generator[AsyncMock]:
+    """Route readiness through the test session and observe its awaited query."""
+    assert not client.is_closed
+
+    async def get_session_override() -> AsyncSession:
+        return session
+
+    with (
+        patch.dict(app.dependency_overrides, {get_session: get_session_override}),
+        patch.object(session, "execute", new_callable=AsyncMock) as execute,
+    ):
+        yield execute
 
 
 @pytest.mark.asyncio
@@ -39,50 +62,67 @@ class TestHealthErrorPaths:
     """Test error handling paths in health endpoint."""
 
     @pytest.mark.asyncio
-    async def test_healthz_returns_200_when_health_returns_503(self, client: AsyncClient) -> None:
+    async def test_healthz_returns_200_when_health_returns_503(
+        self,
+        client: AsyncClient,
+        failing_health_execute: AsyncMock,
+    ) -> None:
         """Liveness stays healthy while readiness fails on a dead database."""
-        with patch("fastapi_template.api.health.asyncio.wait_for") as mock_wait:
-            mock_wait.side_effect = OperationalError(None, None, Exception("connection refused"))
+        failing_health_execute.side_effect = OperationalError(None, None, Exception("connection refused"))
 
-            healthz_response = await client.get("/healthz")
-            health_response = await client.get("/health")
+        healthz_response = await client.get("/healthz")
+        failing_health_execute.assert_not_awaited()
+        health_response = await client.get("/health")
 
-            assert healthz_response.status_code == HTTPStatus.OK
-            assert healthz_response.json() == {"status": "ok"}
-            assert health_response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+        assert healthz_response.status_code == HTTPStatus.OK
+        assert healthz_response.json() == {"status": "ok"}
+        assert health_response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+        failing_health_execute.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_health_returns_503_on_timeout(self, client: AsyncClient) -> None:
+    async def test_health_returns_503_on_timeout(
+        self,
+        client: AsyncClient,
+        failing_health_execute: AsyncMock,
+    ) -> None:
         """Health endpoint returns 503 when database times out."""
-        with patch("fastapi_template.api.health.asyncio.wait_for") as mock_wait:
-            mock_wait.side_effect = TimeoutError()
+        failing_health_execute.side_effect = TimeoutError()
 
-            response = await client.get("/health")
+        response = await client.get("/health")
 
-            assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
-            assert response.json()["detail"] == "Database timeout"
+        assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+        assert response.json()["detail"] == "Database timeout"
+        failing_health_execute.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_health_returns_503_on_operational_error(self, client: AsyncClient) -> None:
+    async def test_health_returns_503_on_operational_error(
+        self,
+        client: AsyncClient,
+        failing_health_execute: AsyncMock,
+    ) -> None:
         """Health endpoint returns 503 when database connection fails."""
-        with patch("fastapi_template.api.health.asyncio.wait_for") as mock_wait:
-            mock_wait.side_effect = OperationalError(None, None, Exception("connection refused"))
+        failing_health_execute.side_effect = OperationalError(None, None, Exception("connection refused"))
 
-            response = await client.get("/health")
+        response = await client.get("/health")
 
-            assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
-            assert response.json()["detail"] == "Database unavailable"
+        assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+        assert response.json()["detail"] == "Database unavailable"
+        failing_health_execute.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_health_returns_503_on_database_error(self, client: AsyncClient) -> None:
+    async def test_health_returns_503_on_database_error(
+        self,
+        client: AsyncClient,
+        failing_health_execute: AsyncMock,
+    ) -> None:
         """Health endpoint returns 503 on generic database error."""
-        with patch("fastapi_template.api.health.asyncio.wait_for") as mock_wait:
-            mock_wait.side_effect = DatabaseError(None, None, Exception("query failed"))
+        failing_health_execute.side_effect = DatabaseError(None, None, Exception("query failed"))
 
-            response = await client.get("/health")
+        response = await client.get("/health")
 
-            assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
-            assert response.json()["detail"] == "Database error"
+        assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+        assert response.json()["detail"] == "Database error"
+        failing_health_execute.assert_awaited_once()
 
 
 class TestHealthLogging:
@@ -101,15 +141,19 @@ class TestHealthLogging:
             assert "db_response_time_ms" in call_args[1]["extra"]
 
     @pytest.mark.asyncio
-    async def test_health_logs_timeout_warning(self, client: AsyncClient) -> None:
+    async def test_health_logs_timeout_warning(
+        self,
+        client: AsyncClient,
+        failing_health_execute: AsyncMock,
+    ) -> None:
         """Health check logs warning on timeout."""
-        with patch("fastapi_template.api.health.asyncio.wait_for") as mock_wait:
-            mock_wait.side_effect = TimeoutError()
+        failing_health_execute.side_effect = TimeoutError()
 
-            with patch("fastapi_template.api.health.logger") as mock_logger:
-                response = await client.get("/health")
+        with patch("fastapi_template.api.health.logger") as mock_logger:
+            response = await client.get("/health")
 
-                assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
-                mock_logger.warning.assert_called()
-                call_args = mock_logger.warning.call_args
-                assert call_args[0][0] == "health_check_timeout"
+            assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+            mock_logger.warning.assert_called()
+            call_args = mock_logger.warning.call_args
+            assert call_args[0][0] == "health_check_timeout"
+        failing_health_execute.assert_awaited_once()

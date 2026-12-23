@@ -164,7 +164,7 @@ class TestLogActivityFireAndForget:
         resource_id = uuid4()
 
         # Mock the session to verify fire-and-forget path is taken
-        mock_session = AsyncMock()
+        mock_session = MagicMock(spec=AsyncSession)
         mock_session_maker = MagicMock()
         mock_session_maker.return_value.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session_maker.return_value.__aexit__ = AsyncMock(return_value=None)
@@ -184,7 +184,12 @@ class TestLogActivityFireAndForget:
         # Verify session was created and committed
         mock_session_maker.assert_called_once()
         mock_session.add.assert_called_once()
-        mock_session.commit.assert_called_once()
+        mock_session.commit.assert_awaited_once()
+        activity = mock_session.add.call_args.args[0]
+        assert isinstance(activity, ActivityLog)
+        assert activity.action == ActivityAction.DELETE
+        assert activity.resource_type == "test_fire_and_forget"
+        assert activity.resource_id == resource_id
 
 
 class TestLogActivityExceptionHandling:
