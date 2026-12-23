@@ -328,7 +328,9 @@ class TestOryProvider:
             assert response.status_code == HTTPStatus.OK
             verify_spy.assert_awaited_once()
             mock_client.post.assert_awaited_once()
-            assert mock_client.post.await_args.args == (f"https://test-ory.example.com{ORY_INTROSPECTION_PATH}",)
+            assert [call.args for call in mock_client.post.await_args_list] == [
+                (f"https://test-ory.example.com{ORY_INTROSPECTION_PATH}",)
+            ]
 
     @pytest.mark.asyncio
     async def test_ory_introspection_endpoint_failure(
@@ -617,7 +619,8 @@ class TestKeycloakProvider:
             assert response.status_code == HTTPStatus.OK
             verify_spy.assert_awaited_once()
             mock_client.post.assert_awaited_once()
-            assert mock_client.post.await_args.args == (f"{expected_url}/protocol/openid-connect/token/introspect",)
+            introspection_url = f"{expected_url}/protocol/openid-connect/token/introspect"
+            assert [call.args for call in mock_client.post.await_args_list] == [(introspection_url,)]
 
     @pytest.mark.asyncio
     async def test_keycloak_offline_token(
