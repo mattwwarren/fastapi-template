@@ -13,7 +13,7 @@ Write comprehensive pytest tests for Python FastAPI microservices.
 
 ### Unit Tests
 ```python
-# tests/unit/services/test_user_service.py
+# fastapi_template/tests/unit/services/test_user_service.py
 import pytest
 from fastapi_template.services.user_service import UserService
 
@@ -28,7 +28,7 @@ async def test_create_user_success(db_session):
 
 ### Integration Tests
 ```python
-# tests/integration/api/test_users.py
+# fastapi_template/tests/integration/api/test_users.py
 import pytest
 from httpx import AsyncClient
 
