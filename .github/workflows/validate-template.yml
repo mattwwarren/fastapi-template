@@ -1214,7 +1214,9 @@ jobs:
           docker run --rm test:latest /app/.venv/bin/python -c '
           import importlib.util as util, os
           from importlib.metadata import distributions
-          assert os.environ.get("UV_NO_DEV") == "1" and util.find_spec("fastapi_template") and util.find_spec("alembic")
+          assert os.environ.get("UV_NO_DEV") == "1", "UV_NO_DEV is not 1"
+          assert util.find_spec("test_project"), "test_project package is not importable"
+          assert util.find_spec("alembic"), "alembic is not importable"
           assert not {d.metadata["Name"].lower() for d in distributions()} & {"ruff", "pytest", "mypy"}
           '
 
