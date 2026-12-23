@@ -50,5 +50,7 @@ def test_pytest_timeout_at_least_2_4() -> None:
 def test_pytest_timeout_and_warnings_are_configured(pytestconfig: pytest.Config) -> None:
     """CI flags may clear addopts without removing these independent policies."""
     assert pytestconfig.pluginmanager.hasplugin("timeout")
+    assert pytestconfig.getini("asyncio_default_fixture_loop_scope") == "session"
+    assert pytestconfig.getini("asyncio_default_test_loop_scope") == "session"
     assert int(pytestconfig.getini("timeout")) == 120
     assert pytestconfig.getini("filterwarnings")[0] == "error"

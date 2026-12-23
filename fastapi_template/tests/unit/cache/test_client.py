@@ -63,7 +63,7 @@ class TestCreateRedisClient:
     async def test_returns_none_when_url_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_url", None)
         from_url = MagicMock()
-        monkeypatch.setattr("fastapi_template.cache.client.BlockingConnectionPool.from_url", from_url)
+        monkeypatch.setattr(cache_client.BlockingConnectionPool, "from_url", from_url)
 
         result = await create_redis_client()
 
@@ -74,9 +74,7 @@ class TestCreateRedisClient:
     async def test_returns_client_when_ping_succeeds(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_url", "redis://user:pw@localhost:6379/0")
         pool = object()
-        monkeypatch.setattr(
-            "fastapi_template.cache.client.BlockingConnectionPool.from_url", MagicMock(return_value=pool)
-        )
+        monkeypatch.setattr(cache_client.BlockingConnectionPool, "from_url", MagicMock(return_value=pool))
         fake_client = AsyncMock()
         from_pool = MagicMock(return_value=fake_client)
         monkeypatch.setattr("fastapi_template.cache.client.Redis.from_pool", from_pool)
@@ -94,9 +92,7 @@ class TestCreateRedisClient:
     async def test_returns_none_when_ping_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_url", "redis://localhost:6379/0")
         pool = object()
-        monkeypatch.setattr(
-            "fastapi_template.cache.client.BlockingConnectionPool.from_url", MagicMock(return_value=pool)
-        )
+        monkeypatch.setattr(cache_client.BlockingConnectionPool, "from_url", MagicMock(return_value=pool))
         fake_client = AsyncMock()
         fake_client.ping.side_effect = ConnectionError("boom")
         from_pool = MagicMock(return_value=fake_client)
@@ -115,7 +111,7 @@ class TestCreateRedisClient:
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_pool_timeout", 42)
         pool = object()
         from_url = MagicMock(return_value=pool)
-        monkeypatch.setattr("fastapi_template.cache.client.BlockingConnectionPool.from_url", from_url)
+        monkeypatch.setattr(cache_client.BlockingConnectionPool, "from_url", from_url)
         from_pool = MagicMock(return_value=AsyncMock())
         monkeypatch.setattr("fastapi_template.cache.client.Redis.from_pool", from_pool)
 
