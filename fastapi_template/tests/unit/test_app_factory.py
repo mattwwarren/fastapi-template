@@ -5,14 +5,19 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
+import jwt
 import pytest
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from slowapi.errors import RateLimitExceeded
 
+from fastapi_template.core.auth import AuthMiddleware
 from fastapi_template.core.config import Settings, settings
 from fastapi_template.main import (
     _rate_limit_exception_handler,
@@ -26,6 +31,14 @@ from fastapi_template.main import (
 from fastapi_template.main import (
     app as uvicorn_app,
 )
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from fastapi_template.tests.conftest import GatewayTokenSigner, MockHTTPClientFactory
+
+GLOBAL_ISSUER = "https://global.test/"
+INJECTED_ISSUER = "https://injected.test/"
 
 
 def test_factory_keeps_the_export_and_instances_independent(
@@ -201,3 +214,173 @@ async def test_factory_cors_preflight_uses_selected_origins(
 
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "https://ui.example"
+
+
+def _identity_claims(issuer: str) -> dict[str, str]:
+    return {"sub": str(uuid4()), "email": "probe@example.com", "iss": issuer}
+
+
+async def _probe_statuses(application: FastAPI, *tokens: str) -> list[int]:
+    """Call a protected probe route once per bearer token."""
+
+    @application.get("/auth-probe")
+    async def auth_probe() -> dict[str, str]:
+        return {"status": "ok"}
+
+    transport = ASGITransport(app=application)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        return [
+            (await client.get("/auth-probe", headers={"Authorization": f"Bearer {token}"})).status_code
+            for token in tokens
+        ]
+
+
+def _authenticated_app(configuration: Settings) -> FastAPI:
+    application = create_app(configuration)
+    application.add_middleware(AuthMiddleware, configuration=configuration)
+    return application
+
+
+def _trust_globally(monkeypatch: pytest.MonkeyPatch, **overrides: object) -> None:
+    """Point the module singleton at a trust configuration the app must not use."""
+    values: dict[str, object] = {
+        "auth_provider_type": "ory",
+        "auth_provider_url": None,
+        "auth_provider_issuer": GLOBAL_ISSUER,
+        "jwt_public_key": None,
+        "oathkeeper_jwks_url": None,
+        "oathkeeper_issuer": None,
+        "oathkeeper_audience": None,
+    }
+    values.update(overrides)
+    for name, value in values.items():
+        monkeypatch.setattr(settings, name, value)
+
+
+@pytest.mark.asyncio
+async def test_auth_middleware_verifies_local_tokens_with_injected_key_and_issuer(
+    rsa_key_pair_factory: Callable[[], tuple[rsa.RSAPrivateKey, str]],
+    test_settings_factory: Callable[..., Settings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    global_key, global_public_key = rsa_key_pair_factory()
+    injected_key, injected_public_key = rsa_key_pair_factory()
+    _trust_globally(monkeypatch, jwt_public_key=global_public_key)
+    application = _authenticated_app(
+        test_settings_factory(
+            auth_provider_type="ory",
+            auth_provider_issuer=INJECTED_ISSUER,
+            jwt_public_key=injected_public_key,
+        )
+    )
+
+    statuses = await _probe_statuses(
+        application,
+        jwt.encode(_identity_claims(GLOBAL_ISSUER), global_key, algorithm="RS256"),
+        jwt.encode(_identity_claims(GLOBAL_ISSUER), injected_key, algorithm="RS256"),
+        jwt.encode(_identity_claims(INJECTED_ISSUER), injected_key, algorithm="RS256"),
+    )
+
+    assert statuses == [401, 401, 200]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["ory", "auth0", "keycloak"])
+async def test_auth_middleware_calls_only_the_injected_provider(
+    provider: str,
+    test_settings_factory: Callable[..., Settings],
+    mock_http_client_factory: MockHTTPClientFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each provider URL accepts only its own token."""
+    global_url = "https://global-provider.test"
+    injected_url = "https://injected-provider.test"
+    accepted_tokens = {global_url: "global-token", injected_url: "injected-token"}
+
+    def answer(url: str, token: str) -> MagicMock:
+        accepted = any(url.startswith(f"{base}/") and token == known for base, known in accepted_tokens.items())
+        response = MagicMock(status_code=200 if accepted else 401)
+        response.json.return_value = {"active": accepted, **_identity_claims(INJECTED_ISSUER)}
+        return response
+
+    async def post(url: str, *, data: dict[str, str], headers: dict[str, str]) -> MagicMock:
+        del headers
+        return answer(url, data["token"])
+
+    async def get(url: str, *, headers: dict[str, str]) -> MagicMock:
+        return answer(url, headers["Authorization"].removeprefix("Bearer "))
+
+    provider_client = mock_http_client_factory()
+    provider_client.post = AsyncMock(side_effect=post)
+    provider_client.get = AsyncMock(side_effect=get)
+    _trust_globally(monkeypatch, auth_provider_type=provider, auth_provider_url=global_url)
+    application = _authenticated_app(
+        test_settings_factory(auth_provider_type=provider, auth_provider_url=injected_url)
+    )
+
+    with patch("fastapi_template.core.auth.http_client", return_value=provider_client):
+        statuses = await _probe_statuses(application, "global-token", "injected-token")
+
+    assert statuses == [401, 200]
+
+
+@pytest.mark.asyncio
+async def test_auth_middleware_checks_cognito_tokens_against_injected_issuer(
+    gateway_signer_unconfigured: GatewayTokenSigner,
+    test_settings_factory: Callable[..., Settings],
+    mock_http_client_factory: MockHTTPClientFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signer = gateway_signer_unconfigured
+    provider_url = "https://cognito.test/pool"
+    _trust_globally(monkeypatch, auth_provider_type="cognito", auth_provider_url=provider_url)
+    application = _authenticated_app(
+        test_settings_factory(
+            auth_provider_type="cognito",
+            auth_provider_url=provider_url,
+            auth_provider_issuer=INJECTED_ISSUER,
+        )
+    )
+    jwks_client = mock_http_client_factory(get_response=signer.public_jwks)
+
+    with patch("fastapi_template.core.auth.http_client", return_value=jwks_client):
+        statuses = await _probe_statuses(
+            application,
+            signer.sign(claims=_identity_claims(GLOBAL_ISSUER), excluded_claims={"aud"}),
+            signer.sign(claims=_identity_claims(INJECTED_ISSUER), excluded_claims={"aud"}),
+        )
+
+    assert statuses == [401, 200]
+
+
+@pytest.mark.asyncio
+async def test_auth_middleware_checks_gateway_tokens_against_injected_issuer(
+    gateway_signer_unconfigured: GatewayTokenSigner,
+    test_settings_factory: Callable[..., Settings],
+    mock_http_client_factory: MockHTTPClientFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signer = gateway_signer_unconfigured
+    _trust_globally(
+        monkeypatch,
+        oathkeeper_jwks_url=signer.jwks_url,
+        oathkeeper_issuer=signer.issuer,
+        oathkeeper_audience=signer.audience,
+    )
+    application = _authenticated_app(
+        test_settings_factory(
+            oathkeeper_jwks_url=signer.jwks_url,
+            oathkeeper_issuer=INJECTED_ISSUER,
+            oathkeeper_audience=signer.audience,
+        )
+    )
+    jwks_client = mock_http_client_factory(get_response=signer.public_jwks)
+
+    with patch("fastapi_template.core.auth.http_client", return_value=jwks_client):
+        statuses = await _probe_statuses(
+            application,
+            signer.sign(claims={"email": "probe@example.com"}),
+            signer.sign(claims=_identity_claims(INJECTED_ISSUER)),
+        )
+
+    assert statuses == [401, 200]
