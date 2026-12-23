@@ -49,6 +49,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 
 from fastapi_template.core.config import settings
+from fastapi_template.core.exemptions import is_exempt_path
 from fastapi_template.core.http_client import http_client
 from fastapi_template.core.logging import get_logging_context
 from fastapi_template.db.session import get_session
@@ -1008,8 +1009,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
     3. Adds user context to request.state for logging
     4. Returns 401 for invalid/missing tokens (configurable per endpoint)
 
-    Public endpoints (no auth required) can be configured in settings
-    or by using the optional dependency injection pattern.
+    Public-route exemptions come from the shared, layer-specific policy in
+    fastapi_template.core.exemptions. Optional header dependencies only
+    provide endpoint identity; they do not exempt protected routes here.
 
     Usage in main.py:
         from fastapi_template.core.auth import AuthMiddleware
@@ -1036,10 +1038,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
             request.state.user = None
             return await call_next(request)
 
-        # Public endpoints don't require authentication
-        # Customize this list based on your needs
-        public_paths = ["/health", "/ping", "/docs", "/openapi.json", "/metrics"]
-        if any(request.url.path.startswith(path) for path in public_paths):
+        # Exempt routes are shared with tenant isolation, with per-layer access.
+        if is_exempt_path(request.url.path, layer="auth"):
             request.state.user = None
             return await call_next(request)
 
@@ -1271,6 +1271,25 @@ async def get_user_from_headers(
     )
 
 
+async def get_user_from_headers_optional(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    x_user_id: Annotated[str | None, Header()] = None,
+    x_email: Annotated[str | None, Header()] = None,
+    x_selected_org: Annotated[str | None, Header()] = None,
+) -> CurrentUser | None:
+    """Resolve Oathkeeper identity when any identity header is supplied.
+
+    Complete absence of all three headers is anonymous. Any supplied value is
+    parsed by the required header parser and resolved by the same membership
+    path, so incomplete or malformed credentials keep their existing errors.
+    """
+    if x_user_id is None and x_email is None and x_selected_org is None:
+        return None
+
+    parsed_headers = _parse_user_headers(x_user_id, x_email, x_selected_org)
+    return await get_user_from_headers(parsed_headers, session)
+
+
 async def authorize_selected_organization(
     session: AsyncSession,
     user_id: UUID,
@@ -1295,3 +1314,4 @@ async def authorize_selected_organization(
 # Type alias for dependency injection
 CurrentUserDep = Annotated[CurrentUser, Depends(get_current_user)]
 CurrentUserFromHeaders = Annotated[CurrentUser, Depends(get_user_from_headers)]
+OptionalUserFromHeaders = Annotated[CurrentUser | None, Depends(get_user_from_headers_optional)]

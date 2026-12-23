@@ -12,7 +12,10 @@ Checklist for adding a new resource:
    - Import the model in ``fastapi_template/db/base.py`` so Alembic sees it.
 
 3. Generate a migration
-   - ``alembic revision --autogenerate -m "add <model>"``
+   - Locally: ``uv run alembic revision --autogenerate -m "add <model>"``.
+   - In DevSpace: ``devspace run alembic-revision -- "add <model>"``.
+   - See `GETTING-STARTED.md` for the optional Ruff post-write hook and direct
+     revision-format check.
    - Review the migration and ensure constraints/indexes are included.
 
 4. Add services
@@ -30,3 +33,35 @@ Checklist for adding a new resource:
 
 7. Update docs
    - Add endpoints to ``README.md`` and docs if needed.
+
+Optional Oathkeeper identity for a public endpoint
+--------------------------------------------------
+
+Use ``OptionalUserFromHeaders`` when a public response can be personalized for
+an authenticated caller:
+
+.. code-block:: python
+
+   from fastapi_template.core.auth import OptionalUserFromHeaders
+
+   @router.get("/public-summary")
+   async def public_summary(current_user: OptionalUserFromHeaders) -> dict[str, str]:
+       if current_user is None:
+           return {"greeting": "Hello, visitor"}
+       return {"greeting": f"Hello, {current_user.email}"}
+
+The dependency returns ``None`` only when ``X-User-ID``, ``X-Email`` and
+``X-Selected-Org`` are all absent. Partial or malformed supplied headers and
+failed organization membership checks remain errors. Optional identity does
+not provide tenant authority; use ``TenantDep`` for tenant data. Configure the
+deployment proxy to remove caller-supplied identity headers and inject only
+values verified by Oathkeeper.
+
+Middleware exemptions are defined once in
+``fastapi_template/core/exemptions.py``. Add one narrow, case-sensitive full-path
+pattern there, allow a trailing slash only when intended, and explicitly assign
+the ``auth`` layer, the ``tenant`` layer, or both. For example,
+``(re.compile(r"/public-summary/?"), _BOTH_LAYERS)`` exempts that exact route
+from both layers. ``/redoc`` remains tenant-exempt but token-protected when
+authentication is enabled. Keep the metrics mount protected at the network
+edge.

@@ -54,13 +54,41 @@ class TenantContext(BaseModel):
 2. Path parameters (e.g., `/orgs/{org_id}/resources`)
 3. Query parameters (`org_id=xxx`)
 
-**Public Endpoints (no tenant isolation required):**
-- `/health`
-- `/ping`
-- `/docs`
-- `/openapi.json`
-- `/redoc`
-- `/metrics`
+**Route exemptions:** The canonical, layer-specific rules live in
+`fastapi_template/core/exemptions.py`. Both middleware layers call
+`is_exempt_path(request.url.path, layer=...)`; rules match the complete,
+case-sensitive path and allow at most one trailing slash for a single route.
+The metrics mount uses a slash-delimited subtree rule. Add a new exemption as
+one narrow compiled pattern in that registry, assign it to `auth`, `tenant`,
+or both layers, and cover the decision in each affected middleware test.
+
+`/redoc` is exempt from tenant isolation only. When authentication is enabled,
+AuthMiddleware still requires a valid token for ReDoc. The metrics endpoint
+bypasses application middleware, so restrict its scrape path at the network
+edge.
+
+### Optional Oathkeeper identity for personalization
+
+Use `OptionalUserFromHeaders` for a public endpoint that personalizes its
+response when verified Oathkeeper headers are present:
+
+```python
+from fastapi_template.core.auth import OptionalUserFromHeaders
+
+@router.get("/public-summary")
+async def public_summary(current_user: OptionalUserFromHeaders) -> dict[str, str]:
+    if current_user is None:
+        return {"greeting": "Hello, visitor"}
+    return {"greeting": f"Hello, {current_user.email}"}
+```
+
+The dependency returns `None` only when `X-User-ID`, `X-Email`, and
+`X-Selected-Org` are all absent. Any supplied value goes through the existing
+header parser and resolver: incomplete or malformed credentials and failed
+membership checks remain errors. Optional identity supplies no tenant context;
+continue to require `TenantDep` for tenant data. The deployment proxy must
+remove client-supplied identity headers and inject only values verified by
+Oathkeeper before these dependencies are used.
 
 ### 3. TenantDep (Dependency)
 

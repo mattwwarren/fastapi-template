@@ -8,7 +8,7 @@ Key Security Principles:
 - DENY BY DEFAULT: All endpoints must explicitly opt into tenant context
 - FAIL CLOSED: Missing tenant context returns 401/403, never serves data
 - DEFENSE IN DEPTH: Multiple layers (middleware, dependencies, query filters)
-- EXPLICIT PUBLIC: Public endpoints must be explicitly listed
+- EXPLICIT PUBLIC: Tenant exemptions are explicit in the shared layer policy
 
 Usage:
 
@@ -61,6 +61,7 @@ from starlette.responses import JSONResponse, Response
 
 from fastapi_template.core import auth as auth_module
 from fastapi_template.core.config import settings
+from fastapi_template.core.exemptions import is_exempt_path
 from fastapi_template.models.membership import Membership, MembershipRole
 
 # COPIER:PUBLIC-IMPORT-BEGIN
@@ -73,17 +74,6 @@ from fastapi_template.services.single_tenant import (
 # COPIER:PUBLIC-IMPORT-END
 
 LOGGER = logging.getLogger(__name__)
-
-# Public endpoints that don't require tenant isolation
-# These paths are accessible without authentication or tenant context
-PUBLIC_ENDPOINTS = [
-    "/health",
-    "/ping",
-    "/docs",
-    "/openapi.json",
-    "/redoc",
-    "/metrics",
-]
 
 
 class TenantContext(BaseModel):
@@ -411,7 +401,7 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
     Security Guarantees:
     - Returns 403 if user doesn't belong to requested organization
     - Returns 401 if tenant extraction fails
-    - Skips validation for public endpoints only
+    - Skips validation only for routes exempt from the tenant layer's shared policy
     - Stores tenant in request.state for downstream access
 
     Usage in main.py:
@@ -437,8 +427,8 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
         Raises:
             Returns JSONResponse with 401/403 for tenant isolation failures
         """
-        # Public endpoints don't require tenant isolation
-        if any(request.url.path.startswith(path) for path in PUBLIC_ENDPOINTS):
+        # Exempt routes are shared with authentication, with per-layer access.
+        if is_exempt_path(request.url.path, layer="tenant"):
             request.state.tenant = None
             return await call_next(request)
 
