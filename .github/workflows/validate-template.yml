@@ -1287,7 +1287,9 @@ jobs:
               --entrypoint sh test:dev -lc '
                 set -eu
                 original_files=$(find alembic/versions -maxdepth 1 -type f -name "*.py" | sort)
-                original_heads=$(uv run alembic heads)
+                # Use the image's preinstalled env; offline uv run sync would
+                # resolve an uncached PEP 517 build requirement.
+                original_heads=$(uv run --no-sync alembic heads)
                 [ -n "$original_files" ] && [ "$(printf "%s\n" "$original_heads" | awk "NF { count++ } END { print count + 0 }")" -eq 1 ] || exit 1
                 cleanup() {
                   status=$?
@@ -1296,12 +1298,12 @@ jobs:
                     [ -f "$revision_file" ] || continue
                     printf "%s\n" "$original_files" | grep -Fxq "$revision_file" || rm -f "$revision_file" || status=1
                   done
-                  if [ "$status" -eq 0 ] && { [ "$(find alembic/versions -maxdepth 1 -type f -name "*.py" | sort)" != "$original_files" ] || [ "$(uv run alembic heads)" != "$original_heads" ]; }; then status=1; fi
+                  if [ "$status" -eq 0 ] && { [ "$(find alembic/versions -maxdepth 1 -type f -name "*.py" | sort)" != "$original_files" ] || [ "$(uv run --no-sync alembic heads)" != "$original_heads" ]; }; then status=1; fi
                   exit "$status"
                 }
                 trap cleanup 0
                 printf "\n[post_write_hooks]\nhooks = ruff\nruff.type = module\nruff.module = ruff\nruff.options = format REVISION_SCRIPT_FILENAME\n" >> alembic.ini
-                uv run alembic revision --autogenerate -m "x"
+                uv run --no-sync alembic revision --autogenerate -m "x"
                 new_count=0
                 for revision_file in alembic/versions/*.py; do
                   [ -f "$revision_file" ] || continue
@@ -1311,7 +1313,7 @@ jobs:
                   fi
                 done
                 [ "$new_count" -eq 1 ] && grep -Fq "\"\"\"x" "$new_revision" || exit 1
-                uv run ruff format --check . && uv run ruff format --check "$new_revision"
+                uv run --no-sync ruff format --check . && uv run --no-sync ruff format --check "$new_revision"
               '
           fi
 
