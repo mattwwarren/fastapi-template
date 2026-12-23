@@ -35,6 +35,21 @@ Complete reference for all environment variables and feature configuration optio
 
 Choose one authentication provider or disable authentication for local development.
 
+### Enabling the authentication middleware
+
+`fastapi_template/main.py` ships the middleware commented out. Uncomment both
+lines: the import at the top of the module, and the call inside `create_app()`.
+
+```python
+# Top of fastapi_template/main.py
+from fastapi_template.core.auth import AuthMiddleware
+
+# Inside create_app(), above LoggingMiddleware
+application.add_middleware(AuthMiddleware, configuration=configuration)
+```
+
+Leave the call where it is: `LoggingMiddleware` must stay the last one added.
+
 ### Option 1: No Authentication (Development Only)
 
 For local development without any authentication:
@@ -76,11 +91,8 @@ ORY_JWKS_URL=https://your-tenant.ory.sh/.well-known/jwks.json
 ORY_INTROSPECTION_URL=https://your-tenant.ory.sh/admin/oauth2/introspect  # Optional
 ```
 
-**Enable middleware** in `fastapi_template/main.py`:
-
-```python
-app.add_middleware(AuthMiddleware)
-```
+**Enable middleware** in `fastapi_template/main.py` by uncommenting the
+[authentication lines](#enabling-the-authentication-middleware).
 
 **Test integration**:
 
@@ -118,11 +130,8 @@ AUTH0_JWKS_URL=https://your-domain.auth0.com/.well-known/jwks.json
 AUTH0_AUDIENCE=your-api-identifier  # Optional: if using audience claims
 ```
 
-**Enable middleware** in `fastapi_template/main.py`:
-
-```python
-app.add_middleware(AuthMiddleware)
-```
+**Enable middleware** in `fastapi_template/main.py` by uncommenting the
+[authentication lines](#enabling-the-authentication-middleware).
 
 **Get JWKS URL**:
 
@@ -165,11 +174,8 @@ KEYCLOAK_REALM_URL=https://keycloak.example.com/realms/myrealm
 KEYCLOAK_JWKS_URL=https://keycloak.example.com/realms/myrealm/protocol/openid-connect/certs
 ```
 
-**Enable middleware** in `fastapi_template/main.py`:
-
-```python
-app.add_middleware(AuthMiddleware)
-```
+**Enable middleware** in `fastapi_template/main.py` by uncommenting the
+[authentication lines](#enabling-the-authentication-middleware).
 
 **Start Keycloak locally** (for testing):
 
@@ -207,11 +213,8 @@ COGNITO_USER_POOL_ID=us-east-1_xxxxxxxxx  # From AWS Console
 COGNITO_JWKS_URL=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_xxxxxxxxx/.well-known/jwks.json
 ```
 
-**Enable middleware** in `fastapi_template/main.py`:
-
-```python
-app.add_middleware(AuthMiddleware)
-```
+**Enable middleware** in `fastapi_template/main.py` by uncommenting the
+[authentication lines](#enabling-the-authentication-middleware).
 
 **Get JWKS URL** (can also construct from user pool ID):
 
@@ -284,7 +287,7 @@ For SaaS with multiple independent organizations:
 ```bash
 # .env
 ENFORCE_TENANT_ISOLATION=true
-# Add TenantIsolationMiddleware BEFORE AuthMiddleware in fastapi_template/main.py
+# Add TenantIsolationMiddleware BEFORE AuthMiddleware inside create_app()
 # (it executes AFTER AuthMiddleware because Starlette reverses add order)
 ```
 
@@ -296,14 +299,23 @@ ENFORCE_TENANT_ISOLATION=true
 
 **Middleware order** (critical!):
 
+Uncomment the imports at the top of `fastapi_template/main.py` and the calls
+inside `create_app()`:
+
 ```python
-# In fastapi_template/main.py, add in this order:
+# Top of fastapi_template/main.py
+from fastapi_template.core.auth import AuthMiddleware
+from fastapi_template.core import tenants as tenant_isolation
+
+# Inside create_app(), in this order:
 
 # 1. Add Tenant Isolation first; it executes second
-app.add_middleware(TenantIsolationMiddleware)
+application.add_middleware(tenant_isolation.TenantIsolationMiddleware, configuration=configuration)
 
 # 2. Add Authentication second; it executes first and populates user context
-app.add_middleware(AuthMiddleware)
+application.add_middleware(AuthMiddleware, configuration=configuration)
+
+# LoggingMiddleware is already added below these calls and must stay last.
 ```
 
 **For details**, see [docs/TENANT_ISOLATION.md](docs/TENANT_ISOLATION.md).

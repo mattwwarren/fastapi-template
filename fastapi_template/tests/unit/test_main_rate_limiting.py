@@ -14,7 +14,7 @@ from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 
 from fastapi_template.core.config import Settings
-from fastapi_template.main import _rate_limit_storage_uri, create_app
+from fastapi_template.main import _rate_limit_storage_uri, _route_limit, create_app
 
 
 class TestRateLimitStorageUri:
@@ -49,7 +49,7 @@ class TestRateLimitStorageUri:
 
 class TestLimiterWiring:
     def test_limiter_storage_uri_matches_helper(self, test_settings_factory: Callable[..., Settings]) -> None:
-        """Regression guard: the module-level Limiter must be wired from the
+        """Regression guard: the app-owned Limiter must be wired from the
         helper, not a second hand-rolled expression (R3-style guard, mirrors
         test_client.py's test_wires_pool_timeout_into_blocking_pool)."""
         configuration = test_settings_factory(redis_url="redis://user:pw@localhost:6379/0")
@@ -159,6 +159,26 @@ class TestLimiterWiring:
         async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as client:
             first_response = await client.get("/_probe/rate-limit")
             second_response = await client.get("/_probe/rate-limit")
+
+        assert first_response.status_code == 200
+        assert second_response.status_code == 429
+
+    async def test_per_route_limit_uses_the_app_owned_limiter(self) -> None:
+        application = create_app()
+
+        async def limited_endpoint(request: Request) -> dict[str, bool]:
+            del request
+            return {"ok": True}
+
+        application.add_api_route(
+            "/_probe/per-route-limit",
+            _route_limit(application, "1/minute")(limited_endpoint),
+            methods=["GET"],
+        )
+
+        async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
+            first_response = await client.get("/_probe/per-route-limit")
+            second_response = await client.get("/_probe/per-route-limit")
 
         assert first_response.status_code == 200
         assert second_response.status_code == 429

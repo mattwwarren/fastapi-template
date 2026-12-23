@@ -67,7 +67,8 @@ All configuration is done via environment variables in `.env`. See [dotenv.examp
 To enable authentication:
 1. Set `AUTH_PROVIDER_TYPE` to your provider (ory, auth0, keycloak, cognito)
 2. Configure `AUTH_PROVIDER_URL`, `AUTH_PROVIDER_ISSUER`, `JWT_PUBLIC_KEY`
-3. Uncomment AuthMiddleware in `fastapi_template/main.py`
+3. In `fastapi_template/main.py`, uncomment the `AuthMiddleware` import at the top and its
+   `application.add_middleware(...)` call inside `create_app()`
 
 **Available Providers**: ory, auth0, keycloak, cognito
 

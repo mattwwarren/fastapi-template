@@ -24,8 +24,10 @@ from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from sqlalchemy.engine import Engine
 
 from fastapi_template.core.config import Settings
+from fastapi_template.db import session as db_session
 
 
 def setup_tracing(app: FastAPI) -> TracerProvider:
@@ -51,7 +53,12 @@ def setup_tracing(app: FastAPI) -> TracerProvider:
     # builder, so rebuild for the tracing middleware to take effect.
     app.middleware_stack = app.build_middleware_stack()
 
-    SQLAlchemyInstrumentor().instrument(engines=[app.state.engine.sync_engine], tracer_provider=tracer_provider)
+    request_engine: Engine = app.state.engine.sync_engine
+    background_engine: Engine = db_session.engine.sync_engine
+    database_engines = [request_engine]
+    if background_engine is not request_engine:
+        database_engines.append(background_engine)
+    SQLAlchemyInstrumentor().instrument(engines=database_engines, tracer_provider=tracer_provider)
     HTTPXClientInstrumentor().instrument(tracer_provider=tracer_provider)
     return tracer_provider
 

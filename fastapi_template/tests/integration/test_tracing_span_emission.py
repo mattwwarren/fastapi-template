@@ -15,12 +15,20 @@ Requires Docker Postgres (started by tests/docker-compose.yml) and the
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Protocol, cast
+from unittest.mock import patch
+
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from fastapi_template.core.config import Settings
+from fastapi_template.db import session as db_session
 from fastapi_template.main import create_app, lifespan
+
+if TYPE_CHECKING:
+    from opentelemetry.sdk.trace import TracerProvider
 
 OTEL_EXTRA_REASON = "requires the otel extra: uv sync --extra otel"
 sdk_trace = pytest.importorskip("opentelemetry.sdk.trace", reason=OTEL_EXTRA_REASON)
@@ -30,6 +38,14 @@ sdk_in_memory = pytest.importorskip(
     reason=OTEL_EXTRA_REASON,
 )
 otel_trace = pytest.importorskip("opentelemetry.trace", reason=OTEL_EXTRA_REASON)
+
+
+class _TracingModule(Protocol):
+    def setup_tracing(self, app: FastAPI) -> TracerProvider:
+        """Instrument the supplied app and database engines."""
+
+
+tracing = cast(_TracingModule, pytest.importorskip("fastapi_template.core.tracing", reason=OTEL_EXTRA_REASON))
 
 pytestmark = [pytest.mark.integration, pytest.mark.otel]
 
@@ -95,3 +111,23 @@ async def test_health_request_emits_server_span_with_db_child_span(
     ]
     assert len(db_spans) == 1
     assert db_spans[0].context.trace_id == server_span.context.trace_id
+
+
+def test_setup_tracing_instruments_background_module_engine() -> None:
+    """OTel covers background sessions that still use db.session.engine."""
+    app = create_app(Settings(OTEL_ENABLED=True))
+    request_engine = object()
+    app.state.engine = SimpleNamespace(sync_engine=request_engine)
+
+    with (
+        patch("opentelemetry.instrumentation.fastapi.FastAPIInstrumentor.instrument_app"),
+        patch("opentelemetry.instrumentation.httpx.HTTPXClientInstrumentor.instrument"),
+        patch("opentelemetry.instrumentation.sqlalchemy.SQLAlchemyInstrumentor.instrument") as instrument_database,
+    ):
+        tracer_provider = tracing.setup_tracing(app)
+
+    instrument_database.assert_called_once_with(
+        engines=[request_engine, db_session.engine.sync_engine],
+        tracer_provider=tracer_provider,
+    )
+    tracer_provider.shutdown()

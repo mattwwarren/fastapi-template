@@ -118,19 +118,27 @@ class Settings(BaseSettings):
 
 ## Middleware Configuration
 
-Authentication middleware is configured in `fastapi_template/main.py`:
+Authentication middleware is configured in `fastapi_template/main.py`. Both
+middleware ship commented out: uncomment the import at the top of the module and
+the matching call inside `create_app()`.
 
 ```python
-# fastapi_template/main.py
-
-# When authentication is enabled (AUTH_PROVIDER_TYPE != 'none'):
+# Top of fastapi_template/main.py
 from fastapi_template.core.auth import AuthMiddleware
-app.add_middleware(AuthMiddleware)
+from fastapi_template.core import tenants as tenant_isolation
+
+# Inside create_app(), in this order (Starlette runs the last added first):
 
 # When multi-tenant isolation is enabled (ENFORCE_TENANT_ISOLATION=true):
-from fastapi_template.core.tenants import TenantIsolationMiddleware
-app.add_middleware(TenantIsolationMiddleware)
+application.add_middleware(tenant_isolation.TenantIsolationMiddleware, configuration=configuration)
+
+# When authentication is enabled (AUTH_PROVIDER_TYPE != 'none'):
+application.add_middleware(AuthMiddleware, configuration=configuration)
+
+# LoggingMiddleware is already added below these calls and must stay last.
 ```
+
+Tenant isolation needs authentication, so do not enable it on its own.
 
 To enable/disable authentication:
 1. Set `AUTH_PROVIDER_TYPE` in your `.env` file

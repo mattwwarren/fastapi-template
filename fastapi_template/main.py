@@ -38,10 +38,10 @@ Uncomment sections as needed for your deployment.
 """
 
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from inspect import iscoroutinefunction
-from typing import cast
+from typing import Protocol, cast
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -68,6 +68,10 @@ from fastapi_template.api.admin import webhooks_router as admin_webhooks_router
 from fastapi_template.api.routes import router as api_router
 from fastapi_template.cache import client as cache_client
 from fastapi_template.cache.client import create_redis_client
+
+# Opt-in middleware: uncomment an import with its matching call in create_app().
+# from fastapi_template.core import tenants as tenant_isolation
+# from fastapi_template.core.auth import AuthMiddleware
 from fastapi_template.core.config import ConfigurationError, Settings
 from fastapi_template.core.config import settings as default_settings
 from fastapi_template.core.logging import LoggingMiddleware
@@ -87,6 +91,12 @@ from fastapi_template.services.single_tenant import provision_single_tenant_iden
 # COPIER:PUBLIC-IMPORT-END
 
 logger = logging.getLogger(__name__)
+
+
+class _SlowAPILimiter(Protocol):
+    def limit(self, limit_value: str) -> Callable[[Callable[..., object]], Callable[..., object]]:
+        """Return SlowAPI's route decorator for one limit string."""
+
 
 # COPIER:PUBLIC-BEGIN
 _UNDEFINED_TABLE_SQLSTATE = "42P01"
@@ -242,13 +252,26 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 # outages use slowapi's in-process fallback with the same default limits after
 # the configured socket timeouts expire.
 #
-# Per-endpoint limits can override defaults:
-#   @router.get("/sensitive-endpoint")
-#   @limiter.limit("10/minute")
-#   async def sensitive_operation(request: Request):
-#       ...
+# Per-endpoint limits use the limiter owned by each app, so register a limited
+# route inside create_app(), after application.state.limiter is set. Define the
+# handler without a route decorator (not on a router as well); it must take a
+# `request: Request` argument:
+#   application.add_api_route(
+#       "/sensitive-endpoint",
+#       _route_limit(application, "10/minute")(sensitive_operation),
+#       methods=["GET"],
+#   )
 #
 # Documentation: https://slowapi.readthedocs.io/
+def _route_limit(
+    application: FastAPI,
+    limit_value: str,
+) -> Callable[[Callable[..., object]], Callable[..., object]]:
+    """Decorate one route with its app-owned SlowAPI limiter."""
+    limiter = cast(_SlowAPILimiter, application.state.limiter)
+    return limiter.limit(limit_value)
+
+
 def _rate_limit_storage_uri(configuration: Settings | None = None) -> str | None:
     """Resolve the slowapi storage backend from REDIS_URL.
 
@@ -510,9 +533,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Tenant isolation and authentication remain opt-in, and tenant isolation
     # needs authentication. Add order is Tenant, then Auth, then Logging: the last
     # added executes first, so Auth sets request.state.user before Tenant reads it.
-    # from fastapi_template.core.tenants import TenantIsolationMiddleware
-    # application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
-    # from fastapi_template.core.auth import AuthMiddleware
+    # Uncomment the matching import at the top of this module too.
+    # application.add_middleware(tenant_isolation.TenantIsolationMiddleware, configuration=configuration)
     # application.add_middleware(AuthMiddleware, configuration=configuration)
 
     application.add_middleware(LoggingMiddleware, configuration=configuration)
