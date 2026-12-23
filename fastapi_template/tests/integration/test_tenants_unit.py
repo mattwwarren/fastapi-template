@@ -20,7 +20,6 @@ from fastapi import HTTPException
 from starlette.datastructures import QueryParams
 from starlette.responses import JSONResponse
 
-from fastapi_template.core.config import Settings
 from fastapi_template.core.tenants import (
     TenantContext,
     TenantIsolationMiddleware,
@@ -37,7 +36,11 @@ from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy.ext.asyncio import AsyncSession
+
+    from fastapi_template.core.config import Settings
 
 
 # Test UUIDs
@@ -480,13 +483,12 @@ class TestTenantIsolationMiddleware:
         assert mock_request.state.tenant is None
         mock_call_next.assert_called_once_with(mock_request)
 
-    # COPIER:PUBLIC-BEGIN
     @pytest.mark.asyncio
-    async def test_skips_when_enforcement_disabled(self) -> None:
+    async def test_skips_when_enforcement_disabled(self, test_settings_factory: Callable[..., Settings]) -> None:
         """Should skip tenant isolation when enforcement is disabled."""
         middleware = TenantIsolationMiddleware(
             app=MagicMock(),
-            configuration=Settings(ENFORCE_TENANT_ISOLATION=False),
+            configuration=test_settings_factory(enforce_tenant_isolation=False),
         )
 
         mock_request = MagicMock()
@@ -500,8 +502,6 @@ class TestTenantIsolationMiddleware:
 
         assert response == mock_response
         assert mock_request.state.tenant is None
-
-    # COPIER:PUBLIC-END
 
     @pytest.mark.asyncio
     async def test_returns_401_when_no_user(self) -> None:
