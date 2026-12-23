@@ -78,7 +78,7 @@ Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
 `ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
 variables there.
 
-From your project root:
+For a standalone project outside an existing Git repository, initialize Git and install hooks from your project root:
 
 ```bash
 # 1. Configure environment if the setup task did not create it
@@ -88,15 +88,40 @@ if [ ! -f .env ]; then cp dotenv.example .env; fi
 # 2. Install dependencies (if not done automatically)
 uv sync
 
-# 3. Initialize git (required before pre-commit can install hooks)
+# 3. Initialize Git (standalone projects only)
 git init
 
-# 4. Install pre-commit hooks (if not done automatically)
+# 4. Install pre-commit hooks (standalone projects only, if not done automatically)
 pre-commit install
 
 # 5. Start development server
 uv run fastapi dev fastapi_template/main.py
 ```
+
+### GitHub Actions for Projects in a Monorepo
+
+GitHub loads workflows only from the repository-root `.github/workflows/`.
+For nested `api/` generation, `api/.github/workflows/ci.yml` stays as a
+reference but does not run. Setup prints filters for a root workflow and never
+edits the parent repository.
+
+If setup tasks did not run, add filters like these to a root workflow:
+
+```yaml
+"on":
+  push:
+    branches: [main]
+    paths: ["api/**"]
+  pull_request:
+    branches: [main]
+    paths: ["api/**"]
+```
+
+Use a dedicated root workflow if unrelated checks must still run: path filters
+skip the whole workflow. Keep or add jobs there. Set job-level
+`defaults.run.working-directory: api` for service commands; update action
+inputs such as cache and artifact paths separately because this setting only
+applies to shell `run` steps.
 
 ## Development Workflow
 
@@ -187,6 +212,9 @@ git add -A && git commit -m "chore: update from template"
 
 ## Project Structure
 
+This tree shows standalone output. In nested generation,
+`.github/workflows/ci.yml` is not discovered by GitHub; use the filters above.
+
 ```
 my-new-service/
 ├── fastapi_template/         # Python package and tests
@@ -207,7 +235,7 @@ my-new-service/
 ├── alembic/                  # Database migrations
 ├── tests/                    # Test suite
 ├── k8s/                      # Kubernetes manifests
-├── .github/workflows/        # CI/CD
+├── .github/workflows/        # CI/CD (standalone projects)
 ├── devspace.yaml             # DevSpace configuration
 ├── pyproject.toml            # Python dependencies
 └── Dockerfile                # Production container
