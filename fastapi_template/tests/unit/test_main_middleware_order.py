@@ -6,9 +6,9 @@ app.user_middleware again.
 
 from __future__ import annotations
 
-# COPIER:PUBLIC-IMPORT-BEGIN
 from collections.abc import Callable
 
+# COPIER:PUBLIC-IMPORT-BEGIN
 import pytest
 
 # COPIER:PUBLIC-IMPORT-END
@@ -19,9 +19,9 @@ from fastapi_template import main as main_module
 
 # COPIER:PUBLIC-IMPORT-BEGIN
 from fastapi_template.core import tenants as tenants_module
-from fastapi_template.core.config import Settings
 
 # COPIER:PUBLIC-IMPORT-END
+from fastapi_template.core.config import Settings
 from fastapi_template.core.logging import LoggingMiddleware
 
 
