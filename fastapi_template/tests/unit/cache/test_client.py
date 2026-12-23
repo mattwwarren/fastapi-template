@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import typing
 from datetime import UTC, datetime
-from typing import Annotated, ClassVar
+from typing import Annotated, ClassVar, Literal
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
@@ -106,6 +106,25 @@ _RecursiveB.model_rebuild()
 
 class _SafeProjection(BaseModel):
     payload: Annotated[_Sample, list[_PiiSample]]
+
+
+# Declared before its target and never rebuilt by hand: the guard has to do it.
+class _ForwardInner(BaseModel):
+    record: _ForwardLater | None = None
+
+
+class _ForwardLater(BaseModel):
+    pii: ClassVar[bool] = True
+
+    ssn: str
+
+
+class _ForwardOuter(BaseModel):
+    inner: _ForwardInner
+
+
+class _LiteralProjection(BaseModel):
+    status: Literal["active", "disabled"]
 
 
 def _hits(resource_type: str) -> float:
@@ -365,7 +384,7 @@ class TestCacheSetPiiEnforcement:
         class _FreshPiiWrapper(BaseModel):
             payload: _PiiSample
 
-        before = cache_client._model_contains_pii.cache_info()
+        before = cache_client._pii_refusal_reason.cache_info()
 
         for index in range(2):
             safe_value = _FreshSafeWrapper(payload=_Sample(id=index, name="safe"))
@@ -376,9 +395,42 @@ class TestCacheSetPiiEnforcement:
             with pytest.raises(CachePiiViolationError, match="_FreshPiiWrapper"):
                 await cache_set(redis_mock, "user", f"pii-{index}", pii_value)
 
-        after = cache_client._model_contains_pii.cache_info()
+        after = cache_client._pii_refusal_reason.cache_info()
         assert after.misses - before.misses == 2
         assert after.hits - before.hits == 2
+
+    async def test_incomplete_nested_model_is_rebuilt_before_the_walk(self, redis_mock: AsyncMock) -> None:
+        wrapper = _ForwardOuter.model_validate({"inner": {"record": None}})
+        assert not _ForwardInner.__pydantic_complete__
+
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "forward", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_annotation_unresolvable_from_its_own_module_is_refused(self, redis_mock: AsyncMock) -> None:
+        class _LocalInner(BaseModel):
+            record: _LocalLater | None = None
+
+        class _LocalLater(BaseModel):
+            pii: ClassVar[bool] = True
+
+            ssn: str
+
+        class _LocalOuter(BaseModel):
+            inner: _LocalInner
+
+        wrapper = _LocalOuter.model_validate({"inner": {"record": {"ssn": "nested-secret"}}})
+
+        with pytest.raises(CachePiiViolationError, match="could not be resolved") as raised:
+            await cache_set(redis_mock, "user", "local", wrapper)
+
+        assert "_LocalOuter" in str(raised.value)
+        assert "nested-secret" not in str(raised.value)
+        redis_mock.set.assert_not_called()
+
+    async def test_literal_string_arguments_are_not_forward_references(self, redis_mock: AsyncMock) -> None:
+        assert await cache_set(redis_mock, "user", "literal", _LiteralProjection(status="active")) is True
 
     async def test_unmarked_nested_projection_caches_normally(self, redis_mock: AsyncMock) -> None:
         projection = _SafeProjection(payload=_Sample(id=4, name="redacted"))

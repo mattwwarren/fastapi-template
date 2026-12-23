@@ -20,7 +20,7 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator
 from functools import cache
-from typing import TYPE_CHECKING, Annotated, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, ForwardRef, Literal, get_args, get_origin
 from uuid import UUID
 
 from fastapi import Depends
@@ -115,37 +115,54 @@ async def get_redis() -> AsyncGenerator[Redis | None]:
 RedisDep = Annotated[Redis | None, Depends(get_redis)]
 
 
+_PII_REFUSAL = "a declared field type reaches a model marked pii=True"
+_UNRESOLVED_REFUSAL = (
+    "a declared field type could not be resolved, so it cannot be shown to be free of models marked pii=True"
+)
+
+
 @cache
-def _model_contains_pii(model_class: type[BaseModel]) -> bool:
-    """Return whether a model's declared field types reach a PII-marked model.
+def _pii_refusal_reason(model_class: type[BaseModel]) -> str | None:
+    """Return why a model's declared field types make it uncacheable, if they do.
 
     This walks schema annotations rather than field values, so empty or
-    inactive fields still count. Each root result is cached only after its
-    complete walk, which keeps recursive schemas from publishing provisional
-    results for other model types.
+    inactive fields still count. An annotation that cannot be resolved is a
+    refusal, never a pass. Each root result is cached only after its complete
+    walk, which keeps recursive schemas from publishing provisional results
+    for other model types.
     """
     pending: deque[object] = deque([model_class])
     visited: set[type[BaseModel]] = set()
 
     while pending:
         annotation = pending.popleft()
+        if isinstance(annotation, str | ForwardRef):
+            return _UNRESOLVED_REFUSAL
         if isinstance(annotation, type) and issubclass(annotation, BaseModel):
             if annotation in visited:
                 continue
             visited.add(annotation)
             if getattr(annotation, "pii", False):
-                return True
+                return _PII_REFUSAL
+            # An incomplete model still holds ForwardRefs. Depth 0 stops Pydantic
+            # resolving those names against this function's local variables.
+            if not annotation.__pydantic_complete__ and not annotation.model_rebuild(
+                raise_errors=False, _parent_namespace_depth=0
+            ):
+                return _UNRESOLVED_REFUSAL
             pending.extend(field.annotation for field in annotation.model_fields.values())
             continue
 
+        origin = get_origin(annotation)
         args = get_args(annotation)
-        if get_origin(annotation) is Annotated:
-            if args:
-                pending.append(args[0])
+        if origin is Literal:
+            continue
+        if origin is Annotated:
+            pending.append(args[0])
             continue
         pending.extend(args)
 
-    return False
+    return None
 
 
 async def cache_get[T: "BaseModel"](  # noqa: PLR0913 - explicit tenant threading (tenant + organization_id) per R1
@@ -248,10 +265,10 @@ async def cache_set(  # noqa: PLR0913 - explicit tenant threading (tenant + orga
         )
         raise CachePiiViolationError(msg)
 
-    if _model_contains_pii(type(value)):
+    if reason := _pii_refusal_reason(type(value)):
         msg = (
             f"Refusing to cache {type(value).__name__!r} (resource_type={resource_type!r}): "
-            "a declared field type reaches a model marked pii=True. Caching is not a data-classification boundary "
+            f"{reason}. Caching is not a data-classification boundary "
             "(ARCHITECTURE.md Invariant 10) -- cache a redacted projection instead."
         )
         raise CachePiiViolationError(msg)
