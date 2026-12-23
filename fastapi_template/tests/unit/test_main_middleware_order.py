@@ -12,9 +12,10 @@ import importlib
 from collections.abc import Callable
 
 import pytest
-from fastapi.middleware.cors import CORSMiddleware
 
 # COPIER:PUBLIC-IMPORT-END
+from fastapi.middleware.cors import CORSMiddleware
+
 from fastapi_template import main as main_module
 
 # COPIER:PUBLIC-IMPORT-BEGIN

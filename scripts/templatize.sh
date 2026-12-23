@@ -353,7 +353,20 @@ while IFS= read -r -d '' file; do
     if grep -q '^[[:space:]]*# COPIER:PUBLIC-' "${file}" 2>/dev/null; then
         if grep -q '^# COPIER:PUBLIC-IMPORT-' "${file}" 2>/dev/null; then
             import_tmp="${file}.tmp"
+            # A block that imports pytest ends a third-party section, so it
+            # needs a blank line after it. When an unconditional third-party
+            # import follows, the section continues for projects that keep the
+            # block, and only the others need that blank line.
             awk '
+                held_end && !/^$/ {
+                    held_end = 0
+                    if ($0 ~ /^(from|import) / && index($0, "project_slug") == 0) {
+                        print "# COPIER:PUBLIC-IMPORT-END-ELSE-BLANK"
+                    } else {
+                        print "# COPIER:PUBLIC-IMPORT-END"
+                        print ""
+                    }
+                }
                 /^# COPIER:PUBLIC-IMPORT-BEGIN$/ {
                     pending_blank_lines = 0
                     in_public_import_block = 1
@@ -363,11 +376,12 @@ while IFS= read -r -d '' file; do
                 }
                 /^# COPIER:PUBLIC-IMPORT-END$/ {
                     pending_blank_lines = 0
-                    print
-                    if (block_uses_pytest) {
-                        print ""
-                    }
                     in_public_import_block = 0
+                    if (block_uses_pytest) {
+                        held_end = 1
+                    } else {
+                        print
+                    }
                     next
                 }
                 /^$/ {
@@ -385,6 +399,10 @@ while IFS= read -r -d '' file; do
                     print
                 }
                 END {
+                    if (held_end) {
+                        print "# COPIER:PUBLIC-IMPORT-END"
+                        print ""
+                    }
                     while (pending_blank_lines > 0) {
                         print ""
                         pending_blank_lines--
@@ -416,7 +434,7 @@ while IFS= read -r -d '' file; do
             { line[NR] = $0 }
             END {
                 begin = "^[[:space:]]*# COPIER:PUBLIC-(IMPORT-)?BEGIN$"
-                finish = "^[[:space:]]*# COPIER:PUBLIC-(IMPORT-)?END$"
+                finish = "^[[:space:]]*# COPIER:PUBLIC-(IMPORT-)?END(-ELSE-BLANK)?$"
                 for (i = 1; i <= NR; i++) {
                     if (line[i] == "") {
                         blanks++
@@ -429,6 +447,7 @@ while IFS= read -r -d '' file; do
                     } else if (line[i] ~ finish) {
                         if (separated(i)) blanks = 0
                         flush()
+                        if (line[i] ~ /-ELSE-BLANK$/) prefix = prefix "{% else %}\n"
                         prefix = prefix "{% endif %}"
                     } else {
                         flush()
