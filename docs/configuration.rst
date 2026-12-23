@@ -138,6 +138,12 @@ project. Generate from a Git-backed template to track its revision, then run
 working tree using a trusted, versioned template. Projects without
 ``.copier-answers.yml`` must be regenerated before they can be updated.
 
+   .. rubric:: Feature Flags
+
+   - ``ENABLE_METRICS`` - Enable Prometheus metrics (default: ``true``)
+   - ``ACTIVITY_LOGGING_ENABLED`` - Enable audit logging (default: ``true``)
+   - ``ACTIVITY_LOG_RETENTION_DAYS`` - Log retention period (default: ``90``)
+
 GitHub Actions for Nested Projects
 ----------------------------------
 
@@ -161,12 +167,6 @@ skip the whole workflow. Keep/add jobs, set job-level
 ``defaults.run.working-directory: api`` for commands, and adjust cache and
 artifact paths separately. See GitHub's `path filters <https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#filter-pattern-cheat-sheet>`_
 and `job working-directory <https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_iddefaultsrun>`_ docs.
-
-   .. rubric:: Feature Flags
-
-   - ``ENABLE_METRICS`` - Enable Prometheus metrics (default: ``true``)
-   - ``ACTIVITY_LOGGING_ENABLED`` - Enable audit logging (default: ``true``)
-   - ``ACTIVITY_LOG_RETENTION_DAYS`` - Log retention period (default: ``90``)
 
 Configuration Errors
 --------------------
