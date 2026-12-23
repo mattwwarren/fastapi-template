@@ -34,6 +34,7 @@ otel_trace = pytest.importorskip("opentelemetry.trace", reason=OTEL_EXTRA_REASON
 pytestmark = [pytest.mark.integration, pytest.mark.otel]
 
 UNREACHABLE_OTLP_ENDPOINT = "http://127.0.0.1:4317"
+PROBE_SERVICE_NAME = "tracing-span-probe"
 
 
 # Override autouse fixtures that depend on the shared test DB schema -- the
@@ -60,6 +61,7 @@ async def test_health_request_emits_server_span_with_db_child_span(
     # Bound the shutdown flush's export retries against the unreachable collector.
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "1")
     configuration = Settings(
+        app_name=PROBE_SERVICE_NAME,
         DATABASE_URL=database_url,
         OTEL_ENABLED=True,
         OTEL_EXPORTER_OTLP_ENDPOINT=UNREACHABLE_OTLP_ENDPOINT,
@@ -82,6 +84,7 @@ async def test_health_request_emits_server_span_with_db_child_span(
     server_spans = [span for span in spans if span.kind == otel_trace.SpanKind.SERVER and "/health" in span.name]
     assert len(server_spans) == 1
     server_span = server_spans[0]
+    assert server_span.resource.attributes["service.name"] == PROBE_SERVICE_NAME
     db_spans = [
         span
         for span in spans
