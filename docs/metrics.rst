@@ -125,7 +125,7 @@ To enable OpenTelemetry:
 .. code-block:: bash
 
    pip install opentelemetry-distro opentelemetry-exporter-prometheus
-   opentelemetry-instrument python -m uvicorn app.main:app
+   opentelemetry-instrument python -m uvicorn fastapi_template.main:app
 
 Adding New Metrics
 ------------------

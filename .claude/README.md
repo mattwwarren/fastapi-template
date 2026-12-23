@@ -90,19 +90,17 @@ This configuration is optimized for:
 ## Project Structure
 
 ```
-app/
-├── api/v1/endpoints/    # API route handlers
-├── models/              # Pydantic schemas
-├── services/            # Business logic
-├── db/models/           # SQLAlchemy models
-└── core/                # Config, security, etc.
-
-tests/
-├── unit/                # Service unit tests
-├── integration/         # API integration tests
-└── conftest.py          # Shared fixtures
+fastapi_template/
+├── main.py              # FastAPI app and lifespan wiring
+├── api/                 # Flat API router modules
+├── models/              # SQLModel tables and schemas
+├── services/            # CRUD and business helpers
+├── db/                  # Async engine, sessions, model registry
+├── core/                # Config, logging, metrics, and other subsystems
+└── tests/               # Unit, integration, and shared test fixtures
 
 alembic/                 # Database migrations
+tests/docker-compose.yml # Repo-root Postgres test service
 ```
 
 ## Standards Enforced
