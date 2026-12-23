@@ -187,6 +187,7 @@ def _child_annotations(annotation: object) -> list[object]:
     """Return the types one declared type refers to."""
     if isinstance(annotation, str | ForwardRef):
         raise _UnresolvedAnnotationError
+    children: list[object]
     if isinstance(annotation, type):
         children = _class_annotations(annotation)
     elif isinstance(annotation, TypeVar):
