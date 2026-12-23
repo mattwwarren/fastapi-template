@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -21,9 +21,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI, HTTPException, Request
 from httpx import ASGITransport, AsyncClient, RequestError, Response
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlmodel import col
 
 from fastapi_template.core import auth as auth_module
 from fastapi_template.core import config as config_module
@@ -71,40 +69,57 @@ KEYCLOAK_INTROSPECTION_PATH = "/protocol/openid-connect/token/introspect"
 
 
 @pytest.fixture
+def auth_settings(
+    test_settings_factory: Callable[..., Settings],
+    database_url: str,
+) -> Settings:
+    """Auth-enabled settings injected into ``auth_client``'s AuthMiddleware.
+
+    Tests select a provider by assigning attributes on this object.
+    """
+    return test_settings_factory(
+        database_url=database_url,
+        auth_provider_type=AuthProviderType.ORY,
+        auth_provider_url=TEST_ISSUER,
+        auth_provider_issuer=TEST_ISSUER,
+    )
+
+
+@pytest.fixture
+def verify_spy() -> Generator[AsyncMock]:
+    """Record calls to the real token verifier."""
+    with patch.object(auth_module, "verify_token", AsyncMock(wraps=auth_module.verify_token)) as spy:
+        yield spy
+
+
+@pytest.fixture
 async def auth_client(
     app: FastAPI,
-    session_maker: async_sessionmaker[AsyncSession],
+    auth_settings: Settings,
+    mock_http_client_factory: MockHTTPClientFactory,
 ) -> AsyncGenerator[AsyncClient]:
     """Client with real AuthMiddleware for testing authentication security.
 
     Unlike the default client fixture, this uses the real AuthMiddleware
     instead of TestAuthMiddleware, allowing us to test actual auth failures.
 
-    Enables auth by setting provider type to 'ory' (so auth is not bypassed).
+    Every request carries the identity headers ``/users`` requires, so a 401
+    can only come from the middleware and skipped verification yields a 200.
+    The provider rejects every token unless a test patches its own client.
     """
 
     # This per-test app has not built its stack yet, so the opt-in middleware
     # can be added without mutating any other test's application.
-    app.add_middleware(AuthMiddleware)
+    app.add_middleware(AuthMiddleware, configuration=auth_settings)
 
-    # Create test organization in database (needed for valid token tests)
-    test_org_id = UUID("00000000-0000-0000-0000-000000000000")
-    async with session_maker() as session:
-        result = await session.execute(select(Organization).where(col(Organization.id) == test_org_id))
-        if not result.scalar_one_or_none():
-            test_org = Organization(id=test_org_id, name="Test Organization")
-            session.add(test_org)
-            await session.commit()
-
-    # Enable auth globally for these tests
-    # Use patch to override settings.auth_provider_type
-    with patch("fastapi_template.core.auth.settings") as mock_settings:
-        mock_settings.auth_provider_type = AuthProviderType.ORY
-        mock_settings.auth_provider_url = "https://test-auth.example.com"
-        mock_settings.jwt_public_key = None
-
+    inactive_provider = mock_http_client_factory(post_response={"active": False})
+    with patch("fastapi_template.core.auth.http_client", return_value=inactive_provider):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"X-User-ID": VALID_USER_ID, "X-Email": VALID_USER_EMAIL},
+        ) as client:
             yield client
 
 
@@ -112,14 +127,15 @@ class TestJWTValidation:
     """Core JWT validation tests."""
 
     @pytest.mark.asyncio
-    async def test_missing_authorization_header(self, auth_client: AsyncClient) -> None:
+    async def test_missing_authorization_header(self, auth_client: AsyncClient, verify_spy: AsyncMock) -> None:
         """Verify missing auth header returns 401."""
         response = await auth_client.get(PROTECTED_ENDPOINT)
         assert response.status_code == HTTPStatus.UNAUTHORIZED
         assert "detail" in response.json()
+        verify_spy.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_malformed_authorization_header(self, auth_client: AsyncClient) -> None:
+    async def test_malformed_authorization_header(self, auth_client: AsyncClient, verify_spy: AsyncMock) -> None:
         """Verify malformed Authorization header returns 401."""
         # Test header without "Bearer " prefix
         response = await auth_client.get(
@@ -134,9 +150,12 @@ class TestJWTValidation:
             headers={"Authorization": MALFORMED_HEADER_EMPTY},
         )
         assert response.status_code == HTTPStatus.UNAUTHORIZED
+        verify_spy.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_expired_token(self, auth_client: AsyncClient) -> None:
+    async def test_expired_token(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify expired JWT token returns 401."""
         # Create expired token
         expired_claims = {
@@ -149,21 +168,21 @@ class TestJWTValidation:
         expired_token = jwt.encode(expired_claims, TEST_SECRET, algorithm="HS256")
 
         # Mock settings with public key
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.AUTH0
-            mock_settings.jwt_public_key = TEST_SECRET
-            mock_settings.jwt_algorithm = "HS256"
-            mock_settings.auth_provider_issuer = TEST_ISSUER
-            mock_settings.auth_provider_url = None
+        auth_settings.auth_provider_type = AuthProviderType.AUTH0
+        auth_settings.jwt_public_key = TEST_SECRET
+        auth_settings.jwt_algorithm = "HS256"
+        auth_settings.auth_provider_issuer = TEST_ISSUER
+        auth_settings.auth_provider_url = None
 
-            response = await auth_client.get(
-                PROTECTED_ENDPOINT,
-                headers={"Authorization": f"Bearer {expired_token}"},
-            )
-            assert response.status_code == HTTPStatus.UNAUTHORIZED
+        response = await auth_client.get(
+            PROTECTED_ENDPOINT,
+            headers={"Authorization": f"Bearer {expired_token}"},
+        )
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        verify_spy.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_invalid_signature(self, auth_client: AsyncClient) -> None:
+    async def test_invalid_signature(self, auth_client: AsyncClient, verify_spy: AsyncMock) -> None:
         """Verify token with invalid signature returns 401."""
         # Token with obviously invalid signature
         response = await auth_client.get(
@@ -171,9 +190,12 @@ class TestJWTValidation:
             headers={"Authorization": f"Bearer {INVALID_SIGNATURE_TOKEN}"},
         )
         assert response.status_code == HTTPStatus.UNAUTHORIZED
+        verify_spy.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_missing_required_claims(self, auth_client: AsyncClient) -> None:
+    async def test_missing_required_claims(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify token without required claims (sub, email) returns 401."""
         # Token missing 'sub' claim
         missing_sub_claims = {
@@ -184,18 +206,17 @@ class TestJWTValidation:
         }
         token_no_sub = jwt.encode(missing_sub_claims, TEST_SECRET, algorithm="HS256")
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.AUTH0
-            mock_settings.jwt_public_key = TEST_SECRET
-            mock_settings.jwt_algorithm = "HS256"
-            mock_settings.auth_provider_issuer = TEST_ISSUER
-            mock_settings.auth_provider_url = None
+        auth_settings.auth_provider_type = AuthProviderType.AUTH0
+        auth_settings.jwt_public_key = TEST_SECRET
+        auth_settings.jwt_algorithm = "HS256"
+        auth_settings.auth_provider_issuer = TEST_ISSUER
+        auth_settings.auth_provider_url = None
 
-            response = await auth_client.get(
-                PROTECTED_ENDPOINT,
-                headers={"Authorization": f"Bearer {token_no_sub}"},
-            )
-            assert response.status_code == HTTPStatus.UNAUTHORIZED
+        response = await auth_client.get(
+            PROTECTED_ENDPOINT,
+            headers={"Authorization": f"Bearer {token_no_sub}"},
+        )
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
 
         # Token missing 'email' claim
         missing_email_claims = {
@@ -206,21 +227,21 @@ class TestJWTValidation:
         }
         token_no_email = jwt.encode(missing_email_claims, TEST_SECRET, algorithm="HS256")
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.AUTH0
-            mock_settings.jwt_public_key = TEST_SECRET
-            mock_settings.jwt_algorithm = "HS256"
-            mock_settings.auth_provider_issuer = TEST_ISSUER
-            mock_settings.auth_provider_url = None
+        auth_settings.auth_provider_type = AuthProviderType.AUTH0
+        auth_settings.jwt_public_key = TEST_SECRET
+        auth_settings.jwt_algorithm = "HS256"
+        auth_settings.auth_provider_issuer = TEST_ISSUER
+        auth_settings.auth_provider_url = None
 
-            response = await auth_client.get(
-                PROTECTED_ENDPOINT,
-                headers={"Authorization": f"Bearer {token_no_email}"},
-            )
-            assert response.status_code == HTTPStatus.UNAUTHORIZED
+        response = await auth_client.get(
+            PROTECTED_ENDPOINT,
+            headers={"Authorization": f"Bearer {token_no_email}"},
+        )
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert verify_spy.await_count == 2
 
     @pytest.mark.asyncio
-    async def test_invalid_token_format(self, auth_client: AsyncClient) -> None:
+    async def test_invalid_token_format(self, auth_client: AsyncClient, verify_spy: AsyncMock) -> None:
         """Verify completely invalid token format returns 401."""
         invalid_tokens = [
             "not-a-jwt-token",
@@ -235,9 +256,12 @@ class TestJWTValidation:
                 headers={"Authorization": f"Bearer {invalid_token}"},
             )
             assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert verify_spy.await_count == len(invalid_tokens)
 
     @pytest.mark.asyncio
-    async def test_token_with_wrong_algorithm(self, auth_client: AsyncClient) -> None:
+    async def test_token_with_wrong_algorithm(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify token signed with wrong algorithm is rejected."""
         # Create token with HS512 when we expect RS256/HS256
         wrong_algo_claims = {
@@ -249,25 +273,27 @@ class TestJWTValidation:
         }
         wrong_algo_token = jwt.encode(wrong_algo_claims, TEST_SECRET, algorithm=WRONG_ALGORITHM)
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.AUTH0
-            mock_settings.jwt_public_key = TEST_SECRET
-            mock_settings.jwt_algorithm = "HS256"  # Expect HS256
-            mock_settings.auth_provider_issuer = TEST_ISSUER
-            mock_settings.auth_provider_url = None
+        auth_settings.auth_provider_type = AuthProviderType.AUTH0
+        auth_settings.jwt_public_key = TEST_SECRET
+        auth_settings.jwt_algorithm = "HS256"  # Expect HS256
+        auth_settings.auth_provider_issuer = TEST_ISSUER
+        auth_settings.auth_provider_url = None
 
-            response = await auth_client.get(
-                PROTECTED_ENDPOINT,
-                headers={"Authorization": f"Bearer {wrong_algo_token}"},
-            )
-            assert response.status_code == HTTPStatus.UNAUTHORIZED
+        response = await auth_client.get(
+            PROTECTED_ENDPOINT,
+            headers={"Authorization": f"Bearer {wrong_algo_token}"},
+        )
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        verify_spy.assert_awaited_once()
 
 
 class TestOryProvider:
     """Ory-specific authentication tests."""
 
     @pytest.mark.asyncio
-    async def test_ory_token_validation_success(self, auth_client: AsyncClient) -> None:
+    async def test_ory_token_validation_success(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify successful Ory token introspection returns 200 with user context."""
         test_token = "ory_valid_token_12345"
         ory_introspection_response = {
@@ -278,122 +304,126 @@ class TestOryProvider:
             "exp": FUTURE_TOKEN_CLAIM_EXP,
         }
 
-        def mock_handler(request: Request) -> Response:
-            # Verify introspection endpoint called correctly
-            assert request.url.path == ORY_INTROSPECTION_PATH
-            assert request.method == "POST"
-            return Response(
-                status_code=SUCCESSFUL_HTTP_STATUS,
-                json=ory_introspection_response,
+        auth_settings.auth_provider_type = AuthProviderType.ORY
+        auth_settings.auth_provider_url = "https://test-ory.example.com"
+        auth_settings.auth_provider_issuer = "https://test-ory.example.com/"
+        auth_settings.jwt_public_key = None  # Remote validation only
+
+        with patch("fastapi_template.core.auth.http_client") as mock_http_client:
+            mock_client = AsyncMock()
+            mock_response = MagicMock()
+            mock_response.status_code = SUCCESSFUL_HTTP_STATUS
+            mock_response.json.return_value = ory_introspection_response
+            mock_client.post = AsyncMock(return_value=mock_response)
+            mock_client.__aenter__.return_value = mock_client
+            mock_client.__aexit__ = AsyncMock(return_value=None)
+            mock_http_client.return_value = mock_client
+
+            response = await auth_client.get(
+                PROTECTED_ENDPOINT,
+                headers={"Authorization": f"Bearer {test_token}"},
             )
-
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.ORY
-            mock_settings.auth_provider_url = "https://test-ory.example.com"
-            mock_settings.auth_provider_issuer = "https://test-ory.example.com/"
-            mock_settings.jwt_public_key = None  # Remote validation only
-
-            with patch("fastapi_template.core.auth.http_client") as mock_http_client:
-                mock_client = AsyncMock()
-                mock_response = MagicMock()
-                mock_response.status_code = SUCCESSFUL_HTTP_STATUS
-                mock_response.json.return_value = ory_introspection_response
-                mock_client.post = AsyncMock(return_value=mock_response)
-                mock_client.__aenter__.return_value = mock_client
-                mock_client.__aexit__ = AsyncMock(return_value=None)
-                mock_http_client.return_value = mock_client
-
-                response = await auth_client.get(
-                    PROTECTED_ENDPOINT,
-                    headers={"Authorization": f"Bearer {test_token}"},
-                )
-                # Note: Will return 401 because TestAuthMiddleware overrides auth
-                # This test verifies the introspection logic itself
-                assert response.status_code in (HTTPStatus.OK, HTTPStatus.UNAUTHORIZED)
+            # Note: Will return 401 because TestAuthMiddleware overrides auth
+            # This test verifies the introspection logic itself
+            assert response.status_code == HTTPStatus.OK
+            verify_spy.assert_awaited_once()
+            mock_client.post.assert_awaited_once()
+            assert mock_client.post.await_args.args == (f"https://test-ory.example.com{ORY_INTROSPECTION_PATH}",)
 
     @pytest.mark.asyncio
-    async def test_ory_introspection_endpoint_failure(self, auth_client: AsyncClient) -> None:
+    async def test_ory_introspection_endpoint_failure(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Ory introspection endpoint failure returns 401."""
         test_token = "ory_test_token"
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.ORY
-            mock_settings.auth_provider_url = "https://test-ory.example.com"
-            mock_settings.jwt_public_key = None
+        auth_settings.auth_provider_type = AuthProviderType.ORY
+        auth_settings.auth_provider_url = "https://test-ory.example.com"
+        auth_settings.jwt_public_key = None
 
-            with patch("fastapi_template.core.auth.http_client") as mock_http_client:
-                mock_client = AsyncMock()
-                mock_response = MagicMock()
-                mock_response.status_code = 500  # Ory server error
-                mock_client.post = AsyncMock(return_value=mock_response)
-                mock_client.__aenter__.return_value = mock_client
-                mock_client.__aexit__ = AsyncMock(return_value=None)
-                mock_http_client.return_value = mock_client
+        with patch("fastapi_template.core.auth.http_client") as mock_http_client:
+            mock_client = AsyncMock()
+            mock_response = MagicMock()
+            mock_response.status_code = 500  # Ory server error
+            mock_client.post = AsyncMock(return_value=mock_response)
+            mock_client.__aenter__.return_value = mock_client
+            mock_client.__aexit__ = AsyncMock(return_value=None)
+            mock_http_client.return_value = mock_client
 
-                response = await auth_client.get(
-                    PROTECTED_ENDPOINT,
-                    headers={"Authorization": f"Bearer {test_token}"},
-                )
-                assert response.status_code == HTTPStatus.UNAUTHORIZED
+            response = await auth_client.get(
+                PROTECTED_ENDPOINT,
+                headers={"Authorization": f"Bearer {test_token}"},
+            )
+            assert response.status_code == HTTPStatus.UNAUTHORIZED
+            verify_spy.assert_awaited_once()
+            mock_client.post.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_ory_invalid_token(self, auth_client: AsyncClient) -> None:
+    async def test_ory_invalid_token(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Ory returns 401 for inactive token."""
         test_token = "ory_inactive_token"
         ory_inactive_response = {
             "active": False,  # Token not active
         }
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.ORY
-            mock_settings.auth_provider_url = "https://test-ory.example.com"
-            mock_settings.jwt_public_key = None
+        auth_settings.auth_provider_type = AuthProviderType.ORY
+        auth_settings.auth_provider_url = "https://test-ory.example.com"
+        auth_settings.jwt_public_key = None
 
-            with patch("fastapi_template.core.auth.http_client") as mock_http_client:
-                mock_client = AsyncMock()
-                mock_response = MagicMock()
-                mock_response.status_code = SUCCESSFUL_HTTP_STATUS
-                mock_response.json.return_value = ory_inactive_response
-                mock_client.post = AsyncMock(return_value=mock_response)
-                mock_client.__aenter__.return_value = mock_client
-                mock_client.__aexit__ = AsyncMock(return_value=None)
-                mock_http_client.return_value = mock_client
+        with patch("fastapi_template.core.auth.http_client") as mock_http_client:
+            mock_client = AsyncMock()
+            mock_response = MagicMock()
+            mock_response.status_code = SUCCESSFUL_HTTP_STATUS
+            mock_response.json.return_value = ory_inactive_response
+            mock_client.post = AsyncMock(return_value=mock_response)
+            mock_client.__aenter__.return_value = mock_client
+            mock_client.__aexit__ = AsyncMock(return_value=None)
+            mock_http_client.return_value = mock_client
 
-                response = await auth_client.get(
-                    PROTECTED_ENDPOINT,
-                    headers={"Authorization": f"Bearer {test_token}"},
-                )
-                assert response.status_code == HTTPStatus.UNAUTHORIZED
+            response = await auth_client.get(
+                PROTECTED_ENDPOINT,
+                headers={"Authorization": f"Bearer {test_token}"},
+            )
+            assert response.status_code == HTTPStatus.UNAUTHORIZED
+            verify_spy.assert_awaited_once()
+            mock_client.post.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_ory_network_timeout(self, auth_client: AsyncClient) -> None:
+    async def test_ory_network_timeout(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Ory network timeout returns 401."""
         test_token = "ory_timeout_token"
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.ORY
-            mock_settings.auth_provider_url = "https://test-ory.example.com"
-            mock_settings.jwt_public_key = None
+        auth_settings.auth_provider_type = AuthProviderType.ORY
+        auth_settings.auth_provider_url = "https://test-ory.example.com"
+        auth_settings.jwt_public_key = None
 
-            with patch("fastapi_template.core.auth.http_client") as mock_http_client:
-                mock_client = AsyncMock()
-                mock_client.post = AsyncMock(side_effect=RequestError("Connection timeout"))
-                mock_client.__aenter__.return_value = mock_client
-                mock_client.__aexit__ = AsyncMock(return_value=None)
-                mock_http_client.return_value = mock_client
+        with patch("fastapi_template.core.auth.http_client") as mock_http_client:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(side_effect=RequestError("Connection timeout"))
+            mock_client.__aenter__.return_value = mock_client
+            mock_client.__aexit__ = AsyncMock(return_value=None)
+            mock_http_client.return_value = mock_client
 
-                response = await auth_client.get(
-                    PROTECTED_ENDPOINT,
-                    headers={"Authorization": f"Bearer {test_token}"},
-                )
-                assert response.status_code == HTTPStatus.UNAUTHORIZED
+            response = await auth_client.get(
+                PROTECTED_ENDPOINT,
+                headers={"Authorization": f"Bearer {test_token}"},
+            )
+            assert response.status_code == HTTPStatus.UNAUTHORIZED
+            verify_spy.assert_awaited_once()
+            mock_client.post.assert_awaited_once()
 
 
 class TestAuth0Provider:
     """Auth0-specific authentication tests."""
 
     @pytest.mark.asyncio
-    async def test_auth0_jwks_validation_success(self, auth_client: AsyncClient) -> None:
+    async def test_auth0_jwks_validation_success(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify successful Auth0 JWT validation returns 200."""
         test_token = "auth0_valid_token_12345"
         auth0_userinfo_response = {
@@ -402,56 +432,62 @@ class TestAuth0Provider:
             "email_verified": True,
         }
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.AUTH0
-            mock_settings.auth_provider_url = "https://test.auth0.com"
-            mock_settings.auth_provider_issuer = "https://test.auth0.com/"
-            mock_settings.jwt_public_key = None
+        auth_settings.auth_provider_type = AuthProviderType.AUTH0
+        auth_settings.auth_provider_url = "https://test.auth0.com"
+        auth_settings.auth_provider_issuer = "https://test.auth0.com/"
+        auth_settings.jwt_public_key = None
 
-            with patch("fastapi_template.core.auth.http_client") as mock_http_client:
-                mock_client = AsyncMock()
-                mock_response = MagicMock()
-                mock_response.status_code = SUCCESSFUL_HTTP_STATUS
-                mock_response.json.return_value = auth0_userinfo_response
-                mock_client.get = AsyncMock(return_value=mock_response)
-                mock_client.__aenter__.return_value = mock_client
-                mock_client.__aexit__ = AsyncMock(return_value=None)
-                mock_http_client.return_value = mock_client
+        with patch("fastapi_template.core.auth.http_client") as mock_http_client:
+            mock_client = AsyncMock()
+            mock_response = MagicMock()
+            mock_response.status_code = SUCCESSFUL_HTTP_STATUS
+            mock_response.json.return_value = auth0_userinfo_response
+            mock_client.get = AsyncMock(return_value=mock_response)
+            mock_client.__aenter__.return_value = mock_client
+            mock_client.__aexit__ = AsyncMock(return_value=None)
+            mock_http_client.return_value = mock_client
 
-                response = await auth_client.get(
-                    PROTECTED_ENDPOINT,
-                    headers={"Authorization": f"Bearer {test_token}"},
-                )
-                # Note: Will return 401 because TestAuthMiddleware overrides
-                assert response.status_code in (HTTPStatus.OK, HTTPStatus.UNAUTHORIZED)
+            response = await auth_client.get(
+                PROTECTED_ENDPOINT,
+                headers={"Authorization": f"Bearer {test_token}"},
+            )
+            # Note: Will return 401 because TestAuthMiddleware overrides
+            assert response.status_code == HTTPStatus.OK
+            verify_spy.assert_awaited_once()
+            mock_client.get.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_auth0_jwks_endpoint_unavailable(self, auth_client: AsyncClient) -> None:
+    async def test_auth0_jwks_endpoint_unavailable(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Auth0 JWKS endpoint unavailable returns 401."""
         test_token = "auth0_test_token"
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.AUTH0
-            mock_settings.auth_provider_url = "https://test.auth0.com"
-            mock_settings.jwt_public_key = None
+        auth_settings.auth_provider_type = AuthProviderType.AUTH0
+        auth_settings.auth_provider_url = "https://test.auth0.com"
+        auth_settings.jwt_public_key = None
 
-            with patch("fastapi_template.core.auth.http_client") as mock_http_client:
-                mock_client = AsyncMock()
-                mock_response = MagicMock()
-                mock_response.status_code = 503  # Service unavailable
-                mock_client.get = AsyncMock(return_value=mock_response)
-                mock_client.__aenter__.return_value = mock_client
-                mock_client.__aexit__ = AsyncMock(return_value=None)
-                mock_http_client.return_value = mock_client
+        with patch("fastapi_template.core.auth.http_client") as mock_http_client:
+            mock_client = AsyncMock()
+            mock_response = MagicMock()
+            mock_response.status_code = 503  # Service unavailable
+            mock_client.get = AsyncMock(return_value=mock_response)
+            mock_client.__aenter__.return_value = mock_client
+            mock_client.__aexit__ = AsyncMock(return_value=None)
+            mock_http_client.return_value = mock_client
 
-                response = await auth_client.get(
-                    PROTECTED_ENDPOINT,
-                    headers={"Authorization": f"Bearer {test_token}"},
-                )
-                assert response.status_code == HTTPStatus.UNAUTHORIZED
+            response = await auth_client.get(
+                PROTECTED_ENDPOINT,
+                headers={"Authorization": f"Bearer {test_token}"},
+            )
+            assert response.status_code == HTTPStatus.UNAUTHORIZED
+            verify_spy.assert_awaited_once()
+            mock_client.get.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_auth0_invalid_audience(self, auth_client: AsyncClient) -> None:
+    async def test_auth0_invalid_audience(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Auth0 token with wrong audience is rejected."""
         # Create token with wrong audience
         wrong_audience_claims = {
@@ -464,22 +500,24 @@ class TestAuth0Provider:
         }
         wrong_aud_token = jwt.encode(wrong_audience_claims, TEST_SECRET, algorithm="HS256")
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.AUTH0
-            mock_settings.jwt_public_key = TEST_SECRET
-            mock_settings.jwt_algorithm = "HS256"
-            mock_settings.auth_provider_issuer = TEST_ISSUER
-            mock_settings.auth_provider_url = None
+        auth_settings.auth_provider_type = AuthProviderType.AUTH0
+        auth_settings.jwt_public_key = TEST_SECRET
+        auth_settings.jwt_algorithm = "HS256"
+        auth_settings.auth_provider_issuer = TEST_ISSUER
+        auth_settings.auth_provider_url = None
 
-            response = await auth_client.get(
-                PROTECTED_ENDPOINT,
-                headers={"Authorization": f"Bearer {wrong_aud_token}"},
-            )
-            # Token will be invalid due to audience mismatch (if validated)
-            assert response.status_code == HTTPStatus.UNAUTHORIZED
+        response = await auth_client.get(
+            PROTECTED_ENDPOINT,
+            headers={"Authorization": f"Bearer {wrong_aud_token}"},
+        )
+        # Token will be invalid due to audience mismatch (if validated)
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        verify_spy.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_auth0_issuer_mismatch(self, auth_client: AsyncClient) -> None:
+    async def test_auth0_issuer_mismatch(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Auth0 token with wrong issuer is rejected."""
         wrong_issuer = "https://wrong-issuer.auth0.com/"
         wrong_issuer_claims = {
@@ -491,25 +529,27 @@ class TestAuth0Provider:
         }
         wrong_issuer_token = jwt.encode(wrong_issuer_claims, TEST_SECRET, algorithm="HS256")
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.AUTH0
-            mock_settings.jwt_public_key = TEST_SECRET
-            mock_settings.jwt_algorithm = "HS256"
-            mock_settings.auth_provider_issuer = TEST_ISSUER  # Different from token
-            mock_settings.auth_provider_url = None
+        auth_settings.auth_provider_type = AuthProviderType.AUTH0
+        auth_settings.jwt_public_key = TEST_SECRET
+        auth_settings.jwt_algorithm = "HS256"
+        auth_settings.auth_provider_issuer = TEST_ISSUER  # Different from token
+        auth_settings.auth_provider_url = None
 
-            response = await auth_client.get(
-                PROTECTED_ENDPOINT,
-                headers={"Authorization": f"Bearer {wrong_issuer_token}"},
-            )
-            assert response.status_code == HTTPStatus.UNAUTHORIZED
+        response = await auth_client.get(
+            PROTECTED_ENDPOINT,
+            headers={"Authorization": f"Bearer {wrong_issuer_token}"},
+        )
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        verify_spy.assert_awaited_once()
 
 
 class TestKeycloakProvider:
     """Keycloak-specific authentication tests."""
 
     @pytest.mark.asyncio
-    async def test_keycloak_token_validation(self, auth_client: AsyncClient) -> None:
+    async def test_keycloak_token_validation(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Keycloak token validation succeeds with valid token."""
         test_token = "keycloak_valid_token_12345"
         keycloak_introspection_response = {
@@ -520,62 +560,69 @@ class TestKeycloakProvider:
             "realm_access": {"roles": ["user"]},
         }
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.KEYCLOAK
-            mock_settings.auth_provider_url = "https://keycloak.example.com/realms/test-realm"
-            mock_settings.jwt_public_key = None
+        auth_settings.auth_provider_type = AuthProviderType.KEYCLOAK
+        auth_settings.auth_provider_url = "https://keycloak.example.com/realms/test-realm"
+        auth_settings.jwt_public_key = None
 
-            with patch("fastapi_template.core.auth.http_client") as mock_http_client:
-                mock_client = AsyncMock()
-                mock_response = MagicMock()
-                mock_response.status_code = SUCCESSFUL_HTTP_STATUS
-                mock_response.json.return_value = keycloak_introspection_response
-                mock_client.post = AsyncMock(return_value=mock_response)
-                mock_client.__aenter__.return_value = mock_client
-                mock_client.__aexit__ = AsyncMock(return_value=None)
-                mock_http_client.return_value = mock_client
+        with patch("fastapi_template.core.auth.http_client") as mock_http_client:
+            mock_client = AsyncMock()
+            mock_response = MagicMock()
+            mock_response.status_code = SUCCESSFUL_HTTP_STATUS
+            mock_response.json.return_value = keycloak_introspection_response
+            mock_client.post = AsyncMock(return_value=mock_response)
+            mock_client.__aenter__.return_value = mock_client
+            mock_client.__aexit__ = AsyncMock(return_value=None)
+            mock_http_client.return_value = mock_client
 
-                response = await auth_client.get(
-                    PROTECTED_ENDPOINT,
-                    headers={"Authorization": f"Bearer {test_token}"},
-                )
-                assert response.status_code in (HTTPStatus.OK, HTTPStatus.UNAUTHORIZED)
+            response = await auth_client.get(
+                PROTECTED_ENDPOINT,
+                headers={"Authorization": f"Bearer {test_token}"},
+            )
+            assert response.status_code == HTTPStatus.OK
+            verify_spy.assert_awaited_once()
+            mock_client.post.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_keycloak_realm_configuration(self, auth_client: AsyncClient) -> None:
+    async def test_keycloak_realm_configuration(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Keycloak realm is properly configured in provider URL."""
         test_token = "keycloak_token"
         realm_name = "custom-realm"
         expected_url = f"https://keycloak.example.com/realms/{realm_name}"
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.KEYCLOAK
-            mock_settings.auth_provider_url = expected_url
-            mock_settings.jwt_public_key = None
+        auth_settings.auth_provider_type = AuthProviderType.KEYCLOAK
+        auth_settings.auth_provider_url = expected_url
+        auth_settings.jwt_public_key = None
 
-            with patch("fastapi_template.core.auth.http_client") as mock_http_client:
-                mock_client = AsyncMock()
-                mock_response = MagicMock()
-                mock_response.status_code = SUCCESSFUL_HTTP_STATUS
-                mock_response.json.return_value = {
-                    "active": True,
-                    "sub": VALID_USER_ID,
-                    "email": VALID_USER_EMAIL,
-                }
-                mock_client.post = AsyncMock(return_value=mock_response)
-                mock_client.__aenter__.return_value = mock_client
-                mock_client.__aexit__ = AsyncMock(return_value=None)
-                mock_http_client.return_value = mock_client
+        with patch("fastapi_template.core.auth.http_client") as mock_http_client:
+            mock_client = AsyncMock()
+            mock_response = MagicMock()
+            mock_response.status_code = SUCCESSFUL_HTTP_STATUS
+            mock_response.json.return_value = {
+                "active": True,
+                "sub": VALID_USER_ID,
+                "email": VALID_USER_EMAIL,
+            }
+            mock_client.post = AsyncMock(return_value=mock_response)
+            mock_client.__aenter__.return_value = mock_client
+            mock_client.__aexit__ = AsyncMock(return_value=None)
+            mock_http_client.return_value = mock_client
 
-                # Make request to verify realm is used in introspection URL
-                response = await auth_client.get(
-                    PROTECTED_ENDPOINT,
-                    headers={"Authorization": f"Bearer {test_token}"},
-                )
-                assert response.status_code in (HTTPStatus.OK, HTTPStatus.UNAUTHORIZED)
+            # Make request to verify realm is used in introspection URL
+            response = await auth_client.get(
+                PROTECTED_ENDPOINT,
+                headers={"Authorization": f"Bearer {test_token}"},
+            )
+            assert response.status_code == HTTPStatus.OK
+            verify_spy.assert_awaited_once()
+            mock_client.post.assert_awaited_once()
+            assert mock_client.post.await_args.args == (f"{expected_url}/protocol/openid-connect/token/introspect",)
 
     @pytest.mark.asyncio
-    async def test_keycloak_offline_token(self, auth_client: AsyncClient) -> None:
+    async def test_keycloak_offline_token(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Keycloak offline token (long-lived) is validated correctly."""
         offline_token = "keycloak_offline_token_12345"
         keycloak_offline_response = {
@@ -586,33 +633,36 @@ class TestKeycloakProvider:
             "exp": FUTURE_TOKEN_CLAIM_EXP + 86400 * 30,  # 30 days from now
         }
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.KEYCLOAK
-            mock_settings.auth_provider_url = "https://keycloak.example.com/realms/test-realm"
-            mock_settings.jwt_public_key = None
+        auth_settings.auth_provider_type = AuthProviderType.KEYCLOAK
+        auth_settings.auth_provider_url = "https://keycloak.example.com/realms/test-realm"
+        auth_settings.jwt_public_key = None
 
-            with patch("fastapi_template.core.auth.http_client") as mock_http_client:
-                mock_client = AsyncMock()
-                mock_response = MagicMock()
-                mock_response.status_code = SUCCESSFUL_HTTP_STATUS
-                mock_response.json.return_value = keycloak_offline_response
-                mock_client.post = AsyncMock(return_value=mock_response)
-                mock_client.__aenter__.return_value = mock_client
-                mock_client.__aexit__ = AsyncMock(return_value=None)
-                mock_http_client.return_value = mock_client
+        with patch("fastapi_template.core.auth.http_client") as mock_http_client:
+            mock_client = AsyncMock()
+            mock_response = MagicMock()
+            mock_response.status_code = SUCCESSFUL_HTTP_STATUS
+            mock_response.json.return_value = keycloak_offline_response
+            mock_client.post = AsyncMock(return_value=mock_response)
+            mock_client.__aenter__.return_value = mock_client
+            mock_client.__aexit__ = AsyncMock(return_value=None)
+            mock_http_client.return_value = mock_client
 
-                response = await auth_client.get(
-                    PROTECTED_ENDPOINT,
-                    headers={"Authorization": f"Bearer {offline_token}"},
-                )
-                assert response.status_code in (HTTPStatus.OK, HTTPStatus.UNAUTHORIZED)
+            response = await auth_client.get(
+                PROTECTED_ENDPOINT,
+                headers={"Authorization": f"Bearer {offline_token}"},
+            )
+            assert response.status_code == HTTPStatus.OK
+            verify_spy.assert_awaited_once()
+            mock_client.post.assert_awaited_once()
 
 
 class TestCognitoProvider:
     """AWS Cognito-specific tests."""
 
     @pytest.mark.asyncio
-    async def test_cognito_jwks_validation(self, auth_client: AsyncClient) -> None:
+    async def test_cognito_jwks_validation(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Cognito JWKS validation succeeds with valid token."""
         # Cognito uses local JWT validation, so create valid token
         cognito_claims = {
@@ -626,22 +676,24 @@ class TestCognitoProvider:
         }
         cognito_token = jwt.encode(cognito_claims, TEST_SECRET, algorithm="HS256")
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.COGNITO
-            mock_settings.auth_provider_url = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX"
-            mock_settings.jwt_public_key = TEST_SECRET
-            mock_settings.jwt_algorithm = "HS256"
-            mock_settings.auth_provider_issuer = TEST_ISSUER
+        auth_settings.auth_provider_type = AuthProviderType.COGNITO
+        auth_settings.auth_provider_url = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX"
+        auth_settings.jwt_public_key = TEST_SECRET
+        auth_settings.jwt_algorithm = "HS256"
+        auth_settings.auth_provider_issuer = TEST_ISSUER
 
-            response = await auth_client.get(
-                PROTECTED_ENDPOINT,
-                headers={"Authorization": f"Bearer {cognito_token}"},
-            )
-            # Will be 401 due to TestAuthMiddleware override
-            assert response.status_code in (HTTPStatus.OK, HTTPStatus.UNAUTHORIZED)
+        response = await auth_client.get(
+            PROTECTED_ENDPOINT,
+            headers={"Authorization": f"Bearer {cognito_token}"},
+        )
+        # Will be 401 due to TestAuthMiddleware override
+        assert response.status_code == HTTPStatus.OK
+        verify_spy.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_cognito_user_pool_validation(self, auth_client: AsyncClient) -> None:
+    async def test_cognito_user_pool_validation(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Cognito validates user pool ID in issuer claim."""
         user_pool_id = "us-east-1_ABCDEF123"
         correct_issuer = f"https://cognito-idp.us-east-1.amazonaws.com/{user_pool_id}"
@@ -656,21 +708,23 @@ class TestCognitoProvider:
         }
         cognito_token = jwt.encode(cognito_claims, TEST_SECRET, algorithm="HS256")
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.COGNITO
-            mock_settings.auth_provider_url = correct_issuer
-            mock_settings.jwt_public_key = TEST_SECRET
-            mock_settings.jwt_algorithm = "HS256"
-            mock_settings.auth_provider_issuer = correct_issuer
+        auth_settings.auth_provider_type = AuthProviderType.COGNITO
+        auth_settings.auth_provider_url = correct_issuer
+        auth_settings.jwt_public_key = TEST_SECRET
+        auth_settings.jwt_algorithm = "HS256"
+        auth_settings.auth_provider_issuer = correct_issuer
 
-            response = await auth_client.get(
-                PROTECTED_ENDPOINT,
-                headers={"Authorization": f"Bearer {cognito_token}"},
-            )
-            assert response.status_code in (HTTPStatus.OK, HTTPStatus.UNAUTHORIZED)
+        response = await auth_client.get(
+            PROTECTED_ENDPOINT,
+            headers={"Authorization": f"Bearer {cognito_token}"},
+        )
+        assert response.status_code == HTTPStatus.OK
+        verify_spy.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_cognito_id_token_vs_access_token(self, auth_client: AsyncClient) -> None:
+    async def test_cognito_id_token_vs_access_token(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify Cognito distinguishes between ID tokens and access tokens."""
         # Create ID token (typically used for user info)
         id_token_claims = {
@@ -694,29 +748,26 @@ class TestCognitoProvider:
         }
         access_token = jwt.encode(access_token_claims, TEST_SECRET, algorithm="HS256")
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.COGNITO
-            mock_settings.jwt_public_key = TEST_SECRET
-            mock_settings.jwt_algorithm = "HS256"
-            mock_settings.auth_provider_issuer = TEST_ISSUER
+        auth_settings.auth_provider_type = AuthProviderType.COGNITO
+        auth_settings.jwt_public_key = TEST_SECRET
+        auth_settings.jwt_algorithm = "HS256"
+        auth_settings.auth_provider_issuer = TEST_ISSUER
 
-            # Both token types should be accepted (implementation-dependent)
-            for token in [id_token, access_token]:
-                response = await auth_client.get(
-                    PROTECTED_ENDPOINT,
-                    headers={"Authorization": f"Bearer {token}"},
-                )
-                assert response.status_code in (
-                    HTTPStatus.OK,
-                    HTTPStatus.UNAUTHORIZED,
-                )
+        # Both token types should be accepted (implementation-dependent)
+        for token in [id_token, access_token]:
+            response = await auth_client.get(
+                PROTECTED_ENDPOINT,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == HTTPStatus.OK
+        assert verify_spy.await_count == 2
 
 
 class TestAuthBypass:
     """Authentication bypass attempt prevention."""
 
     @pytest.mark.asyncio
-    async def test_null_token_rejected(self, auth_client: AsyncClient) -> None:
+    async def test_null_token_rejected(self, auth_client: AsyncClient, verify_spy: AsyncMock) -> None:
         """Verify null/None token is rejected."""
         # Try various null-like values
         null_values = [
@@ -732,9 +783,10 @@ class TestAuthBypass:
                 headers={"Authorization": f"Bearer {null_value}"},
             )
             assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert verify_spy.await_count == len(null_values)
 
     @pytest.mark.asyncio
-    async def test_empty_bearer_token(self, auth_client: AsyncClient) -> None:
+    async def test_empty_bearer_token(self, auth_client: AsyncClient, verify_spy: AsyncMock) -> None:
         """Verify empty Bearer token is rejected."""
         # Test with just "Bearer " and no token
         response = await auth_client.get(
@@ -749,9 +801,10 @@ class TestAuthBypass:
             headers={"Authorization": "Bearer    "},
         )
         assert response.status_code == HTTPStatus.UNAUTHORIZED
+        verify_spy.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_sql_injection_in_token(self, auth_client: AsyncClient) -> None:
+    async def test_sql_injection_in_token(self, auth_client: AsyncClient, verify_spy: AsyncMock) -> None:
         """Verify SQL injection attempts in token are rejected."""
         sql_injection_payloads = [
             "' OR '1'='1",
@@ -766,9 +819,12 @@ class TestAuthBypass:
                 headers={"Authorization": f"Bearer {payload}"},
             )
             assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert verify_spy.await_count == len(sql_injection_payloads)
 
     @pytest.mark.asyncio
-    async def test_path_traversal_in_sub_claim(self, auth_client: AsyncClient) -> None:
+    async def test_path_traversal_in_sub_claim(
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+    ) -> None:
         """Verify path traversal attempts in 'sub' claim are rejected."""
         # Create token with path traversal in sub claim
         path_traversal_claims = {
@@ -780,18 +836,19 @@ class TestAuthBypass:
         }
         traversal_token = jwt.encode(path_traversal_claims, TEST_SECRET, algorithm="HS256")
 
-        with patch("fastapi_template.core.auth.settings") as mock_settings:
-            mock_settings.auth_provider_type = AuthProviderType.AUTH0
-            mock_settings.jwt_public_key = TEST_SECRET
-            mock_settings.jwt_algorithm = "HS256"
-            mock_settings.auth_provider_issuer = TEST_ISSUER
+        auth_settings.auth_provider_type = AuthProviderType.AUTH0
+        auth_settings.jwt_public_key = TEST_SECRET
+        auth_settings.jwt_algorithm = "HS256"
+        auth_settings.auth_provider_issuer = TEST_ISSUER
 
-            response = await auth_client.get(
-                PROTECTED_ENDPOINT,
-                headers={"Authorization": f"Bearer {traversal_token}"},
-            )
-            # Should fail because sub claim is not a valid UUID
-            assert response.status_code == HTTPStatus.UNAUTHORIZED
+        response = await auth_client.get(
+            PROTECTED_ENDPOINT,
+            headers={"Authorization": f"Bearer {traversal_token}"},
+        )
+        # Should fail because sub claim is not a valid UUID
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+        assert response.json() == {"detail": "Invalid user ID format in 'sub' claim"}
+        verify_spy.assert_awaited_once()
 
 
 class TestAuthHelperFunctions:
