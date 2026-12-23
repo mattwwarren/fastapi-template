@@ -326,12 +326,31 @@ Pydantic field or a database column. It is opt-in and defaults to `False` for
 unmarked models. In the template, `User`, `UserRead`, `UserInfo`, and
 `CurrentUser` are marked, because each carries `email`.
 
-The guard also walks declared field annotations recursively through nested
-Pydantic models, lists, dictionaries, and unions. It rejects a wrapper based on
-its schema even when a nested field is empty or `None`; for example,
+The guard also walks declared types recursively. It follows:
+
+- fields and `@computed_field` return types of nested Pydantic models and
+  Pydantic dataclasses;
+- fields of dataclasses, `TypedDict`s and `NamedTuple`s;
+- containers (both sides of `dict`), unions and `Annotated`;
+- type aliases (`type X = ...` and `TypeAliasType`), including generic and
+  recursive ones, and `NewType`;
+- the bound, constraints and default of an unparametrized type variable.
+
+It rejects a wrapper based on its schema even when a nested field is empty or
+`None`; for example,
 `OrganizationRead.users: list[UserInfo]` is refused with the default empty
 list. The completed decision is cached per concrete model type, so the walk
 does not repeat on later cache writes for that schema.
+
+The guard fails closed. It rebuilds an incomplete nested model before reading
+it, and if a forward reference or string annotation still cannot be resolved
+(for example, a name local to a function), it refuses the write. Declare such
+types at module level so they can be resolved.
+
+Only declared types are inspected, never field values. A marked instance held in
+a field declared as `Any` or as an unmarked base class is not detected, and
+neither are the return types of custom serializers, typed extras
+(`__pydantic_extra__`), or `@computed_field` on a standard library dataclass.
 
 **Known behavior:**
 
@@ -345,10 +364,9 @@ does not repeat on later cache writes for that schema.
   mistake surfaces in development rather than only in a Redis-enabled
   deployment.
 - A non-marked wrapper is refused when any declared field type reaches a
-  marked model, including through `list`, either side of `dict`, optional or
-  union types, and nested models. Runtime field values do not affect this
-  decision, and the exception names the wrapper and resource type without
-  including payload values.
+  marked model or cannot be resolved. Runtime field values do not affect this
+  decision, and the exception names the wrapper, the resource type and which of
+  the two applied, without including payload values.
 
 For anything not marked, apply this rule of thumb:
 

@@ -29,8 +29,8 @@ class CachePiiViolationError(CacheError):
 
     ``cache_set`` (and, transitively, the ``@cached`` decorator) refuses to
     serialize a model whose class declares ``pii: ClassVar[bool] = True`` or
-    whose declared field types reach a model with that marker -- see
-    ARCHITECTURE.md Invariant 10. The schema-based check applies even when a
+    whose declared field types reach a model with that marker or cannot be
+    resolved -- see ARCHITECTURE.md Invariant 10. The schema-based check applies even when a
     nested field has no value and is cached per concrete model type. Unlike
     the rest of this hierarchy this is not a degraded-infrastructure failure
     and must not be swallowed into a ``False`` return or an error metric.

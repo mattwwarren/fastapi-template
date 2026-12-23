@@ -4,7 +4,8 @@ This module owns both the Redis connection lifecycle (``create_redis_client`` /
 ``get_redis`` / ``RedisDep`` / the module-level ``redis_client``) and the
 high-level cache operations (``cache_get`` / ``cache_set`` / ``cache_delete``).
 Cache writes reject models whose declared field types contain a PII-marked
-model; the schema decision is reused per concrete model type.
+model, or cannot be resolved; the schema decision is reused per concrete model
+type.
 
 Graceful degradation is the guiding principle: a ``None`` client (Redis unset
 or unreachable) turns every operation into a silent no-op, and any error from
@@ -209,8 +210,11 @@ def _pii_refusal_reason(model_class: type[BaseModel]) -> str | None:
     """Return why a model's declared field types make it uncacheable, if they do.
 
     This walks schema annotations rather than field values, so empty or
-    inactive fields still count. An annotation that cannot be resolved is a
-    refusal, never a pass. Each root result is cached only after its complete
+    inactive fields still count. It follows field and computed field types of
+    models and pydantic dataclasses, field types of dataclasses, TypedDicts and
+    NamedTuples, containers and unions, type aliases, ``NewType`` and type
+    variable bounds, constraints and defaults. An annotation that cannot be
+    resolved is a refusal, never a pass. Each root result is cached only after its complete
     walk, which keeps recursive schemas from publishing provisional results
     for other model types.
     """
@@ -319,9 +323,10 @@ async def cache_set(  # noqa: PLR0913 - explicit tenant threading (tenant + orga
 
     Raises:
         CachePiiViolationError: ``value``'s class declares
-            ``pii: ClassVar[bool] = True`` or a declared field type reaches a
-            model with that marker (ARCHITECTURE.md Invariant 10). The schema
-            decision is cached per model type. Checked before the ``None``-
+            ``pii: ClassVar[bool] = True``, a declared field type reaches a
+            model with that marker, or a declared field type cannot be
+            resolved (ARCHITECTURE.md Invariant 10). The schema decision is
+            cached per model type. Checked before the ``None``-
             client short-circuit and outside the error-swallowing block, so it
             fires even with Redis disabled and is never counted in
             ``cache_errors_total``.
