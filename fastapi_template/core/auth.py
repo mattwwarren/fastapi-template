@@ -49,7 +49,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
-from fastapi_template.core.config import Settings, settings
+from fastapi_template.core.config import Settings, injected_settings, settings
 from fastapi_template.core.exemptions import is_exempt_path
 from fastapi_template.core.http_client import http_client
 from fastapi_template.core.logging import get_logging_context
@@ -1071,7 +1071,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         token = _extract_bearer_token(auth_header)
 
         # If auth is disabled, skip validation
-        configuration = self.configuration if self.configuration is not None else settings
+        injected = injected_settings(request, self.configuration)
+        configuration = injected if injected is not None else settings
         gateway_mode = gateway_trust_configured(configuration)
         if configuration.auth_provider_type == AuthProviderType.NONE and not gateway_mode:
             request.state.user = None
@@ -1090,7 +1091,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 content={"detail": msg},
             )
 
-        if self.configuration is None:
+        if injected is None:
             claims = await verify_gateway_token(token) if gateway_mode else await verify_token(token)
         else:
             claims = (

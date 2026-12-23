@@ -44,7 +44,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 from starlette.types import ASGIApp
 
-from fastapi_template.core.config import Settings, settings
+from fastapi_template.core.config import Settings, injected_settings, settings
 
 LOGGER = logging.getLogger(__name__)
 
@@ -186,9 +186,10 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         Returns:
             Response from downstream middleware/endpoint
         """
-        # A direct middleware user keeps the module default; factory apps pass
-        # their own settings so correlation behavior cannot cross app configs.
-        configuration = self.configuration if self.configuration is not None else settings
+        # A standalone app keeps the module default; factory apps carry their own
+        # settings so correlation behavior cannot cross app configs.
+        injected = injected_settings(request, self.configuration)
+        configuration = injected if injected is not None else settings
 
         # Extract or generate request ID
         request_id = request.headers.get(configuration.request_id_header, str(uuid.uuid4()))

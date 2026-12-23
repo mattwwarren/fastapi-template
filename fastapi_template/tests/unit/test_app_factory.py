@@ -16,9 +16,13 @@ from fastapi.exceptions import RequestValidationError
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from slowapi.errors import RateLimitExceeded
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
 
 from fastapi_template.core.auth import AuthMiddleware
 from fastapi_template.core.config import Settings, settings
+from fastapi_template.core.logging import LoggingMiddleware
+from fastapi_template.core.tenants import TenantIsolationMiddleware
 from fastapi_template.main import (
     _rate_limit_exception_handler,
     create_app,
@@ -384,3 +388,68 @@ async def test_auth_middleware_checks_gateway_tokens_against_injected_issuer(
         )
 
     assert statuses == [401, 200]
+
+
+@pytest.mark.asyncio
+async def test_auth_middleware_added_without_configuration_uses_app_settings(
+    rsa_key_pair_factory: Callable[[], tuple[rsa.RSAPrivateKey, str]],
+    test_settings_factory: Callable[..., Settings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    global_key, global_public_key = rsa_key_pair_factory()
+    injected_key, injected_public_key = rsa_key_pair_factory()
+    _trust_globally(monkeypatch, jwt_public_key=global_public_key)
+    application = create_app(
+        test_settings_factory(
+            auth_provider_type="ory",
+            auth_provider_issuer=INJECTED_ISSUER,
+            jwt_public_key=injected_public_key,
+        )
+    )
+    application.add_middleware(AuthMiddleware)
+
+    statuses = await _probe_statuses(
+        application,
+        jwt.encode(_identity_claims(GLOBAL_ISSUER), global_key, algorithm="RS256"),
+        jwt.encode(_identity_claims(INJECTED_ISSUER), injected_key, algorithm="RS256"),
+    )
+
+    assert statuses == [401, 200]
+
+
+@pytest.mark.asyncio
+async def test_tenant_middleware_added_without_configuration_uses_app_settings(
+    test_settings_factory: Callable[..., Settings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "enforce_tenant_isolation", False)
+    application = create_app(test_settings_factory(enforce_tenant_isolation=True))
+    application.add_middleware(TenantIsolationMiddleware)
+
+    assert await _probe_statuses(application, "unused") == [401]
+
+
+@pytest.mark.asyncio
+async def test_logging_middleware_added_without_configuration_uses_app_settings(
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    application = Starlette()
+    application.state.settings = test_settings_factory(request_id_header="X-State-Key")
+    application.add_middleware(LoggingMiddleware)
+
+    transport = ASGITransport(app=application)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/missing", headers={"X-State-Key": "from-state"})
+
+    assert response.headers["X-State-Key"] == "from-state"
+
+
+@pytest.mark.asyncio
+async def test_logging_middleware_around_a_bare_asgi_app_keeps_module_defaults() -> None:
+    application = LoggingMiddleware(PlainTextResponse("ok"))
+
+    transport = ASGITransport(app=application)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/", headers={settings.request_id_header: "bare"})
+
+    assert response.headers[settings.request_id_header] == "bare"

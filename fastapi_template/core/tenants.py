@@ -61,7 +61,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
 from fastapi_template.core import auth as auth_module
-from fastapi_template.core.config import Settings, settings
+from fastapi_template.core.config import Settings, injected_settings, settings
 from fastapi_template.core.exemptions import is_exempt_path
 from fastapi_template.models.membership import Membership, MembershipRole
 
@@ -438,7 +438,8 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
             request.state.tenant = None
             return await call_next(request)
 
-        configuration = self.configuration if self.configuration is not None else settings
+        injected = injected_settings(request, self.configuration)
+        configuration = injected if injected is not None else settings
         # COPIER:PUBLIC-BEGIN
         if public_single_tenant_enabled(configuration):
             return await _dispatch_shared_tenant_request(request, call_next)
