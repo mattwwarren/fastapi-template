@@ -14,9 +14,10 @@ app.user_middleware):
 
 Response flow is the reverse (CORS first, Logging last).
 
-AuthMiddleware and TenantIsolationMiddleware ship commented out below.
-Their app.add_middleware() calls are deliberately placed in this order:
-Tenant, then Auth, then Logging (last) - so that uncommenting them in
+AuthMiddleware and TenantIsolationMiddleware ship commented out in
+create_app() (public single-tenant mode registers tenant middleware itself).
+Their application.add_middleware() calls are deliberately placed in this
+order: Tenant, then Auth, then Logging (last) - so that uncommenting them in
 place yields this execution order:
     Logging -> Auth -> Tenant -> AsyncRateLimitMiddleware -> CORS
 Auth runs before Tenant so request.state.user exists when tenant
@@ -506,8 +507,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
     # COPIER:PUBLIC-END
 
-    # Authentication remains opt-in. If enabled, pass this same configuration
-    # to AuthMiddleware and register it after tenant middleware so it executes first.
+    # Tenant isolation and authentication remain opt-in, and tenant isolation
+    # needs authentication. Add order is Tenant, then Auth, then Logging: the last
+    # added executes first, so Auth sets request.state.user before Tenant reads it.
+    # from fastapi_template.core.tenants import TenantIsolationMiddleware
+    # application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
     # from fastapi_template.core.auth import AuthMiddleware
     # application.add_middleware(AuthMiddleware, configuration=configuration)
 
