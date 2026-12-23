@@ -40,6 +40,7 @@ images:
   app:
     image: ${IMAGE_NAME}
     dockerfile: ./Dockerfile
+    target: dev
     skipPush: true
     injectRestartHelper: false
 
@@ -139,13 +140,17 @@ commands:
         echo "Cluster ${CLUSTER_NAME} ready."
         echo "Next: run 'devspace deploy' or 'devspace dev'"
   alembic-revision:
-    description: "Generate an Alembic migration (requires --message)"
+    description: "Generate an Alembic migration with a positional message (optional -- separator)"
     command: bash
     args:
       - -c
       - |
+        usage='Usage: devspace run alembic-revision [--] "your message"'
+        if [ "$1" = "--" ]; then
+          shift
+        fi
         if [ -z "$1" ]; then
-          echo "Usage: devspace run alembic:revision -- \"your message\"" >&2
+          printf '%s\n' "$usage" >&2
           exit 1
         fi
         devspace enter \

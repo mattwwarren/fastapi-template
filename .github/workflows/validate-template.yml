@@ -567,10 +567,12 @@ jobs:
           uv run --no-project --with pyyaml python - <<'PY'
           import json
           import os
-          from pathlib import Path
+          import re
           import shutil
           import subprocess
           import tempfile
+          from pathlib import Path
+
           import yaml
 
           root = Path.cwd()
@@ -581,6 +583,18 @@ jobs:
                   raise SystemExit(f"Unexpected DevSpace default for {name}: {config['vars'][name]!r}")
           if config["name"] != label or config["images"]["app"]["image"] != "${IMAGE_NAME}" or config["dev"]["api"]["namespace"] != "${NAMESPACE}":
               raise SystemExit("DevSpace naming or variable references changed unexpectedly")
+          if config["images"]["app"].get("target") != "dev":
+              raise SystemExit("Generated DevSpace app image must select the dev Dockerfile target")
+          command_name_pattern = re.compile(r"^(([a-z0-9][a-z0-9\-_]*[a-z0-9])|([a-z0-9]))$")
+          command_names = config.get("commands", {})
+          if not isinstance(command_names, dict):
+              raise SystemExit("Generated DevSpace commands must be a mapping")
+          invalid_command_names = [
+              name for name in command_names
+              if not isinstance(name, str) or command_name_pattern.fullmatch(name) is None
+          ]
+          if invalid_command_names:
+              raise SystemExit(f"Generated DevSpace command names are invalid: {invalid_command_names!r}")
           if config["deployments"]["backend"]["helm"]["values"]["containers"][0]["image"] != "${runtime.images.app.image}:${runtime.images.app.tag}":
               raise SystemExit("Backend deployment no longer uses the built image")
           if "test_project/tests/integration/" not in config["pipelines"]["integration-tests"]["run"]:
@@ -588,7 +602,6 @@ jobs:
           banners = [line.strip() for pipeline in config["pipelines"].values() for line in pipeline["run"].splitlines() if "devspace-banner.sh STANDALONE" in line]
           if not banners or any('devspace-banner.sh STANDALONE "${CLUSTER_NAME}" ' not in line for line in banners):
               raise SystemExit(f"STANDALONE banners must pass the resolved cluster name: {banners}")
-
           mcp_path = root / ".vscode/mcp.json"
           if mcp_path.is_file():
               env = json.loads(mcp_path.read_text())["servers"]["devspace"]["env"]
@@ -686,6 +699,52 @@ jobs:
                   else:
                       check(script, [], label, label)
                   check(script, args, "arg-cluster", "arg-namespace")
+
+          def check_revision_commands():
+              usage = 'Usage: devspace run alembic-revision [--] "your message"'
+              command_name = "alembic-revision"
+              command = config.get("commands", {}).get(command_name)
+              if not isinstance(command, dict):
+                  raise SystemExit("DevSpace revision command is missing")
+              args = command.get("args")
+              if (
+                  command.get("description") != "Generate an Alembic migration with a positional message (optional -- separator)"
+                  or not isinstance(args, list)
+                  or len(args) < 2
+                  or usage not in args[1]
+              ):
+                  raise SystemExit("DevSpace revision command has an unexpected Bash argument vector or usage message")
+              bash = shutil.which("bash")
+              with tempfile.TemporaryDirectory() as directory:
+                  path = Path(directory) / "bin"
+                  path.mkdir()
+                  log = path / "calls.bin"
+                  stub = path / "devspace"
+                  # NUL-delimit each argument so a split message cannot look intact in the log.
+                  stub.write_text(f'#!{bash}\nprintf "%s\\000" "$@" > "$STUB_LOG"\nexit "$DEVSPACE_EXIT_CODE"\n')
+                  stub.chmod(0o755)
+                  env = {**os.environ, "PATH": str(path), "STUB_LOG": str(log), "NAMESPACE": "test-namespace"}
+
+                  def calls(arguments, status=0):
+                      log.write_bytes(b"")
+                      result = subprocess.run([bash, *args, *arguments], cwd=root, env={**env, "DEVSPACE_EXIT_CODE": str(status)}, capture_output=True)
+                      return result, log.read_bytes().split(b"\0")[:-1]
+
+                  def check(arguments, message, status=0):
+                      result, recorded = calls(arguments, status)
+                      expected = [b"enter", b"--container", b"api", b"--namespace", b"test-namespace", b"--label-selector", b"app.kubernetes.io/name=devspace-app", b"--", b"sh", b"-lc", b'uv run alembic revision --autogenerate -m "$1"', b"_", message.encode()]
+                      if result.returncode != status or recorded != expected:
+                          raise SystemExit(f"{command_name} did not preserve the revision message as one argument: {result.stderr!r}, {recorded!r}")
+
+                  for arguments, message in ((["--", "x"], "x"), (["a multiword message"], "a multiword message"), (["x"], "x")):
+                      check(arguments, message)
+                  check(["failed container command"], "failed container command", status=23)
+                  for arguments in ([], [""], ["--"]):
+                      result, recorded = calls(arguments)
+                      if result.returncode != 1 or result.stderr.decode() != usage + "\n" or recorded:
+                          raise SystemExit(f"{command_name} did not reject an empty message before entering DevSpace")
+
+          check_revision_commands()
           PY
 
       - name: Validate deployment slug rendering
@@ -1169,6 +1228,26 @@ jobs:
       - name: Build Docker image
         run: cd "$GENERATED_PROJECT_DIR" && docker build -t test:latest .
 
+      - name: Verify runtime image excludes development dependencies
+        run: |
+          set -euo pipefail
+          docker run --rm test:latest /app/.venv/bin/python -c '
+          import importlib.util as util, os
+          from importlib.metadata import distributions
+          assert os.environ.get("UV_NO_DEV") == "1", "UV_NO_DEV is not 1"
+          assert util.find_spec("test_project"), "test_project package is not importable"
+          assert util.find_spec("alembic"), "alembic is not importable"
+          assert not {d.metadata["Name"].lower() for d in distributions()} & {"ruff", "pytest", "mypy"}
+          '
+
+      - name: Build development image and verify Ruff
+        if: matrix.name == 'default'
+        run: |
+          set -euo pipefail
+          cd "$GENERATED_PROJECT_DIR"
+          docker build --target dev -t test:dev .
+          docker run --rm --entrypoint sh test:dev -lc 'test "$(id -u)" = "1000" && uv run ruff --version'
+
       - name: Upgrade migrations and boot generated image read-only
         shell: bash
         run: |
@@ -1200,6 +1279,43 @@ jobs:
           docker run --rm --network "${project}_default" \
             -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test \
             test:latest /app/.venv/bin/alembic upgrade head
+
+          if [[ "${{ matrix.name }}" == "default" ]]; then
+            docker run --rm --network "${project}_default" \
+              -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test \
+              -e UV_OFFLINE=1 \
+              --entrypoint sh test:dev -lc '
+                set -eu
+                original_files=$(find alembic/versions -maxdepth 1 -type f -name "*.py" | sort)
+                # Use the preinstalled env of the image; offline uv run sync would
+                # resolve an uncached PEP 517 build requirement.
+                original_heads=$(uv run --no-sync alembic heads)
+                [ -n "$original_files" ] && [ "$(printf "%s\n" "$original_heads" | awk "NF { count++ } END { print count + 0 }")" -eq 1 ] || exit 1
+                cleanup() {
+                  status=$?
+                  trap - 0
+                  for revision_file in alembic/versions/*.py; do
+                    [ -f "$revision_file" ] || continue
+                    printf "%s\n" "$original_files" | grep -Fxq "$revision_file" || rm -f "$revision_file" || status=1
+                  done
+                  if [ "$status" -eq 0 ] && { [ "$(find alembic/versions -maxdepth 1 -type f -name "*.py" | sort)" != "$original_files" ] || [ "$(uv run --no-sync alembic heads)" != "$original_heads" ]; }; then status=1; fi
+                  exit "$status"
+                }
+                trap cleanup 0
+                printf "\n[post_write_hooks]\nhooks = ruff\nruff.type = module\nruff.module = ruff\nruff.options = format REVISION_SCRIPT_FILENAME\n" >> alembic.ini
+                uv run --no-sync alembic revision --autogenerate -m "x"
+                new_count=0
+                for revision_file in alembic/versions/*.py; do
+                  [ -f "$revision_file" ] || continue
+                  if ! printf "%s\n" "$original_files" | grep -Fxq "$revision_file"; then
+                    new_count=$((new_count + 1))
+                    new_revision=$revision_file
+                  fi
+                done
+                [ "$new_count" -eq 1 ] && grep -Fq "\"\"\"x" "$new_revision" || exit 1
+                uv run --no-sync ruff format --check . && uv run --no-sync ruff format --check "$new_revision"
+              '
+          fi
 
           app_id=$(docker run -d --read-only --tmpfs /tmp --network "${project}_default" \
             -p 127.0.0.1::8000 -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test test:latest)

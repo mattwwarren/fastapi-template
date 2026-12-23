@@ -162,6 +162,31 @@ kubectl exec -it postgres -- createdb fastapi_template
 devspace run alembic-upgrade
 ```
 
+DevSpace builds Dockerfile target `dev` with locked development dependencies,
+including Ruff. Final target `runtime` keeps `UV_NO_DEV=1` and omits them.
+Rebuild after Dockerfile or dependency changes with `devspace build`, then restart `devspace dev`; parent workspaces supplying this image must select target `dev`.
+
+The DevSpace revision command takes one positional message; `--` is optional. Locally use `uv run`:
+
+```bash
+devspace run alembic-revision -- "add <model>"
+uv run alembic revision --autogenerate -m "add <model>"
+```
+
+Formatting stays opt-in: Ruff `extend-exclude` omits migrations from global lint/format discovery, and existing revisions have generated historical formatting.
+Downstream projects can remove `alembic/versions/*` from exclusions and add this hook to `alembic.ini`:
+
+```ini
+[post_write_hooks]
+hooks = ruff
+ruff.type = module
+ruff.module = ruff
+ruff.options = format REVISION_SCRIPT_FILENAME
+```
+
+The template leaves the hook disabled to avoid pulling old revisions into lint/format work. Check new files with
+`uv run ruff format --check alembic/versions/<new-revision>.py` because directory discovery excludes them.
+
 ### Running Tests
 
 ```bash
