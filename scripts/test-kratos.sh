@@ -29,6 +29,11 @@ cleanup() {
     echo "Compose cleanup failed for project $project" >&2
     [[ "$status" -ne 0 ]] || status=1
   fi
+  if docker image inspect "$FASTAPI_IMAGE" >/dev/null 2>&1 \
+    && ! docker image rm "$FASTAPI_IMAGE" >/dev/null 2>&1; then
+    echo "Image cleanup failed for $FASTAPI_IMAGE" >&2
+    [[ "$status" -ne 0 ]] || status=1
+  fi
   rm -rf -- "$config_dir"
   exit "$status"
 }

@@ -124,7 +124,8 @@ password_config = kratos_config["selfservice"]["methods"]["password"].setdefault
 )
 password_config["haveibeenpwned_enabled"] = False
 kratos_config["session"]["cookie"]["domain"] = "127.0.0.1"
-kratos_config.pop("courier", None)
+# The courier block stays: Kratos v1.1.0 rejects a config without
+# courier.smtp.connection_uri. No courier runs here, so no mail is sent.
 if hooks != original_hooks:
     raise SystemExit("Local Kratos preparation changed the password hook list")
 

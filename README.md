@@ -160,7 +160,7 @@ rm -rf build/kratos
 
 The CI/local integration harness runs both named and missing-name registration,
 checks the committed database rows, restarts the stack to confirm persisted
-startup, and removes only its own Compose project and temporary config:
+startup, and removes only its own Compose project, image, and temporary config:
 
 ```bash
 ./scripts/test-kratos.sh

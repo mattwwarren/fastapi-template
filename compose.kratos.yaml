@@ -50,6 +50,11 @@ services:
 
   kratos-migrate:
     image: oryd/kratos:v1.1.0
+    # The image declares these as volumes; tmpfs stops every container
+    # recreation from leaving an anonymous volume behind.
+    tmpfs:
+      - /home/ory
+      - /var/lib/sqlite
     env_file:
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.env"
     volumes:
@@ -62,6 +67,11 @@ services:
 
   kratos:
     image: oryd/kratos:v1.1.0
+    # The image declares these as volumes; tmpfs stops every container
+    # recreation from leaving an anonymous volume behind.
+    tmpfs:
+      - /home/ory
+      - /var/lib/sqlite
     env_file:
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.env"
     volumes:
