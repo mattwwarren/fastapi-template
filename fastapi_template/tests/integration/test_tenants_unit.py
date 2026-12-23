@@ -20,7 +20,6 @@ from fastapi import HTTPException
 from starlette.datastructures import QueryParams
 from starlette.responses import JSONResponse
 
-# COPIER:PUBLIC-IMPORT-BEGIN
 from fastapi_template.core.config import Settings
 from fastapi_template.core.tenants import (
     TenantContext,
@@ -33,8 +32,6 @@ from fastapi_template.core.tenants import (
     get_tenant_context,
     validate_tenant_ownership,
 )
-
-# COPIER:PUBLIC-IMPORT-END
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
