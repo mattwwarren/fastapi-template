@@ -47,14 +47,14 @@ def load_config_map(path: Path, expected_name: str) -> dict[str, str]:
     return document["data"]
 
 
-def write_private(path: Path, contents: str) -> None:
+def write_output(path: Path, contents: str, mode: int = 0o600) -> None:
     if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise SystemExit(f"Private output must be a regular file: {path.name}")
+        raise SystemExit(f"Output must be a regular file: {path.name}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as output:
         output.write(contents)
-    path.chmod(0o600)
+    path.chmod(mode)
 
 
 kratos_data = load_config_map(root / "k8s/kratos-config.yaml", "kratos-config")
@@ -160,21 +160,28 @@ if kratos_env.exists() or kratos_env.is_symlink():
 else:
     cookie_secret = secrets.token_urlsafe(32)
     cipher_secret = secrets.token_urlsafe(24)
-    write_private(
+    write_output(
         kratos_env,
         f"DSN={dsn}\nSECRETS_COOKIE={cookie_secret}\nSECRETS_CIPHER={cipher_secret}\n",
     )
 
-write_private(
+write_output(
     config_dir / "app.env",
     "DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app\n"
     f"PROJECT_SLUG={packages[0].name}\n",
 )
-write_private(
+# Bind-mounted files are read by non-root container users; the 0700 directory
+# still keeps other host users out.
+write_output(
     config_dir / "kratos.yaml",
     yaml.safe_dump(kratos_config, sort_keys=False),
+    mode=0o644,
 )
-write_private(config_dir / "identity.schema.json", identity_schema.rstrip() + "\n")
-write_private(config_dir / "init.sql", postgres_init.rstrip() + "\n")
+write_output(
+    config_dir / "identity.schema.json",
+    identity_schema.rstrip() + "\n",
+    mode=0o644,
+)
+write_output(config_dir / "init.sql", postgres_init.rstrip() + "\n", mode=0o644)
 print(f"Prepared local Kratos config in {config_dir}")
 PY
