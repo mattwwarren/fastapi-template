@@ -1086,6 +1086,9 @@ async def test_optional_header_dependency_preserves_strict_credentials(
         )
         selector_only = await http.get("/ping", headers={"X-Selected-Org": str(uuid4())})
         partial_optional = await http.get("/health", headers={"X-User-ID": str(identity_id)})
+        selector_only_optional = await http.get("/health", headers={"X-Selected-Org": str(uuid4())})
+        email_only_optional = await http.get("/health", headers={"X-Email": VALID_USER_EMAIL})
+        empty_user_optional = await http.get("/health", headers={"X-User-ID": ""})
         malformed_user = await http.get(
             "/health",
             headers={"X-User-ID": "not-a-uuid", "X-Email": VALID_USER_EMAIL},
@@ -1111,7 +1114,16 @@ async def test_optional_header_dependency_preserves_strict_credentials(
         "middleware_user": None,
         "middleware_tenant": None,
     }
-    for response in (missing_required, partial_required, empty_required, selector_only, partial_optional):
+    for response in (
+        missing_required,
+        partial_required,
+        empty_required,
+        selector_only,
+        partial_optional,
+        selector_only_optional,
+        email_only_optional,
+        empty_user_optional,
+    ):
         assert response.status_code == HTTPStatus.UNAUTHORIZED
     assert malformed_user.status_code == HTTPStatus.BAD_REQUEST
     assert malformed_organization.status_code == HTTPStatus.BAD_REQUEST
