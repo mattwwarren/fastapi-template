@@ -326,6 +326,13 @@ Pydantic field or a database column. It is opt-in and defaults to `False` for
 unmarked models. In the template, `User`, `UserRead`, `UserInfo`, and
 `CurrentUser` are marked, because each carries `email`.
 
+The guard also walks declared field annotations recursively through nested
+Pydantic models, lists, dictionaries, and unions. It rejects a wrapper based on
+its schema even when a nested field is empty or `None`; for example,
+`OrganizationRead.users: list[UserInfo]` is refused with the default empty
+list. The completed decision is cached per concrete model type, so the walk
+does not repeat on later cache writes for that schema.
+
 **Known behavior:**
 
 - The exception **propagates** out of `cache_set` and out of the
@@ -337,9 +344,11 @@ unmarked models. In the template, `User`, `UserRead`, `UserInfo`, and
 - The check fires **even with Redis disabled** (`redis is None`), so the
   mistake surfaces in development rather than only in a Redis-enabled
   deployment.
-- The marker is checked on the **top-level cached object only**. A non-marked
-  container that nests a marked model (e.g. `OrganizationRead.users:
-  list[UserInfo]`) is **not** caught — mark such containers yourself.
+- A non-marked wrapper is refused when any declared field type reaches a
+  marked model, including through `list`, either side of `dict`, optional or
+  union types, and nested models. Runtime field values do not affect this
+  decision, and the exception names the wrapper and resource type without
+  including payload values.
 
 For anything not marked, apply this rule of thumb:
 
@@ -347,8 +356,8 @@ For anything not marked, apply this rule of thumb:
   either apply the same at-rest controls in Redis that the data needs in
   Postgres, or keep it out of the cache entirely.
 - **Cache a derived or redacted projection instead.** Define a narrower
-  Pydantic model containing only the non-sensitive fields the hot path needs,
-  and cache that.
+  Pydantic model whose declared field types contain no marked models and that
+  includes only the non-sensitive fields the hot path needs, then cache it.
 - **Treat the cache TTL as retention.** Cached copies persist until expiry or
   invalidation — factor that into any data-retention or erasure obligations.
 

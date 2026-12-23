@@ -31,6 +31,10 @@ class _PiiSample(BaseModel):
     ssn: str
 
 
+class _PiiWrapper(BaseModel):
+    record: _PiiSample
+
+
 def _tenant() -> TenantContext:
     return TenantContext(organization_id=ORG_ID, user_id=USER_ID, role=MembershipRole.MEMBER)
 
@@ -97,6 +101,23 @@ async def test_cache_miss_calls_and_populates(redis_mock: AsyncMock) -> None:
     assert result == _Sample(id=1, name="alice")
     assert calls == [1]
     redis_mock.set.assert_awaited_once()
+
+
+async def test_nested_pii_result_raises_on_cache_write(redis_mock: AsyncMock) -> None:
+    redis_mock.get.return_value = None
+    calls: list[int] = []
+
+    @cached("user", tenant_param="tenant", id_param="user_id", model_class=_PiiWrapper)
+    async def get_user(*, tenant: object, user_id: str, redis: object) -> _PiiWrapper:  # noqa: ARG001
+        calls.append(1)
+        return _PiiWrapper(record=_PiiSample(id=1, ssn="nested-secret"))
+
+    with pytest.raises(CachePiiViolationError, match="_PiiWrapper"):
+        await get_user(tenant=_tenant(), user_id="1", redis=redis_mock)
+
+    assert calls == [1]
+    redis_mock.get.assert_awaited_once()
+    redis_mock.set.assert_not_called()
 
 
 async def test_none_result_not_cached(redis_mock: AsyncMock) -> None:

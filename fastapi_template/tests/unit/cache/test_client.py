@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import typing
 from datetime import UTC, datetime
-from typing import ClassVar
+from typing import Annotated, ClassVar
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
@@ -25,6 +26,7 @@ from fastapi_template.core.metrics import (
     cache_hits_total,
     cache_misses_total,
 )
+from fastapi_template.models.organization import OrganizationRead
 from fastapi_template.models.shared import UserInfo
 from fastapi_template.models.user import User, UserRead
 
@@ -41,6 +43,69 @@ class _PiiSample(BaseModel):
 
     id: int
     ssn: str
+
+
+class _ListWrapper(BaseModel):
+    users: list[UserRead]
+
+
+class _DictWrapper(BaseModel):
+    users: dict[str, UserRead]
+
+
+class _PiiKeyWrapper(BaseModel):
+    users: dict[UserRead, str]
+
+
+class _OptionalWrapper(BaseModel):
+    user: CurrentUser | None = None
+
+
+class _TypingUnionWrapper(BaseModel):
+    user: _Sample | _PiiSample
+
+
+# Exercise the resolved annotation shape produced by typing.Union without
+# triggering Ruff's UP007 rule on a source-level annotation.
+_ANNOTATION_ATTRIBUTE = "annotation"
+setattr(
+    _TypingUnionWrapper.model_fields["user"],
+    _ANNOTATION_ATTRIBUTE,
+    typing.Union.__getitem__((_Sample, _PiiSample)),
+)
+
+
+class _PipeUnionWrapper(BaseModel):
+    user: _Sample | _PiiSample
+
+
+class _NestedPiiLeaf(BaseModel):
+    record: _PiiSample
+
+
+class _NestedPiiWrapper(BaseModel):
+    inner: _NestedPiiLeaf
+
+
+class _SelfRecursiveWrapper(BaseModel):
+    child: _SelfRecursiveWrapper | None = None
+
+
+class _RecursiveA(BaseModel):
+    other: _RecursiveB | None = None
+    users: list[UserRead]
+
+
+class _RecursiveB(BaseModel):
+    other: _RecursiveA | None = None
+
+
+_RecursiveA.model_rebuild()
+_RecursiveB.model_rebuild()
+
+
+class _SafeProjection(BaseModel):
+    payload: Annotated[_Sample, list[_PiiSample]]
 
 
 def _hits(resource_type: str) -> float:
@@ -227,6 +292,101 @@ class TestCacheSetPiiEnforcement:
             await cache_set(redis_mock, "user", "1", _PiiSample(id=1, ssn="123-45-6789"))
 
         assert _errors("user", "set") == before
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _ListWrapper(users=[]),
+            _DictWrapper(users={}),
+            _PiiKeyWrapper(users={}),
+            _OptionalWrapper(user=None),
+            _TypingUnionWrapper(user=_Sample(id=1, name="safe arm")),
+            _PipeUnionWrapper(user=_Sample(id=2, name="safe arm")),
+            _NestedPiiWrapper(inner=_NestedPiiLeaf(record=_PiiSample(id=3, ssn="nested-secret"))),
+            OrganizationRead(
+                id=uuid4(),
+                name="Example organization",
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+            ),
+        ],
+        ids=[
+            "list",
+            "dict-value",
+            "dict-key",
+            "optional-none",
+            "typing-union",
+            "pipe-union",
+            "nested-models",
+            "organization-read",
+        ],
+    )
+    async def test_nested_pii_field_type_raises_before_redis_write(
+        self, redis_mock: AsyncMock, wrapper: BaseModel
+    ) -> None:
+        before = _errors("user", "set")
+
+        with pytest.raises(CachePiiViolationError) as raised:
+            await cache_set(redis_mock, "user", "1", wrapper)
+
+        message = str(raised.value)
+        assert type(wrapper).__name__ in message
+        assert "resource_type='user'" in message
+        assert "nested-secret" not in message
+        assert "Example organization" not in message
+        assert _errors("user", "set") == before
+        redis_mock.set.assert_not_called()
+
+    async def test_nested_pii_field_type_raises_when_redis_disabled(self) -> None:
+        wrapper = _ListWrapper(users=[])
+
+        with pytest.raises(CachePiiViolationError, match="_ListWrapper"):
+            await cache_set(None, "user", "1", wrapper)
+
+    async def test_recursive_types_are_walked_without_caching_provisional_results(self, redis_mock: AsyncMock) -> None:
+        safe = _SelfRecursiveWrapper(child=_SelfRecursiveWrapper())
+        assert await cache_set(redis_mock, "user", "safe", safe) is True
+        redis_mock.set.reset_mock()
+
+        a_value = _RecursiveA(other=_RecursiveB(), users=[])
+        with pytest.raises(CachePiiViolationError, match="_RecursiveA"):
+            await cache_set(redis_mock, "user", "recursive-a", a_value)
+        redis_mock.set.assert_not_called()
+
+        b_value = _RecursiveB(other=_RecursiveA(other=None, users=[]))
+        with pytest.raises(CachePiiViolationError, match="_RecursiveB"):
+            await cache_set(redis_mock, "user", "recursive-b", b_value)
+        redis_mock.set.assert_not_called()
+
+    async def test_classifier_caches_completed_decisions_per_root_type(self, redis_mock: AsyncMock) -> None:
+        class _FreshSafeWrapper(BaseModel):
+            payload: _Sample
+
+        class _FreshPiiWrapper(BaseModel):
+            payload: _PiiSample
+
+        before = cache_client._model_contains_pii.cache_info()
+
+        for index in range(2):
+            safe_value = _FreshSafeWrapper(payload=_Sample(id=index, name="safe"))
+            assert await cache_set(redis_mock, "user", f"safe-{index}", safe_value) is True
+
+        for index in range(2):
+            pii_value = _FreshPiiWrapper(payload=_PiiSample(id=index, ssn="nested-secret"))
+            with pytest.raises(CachePiiViolationError, match="_FreshPiiWrapper"):
+                await cache_set(redis_mock, "user", f"pii-{index}", pii_value)
+
+        after = cache_client._model_contains_pii.cache_info()
+        assert after.misses - before.misses == 2
+        assert after.hits - before.hits == 2
+
+    async def test_unmarked_nested_projection_caches_normally(self, redis_mock: AsyncMock) -> None:
+        projection = _SafeProjection(payload=_Sample(id=4, name="redacted"))
+
+        result = await cache_set(redis_mock, "user", "projection", projection)
+
+        assert result is True
+        redis_mock.set.assert_awaited_once()
 
     async def test_unmarked_model_still_caches_normally(self, redis_mock: AsyncMock) -> None:
         result = await cache_set(redis_mock, "user", "1", _Sample(id=1, name="a"))

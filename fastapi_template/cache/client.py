@@ -3,6 +3,8 @@
 This module owns both the Redis connection lifecycle (``create_redis_client`` /
 ``get_redis`` / ``RedisDep`` / the module-level ``redis_client``) and the
 high-level cache operations (``cache_get`` / ``cache_set`` / ``cache_delete``).
+Cache writes reject models whose declared field types contain a PII-marked
+model; the schema decision is reused per concrete model type.
 
 Graceful degradation is the guiding principle: a ``None`` client (Redis unset
 or unreachable) turns every operation into a silent no-op, and any error from
@@ -15,11 +17,14 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from collections.abc import AsyncGenerator
-from typing import TYPE_CHECKING, Annotated
+from functools import cache
+from typing import TYPE_CHECKING, Annotated, get_args, get_origin
 from uuid import UUID
 
 from fastapi import Depends
+from pydantic import BaseModel
 from redis.asyncio import BlockingConnectionPool, Redis
 
 from fastapi_template.cache.exceptions import CachePiiViolationError, CacheSerializationError
@@ -34,8 +39,6 @@ from fastapi_template.core.metrics import (
 )
 
 if TYPE_CHECKING:
-    from pydantic import BaseModel
-
     from fastapi_template.core.tenants import TenantContext
 
 logger = logging.getLogger(__name__)
@@ -110,6 +113,39 @@ async def get_redis() -> AsyncGenerator[Redis | None]:
 
 
 RedisDep = Annotated[Redis | None, Depends(get_redis)]
+
+
+@cache
+def _model_contains_pii(model_class: type[BaseModel]) -> bool:
+    """Return whether a model's declared field types reach a PII-marked model.
+
+    This walks schema annotations rather than field values, so empty or
+    inactive fields still count. Each root result is cached only after its
+    complete walk, which keeps recursive schemas from publishing provisional
+    results for other model types.
+    """
+    pending: deque[object] = deque([model_class])
+    visited: set[type[BaseModel]] = set()
+
+    while pending:
+        annotation = pending.popleft()
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            if annotation in visited:
+                continue
+            visited.add(annotation)
+            if getattr(annotation, "pii", False):
+                return True
+            pending.extend(field.annotation for field in annotation.model_fields.values())
+            continue
+
+        args = get_args(annotation)
+        if get_origin(annotation) is Annotated:
+            if args:
+                pending.append(args[0])
+            continue
+        pending.extend(args)
+
+    return False
 
 
 async def cache_get[T: "BaseModel"](  # noqa: PLR0913 - explicit tenant threading (tenant + organization_id) per R1
@@ -197,15 +233,25 @@ async def cache_set(  # noqa: PLR0913 - explicit tenant threading (tenant + orga
 
     Raises:
         CachePiiViolationError: ``value``'s class declares
-            ``pii: ClassVar[bool] = True`` (ARCHITECTURE.md Invariant 10).
-            Checked before the ``None``-client short-circuit and outside the
-            error-swallowing block, so it fires even with Redis disabled and is
-            never counted in ``cache_errors_total``.
+            ``pii: ClassVar[bool] = True`` or a declared field type reaches a
+            model with that marker (ARCHITECTURE.md Invariant 10). The schema
+            decision is cached per model type. Checked before the ``None``-
+            client short-circuit and outside the error-swallowing block, so it
+            fires even with Redis disabled and is never counted in
+            ``cache_errors_total``.
     """
     if getattr(value, "pii", False):
         msg = (
             f"Refusing to cache {type(value).__name__!r} (resource_type={resource_type!r}): "
             "model is marked pii=True. Caching is not a data-classification boundary "
+            "(ARCHITECTURE.md Invariant 10) -- cache a redacted projection instead."
+        )
+        raise CachePiiViolationError(msg)
+
+    if _model_contains_pii(type(value)):
+        msg = (
+            f"Refusing to cache {type(value).__name__!r} (resource_type={resource_type!r}): "
+            "a declared field type reaches a model marked pii=True. Caching is not a data-classification boundary "
             "(ARCHITECTURE.md Invariant 10) -- cache a redacted projection instead."
         )
         raise CachePiiViolationError(msg)
