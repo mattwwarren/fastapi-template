@@ -274,6 +274,16 @@ class TestInitSio:
         assert record.__dict__["redis_url"] == "redis.internal:6379/2"
         assert "user:secret" not in str(record.__dict__["redis_url"])
 
+    def test_init_sio_uses_injected_cors_origins(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        configuration = test_settings_factory(cors_allowed_origins_raw="https://injected.test")
+
+        sio, _sio_app = init_sio(configuration=configuration)
+
+        assert sio.eio.cors_allowed_origins == ["https://injected.test"]
+
 
 class TestGetSio:
     """Tests for get_sio() accessor."""
