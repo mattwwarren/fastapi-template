@@ -629,19 +629,22 @@ def authenticated_app(
     engine: AsyncEngine,
     session_maker: async_sessionmaker[AsyncSession],
     database_url: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> FastAPI:
     """Build the app behind ``authenticated_client``, with authentication on.
 
-    It is configured by the module settings themselves, so a real provider from
-    ``.env``, or one a test patches in, reaches AuthMiddleware.
+    Copy module settings so a real provider from ``.env``, or one a test patches
+    in, reaches AuthMiddleware without changing the settings singleton.
     """
-    monkeypatch.setattr(app_settings, "database_url", database_url)
-    monkeypatch.setattr(app_settings, "enforce_tenant_isolation", True)
-    # COPIER:PUBLIC-BEGIN
-    monkeypatch.setattr(app_settings, "public_single_tenant", False)
-    # COPIER:PUBLIC-END
-    application = create_app(app_settings)
+    configuration = app_settings.model_copy(
+        update={
+            "database_url": database_url,
+            "enforce_tenant_isolation": True,
+            # COPIER:PUBLIC-BEGIN
+            "public_single_tenant": False,
+            # COPIER:PUBLIC-END
+        },
+    )
+    application = create_app(configuration)
     application.state.engine = engine
     application.state.async_session_maker = session_maker
     return application
