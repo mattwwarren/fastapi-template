@@ -25,16 +25,23 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
+from fastapi_template.core import auth as auth_module
+from fastapi_template.core import config as config_module
+from fastapi_template.core import tenants as tenants_module
 from fastapi_template.core.auth import (
     AuthMiddleware,
     AuthProviderType,
+    CurrentUser,
     CurrentUserFromHeaders,
+    OptionalUserFromHeaders,
     TokenValidationError,
     _extract_bearer_token,
     _extract_user_from_claims,
     get_user_from_headers,
 )
+from fastapi_template.core.config import Settings
 from fastapi_template.core.config import settings as app_settings
+from fastapi_template.core.tenants import TenantIsolationMiddleware
 from fastapi_template.db.session import get_session
 from fastapi_template.main import app
 from fastapi_template.models.organization import Organization
@@ -990,6 +997,233 @@ class TestGatewayJWTValidation:
         assert unselected.json() == {"id": str(unmapped_identity)}
         assert selected.status_code == HTTPStatus.UNAUTHORIZED
         assert selected.json() == {"detail": "Unknown user identity"}
+
+
+def _header_identity_middleware_app(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> tuple[FastAPI, list[str]]:
+    handled: list[str] = []
+    header_app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+
+    async def get_session_override() -> AsyncGenerator[AsyncSession]:
+        async with session_maker() as session:
+            yield session
+
+    header_app.dependency_overrides[get_session] = get_session_override
+    # Starlette executes middleware in reverse add order: auth runs first.
+    header_app.add_middleware(TenantIsolationMiddleware)
+    header_app.add_middleware(AuthMiddleware)
+
+    def identity_payload(
+        request: Request,
+        current_user: CurrentUser | None,
+    ) -> dict[str, str | None]:
+        return {
+            "id": str(current_user.id) if current_user else None,
+            "email": current_user.email if current_user else None,
+            "organization_id": (
+                str(current_user.organization_id) if current_user and current_user.organization_id else None
+            ),
+            "middleware_user": str(request.state.user.id) if request.state.user else None,
+            "middleware_tenant": (str(request.state.tenant.organization_id) if request.state.tenant else None),
+        }
+
+    @header_app.get("/health")
+    async def optional_principal(
+        request: Request,
+        current_user: OptionalUserFromHeaders,
+    ) -> dict[str, str | None]:
+        handled.append("optional")
+        return identity_payload(request, current_user)
+
+    @header_app.get("/ping")
+    async def required_principal(
+        request: Request,
+        current_user: CurrentUserFromHeaders,
+    ) -> dict[str, str | None]:
+        handled.append("required")
+        return identity_payload(request, current_user)
+
+    @header_app.get("/users")
+    async def protected_optional_principal(
+        current_user: OptionalUserFromHeaders,
+    ) -> dict[str, str | None]:
+        handled.append("protected")
+        return {"id": str(current_user.id) if current_user else None}
+
+    @header_app.get("/redoc")
+    async def redoc_probe() -> dict[str, str]:
+        handled.append("redoc")
+        return {"status": "ok"}
+
+    return header_app, handled
+
+
+def _selection_events(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.message == "organization_selected"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_optional_header_dependency_preserves_strict_credentials(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_settings_with_auth: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for module in (config_module, auth_module, tenants_module):
+        monkeypatch.setattr(module, "settings", test_settings_with_auth)
+    header_app, handled = _header_identity_middleware_app(session_maker)
+
+    identity_id = uuid4()
+    valid_headers = {"X-User-ID": str(identity_id), "X-Email": VALID_USER_EMAIL}
+    async with AsyncClient(transport=ASGITransport(app=header_app), base_url="http://test") as http:
+        anonymous = await http.get("/health")
+        missing_required = await http.get("/ping")
+        partial_required = await http.get("/ping", headers={"X-User-ID": str(identity_id)})
+        empty_required = await http.get(
+            "/ping",
+            headers={"X-User-ID": "", "X-Email": VALID_USER_EMAIL},
+        )
+        selector_only = await http.get("/ping", headers={"X-Selected-Org": str(uuid4())})
+        partial_optional = await http.get("/health", headers={"X-User-ID": str(identity_id)})
+        selector_only_optional = await http.get("/health", headers={"X-Selected-Org": str(uuid4())})
+        email_only_optional = await http.get("/health", headers={"X-Email": VALID_USER_EMAIL})
+        empty_user_optional = await http.get("/health", headers={"X-User-ID": ""})
+        malformed_user = await http.get(
+            "/health",
+            headers={"X-User-ID": "not-a-uuid", "X-Email": VALID_USER_EMAIL},
+        )
+        malformed_organization = await http.get(
+            "/health",
+            headers={**valid_headers, "X-Selected-Org": "not-an-organization"},
+        )
+        unselected_required = await http.get("/ping", headers=valid_headers)
+        unselected_optional = await http.get("/health", headers=valid_headers)
+        empty_selector = await http.get(
+            "/health",
+            headers={**valid_headers, "X-Selected-Org": ""},
+        )
+        protected_headers_only = await http.get("/users", headers=valid_headers)
+        redoc_without_token = await http.get("/redoc")
+
+    assert anonymous.status_code == HTTPStatus.OK
+    assert anonymous.json() == {
+        "id": None,
+        "email": None,
+        "organization_id": None,
+        "middleware_user": None,
+        "middleware_tenant": None,
+    }
+    for response in (
+        missing_required,
+        partial_required,
+        empty_required,
+        selector_only,
+        partial_optional,
+        selector_only_optional,
+        email_only_optional,
+        empty_user_optional,
+    ):
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert malformed_user.status_code == HTTPStatus.BAD_REQUEST
+    assert malformed_organization.status_code == HTTPStatus.BAD_REQUEST
+    for response in (unselected_required, unselected_optional, empty_selector):
+        assert response.status_code == HTTPStatus.OK
+        assert response.json()["id"] == str(identity_id)
+        assert response.json()["email"] == VALID_USER_EMAIL
+        assert response.json()["organization_id"] is None
+        assert response.json()["middleware_user"] is None
+        assert response.json()["middleware_tenant"] is None
+    assert protected_headers_only.status_code == HTTPStatus.UNAUTHORIZED
+    assert redoc_without_token.status_code == HTTPStatus.UNAUTHORIZED
+    assert "protected" not in handled
+    assert "redoc" not in handled
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_optional_header_dependency_reuses_membership_and_audit_path(
+    session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    test_settings_with_auth: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    for module in (config_module, auth_module, tenants_module):
+        monkeypatch.setattr(module, "settings", test_settings_with_auth)
+    caplog.set_level(logging.DEBUG, logger="fastapi_template.core.auth")
+    first_identity = uuid4()
+    second_identity = uuid4()
+    first_org, first_user = await tenant_factory(
+        "Optional Header Organization A",
+        "Optional Header User A",
+        "optional_header_a@example.com",
+        kratos_identity_id=first_identity,
+    )
+    second_org, _ = await tenant_factory(
+        "Optional Header Organization B",
+        "Optional Header User B",
+        "optional_header_b@example.com",
+        kratos_identity_id=second_identity,
+    )
+    assert first_org.id is not None
+    assert first_user.id is not None
+    assert second_org.id is not None
+    assert first_user.kratos_identity_id is not None
+
+    header_app, _ = _header_identity_middleware_app(session_maker)
+    first_headers = {
+        "X-User-ID": str(first_user.kratos_identity_id),
+        "X-Email": first_user.email,
+    }
+    async with AsyncClient(transport=ASGITransport(app=header_app), base_url="http://test") as http:
+        caplog.clear()
+        anonymous = await http.get("/health")
+        assert anonymous.status_code == HTTPStatus.OK
+        assert _selection_events(caplog) == []
+
+        caplog.clear()
+        unselected = await http.get("/health", headers=first_headers)
+        assert unselected.status_code == HTTPStatus.OK
+        assert unselected.json()["id"] == str(first_identity)
+        assert unselected.json()["organization_id"] is None
+        assert _selection_events(caplog) == []
+
+        caplog.clear()
+        selected = await http.get(
+            "/health",
+            headers={**first_headers, "X-Selected-Org": str(first_org.id)},
+        )
+        assert selected.status_code == HTTPStatus.OK
+        assert selected.json()["id"] == str(first_user.id)
+        assert selected.json()["organization_id"] == str(first_org.id)
+        assert selected.json()["middleware_user"] is None
+        assert selected.json()["middleware_tenant"] is None
+        events = _selection_events(caplog)
+        assert len(events) == 1
+        assert getattr(events[0], "user_id", None) == str(first_user.id)
+        assert getattr(events[0], "organization_id", None) == str(first_org.id)
+        assert getattr(events[0], "source", None) == "X-Selected-Org"
+
+        caplog.clear()
+        unknown = await http.get(
+            "/health",
+            headers={
+                "X-User-ID": str(uuid4()),
+                "X-Email": VALID_USER_EMAIL,
+                "X-Selected-Org": str(first_org.id),
+            },
+        )
+        assert unknown.status_code == HTTPStatus.UNAUTHORIZED
+        assert _selection_events(caplog) == []
+
+        caplog.clear()
+        other_tenant = await http.get(
+            "/health",
+            headers={**first_headers, "X-Selected-Org": str(second_org.id)},
+        )
+        assert other_tenant.status_code == HTTPStatus.FORBIDDEN
+        assert _selection_events(caplog) == []
 
 
 GATEWAY_SUBJECT = UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
