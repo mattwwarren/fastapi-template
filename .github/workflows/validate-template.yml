@@ -213,7 +213,7 @@ jobs:
           assert "repository-root .github/workflows/" in output
           assert (repository / "services/api/.github/workflows/ci.yml").is_file()
           guide = (repository / "services/api/GETTING-STARTED.md").read_text()
-          assert "GitHub loads workflow files only from the repository-root" in guide
+          assert "GitHub loads workflows only from the repository-root" in guide
           assert (repository / ".github/workflows/ci.yml").read_bytes() == (
               b"name: Parent CI\non:\n  push:\n"
           )
