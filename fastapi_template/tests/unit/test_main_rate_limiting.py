@@ -163,8 +163,11 @@ class TestLimiterWiring:
         assert first_response.status_code == 200
         assert second_response.status_code == 429
 
-    async def test_per_route_limit_uses_the_app_owned_limiter(self) -> None:
-        application = create_app()
+    async def test_per_route_limit_uses_the_app_owned_limiter(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        application = create_app(test_settings_factory(redis_url=None))
 
         async def limited_endpoint(request: Request) -> dict[str, bool]:
             del request
