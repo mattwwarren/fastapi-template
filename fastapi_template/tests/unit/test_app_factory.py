@@ -148,7 +148,7 @@ async def test_request_context_uses_injected_header_and_resolves_user_after_disp
         headers: dict[str, str] | None = None,
     ) -> tuple[str | None, list[logging.LogRecord]]:
         caplog.clear()
-        transport = ASGITransport(app=application)
+        transport = ASGITransport(app=application, client=("203.0.113.7", 4321))
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.get(f"/probe/{identity}", headers=headers)
         records = [
@@ -166,11 +166,15 @@ async def test_request_context_uses_injected_header_and_resolves_user_after_disp
     assert started.__dict__["request_id"] == "caller-id"
     assert started.__dict__["method"] == "GET"
     assert started.__dict__["path"] == "/probe/with-org"
+    assert started.__dict__["client_host"] == "203.0.113.7"
     assert "user_id" not in started.__dict__
+    assert "org_id" not in started.__dict__
     assert completed.__dict__["request_id"] == "caller-id"
     assert completed.__dict__["user_id"] == "42"
     assert completed.__dict__["org_id"] == "9"
     assert completed.__dict__["status_code"] == 200
+    assert completed.__dict__["method"] == "GET"
+    assert completed.__dict__["path"] == "/probe/with-org"
 
     returned_id, records = await request("without-org")
     assert returned_id is not None
@@ -187,6 +191,8 @@ async def test_request_context_uses_injected_header_and_resolves_user_after_disp
     completed = records[1]
     assert completed.__dict__["request_id"] == returned_id
     assert completed.__dict__["status_code"] == 200
+    assert completed.__dict__["method"] == "GET"
+    assert completed.__dict__["path"] == "/probe/anonymous"
     assert "user_id" not in completed.__dict__
     assert "org_id" not in completed.__dict__
 
