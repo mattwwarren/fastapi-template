@@ -21,7 +21,6 @@ from fastapi_pagination import add_pagination
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 
@@ -309,7 +308,6 @@ class TestQueryFilterVerification:
         stmt_filtered = add_tenant_filter(
             stmt, tenant_context, cast(ColumnElement[UUID], col(Document.organization_id))
         )
-        assert_type(stmt_filtered, Select[tuple[Document]])
 
         # Execute and verify
         result = await session.execute(stmt_filtered)
@@ -317,6 +315,7 @@ class TestQueryFilterVerification:
 
         # ASSERTION: Document should be found
         assert len(docs) == 1
+        assert_type(docs[0], Document)
         assert docs[0].organization_id == org_a.id
 
     @pytest.mark.asyncio

@@ -47,7 +47,7 @@ Usage:
 
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import Depends, HTTPException, Request, status
@@ -527,11 +527,11 @@ def get_tenant_context(request: Request) -> TenantContext:
 TenantDep = Annotated[TenantContext, Depends(get_tenant_context)]
 
 
-def add_tenant_filter[RowT: tuple[object, ...]](
-    statement: Select[RowT],
+def add_tenant_filter[StatementT: Select[Any]](
+    statement: StatementT,
     tenant: TenantContext,
     organization_column: ColumnElement[UUID],
-) -> Select[RowT]:
+) -> StatementT:
     """Add tenant isolation filter to SQLAlchemy query.
 
     This helper ensures all queries are scoped to the current tenant's organization.
