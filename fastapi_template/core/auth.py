@@ -6,9 +6,9 @@ providers (Ory, Auth0, Keycloak, AWS Cognito, etc.) through configuration.
 
 Usage:
 
-    # In main.py - Add middleware
+    # In main.py - Add middleware inside create_app(), above LoggingMiddleware
     from fastapi_template.core.auth import AuthMiddleware
-    app.add_middleware(AuthMiddleware)
+    application.add_middleware(AuthMiddleware, configuration=configuration)
 
     # In endpoints - Require authentication
     from fastapi_template.core.auth import CurrentUserDep
@@ -285,7 +285,7 @@ async def get_jwks_cached(jwks_url: str) -> dict[str, Any]:
         httpx.HTTPStatusError: If JWKS endpoint returns non-200 status
 
     Example:
-        jwks_url = f"{selected.auth_provider_url}/.well-known/jwks.json"
+        jwks_url = f"{settings.auth_provider_url}/.well-known/jwks.json"
         jwks = await get_jwks_cached(jwks_url)
         # Use jwks['keys'] to find matching key for JWT 'kid' header
     """
@@ -1047,9 +1047,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
     fastapi_template.core.exemptions. Optional header dependencies only
     provide endpoint identity; they do not exempt protected routes here.
 
-    Usage in main.py:
+    Usage in main.py, inside create_app():
         from fastapi_template.core.auth import AuthMiddleware
-        app.add_middleware(AuthMiddleware)
+
+        # Add above LoggingMiddleware: the last added executes first.
+        application.add_middleware(AuthMiddleware, configuration=configuration)
     """
 
     def __init__(self, app: ASGIApp, configuration: Settings | None = None) -> None:

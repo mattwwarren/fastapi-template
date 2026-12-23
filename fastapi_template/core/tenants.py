@@ -12,11 +12,12 @@ Key Security Principles:
 
 Usage:
 
-    # In main.py - add this BEFORE AuthMiddleware's app.add_middleware call.
-    # Starlette executes middleware in reverse of add order, so adding
-    # Tenant before Auth makes Auth execute FIRST and Tenant SECOND.
+    # In main.py, inside create_app() - add this BEFORE AuthMiddleware's
+    # add_middleware call, and both above LoggingMiddleware. Starlette executes
+    # middleware in reverse of add order, so adding Tenant, then Auth, then
+    # Logging makes Logging execute FIRST, Auth SECOND and Tenant THIRD.
     from fastapi_template.core.tenants import TenantIsolationMiddleware
-    app.add_middleware(TenantIsolationMiddleware)
+    application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
 
     # In endpoints - Require tenant isolation
     from fastapi_template.core.tenants import TenantDep
@@ -406,14 +407,15 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
     - Skips validation only for routes exempt from the tenant layer's shared policy
     - Stores tenant in request.state for downstream access
 
-    Usage in main.py:
+    Usage in main.py, inside create_app():
         from fastapi_template.core.tenants import TenantIsolationMiddleware
         from fastapi_template.core.auth import AuthMiddleware
 
-        # ADD-ORDER NOTE: add TenantIsolationMiddleware BEFORE AuthMiddleware.
-        # Starlette executes middleware in reverse add order, so Auth runs first.
-        app.add_middleware(TenantIsolationMiddleware)
-        app.add_middleware(AuthMiddleware)
+        # ADD-ORDER NOTE: add TenantIsolationMiddleware BEFORE AuthMiddleware,
+        # and both above LoggingMiddleware. Starlette executes middleware in
+        # reverse add order, so Auth runs before Tenant.
+        application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
+        application.add_middleware(AuthMiddleware, configuration=configuration)
     """
 
     def __init__(self, app: ASGIApp, configuration: Settings | None = None) -> None:
