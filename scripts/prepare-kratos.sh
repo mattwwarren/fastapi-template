@@ -4,9 +4,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 KRATOS_CONFIG_DIR="${KRATOS_CONFIG_DIR:-$PROJECT_ROOT/build/kratos}"
-if [[ "$KRATOS_CONFIG_DIR" != /* ]]; then
-  KRATOS_CONFIG_DIR="$PROJECT_ROOT/$KRATOS_CONFIG_DIR"
-fi
+# Compose reads a volume source without one of these prefixes as a named volume.
+case "$KRATOS_CONFIG_DIR" in
+  /*) ;;
+  ./* | ../*) KRATOS_CONFIG_DIR="$PROJECT_ROOT/$KRATOS_CONFIG_DIR" ;;
+  *)
+    echo "KRATOS_CONFIG_DIR must be absolute or start with ./ or ../" >&2
+    exit 2
+    ;;
+esac
 mkdir -p "$KRATOS_CONFIG_DIR"
 chmod 700 "$KRATOS_CONFIG_DIR"
 export PROJECT_ROOT KRATOS_CONFIG_DIR

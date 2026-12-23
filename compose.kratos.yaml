@@ -7,7 +7,7 @@ services:
       POSTGRES_DB: app
     volumes:
       - kratos-postgres-data:/var/lib/postgresql
-      - "${KRATOS_CONFIG_DIR:-build/kratos}/init.sql:/docker-entrypoint-initdb.d/kratos-init.sql:ro"
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/init.sql:/docker-entrypoint-initdb.d/kratos-init.sql:ro"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U app -d app"]
       interval: 2s
@@ -17,7 +17,7 @@ services:
   app-migrate:
     image: "${FASTAPI_IMAGE:-fastapi-kratos-api:local}"
     env_file:
-      - "${KRATOS_CONFIG_DIR:-build/kratos}/app.env"
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/app.env"
     command: ["/app/.venv/bin/alembic", "upgrade", "head"]
     depends_on:
       postgres:
@@ -29,7 +29,7 @@ services:
       context: .
       target: runtime
     env_file:
-      - "${KRATOS_CONFIG_DIR:-build/kratos}/app.env"
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/app.env"
     depends_on:
       postgres:
         condition: service_healthy
@@ -51,10 +51,10 @@ services:
   kratos-migrate:
     image: oryd/kratos:v1.1.0
     env_file:
-      - "${KRATOS_CONFIG_DIR:-build/kratos}/kratos.env"
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.env"
     volumes:
-      - "${KRATOS_CONFIG_DIR:-build/kratos}/kratos.yaml:/etc/config/kratos.yaml:ro"
-      - "${KRATOS_CONFIG_DIR:-build/kratos}/identity.schema.json:/etc/config/identity.schema.json:ro"
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.yaml:/etc/config/kratos.yaml:ro"
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/identity.schema.json:/etc/config/identity.schema.json:ro"
     command: ["-c", "/etc/config/kratos.yaml", "migrate", "sql", "-e", "--yes"]
     depends_on:
       postgres:
@@ -63,10 +63,10 @@ services:
   kratos:
     image: oryd/kratos:v1.1.0
     env_file:
-      - "${KRATOS_CONFIG_DIR:-build/kratos}/kratos.env"
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.env"
     volumes:
-      - "${KRATOS_CONFIG_DIR:-build/kratos}/kratos.yaml:/etc/config/kratos.yaml:ro"
-      - "${KRATOS_CONFIG_DIR:-build/kratos}/identity.schema.json:/etc/config/identity.schema.json:ro"
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.yaml:/etc/config/kratos.yaml:ro"
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/identity.schema.json:/etc/config/identity.schema.json:ro"
     command: ["serve", "-c", "/etc/config/kratos.yaml", "--dev"]
     ports:
       - "127.0.0.1:${KRATOS_PORT:-4433}:4433"
