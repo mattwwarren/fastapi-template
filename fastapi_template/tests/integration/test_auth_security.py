@@ -142,6 +142,33 @@ class TestAuthClientFixture:
         assert stack.count(AuthMiddleware) == 1
 
 
+class TestAuthenticatedClientFixture:
+    """``authenticated_client`` must be able to enforce authentication."""
+
+    @pytest.fixture
+    def real_provider(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(app_settings, "auth_provider_type", AuthProviderType.ORY)
+        monkeypatch.setattr(app_settings, "auth_provider_url", TEST_ISSUER)
+
+    @pytest.mark.asyncio
+    async def test_opted_in_middleware_rejects_a_missing_token(
+        self,
+        real_provider: None,
+        authenticated_app: FastAPI,
+        authenticated_client: AsyncClient,
+    ) -> None:
+        del real_provider
+        authenticated_app.add_middleware(AuthMiddleware, configuration=authenticated_app.state.settings)
+
+        # The identity headers satisfy /users, so only the middleware can reject.
+        response = await authenticated_client.get(
+            PROTECTED_ENDPOINT,
+            headers={"X-User-ID": VALID_USER_ID, "X-Email": VALID_USER_EMAIL},
+        )
+
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
+
+
 class TestJWTValidation:
     """Core JWT validation tests."""
 

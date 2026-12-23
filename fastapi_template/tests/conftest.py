@@ -624,6 +624,29 @@ def app(
     return application
 
 
+@pytest.fixture
+def authenticated_app(
+    engine: AsyncEngine,
+    session_maker: async_sessionmaker[AsyncSession],
+    database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> FastAPI:
+    """Build the app behind ``authenticated_client``, with authentication on.
+
+    It is configured by the module settings themselves, so a real provider from
+    ``.env``, or one a test patches in, reaches AuthMiddleware.
+    """
+    monkeypatch.setattr(app_settings, "database_url", database_url)
+    monkeypatch.setattr(app_settings, "enforce_tenant_isolation", True)
+    # COPIER:PUBLIC-BEGIN
+    monkeypatch.setattr(app_settings, "public_single_tenant", False)
+    # COPIER:PUBLIC-END
+    application = create_app(app_settings)
+    application.state.engine = engine
+    application.state.async_session_maker = session_maker
+    return application
+
+
 class TestAuthMiddleware(BaseHTTPMiddleware):
     """Test middleware that injects a test user and tenant context into all requests.
 
@@ -763,7 +786,7 @@ async def client_bypass_auth(
 
 @pytest.fixture
 async def authenticated_client(
-    app: FastAPI,
+    authenticated_app: FastAPI,
 ) -> AsyncGenerator[AsyncClient]:
     """Test client that keeps AuthMiddleware and requires valid JWT tokens.
 
@@ -779,11 +802,11 @@ async def authenticated_client(
             assert response.status_code == 200
     """
 
-    transport = ASGITransport(app=app)
+    transport = ASGITransport(app=authenticated_app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
 
-    app.dependency_overrides.clear()
+    authenticated_app.dependency_overrides.clear()
 
 
 @pytest.fixture
