@@ -7,7 +7,7 @@ Configuration, middleware, auth, and cross-cutting concerns.
 **NEVER use `from __future__ import annotations` in this module.** Auth dependency definitions use `Annotated[..., Depends(...)]` which FastAPI evaluates at runtime. PEP 563 converts these to strings, breaking dependency injection.
 
 Files that must NOT use PEP 563:
-- `auth.py` (defines `CurrentUserFromHeaders`, `CurrentUserDep`)
+- `auth.py` (defines `CurrentUserFromHeaders`, `OptionalUserFromHeaders`, `CurrentUserDep`)
 - `tenants.py` (defines `TenantDep`)
 - `permissions.py` (defines `RequireOwner`, `RequireAdmin`, `RequireMember`)
 
@@ -33,11 +33,13 @@ class Settings(BaseSettings):
 # Required auth - raises 401 if headers missing
 current_user: CurrentUserFromHeaders
 
-# Optional auth - returns None if headers missing
+# Optional identity - returns None only when all Oathkeeper headers are absent
 current_user: OptionalUserFromHeaders
 ```
 
-Both read from Oathkeeper-injected headers (`X-User-ID`, `X-Email`). The `CurrentUser` model is a `BaseModel` with `id: UUID`, `email: str`, `organization_id: UUID | None`.
+Both read Oathkeeper-injected headers (`X-User-ID`, `X-Email`, and optional `X-Selected-Org`). The optional dependency returns `None` only when all three are absent. Partial or malformed supplied credentials keep the required parser's errors, and selected organizations use the same membership check and audit event as the required dependency.
+
+Optional identity supports personalization; it does not establish tenant authority. Endpoints that access tenant data still need `TenantDep`. Before using these headers, the deployment proxy must strip client-supplied identity headers and inject only values verified by Oathkeeper.
 
 ## Middleware
 
@@ -54,7 +56,7 @@ class MyMiddleware(BaseHTTPMiddleware):
 
 - Constants at module level: `MAX_REQUEST_SIZE_BYTES_DEFAULT = 50 * 1024 * 1024`
 - Logging threshold: `log_func = LOGGER.warning if response.status_code >= 400 else LOGGER.info`
-- Auth middleware `public_paths` must include path prefixes for unauthenticated endpoints
+- Auth and tenant route exemptions share the case-sensitive, full-path rules in `core/exemptions.py`; add a narrow compiled pattern there and choose `auth`, `tenant`, or both explicitly. `/redoc` is tenant-exempt but still requires a token when auth is enabled. Keep the metrics mount protected at the network edge.
 
 ## Logging
 
