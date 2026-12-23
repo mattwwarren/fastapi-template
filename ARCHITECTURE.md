@@ -118,9 +118,9 @@ or module-level settings.
 5. On shutdown: dispose the engine pool, close Redis.
 
 `db/session.py` also keeps module-level `engine` / `async_session_maker`
-globals for background work without an HTTP request context. Request sessions
-come from the maker created by the current app lifespan at
-`request.app.state.async_session_maker`.
+globals for background work without an HTTP request context. HTTP and websocket
+sessions come from the maker created by the current app lifespan at
+`connection.app.state.async_session_maker`.
 
 ## Request lifecycle
 

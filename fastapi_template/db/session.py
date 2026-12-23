@@ -4,10 +4,11 @@ import logging
 from collections.abc import AsyncGenerator
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import SQLModel
+from starlette.requests import HTTPConnection
 
 from fastapi_template.core.config import settings
 from fastapi_template.core.logging import get_logging_context
@@ -111,8 +112,8 @@ def create_session_maker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession
 
 
 # Module-level engine and session maker remain available for background work
-# without an HTTP request. Request dependencies use the current app's lifespan
-# resources through request.app.state.
+# without an HTTP request. Request and websocket dependencies use the current
+# app's lifespan resources through connection.app.state.
 _default_pool = PoolConfig(
     size=settings.db_pool_size,
     max_overflow=settings.db_max_overflow,
@@ -128,17 +129,17 @@ engine = create_db_engine(
 async_session_maker: async_sessionmaker[AsyncSession] = create_session_maker(engine)
 
 
-async def get_session(request: Request) -> AsyncGenerator[AsyncSession]:
-    """Create async database session for request scope.
+async def get_session(connection: HTTPConnection) -> AsyncGenerator[AsyncSession]:
+    """Create async database session for request or websocket scope.
 
     The dependency creates and yields a session but does not commit on success.
     The endpoint or activity decorator commits explicitly. If request handling
     raises, the dependency rolls back and re-raises the exception. The context
     manager closes the session when the request finishes.
 
-    Request sessions use the maker owned by the current application's
+    HTTP and websocket sessions use the maker owned by the current application's
     lifespan. The module-level maker remains available to background work
-    that has no request or application context.
+    that has no connection or application context.
 
     Yields:
         AsyncSession for database operations
@@ -146,7 +147,7 @@ async def get_session(request: Request) -> AsyncGenerator[AsyncSession]:
     context = get_logging_context()
     LOGGER.debug("session_created", extra=context)
 
-    session_maker: async_sessionmaker[AsyncSession] = request.app.state.async_session_maker
+    session_maker: async_sessionmaker[AsyncSession] = connection.app.state.async_session_maker
     async with session_maker() as session:
         try:
             yield session

@@ -12,12 +12,13 @@ Session management and engine configuration.
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 ```
 
-The request dependency gets its session maker from the current app's lifespan.
+The dependency works on HTTP and websocket routes. It takes an `HTTPConnection`
+and gets its session maker from the current app's lifespan.
 It yields a session and rolls back on exception:
 
 ```python
-async def get_session(request: Request) -> AsyncGenerator[AsyncSession]:
-    session_maker = request.app.state.async_session_maker
+async def get_session(connection: HTTPConnection) -> AsyncGenerator[AsyncSession]:
+    session_maker = connection.app.state.async_session_maker
     async with session_maker() as session:
         try:
             yield session
