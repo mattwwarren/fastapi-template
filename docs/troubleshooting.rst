@@ -4,8 +4,8 @@ Troubleshooting
 Common issues and fixes:
 
 Migrations not detecting tables
-  Ensure the new model is imported in ``app/db/base.py``. Alembic uses
-  ``SQLModel.metadata`` and will not see models that are not imported.
+  Ensure the new model is imported in ``fastapi_template/db/base.py``. Alembic
+  uses ``SQLModel.metadata`` and will not see models that are not imported.
 
 Alembic cannot import the project package in the image
   If ``alembic upgrade head`` fails with ``ModuleNotFoundError`` from

@@ -1,6 +1,8 @@
 # Code Review Output Formats - Backend
 
 Standard formats for backend code review findings.
+Example paths below show the rendered package prefix; module names are
+illustrative.
 
 ## Quick Review (<5 files)
 
@@ -23,12 +25,12 @@ Or if issues:
 ## Findings
 
 ### Missing Type Annotation
-- **File**: `app/services/user_service.py:45`
+- **File**: `fastapi_template/services/user_service.py:45`
 - **Problem**: Function missing return type annotation
 - **Fix**: Add `-> User` to function signature
 
 ### SQL Injection Risk
-- **File**: `app/api/users.py:123`
+- **File**: `fastapi_template/api/users.py:123`
 - **Problem**: Unsanitized user input in query
 - **Fix**: Use SQLAlchemy parameterized queries
 
@@ -48,7 +50,7 @@ Or if issues:
 ### 🚨 Critical Issues (Must Fix)
 
 #### SQL Injection Vulnerability
-- **File**: `app/services/search.py:67`
+- **File**: `fastapi_template/services/search.py:67`
 - **Problem**: User input directly interpolated in SQL query
 - **Impact**: Database compromise possible
 - **Fix**:
@@ -63,7 +65,7 @@ query = select(User).where(User.email == email)
 ### ⚠️ Major Concerns (Should Fix)
 
 #### Missing Async on Database Call
-- **File**: `app/api/products.py:89`
+- **File**: `fastapi_template/api/products.py:89`
 - **Problem**: Using sync `.all()` instead of async execute
 - **Impact**: Blocks event loop, poor performance
 - **Fix**: Use `await db.execute(select(Product)).scalars().all()`
@@ -87,7 +89,7 @@ query = select(User).where(User.email == email)
 
 ```markdown
 #### N+1 Query Pattern
-- **File**: `app/services/order_service.py:123`
+- **File**: `fastapi_template/services/order_service.py:123`
 - **Problem**: Querying items in loop - generates N+1 queries
 - **Fix**:
 ```python
@@ -107,7 +109,7 @@ orders = await db.execute(
 
 ```markdown
 #### Blocking Call in Async Function
-- **File**: `app/services/file_service.py:56`
+- **File**: `fastapi_template/services/file_service.py:56`
 - **Problem**: Using sync `open()` in async function
 - **Fix**: Use `aiofiles` library for async file I/O
 ```

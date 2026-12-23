@@ -13,7 +13,7 @@ OpenTelemetry Auto-Instrumentation:
 
     To enable OpenTelemetry auto-instrumentation:
         pip install opentelemetry-distro opentelemetry-exporter-prometheus
-        opentelemetry-instrument python -m uvicorn app.main:app
+        opentelemetry-instrument python -m uvicorn fastapi_template.main:app
 
 Business Domain Metrics:
     This module defines CUSTOM metrics for application-specific operations that

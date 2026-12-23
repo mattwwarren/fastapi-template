@@ -38,15 +38,17 @@ Implement features for Python FastAPI microservices following established patter
 ## Code Structure
 
 ```
-app/
-├── api/v1/endpoints/     # Route handlers
-├── models/               # Pydantic schemas
-├── services/             # Business logic
-└── db/models/            # SQLAlchemy models
+fastapi_template/
+├── main.py               # FastAPI app and lifespan wiring
+├── api/                  # Flat route modules
+├── models/               # SQLModel tables and schemas
+├── services/             # CRUD and business helpers
+├── db/                   # Async engine, sessions, model registry
+├── core/                 # Config, logging, and shared subsystems
+└── tests/                # Unit, integration, and shared fixtures
 
-tests/
-├── unit/                 # Service tests
-└── integration/          # Endpoint tests
+alembic/                  # Root migration environment and revisions
+tests/docker-compose.yml  # Root Postgres service for tests
 ```
 
 ## Verification Before Complete
