@@ -173,7 +173,7 @@ print(json.dumps(payload))
   LEFT JOIN organization AS o ON o.id = m.organization_id
   WHERE u.kratos_identity_id = :'identity_id';"
   if ! database_result="$("${compose[@]}" exec -T postgres psql -X -qAt \
-    --username app --dbname app --set "identity_id=$identity_id" --command "$query")"; then
+    --username app --dbname app --set ON_ERROR_STOP=1 --set "identity_id=$identity_id" <<< "$query")"; then
     echo "Application database query failed for Kratos registration" >&2
     report_services
     return 1
