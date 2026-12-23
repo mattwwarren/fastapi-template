@@ -262,6 +262,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 #       methods=["GET"],
 #   )
 #
+# The handler must be a plain `def`, not `async def`. SlowAPI checks a decorated
+# route inside its own wrapper (AsyncRateLimitMiddleware skips it) with blocking
+# storage I/O. FastAPI runs a `def` handler's wrapper in the threadpool; an
+# `async def` wrapper runs on the event loop, so slow Redis stalls the worker.
+#
 # Documentation: https://slowapi.readthedocs.io/
 def _route_limit(
     application: FastAPI,

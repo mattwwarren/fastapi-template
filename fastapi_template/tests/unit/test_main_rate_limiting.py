@@ -169,7 +169,7 @@ class TestLimiterWiring:
     ) -> None:
         application = create_app(test_settings_factory(redis_url=None))
 
-        async def limited_endpoint(request: Request) -> dict[str, bool]:
+        def limited_endpoint(request: Request) -> dict[str, bool]:
             del request
             return {"ok": True}
 
