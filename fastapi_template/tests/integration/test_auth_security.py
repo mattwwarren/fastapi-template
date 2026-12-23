@@ -43,6 +43,7 @@ from fastapi_template.core.tenants import TenantIsolationMiddleware
 from fastapi_template.db.session import get_session
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
+from fastapi_template.tests.conftest import remove_auth_middleware
 
 if TYPE_CHECKING:
     from fastapi_template.tests.conftest import GatewayTokenSigner, MockHTTPClientFactory
@@ -109,7 +110,9 @@ async def auth_client(
     """
 
     # This per-test app has not built its stack yet, so the opt-in middleware
-    # can be added without mutating any other test's application.
+    # can be added without mutating any other test's application. One that
+    # create_app() opted into would run inside it and reset the verified user.
+    remove_auth_middleware(app)
     app.add_middleware(AuthMiddleware, configuration=auth_settings)
 
     inactive_provider = mock_http_client_factory(post_response={"active": False})
@@ -121,6 +124,22 @@ async def auth_client(
             headers={"X-User-ID": VALID_USER_ID, "X-Email": VALID_USER_EMAIL},
         ) as client:
             yield client
+
+
+class TestAuthClientFixture:
+    """``auth_client`` on an app that already opted into AuthMiddleware."""
+
+    @pytest.fixture
+    def app(self, app: FastAPI) -> FastAPI:
+        app.add_middleware(AuthMiddleware)
+        return app
+
+    @pytest.mark.asyncio
+    async def test_replaces_the_opted_in_middleware(self, app: FastAPI, auth_client: AsyncClient) -> None:
+        del auth_client  # Its setup is what is under test.
+        stack: list[object] = [middleware.cls for middleware in app.user_middleware]
+
+        assert stack.count(AuthMiddleware) == 1
 
 
 class TestJWTValidation:

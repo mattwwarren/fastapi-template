@@ -708,6 +708,12 @@ class TestAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+def remove_auth_middleware(application: FastAPI) -> None:
+    """Drop any AuthMiddleware that ``create_app()`` opted into."""
+    auth_middleware_cls: object = AuthMiddleware
+    application.user_middleware = [m for m in application.user_middleware if m.cls != auth_middleware_cls]
+
+
 def _install_test_auth(application: FastAPI) -> None:
     """Install test identity injection on one factory-created application."""
 
@@ -719,8 +725,7 @@ def _install_test_auth(application: FastAPI) -> None:
 
     application.dependency_overrides[get_user_from_headers] = get_user_from_headers_test_override
     # The real middleware would reset request.state.user after the test identity is set.
-    auth_middleware_cls: object = AuthMiddleware
-    application.user_middleware = [m for m in application.user_middleware if m.cls != auth_middleware_cls]
+    remove_auth_middleware(application)
     application.add_middleware(TestAuthMiddleware)
 
 
