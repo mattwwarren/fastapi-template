@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import typing
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, ClassVar, Literal
+from typing import Annotated, ClassVar, Literal, NamedTuple, NewType, TypedDict
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
 import typing_extensions
 from pydantic import BaseModel, computed_field
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from fastapi_template.cache import client as cache_client
 from fastapi_template.cache.client import (
@@ -191,6 +193,78 @@ class _ForwardBoundGeneric[T: "_Sample"](BaseModel):
 
 class _UnboundGeneric[T](BaseModel):
     item: T
+
+
+@dataclass
+class _PiiDataclass:
+    records: list[_PiiSample]
+
+
+class _PiiTypedDict(TypedDict):
+    records: list[_PiiSample]
+
+
+class _PiiNamedTuple(NamedTuple):
+    records: list[_PiiSample]
+
+
+@dataclass
+class _GenericDataclass[T]:
+    items: list[T]
+    audit: list[_PiiSample]
+
+
+@pydantic_dataclass
+class _ComputedPiiDataclass:
+    @computed_field
+    def owner(self) -> _PiiSample:
+        return _PiiSample(id=1, ssn="nested-secret")
+
+
+_PiiNewType = NewType("_PiiNewType", _PiiSample)
+
+
+class _DataclassWrapper(BaseModel):
+    payload: _PiiDataclass
+
+
+class _TypedDictWrapper(BaseModel):
+    payload: _PiiTypedDict
+
+
+class _NamedTupleWrapper(BaseModel):
+    payload: _PiiNamedTuple
+
+
+class _GenericDataclassWrapper(BaseModel):
+    payload: _GenericDataclass[int]
+
+
+class _ComputedDataclassWrapper(BaseModel):
+    payload: _ComputedPiiDataclass
+
+
+class _NewTypeWrapper(BaseModel):
+    payload: list[_PiiNewType]
+
+
+@dataclass
+class _SafeNode:
+    children: list[_SafeNode]
+
+
+class _SafePoint(NamedTuple):
+    x: int
+
+
+class _SafeOptions(TypedDict):
+    label: str
+
+
+class _SafeStructuredProjection(BaseModel):
+    node: _SafeNode
+    point: _SafePoint
+    options: _SafeOptions
 
 
 def _hits(resource_type: str) -> float:
@@ -549,6 +623,51 @@ class TestCacheSetPiiEnforcement:
 
     async def test_unbound_type_variable_caches_normally(self, redis_mock: AsyncMock) -> None:
         assert await cache_set(redis_mock, "user", "unbound", _UnboundGeneric(item=1)) is True
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _DataclassWrapper.model_validate({"payload": {"records": []}}),
+            _TypedDictWrapper.model_validate({"payload": {"records": []}}),
+            _NamedTupleWrapper.model_validate({"payload": {"records": []}}),
+            _GenericDataclassWrapper.model_validate({"payload": {"items": [], "audit": []}}),
+            _ComputedDataclassWrapper.model_validate({"payload": {}}),
+            _NewTypeWrapper(payload=[]),
+        ],
+        ids=["dataclass", "typed-dict", "named-tuple", "generic-dataclass", "computed-dataclass", "new-type"],
+    )
+    async def test_pii_model_inside_a_structured_type_is_refused(
+        self, redis_mock: AsyncMock, wrapper: BaseModel
+    ) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "structured", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_unresolvable_dataclass_hint_is_refused(self, redis_mock: AsyncMock) -> None:
+        class _LocalRecord(BaseModel):
+            value: int
+
+        @dataclass
+        class _LocalDataclass:
+            record: _LocalRecord
+
+        class _LocalWrapper(BaseModel):
+            payload: _LocalDataclass
+
+        wrapper = _LocalWrapper.model_validate({"payload": {"record": {"value": 1}}})
+
+        with pytest.raises(CachePiiViolationError, match="could not be resolved"):
+            await cache_set(redis_mock, "user", "local-dataclass", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_safe_structured_types_cache_normally(self, redis_mock: AsyncMock) -> None:
+        projection = _SafeStructuredProjection.model_validate(
+            {"node": {"children": [{"children": []}]}, "point": [1], "options": {"label": "a"}}
+        )
+
+        assert await cache_set(redis_mock, "user", "structured-safe", projection) is True
 
     async def test_unmarked_nested_projection_caches_normally(self, redis_mock: AsyncMock) -> None:
         projection = _SafeProjection(payload=_Sample(id=4, name="redacted"))

@@ -19,13 +19,26 @@ import logging
 import time
 from collections import deque
 from collections.abc import AsyncGenerator
+from dataclasses import is_dataclass
 from functools import cache
-from typing import TYPE_CHECKING, Annotated, ForwardRef, Literal, TypeAliasType, TypeVar, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    ForwardRef,
+    Literal,
+    NewType,
+    TypeAliasType,
+    TypeVar,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 from uuid import UUID
 
 import typing_extensions
 from fastapi import Depends
 from pydantic import BaseModel
+from pydantic.dataclasses import is_pydantic_dataclass
 from redis.asyncio import BlockingConnectionPool, Redis
 
 from fastapi_template.cache.exceptions import CachePiiViolationError, CacheSerializationError
@@ -130,7 +143,7 @@ class _UnresolvedAnnotationError(Exception):
     """A declared type that cannot be inspected, so cannot be shown to be safe."""
 
 
-def _model_field_annotations(model_class: type[BaseModel]) -> list[object]:
+def _model_annotations(model_class: type[BaseModel]) -> list[object]:
     # An incomplete model still holds ForwardRefs. Depth 0 stops Pydantic
     # resolving those names against this function's local variables.
     if not model_class.__pydantic_complete__ and not model_class.model_rebuild(
@@ -143,22 +156,22 @@ def _model_field_annotations(model_class: type[BaseModel]) -> list[object]:
     ]
 
 
-def _is_marked(annotation: object) -> bool:
-    return isinstance(annotation, type) and issubclass(annotation, BaseModel) and getattr(annotation, "pii", False)
+def _class_annotations(cls: type) -> list[object]:
+    """Return the field types of a model, dataclass, TypedDict or NamedTuple."""
+    if issubclass(cls, BaseModel):
+        return _model_annotations(cls)
+    is_named_tuple = issubclass(cls, tuple) and hasattr(cls, "_fields")
+    if not (is_named_tuple or is_dataclass(cls) or typing_extensions.is_typeddict(cls)):
+        return []
+    annotations: list[object] = list(get_type_hints(cls, include_extras=True).values())
+    if is_pydantic_dataclass(cls):
+        computed_fields = cls.__pydantic_decorators__.computed_fields.values()
+        annotations.extend(computed.info.return_type for computed in computed_fields)
+    return annotations
 
 
-def _child_annotations(annotation: object) -> list[object]:
-    """Return the types one declared type refers to."""
-    if isinstance(annotation, str | ForwardRef):
-        raise _UnresolvedAnnotationError
-    if isinstance(annotation, _TYPE_ALIASES):
-        return [annotation.__value__]
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        return _model_field_annotations(annotation)
-    if isinstance(annotation, TypeVar):
-        # An unparametrized generic serializes through whichever of these is set.
-        return [annotation.__bound__, *annotation.__constraints__, annotation.__default__]
-
+def _form_annotations(annotation: object) -> list[object]:
+    """Return the types named by a typing form such as ``list[X]`` or ``X | None``."""
     origin = get_origin(annotation)
     args = get_args(annotation)
     if origin is Literal:
@@ -167,6 +180,28 @@ def _child_annotations(annotation: object) -> list[object]:
         return [args[0]]
     # The origin matters for subscripted generics such as a type alias ``M[int]``.
     return list(args) if origin is None else [origin, *args]
+
+
+def _child_annotations(annotation: object) -> list[object]:
+    """Return the types one declared type refers to."""
+    if isinstance(annotation, str | ForwardRef):
+        raise _UnresolvedAnnotationError
+    if isinstance(annotation, type):
+        children = _class_annotations(annotation)
+    elif isinstance(annotation, TypeVar):
+        # An unparametrized generic serializes through whichever of these is set.
+        children = [annotation.__bound__, *annotation.__constraints__, annotation.__default__]
+    elif isinstance(annotation, _TYPE_ALIASES):
+        children = [annotation.__value__]
+    elif isinstance(annotation, NewType):
+        children = [annotation.__supertype__]
+    else:
+        children = _form_annotations(annotation)
+    return children
+
+
+def _is_marked(annotation: object) -> bool:
+    return isinstance(annotation, type) and issubclass(annotation, BaseModel) and getattr(annotation, "pii", False)
 
 
 @cache
