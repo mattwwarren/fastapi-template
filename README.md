@@ -123,7 +123,7 @@ flow_id=$(curl --fail --silent --show-error \
   http://127.0.0.1:4433/self-service/registration/api | jq -r '.id')
 curl --fail --silent --show-error \
   -H 'Accept: application/json' -H 'Content-Type: application/json' \
-  --data '{"method":"password","password":"local-only-test-password-47","traits.email":"kratos-local@example.test"}' \
+  --data '{"method":"password","password":"local-only-test-password-47","traits.email":"kratos-local@example.com"}' \
   "http://127.0.0.1:4433/self-service/registration?flow=${flow_id}" \
   | jq '{identity_id: .identity.id, session_created: (.session_token | type == "string")}'
 ```

@@ -188,8 +188,8 @@ print(json.dumps(payload))
 }
 
 email_prefix="kratos-$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
-register_identity "$email_prefix-named@example.test" "Kratos" "Tester" "Kratos Tester"
-register_identity "$email_prefix-fallback@example.test" "" "" "$email_prefix-fallback"
+register_identity "$email_prefix-named@example.com" "Kratos" "Tester" "Kratos Tester"
+register_identity "$email_prefix-fallback@example.com" "" "" "$email_prefix-fallback"
 
 "${compose[@]}" down --remove-orphans
 compose_started=true
