@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import typing
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import ClassVar
+from typing import Annotated, ClassVar, Literal, NamedTuple, NewType, TypedDict, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
-from pydantic import BaseModel
+import typing_extensions
+from pydantic import BaseModel, JsonValue, computed_field
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from redis.asyncio import Redis
 
 from fastapi_template.cache import client as cache_client
@@ -26,6 +30,7 @@ from fastapi_template.core.metrics import (
     cache_hits_total,
     cache_misses_total,
 )
+from fastapi_template.models.organization import OrganizationRead
 from fastapi_template.models.shared import UserInfo
 from fastapi_template.models.user import User, UserRead
 
@@ -42,6 +47,334 @@ class _PiiSample(BaseModel):
 
     id: int
     ssn: str
+
+
+class _ListWrapper(BaseModel):
+    users: list[UserRead]
+
+
+class _DictWrapper(BaseModel):
+    users: dict[str, UserRead]
+
+
+class _PiiKeyWrapper(BaseModel):
+    users: dict[UserRead, str]
+
+
+class _OptionalWrapper(BaseModel):
+    user: CurrentUser | None = None
+
+
+class _TypingUnionWrapper(BaseModel):
+    user: _Sample | _PiiSample
+
+
+# Exercise the resolved annotation shape produced by typing.Union without
+# triggering Ruff's UP007 rule on a source-level annotation.
+_ANNOTATION_ATTRIBUTE = "annotation"
+setattr(
+    _TypingUnionWrapper.model_fields["user"],
+    _ANNOTATION_ATTRIBUTE,
+    typing.Union.__getitem__((_Sample, _PiiSample)),
+)
+
+
+class _PipeUnionWrapper(BaseModel):
+    user: _Sample | _PiiSample
+
+
+class _NestedPiiLeaf(BaseModel):
+    record: _PiiSample
+
+
+class _NestedPiiWrapper(BaseModel):
+    inner: _NestedPiiLeaf
+
+
+class _SelfRecursiveWrapper(BaseModel):
+    child: _SelfRecursiveWrapper | None = None
+
+
+class _RecursiveA(BaseModel):
+    other: _RecursiveB | None = None
+    users: list[UserRead]
+
+
+class _RecursiveB(BaseModel):
+    other: _RecursiveA | None = None
+
+
+_RecursiveA.model_rebuild()
+_RecursiveB.model_rebuild()
+
+
+class _SafeProjection(BaseModel):
+    payload: Annotated[_Sample, list[_PiiSample]]
+
+
+# Declared before its target and never rebuilt by hand: the guard has to do it.
+class _ForwardInner(BaseModel):
+    record: _ForwardLater | None = None
+
+
+class _ForwardLater(BaseModel):
+    pii: ClassVar[bool] = True
+
+    ssn: str
+
+
+class _ForwardOuter(BaseModel):
+    inner: _ForwardInner
+
+
+class _LiteralProjection(BaseModel):
+    status: Literal["active", "disabled"]
+
+
+type _UserList = list[UserRead]
+type _MaybeUser = CurrentUser | None
+type _Mapping[T] = dict[T, UserRead]
+type _RecursiveTree = list[_RecursiveTree] | _PiiSample
+type _SafeTree = list[_SafeTree] | int
+
+
+# The typing_extensions class is distinct from the one the ``type`` statement builds,
+# and a dependency may still hand us one.
+_ExtensionsAliasType = typing_extensions.TypeAliasType
+_ExtensionsUserList = _ExtensionsAliasType("_ExtensionsUserList", list[UserRead])
+
+
+class _ExtensionsAliasWrapper(BaseModel):
+    users: _ExtensionsUserList
+
+
+# Aliases that name themselves by string, the shape of pydantic.JsonValue.
+type _PiiStringTree = list["_PiiStringTree"] | dict[str, "_PiiSample"]
+type _SafeStringTree = list["_SafeStringTree"] | int
+_PiiStringExpression = _ExtensionsAliasType("_PiiStringExpression", "list[_PiiStringExpression] | _PiiSample")
+
+
+class _PiiStringTreeWrapper(BaseModel):
+    tree: _PiiStringTree
+
+
+class _PiiStringExpressionWrapper(BaseModel):
+    tree: _PiiStringExpression
+
+
+class _SafeStringTreeWrapper(BaseModel):
+    tree: _SafeStringTree
+
+
+class _JsonDictWrapper(BaseModel):
+    data: dict[str, JsonValue]
+
+
+class _JsonWrapper(BaseModel):
+    x: JsonValue
+
+
+class _ListAliasWrapper(BaseModel):
+    users: _UserList
+
+
+class _OptionalAliasWrapper(BaseModel):
+    user: _MaybeUser = None
+
+
+class _GenericAliasWrapper(BaseModel):
+    users: _Mapping[str]
+
+
+class _RecursiveAliasWrapper(BaseModel):
+    tree: _RecursiveTree
+
+
+class _SafeAliasWrapper(BaseModel):
+    tree: _SafeTree
+
+
+class _ComputedPiiWrapper(BaseModel):
+    # computed_field wraps a plain method in a property itself; stacking
+    # @property under it is something mypy cannot type.
+    @computed_field
+    def owner(self) -> _PiiSample:
+        return _PiiSample(id=1, ssn="nested-secret")
+
+
+class _BoundGeneric[T: _PiiSample](BaseModel):
+    item: T
+
+
+class _ConstrainedGeneric[T: (_Sample, _PiiSample)](BaseModel):
+    item: T
+
+
+class _DefaultGeneric[T = _PiiSample](BaseModel):
+    item: T
+
+
+class _ForwardBoundGeneric[T: "_Sample"](BaseModel):
+    item: T
+
+
+class _UnboundGeneric[T](BaseModel):
+    item: T
+
+
+@dataclass
+class _PiiDataclass:
+    records: list[_PiiSample]
+
+
+class _PiiTypedDict(TypedDict):
+    records: list[_PiiSample]
+
+
+class _PiiNamedTuple(NamedTuple):
+    records: list[_PiiSample]
+
+
+@dataclass
+class _GenericDataclass[T]:
+    items: list[T]
+    audit: list[_PiiSample]
+
+
+@pydantic_dataclass
+class _ComputedPiiDataclass:
+    @computed_field
+    def owner(self) -> _PiiSample:
+        return _PiiSample(id=1, ssn="nested-secret")
+
+
+@dataclass
+class _Page[T]:
+    items: list[T]
+
+
+class _PiiPage(_Page[_PiiSample]):
+    pass
+
+
+class _DeepPiiPage(_PiiPage):
+    pass
+
+
+class _SafePage(_Page[_Sample]):
+    pass
+
+
+@pydantic_dataclass
+class _PydanticPage[T]:
+    items: list[T]
+
+
+class _PiiPydanticPage(_PydanticPage[_PiiSample]):
+    pass
+
+
+# This module stringifies annotations, so pydantic resolves an inherited
+# TypedDict's type variable by name: it has to be a module global.
+ItemT = TypeVar("ItemT")
+
+
+class _TypedPage[ItemT](TypedDict):
+    items: list[ItemT]
+
+
+class _PiiTypedPage(_TypedPage[_PiiSample]):
+    pass
+
+
+class _TuplePage[T](NamedTuple):
+    items: list[T]
+
+
+class _PiiTuplePage(_TuplePage[_PiiSample]):
+    pass
+
+
+class _MiddlePage[U](_Page[U]):
+    pass
+
+
+class _ForwardedPiiPage(_MiddlePage[_PiiSample]):
+    pass
+
+
+class _InheritedDataclassWrapper(BaseModel):
+    payload: _PiiPage
+
+
+class _DeepInheritedWrapper(BaseModel):
+    payload: _DeepPiiPage
+
+
+class _InheritedPydanticDataclassWrapper(BaseModel):
+    payload: _PiiPydanticPage
+
+
+class _InheritedTypedDictWrapper(BaseModel):
+    payload: _PiiTypedPage
+
+
+class _InheritedNamedTupleWrapper(BaseModel):
+    payload: _PiiTuplePage
+
+
+class _ForwardedArgumentWrapper(BaseModel):
+    payload: _ForwardedPiiPage
+
+
+class _InheritedSafeWrapper(BaseModel):
+    payload: _SafePage
+
+
+_PiiNewType = NewType("_PiiNewType", _PiiSample)
+
+
+class _DataclassWrapper(BaseModel):
+    payload: _PiiDataclass
+
+
+class _TypedDictWrapper(BaseModel):
+    payload: _PiiTypedDict
+
+
+class _NamedTupleWrapper(BaseModel):
+    payload: _PiiNamedTuple
+
+
+class _GenericDataclassWrapper(BaseModel):
+    payload: _GenericDataclass[int]
+
+
+class _ComputedDataclassWrapper(BaseModel):
+    payload: _ComputedPiiDataclass
+
+
+class _NewTypeWrapper(BaseModel):
+    payload: list[_PiiNewType]
+
+
+@dataclass
+class _SafeNode:
+    children: list[_SafeNode]
+
+
+class _SafePoint(NamedTuple):
+    x: int
+
+
+class _SafeOptions(TypedDict):
+    label: str
+
+
+class _SafeStructuredProjection(BaseModel):
+    node: _SafeNode
+    point: _SafePoint
+    options: _SafeOptions
 
 
 def _hits(resource_type: str) -> float:
@@ -258,6 +591,306 @@ class TestCacheSetPiiEnforcement:
             await cache_set(redis_mock, "user", "1", _PiiSample(id=1, ssn="123-45-6789"))
 
         assert _errors("user", "set") == before
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _ListWrapper(users=[]),
+            _DictWrapper(users={}),
+            _PiiKeyWrapper(users={}),
+            _OptionalWrapper(user=None),
+            _TypingUnionWrapper(user=_Sample(id=1, name="safe arm")),
+            _PipeUnionWrapper(user=_Sample(id=2, name="safe arm")),
+            _NestedPiiWrapper(inner=_NestedPiiLeaf(record=_PiiSample(id=3, ssn="nested-secret"))),
+            OrganizationRead(
+                id=uuid4(),
+                name="Example organization",
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+            ),
+        ],
+        ids=[
+            "list",
+            "dict-value",
+            "dict-key",
+            "optional-none",
+            "typing-union",
+            "pipe-union",
+            "nested-models",
+            "organization-read",
+        ],
+    )
+    async def test_nested_pii_field_type_raises_before_redis_write(
+        self, redis_mock: AsyncMock, wrapper: BaseModel
+    ) -> None:
+        before = _errors("user", "set")
+
+        with pytest.raises(CachePiiViolationError) as raised:
+            await cache_set(redis_mock, "user", "1", wrapper)
+
+        message = str(raised.value)
+        assert type(wrapper).__name__ in message
+        assert "resource_type='user'" in message
+        assert "nested-secret" not in message
+        assert "Example organization" not in message
+        assert _errors("user", "set") == before
+        redis_mock.set.assert_not_called()
+
+    async def test_nested_pii_field_type_raises_when_redis_disabled(self) -> None:
+        wrapper = _ListWrapper(users=[])
+
+        with pytest.raises(CachePiiViolationError, match="_ListWrapper"):
+            await cache_set(None, "user", "1", wrapper)
+
+    async def test_recursive_types_are_walked_without_caching_provisional_results(self, redis_mock: AsyncMock) -> None:
+        safe = _SelfRecursiveWrapper(child=_SelfRecursiveWrapper())
+        assert await cache_set(redis_mock, "user", "safe", safe) is True
+        redis_mock.set.reset_mock()
+
+        a_value = _RecursiveA(other=_RecursiveB(), users=[])
+        with pytest.raises(CachePiiViolationError, match="_RecursiveA"):
+            await cache_set(redis_mock, "user", "recursive-a", a_value)
+        redis_mock.set.assert_not_called()
+
+        b_value = _RecursiveB(other=_RecursiveA(other=None, users=[]))
+        with pytest.raises(CachePiiViolationError, match="_RecursiveB"):
+            await cache_set(redis_mock, "user", "recursive-b", b_value)
+        redis_mock.set.assert_not_called()
+
+    async def test_classifier_caches_completed_decisions_per_root_type(self, redis_mock: AsyncMock) -> None:
+        class _FreshSafeWrapper(BaseModel):
+            payload: _Sample
+
+        class _FreshPiiWrapper(BaseModel):
+            payload: _PiiSample
+
+        before = cache_client._pii_refusal_reason.cache_info()
+
+        for index in range(2):
+            safe_value = _FreshSafeWrapper(payload=_Sample(id=index, name="safe"))
+            assert await cache_set(redis_mock, "user", f"safe-{index}", safe_value) is True
+
+        for index in range(2):
+            pii_value = _FreshPiiWrapper(payload=_PiiSample(id=index, ssn="nested-secret"))
+            with pytest.raises(CachePiiViolationError, match="_FreshPiiWrapper"):
+                await cache_set(redis_mock, "user", f"pii-{index}", pii_value)
+
+        after = cache_client._pii_refusal_reason.cache_info()
+        assert after.misses - before.misses == 2
+        assert after.hits - before.hits == 2
+
+    async def test_incomplete_nested_model_is_rebuilt_before_the_walk(self, redis_mock: AsyncMock) -> None:
+        wrapper = _ForwardOuter.model_validate({"inner": {"record": None}})
+        assert not _ForwardInner.__pydantic_complete__
+
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "forward", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_annotation_unresolvable_from_its_own_module_is_refused(self, redis_mock: AsyncMock) -> None:
+        class _LocalInner(BaseModel):
+            record: _LocalLater | None = None
+
+        class _LocalLater(BaseModel):
+            pii: ClassVar[bool] = True
+
+            ssn: str
+
+        class _LocalOuter(BaseModel):
+            inner: _LocalInner
+
+        wrapper = _LocalOuter.model_validate({"inner": {"record": {"ssn": "nested-secret"}}})
+
+        with pytest.raises(CachePiiViolationError, match="could not be resolved") as raised:
+            await cache_set(redis_mock, "user", "local", wrapper)
+
+        assert "_LocalOuter" in str(raised.value)
+        assert "nested-secret" not in str(raised.value)
+        redis_mock.set.assert_not_called()
+
+    async def test_literal_string_arguments_are_not_forward_references(self, redis_mock: AsyncMock) -> None:
+        assert await cache_set(redis_mock, "user", "literal", _LiteralProjection(status="active")) is True
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _ListAliasWrapper(users=[]),
+            _OptionalAliasWrapper(),
+            _GenericAliasWrapper(users={}),
+            _RecursiveAliasWrapper(tree=[]),
+            _ExtensionsAliasWrapper(users=[]),
+        ],
+        ids=["list-alias", "optional-alias", "generic-alias", "recursive-alias", "typing-extensions-alias"],
+    )
+    async def test_type_alias_to_pii_model_is_refused(self, redis_mock: AsyncMock, wrapper: BaseModel) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "alias", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_recursive_safe_type_alias_caches_normally(self, redis_mock: AsyncMock) -> None:
+        assert await cache_set(redis_mock, "user", "tree", _SafeAliasWrapper(tree=[[1]])) is True
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [_PiiStringTreeWrapper(tree=[]), _PiiStringExpressionWrapper(tree=[])],
+        ids=["string-reference", "string-expression"],
+    )
+    async def test_string_recursive_alias_reaching_pii_model_is_refused(
+        self, redis_mock: AsyncMock, wrapper: BaseModel
+    ) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "string-alias", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _JsonDictWrapper(data={"a": [1, {"b": None}]}),
+            _JsonWrapper(x={"a": "b"}),
+            _SafeStringTreeWrapper(tree=[[1]]),
+        ],
+        ids=["json-value-dict", "json-value", "string-recursive"],
+    )
+    async def test_string_recursive_safe_alias_caches_normally(
+        self, redis_mock: AsyncMock, wrapper: BaseModel
+    ) -> None:
+        assert await cache_set(redis_mock, "user", "json", wrapper) is True
+
+    async def test_alias_reference_outside_its_module_is_refused(self, redis_mock: AsyncMock) -> None:
+        class _LocalLeaf(BaseModel):
+            value: int
+
+        local_alias = _ExtensionsAliasType("local_alias", list["_LocalLeaf"])
+
+        class _LocalAliasWrapper(BaseModel):
+            items: local_alias
+
+        _LocalAliasWrapper.model_rebuild(_types_namespace={"local_alias": local_alias, "_LocalLeaf": _LocalLeaf})
+
+        with pytest.raises(CachePiiViolationError, match="could not be resolved"):
+            await cache_set(redis_mock, "user", "local-alias", _LocalAliasWrapper(items=[]))
+
+        redis_mock.set.assert_not_called()
+
+    async def test_computed_field_returning_pii_model_is_refused(self, redis_mock: AsyncMock) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "computed", _ComputedPiiWrapper())
+
+        redis_mock.set.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _BoundGeneric.model_validate({"item": {"id": 1, "ssn": "nested-secret"}}),
+            _ConstrainedGeneric.model_validate({"item": {"id": 1, "name": "safe arm"}}),
+            _DefaultGeneric.model_validate({"item": {"id": 1, "ssn": "nested-secret"}}),
+        ],
+        ids=["bound", "constraints", "default"],
+    )
+    async def test_type_variable_naming_pii_model_is_refused(self, redis_mock: AsyncMock, wrapper: BaseModel) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "typevar", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_string_type_variable_bound_is_refused_as_unresolved(self, redis_mock: AsyncMock) -> None:
+        wrapper: BaseModel = _ForwardBoundGeneric.model_validate({"item": {"id": 1, "name": "a"}})
+
+        with pytest.raises(CachePiiViolationError, match="could not be resolved"):
+            await cache_set(redis_mock, "user", "forward-bound", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_unbound_type_variable_caches_normally(self, redis_mock: AsyncMock) -> None:
+        assert await cache_set(redis_mock, "user", "unbound", _UnboundGeneric(item=1)) is True
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _DataclassWrapper.model_validate({"payload": {"records": []}}),
+            _TypedDictWrapper.model_validate({"payload": {"records": []}}),
+            _NamedTupleWrapper.model_validate({"payload": {"records": []}}),
+            _GenericDataclassWrapper.model_validate({"payload": {"items": [], "audit": []}}),
+            _ComputedDataclassWrapper.model_validate({"payload": {}}),
+            _NewTypeWrapper(payload=[]),
+        ],
+        ids=["dataclass", "typed-dict", "named-tuple", "generic-dataclass", "computed-dataclass", "new-type"],
+    )
+    async def test_pii_model_inside_a_structured_type_is_refused(
+        self, redis_mock: AsyncMock, wrapper: BaseModel
+    ) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "structured", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _InheritedDataclassWrapper.model_validate({"payload": {"items": []}}),
+            _DeepInheritedWrapper.model_validate({"payload": {"items": []}}),
+            _InheritedPydanticDataclassWrapper.model_validate({"payload": {"items": []}}),
+            _InheritedTypedDictWrapper.model_validate({"payload": {"items": []}}),
+            _InheritedNamedTupleWrapper.model_validate({"payload": [[]]}),
+            _ForwardedArgumentWrapper.model_validate({"payload": {"items": []}}),
+        ],
+        ids=["dataclass", "multi-level", "pydantic-dataclass", "typed-dict", "named-tuple", "forwarded-argument"],
+    )
+    async def test_inherited_generic_argument_naming_pii_model_is_refused(
+        self, redis_mock: AsyncMock, wrapper: BaseModel
+    ) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "inherited", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_inherited_safe_generic_argument_caches_normally(self, redis_mock: AsyncMock) -> None:
+        wrapper = _InheritedSafeWrapper.model_validate({"payload": {"items": []}})
+
+        assert await cache_set(redis_mock, "user", "inherited-safe", wrapper) is True
+
+    async def test_unresolvable_dataclass_hint_is_refused(self, redis_mock: AsyncMock) -> None:
+        class _LocalRecord(BaseModel):
+            value: int
+
+        @dataclass
+        class _LocalDataclass:
+            record: _LocalRecord
+
+        class _LocalWrapper(BaseModel):
+            payload: _LocalDataclass
+
+        wrapper = _LocalWrapper.model_validate({"payload": {"record": {"value": 1}}})
+
+        with pytest.raises(CachePiiViolationError, match="could not be resolved"):
+            await cache_set(redis_mock, "user", "local-dataclass", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_safe_structured_types_cache_normally(self, redis_mock: AsyncMock) -> None:
+        projection = _SafeStructuredProjection.model_validate(
+            {"node": {"children": [{"children": []}]}, "point": [1], "options": {"label": "a"}}
+        )
+
+        assert await cache_set(redis_mock, "user", "structured-safe", projection) is True
+
+    async def test_nested_annotated_metadata_is_not_walked(self, redis_mock: AsyncMock) -> None:
+        # Pydantic strips a field's own Annotated, so only a nested one reaches the guard.
+        class _ListProjection(BaseModel):
+            payload: list[Annotated[_Sample, list[_PiiSample]]]
+
+        assert await cache_set(redis_mock, "user", "annotated", _ListProjection(payload=[])) is True
+
+    async def test_unmarked_nested_projection_caches_normally(self, redis_mock: AsyncMock) -> None:
+        projection = _SafeProjection(payload=_Sample(id=4, name="redacted"))
+
+        result = await cache_set(redis_mock, "user", "projection", projection)
+
+        assert result is True
+        redis_mock.set.assert_awaited_once()
 
     async def test_unmarked_model_still_caches_normally(self, redis_mock: AsyncMock) -> None:
         result = await cache_set(redis_mock, "user", "1", _Sample(id=1, name="a"))

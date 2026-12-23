@@ -326,6 +326,37 @@ Pydantic field or a database column. It is opt-in and defaults to `False` for
 unmarked models. In the template, `User`, `UserRead`, `UserInfo`, and
 `CurrentUser` are marked, because each carries `email`.
 
+The guard also walks declared types recursively. It follows:
+
+- fields and `@computed_field` return types of nested Pydantic models and
+  Pydantic dataclasses;
+- fields of dataclasses, `TypedDict`s and `NamedTuple`s, including generic
+  arguments they inherit (`class UserPage(Page[User])`);
+- containers (both sides of `dict`), unions and `Annotated`;
+- type aliases (`type X = ...` and `TypeAliasType`), generic and recursive ones
+  too, among them string self-references as in `pydantic.JsonValue`, and
+  `NewType`;
+- the bound, constraints and default of an unparametrized type variable.
+
+It rejects a wrapper based on its schema even when a nested field is empty or
+`None`; for example,
+`OrganizationRead.users: list[UserInfo]` is refused with the default empty
+list. The completed decision is cached per concrete model type, so the walk
+does not repeat on later cache writes for that schema.
+
+The guard fails closed. It rebuilds an incomplete nested model before reading
+it, and if a forward reference or string annotation still cannot be resolved
+(for example, a name local to a function), it refuses the write. Declare such
+types at module level so they can be resolved. Strings inside a type alias value
+are looked up in the alias's own module. A string type variable bound or
+constraint (`class Box[T: "User"]`) is always refused: reference the class object
+directly.
+
+Only declared types are inspected, never field values. A marked instance held in
+a field declared as `Any` or as an unmarked base class is not detected, and
+neither are the return types of custom serializers, typed extras
+(`__pydantic_extra__`), or `@computed_field` on a standard library dataclass.
+
 **Known behavior:**
 
 - The exception **propagates** out of `cache_set` and out of the
@@ -337,9 +368,10 @@ unmarked models. In the template, `User`, `UserRead`, `UserInfo`, and
 - The check fires **even with Redis disabled** (`redis is None`), so the
   mistake surfaces in development rather than only in a Redis-enabled
   deployment.
-- The marker is checked on the **top-level cached object only**. A non-marked
-  container that nests a marked model (e.g. `OrganizationRead.users:
-  list[UserInfo]`) is **not** caught — mark such containers yourself.
+- A non-marked wrapper is refused when any declared field type reaches a
+  marked model or cannot be resolved. Runtime field values do not affect this
+  decision, and the exception names the wrapper, the resource type and which of
+  the two applied, without including payload values.
 
 For anything not marked, apply this rule of thumb:
 
@@ -347,8 +379,8 @@ For anything not marked, apply this rule of thumb:
   either apply the same at-rest controls in Redis that the data needs in
   Postgres, or keep it out of the cache entirely.
 - **Cache a derived or redacted projection instead.** Define a narrower
-  Pydantic model containing only the non-sensitive fields the hot path needs,
-  and cache that.
+  Pydantic model whose declared field types contain no marked models and that
+  includes only the non-sensitive fields the hot path needs, then cache it.
 - **Treat the cache TTL as retention.** Cached copies persist until expiry or
   invalidation — factor that into any data-retention or erasure obligations.
 

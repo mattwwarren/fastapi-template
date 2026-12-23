@@ -393,10 +393,18 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
     the same at-rest controls it would need in Postgres, or exclude it from
     caching. This is enforced in code: a model class that declares
     `pii: ClassVar[bool] = True` is refused by `cache_set` (and so by
-    `@cached`), which raises `CachePiiViolationError` before Redis is touched
-    (see `docs/caching.md`; tests in
-    `fastapi_template/tests/unit/cache/test_client.py`). The marker is opt-in
-    and checked on the top-level cached object only.
+    `@cached`), as is any wrapper whose declared field types reach a marked
+    model through nested models, computed fields, containers, unions, type
+    aliases (string self-references included), type variables, dataclasses, `TypedDict`s or `NamedTuple`s (with
+    the generic arguments they inherit). A
+    declared type that cannot be resolved is refused too. Field values are not
+    inspected (`docs/caching.md` lists what that misses). The schema-based
+    decision is cached per concrete model type, so empty fields still count.
+    For example, `OrganizationRead.users: list[UserInfo]` is refused even
+    when `users` is empty. `cache_set` raises `CachePiiViolationError` before
+    Redis is touched (see `docs/caching.md`; tests in
+    `fastapi_template/tests/unit/cache/test_client.py`). The marker is opt-in;
+    use a redacted projection whose field types contain no marked models.
 
 ## 7. Principles
 
