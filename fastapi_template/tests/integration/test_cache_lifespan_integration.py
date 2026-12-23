@@ -15,6 +15,8 @@ Requires Docker Postgres + Redis (started by tests/docker-compose.yml).
 from __future__ import annotations
 
 from collections.abc import Generator
+from contextlib import aclosing
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -66,8 +68,8 @@ def _build_probe_app() -> FastAPI:
 
 async def _get_redis_value() -> object:
     """Resolve the DI dependency directly, as FastAPI would."""
-    agen = get_redis()
-    return await agen.__anext__()
+    async with aclosing(get_redis()) as agen:
+        return await agen.__anext__()
 
 
 async def test_redis_dep_resolves_live_client_through_real_lifespan(
@@ -79,13 +81,22 @@ async def test_redis_dep_resolves_live_client_through_real_lifespan(
     monkeypatch.setattr("fastapi_template.main.settings.redis_url", redis_url)
     app = _build_probe_app()
 
+    disconnect: AsyncMock | None = None
     async with lifespan(app):
+        redis_client = app.state.redis_client
+        assert redis_client is not None
+        disconnect = AsyncMock(wraps=redis_client.connection_pool.disconnect)
+        monkeypatch.setattr(redis_client.connection_pool, "disconnect", disconnect)
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.get(PROBE_PATH)
 
+    assert disconnect is not None
+    disconnect.assert_awaited_once()
     assert response.status_code == 200
     assert response.json() == {"connected": True}
+    assert app.state.redis_client is None
+    assert cache_client.redis_client is None
     # Shutdown must reset the DI path: a closed client must not keep being injected.
     assert await _get_redis_value() is None
 

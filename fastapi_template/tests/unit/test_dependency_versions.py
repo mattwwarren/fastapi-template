@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from importlib.metadata import version
 
+import pytest
 from packaging.version import Version
 
 
@@ -39,3 +40,15 @@ def test_ruff_at_least_0_16() -> None:
     ceiling test and guards against an accidental downgrade below the pin.
     """
     assert Version(version("ruff")) >= Version("0.16.9")
+
+
+def test_pytest_timeout_at_least_2_4() -> None:
+    """The suite deadline depends on pytest-timeout's fixture-aware hook."""
+    assert Version(version("pytest-timeout")) >= Version("2.4.0")
+
+
+def test_pytest_timeout_and_warnings_are_configured(pytestconfig: pytest.Config) -> None:
+    """CI flags may clear addopts without removing these independent policies."""
+    assert pytestconfig.pluginmanager.hasplugin("timeout")
+    assert int(pytestconfig.getini("timeout")) == 120
+    assert pytestconfig.getini("filterwarnings")[0] == "error"

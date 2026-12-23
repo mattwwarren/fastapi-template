@@ -153,10 +153,10 @@ ignore_missing_imports = true
 
 [tool.coverage.run]
 source = ["fastapi_template"]
-# Required for accurate coverage with FastAPI + async SQLAlchemy
-# SQLAlchemy async uses greenlets internally, and coverage.py loses track
-# of execution across greenlet boundaries without this setting.
-# See: https://github.com/nedbat/coveragepy/issues/1240
+# Keep greenlet/thread: three paired runs on Python 3.13.18 showed identical
+# per-file line sets for sysmon/thread and greenlet/thread, with overlapping
+# timing ranges (medians 75.42s and 88.16s). Speedup was not consistent enough
+# to replace this proven async configuration. See TESTING_GUIDE.md.
 concurrency = ["greenlet", "thread"]
 omit = [
     "fastapi_template/tests/*",
@@ -172,6 +172,16 @@ exclude_lines = [
 [tool.pytest.ini_options]
 addopts = "--tb=short -n auto --cov=fastapi_template --cov-report=term-missing --cov-fail-under=90 -m 'not integration'"
 asyncio_mode = "auto"
+timeout = 120
+# Remove the Alembic ignore once alembic.ini declares path_separator=os.
+# Remove the PyJWT ignores after the existing auth tests use keys sized for
+# each HS algorithm; their locations are outside this ticket's allowed files.
+filterwarnings = [
+  "error",
+  'ignore:No path_separator found in configuration; falling back to legacy splitting on spaces, commas, and colons for prepend_sys_path\.  Consider adding path_separator=os to Alembic config\.:DeprecationWarning:alembic\.config',
+  'ignore:The HMAC key is 31 bytes long, which is below the minimum recommended length of 32 bytes for SHA256\.:jwt.warnings.InsecureKeyLengthWarning:jwt\.api_jwt$',
+  'ignore:The HMAC key is 56 bytes long, which is below the minimum recommended length of 64 bytes for SHA512\.:jwt.warnings.InsecureKeyLengthWarning:jwt\.api_jwt$',
+]
 testpaths = ["fastapi_template/tests"]
 markers = [
     "integration: requires Docker services (Redis, Postgres)",
@@ -207,6 +217,7 @@ dev = [
   "pytest-alembic>=0.13.0",
   "pytest-cov>=7.1.0",
   "pytest-docker>=3.2.5",
+  "pytest-timeout>=2.4.0",
   "pytest-xdist>=3.8.0",
   "ruff>=0.16.9",
   "sphinx>=9.1.0",

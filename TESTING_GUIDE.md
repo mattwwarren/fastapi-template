@@ -221,7 +221,7 @@ uv run pytest-watch fastapi_template/tests/
 ## Coverage Expectations
 
 ### Minimum Coverage Targets
-- **Overall**: 80% line coverage
+- **Overall**: 90% line coverage (the CI combined unit and integration gate)
 - **API endpoints**: 80% (every endpoint tested for happy path + common errors)
 - **Business logic**: 85% (all paths, edge cases)
 - **Critical operations**: 90% (auth, payments, data validation)
@@ -238,6 +238,50 @@ uv run pytest-watch fastapi_template/tests/
 uv run pytest --cov=fastapi_template --cov-report=term-missing
 # Shows which lines aren't covered
 ```
+
+### Async coverage core comparison
+
+Measured 2026-12-23 on Linux, Python 3.13.18, pytest 9.1.1, pytest-cov 7.1.0
+and coverage.py 7.15.2 with its C extension. The integration suite used Docker
+Postgres and Redis and `-n auto` selected 24 xdist workers. Each run passed 460
+unit tests and 387 integration tests with no skips or warning diagnostics.
+
+After an untimed warm-up, three paired runs alternated core order. Both variants
+used the same source, omissions, exclusions, dependencies, host and worker
+count. The reference used `concurrency = ["greenlet", "thread"]`; the candidate
+used a temporary config with `core = "sysmon"` and
+`concurrency = ["thread"]`. Suite commands were:
+
+```bash
+uv run pytest fastapi_template/tests/unit/ -q --tb=short -o addopts= \
+  --cov=fastapi_template --cov-report= --cov-config=<variant-config>
+uv run --extra otel pytest fastapi_template/tests/integration/ -q \
+  --tb=short -n auto -o addopts= --cov=fastapi_template --cov-report= \
+  --cov-config=<variant-config>
+```
+
+Combined coverage reached 95% (2,861 of 3,011 lines) in every pair and passed
+the 90% gate. Per-file executed and missing line sets matched exactly for the
+unit, integration and combined reports in all three pairs. Untimed
+`COVERAGE_DEBUG=core` probes confirmed `ctrace` and `sysmon` in the controller
+and both xdist workers; no fallback or coverage warnings appeared in the full
+runs.
+
+Measured pytest runtime, unit plus integration:
+
+- Greenlet/thread: 79.89s, 112.70s and 88.16s; median 88.16s, range 79.89–112.70s.
+- Sysmon/thread: 63.20s, 75.42s and 94.29s; median 75.42s, range 63.20–94.29s.
+
+Sysmon had a 14.5% lower median, but pair runtimes varied and the ranges
+overlapped; sysmon was slower in the third pair. Since the speedup was not
+consistent, keep greenlet/thread. The line-set comparison found no async
+attribution difference between the cores.
+
+As an attribution spot check, `test_health_success` alone covered the real
+`SELECT 1`, timeout resumption, success timing log and response; the timeout
+and database-error handlers remained cold. A real Postgres
+`test_read_organization` run covered `session.execute`, result handling and
+the service's post-await metric update.
 
 ## Adding New Tests
 
@@ -395,9 +439,12 @@ uv run pytest --cov=fastapi_template --cov-report=xml  # For CI upload
 
 Tests should:
 - Pass with zero failures
-- Have 80%+ coverage
-- Complete in <60 seconds
-- Work in parallel (pytest -n auto)
+- Have 90%+ combined line coverage
+- Use pytest-xdist for the integration command's parallel run
+
+Pytest applies a 120-second per-test timeout, including fixture setup and
+teardown, and treats warnings as errors. CI may clear ``addopts``; these
+settings remain active because they are independent pytest configuration.
 
 ## Further Reading
 

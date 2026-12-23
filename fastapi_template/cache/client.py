@@ -84,7 +84,7 @@ async def create_redis_client() -> Redis | None:
             socket_connect_timeout=settings.redis_socket_connect_timeout,
             socket_timeout=settings.redis_socket_timeout,
         )
-        client = Redis(connection_pool=pool, decode_responses=True)
+        client = Redis.from_pool(pool)
         await client.ping()
     except Exception:
         logger.exception("Failed to connect to Redis - caching disabled")

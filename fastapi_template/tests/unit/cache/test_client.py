@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import BaseModel
+from redis.asyncio import Redis
 
 from fastapi_template.cache import client as cache_client
 from fastapi_template.cache.client import (
@@ -72,15 +73,18 @@ class TestCreateRedisClient:
 
     async def test_returns_client_when_ping_succeeds(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_url", "redis://user:pw@localhost:6379/0")
+        pool = object()
         monkeypatch.setattr(
-            "fastapi_template.cache.client.BlockingConnectionPool.from_url", MagicMock(return_value="pool")
+            "fastapi_template.cache.client.BlockingConnectionPool.from_url", MagicMock(return_value=pool)
         )
         fake_client = AsyncMock()
-        monkeypatch.setattr("fastapi_template.cache.client.Redis", MagicMock(return_value=fake_client))
+        from_pool = MagicMock(return_value=fake_client)
+        monkeypatch.setattr("fastapi_template.cache.client.Redis.from_pool", from_pool)
 
         result = await create_redis_client()
 
         assert result is fake_client
+        from_pool.assert_called_once_with(pool)
         fake_client.ping.assert_awaited_once()
         # Regression guard: get_redis()/RedisDep reads this module-level global, which
         # main.py's lifespan never assigns directly -- create_redis_client() must be the
@@ -89,16 +93,19 @@ class TestCreateRedisClient:
 
     async def test_returns_none_when_ping_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_url", "redis://localhost:6379/0")
+        pool = object()
         monkeypatch.setattr(
-            "fastapi_template.cache.client.BlockingConnectionPool.from_url", MagicMock(return_value="pool")
+            "fastapi_template.cache.client.BlockingConnectionPool.from_url", MagicMock(return_value=pool)
         )
         fake_client = AsyncMock()
         fake_client.ping.side_effect = ConnectionError("boom")
-        monkeypatch.setattr("fastapi_template.cache.client.Redis", MagicMock(return_value=fake_client))
+        from_pool = MagicMock(return_value=fake_client)
+        monkeypatch.setattr("fastapi_template.cache.client.Redis.from_pool", from_pool)
 
         result = await create_redis_client()
 
         assert result is None
+        from_pool.assert_called_once_with(pool)
         fake_client.aclose.assert_awaited_once()
         assert cache_client.redis_client is None
 
@@ -106,13 +113,41 @@ class TestCreateRedisClient:
         """redis_pool_timeout must actually reach the connection pool (regression guard)."""
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_url", "redis://localhost:6379/0")
         monkeypatch.setattr("fastapi_template.cache.client.settings.redis_pool_timeout", 42)
-        from_url = MagicMock(return_value="pool")
+        pool = object()
+        from_url = MagicMock(return_value=pool)
         monkeypatch.setattr("fastapi_template.cache.client.BlockingConnectionPool.from_url", from_url)
-        monkeypatch.setattr("fastapi_template.cache.client.Redis", MagicMock(return_value=AsyncMock()))
+        from_pool = MagicMock(return_value=AsyncMock())
+        monkeypatch.setattr("fastapi_template.cache.client.Redis.from_pool", from_pool)
 
         await create_redis_client()
 
         assert from_url.call_args.kwargs["timeout"] == 42
+        from_pool.assert_called_once_with(pool)
+
+    @pytest.mark.parametrize(
+        ("redis_url", "expected_decode_responses"),
+        [
+            ("redis://localhost:6379/0", False),
+            ("redis://localhost:6379/0?decode_responses=True", True),
+        ],
+    )
+    async def test_uses_pool_encoder_configuration(
+        self,
+        redis_url: str,
+        expected_decode_responses: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("fastapi_template.cache.client.settings.redis_url", redis_url)
+        monkeypatch.setattr(Redis, "ping", AsyncMock(return_value=True))
+
+        client = await create_redis_client()
+
+        assert client is not None
+        try:
+            decoded = client.connection_pool.get_encoder().decode(b"payload")
+            assert isinstance(decoded, str) is expected_decode_responses
+        finally:
+            await client.aclose()
 
 
 # --------------------------------------------------------------------------- #

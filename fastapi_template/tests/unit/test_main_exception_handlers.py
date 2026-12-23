@@ -237,9 +237,11 @@ class TestLifespanEvents:
         mock_app.state = MagicMock()
 
         mock_engine = AsyncMock()
-
-        # Make begin() raise an exception
-        mock_engine.begin.side_effect = Exception("Connection refused")
+        connection_error = ConnectionError("Connection refused")
+        mock_context = MagicMock()
+        mock_context.__aenter__ = AsyncMock(side_effect=connection_error)
+        mock_context.__aexit__ = AsyncMock(return_value=None)
+        mock_engine.begin = MagicMock(return_value=mock_context)
         mock_engine.dispose = AsyncMock()
 
         with (
@@ -256,6 +258,9 @@ class TestLifespanEvents:
             mock_settings.database_url = "postgresql://user:pass@host/db"
             mock_settings.sqlalchemy_echo = False
 
-            with pytest.raises(RuntimeError, match="Failed to connect to database"):
+            with pytest.raises(RuntimeError, match="Failed to connect to database") as exc_info:
                 async with lifespan(mock_app):
                     pass
+
+            assert exc_info.value.__cause__ is connection_error
+            mock_engine.dispose.assert_awaited_once()
