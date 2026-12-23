@@ -5,6 +5,9 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
+from starlette.requests import Request
+from starlette.types import Scope
 
 from fastapi_template.db.session import get_session, init_db
 
@@ -22,17 +25,34 @@ class TestGetSession:
         mock_session_maker.return_value.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session_maker.return_value.__aexit__ = AsyncMock(return_value=None)
 
-        with patch("fastapi_template.db.session.async_session_maker", mock_session_maker):
-            gen = get_session()
-            session = await gen.__anext__()
-            assert session is mock_session
+        application = FastAPI()
+        application.state.async_session_maker = mock_session_maker
+        scope: Scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/",
+            "raw_path": b"/",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [],
+            "client": ("test", 1234),
+            "server": ("test", 80),
+            "app": application,
+        }
+        request = Request(scope)
+        gen = get_session(request)
+        session = await gen.__anext__()
+        assert session is mock_session
 
-            # Simulate exception during request handling
-            with pytest.raises(ValueError, match="test error"):
-                await gen.athrow(ValueError("test error"))
+        # Simulate exception during request handling
+        with pytest.raises(ValueError, match="test error"):
+            await gen.athrow(ValueError("test error"))
 
-            # Session should have been rolled back
-            mock_session.rollback.assert_called_once()
+        # Session should have been rolled back
+        mock_session.rollback.assert_called_once()
 
 
 class TestInitDb:

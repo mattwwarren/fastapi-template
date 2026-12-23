@@ -25,8 +25,7 @@ from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-from fastapi_template.core.config import settings
-from fastapi_template.db import session as db_session
+from fastapi_template.core.config import Settings
 
 
 def setup_tracing(app: FastAPI) -> TracerProvider:
@@ -40,9 +39,10 @@ def setup_tracing(app: FastAPI) -> TracerProvider:
     Returns:
         The TracerProvider that owns this app's spans.
     """
-    tracer_provider = TracerProvider(resource=Resource.create({SERVICE_NAME: settings.app_name}))
-    if settings.otel_exporter_endpoint:
-        exporter = OTLPSpanExporter(endpoint=settings.otel_exporter_endpoint)
+    configuration: Settings = app.state.settings
+    tracer_provider = TracerProvider(resource=Resource.create({SERVICE_NAME: configuration.app_name}))
+    if configuration.otel_exporter_endpoint:
+        exporter = OTLPSpanExporter(endpoint=configuration.otel_exporter_endpoint)
         tracer_provider.add_span_processor(BatchSpanProcessor(exporter))
 
     FastAPIInstrumentor.instrument_app(app, tracer_provider=tracer_provider)
@@ -51,12 +51,7 @@ def setup_tracing(app: FastAPI) -> TracerProvider:
     # builder, so rebuild for the tracing middleware to take effect.
     app.middleware_stack = app.build_middleware_stack()
 
-    # Request-scoped sessions (SessionDep) use db.session's module-level
-    # engine, not app.state.engine, so both need instrumenting.
-    SQLAlchemyInstrumentor().instrument(
-        engines=[app.state.engine.sync_engine, db_session.engine.sync_engine],
-        tracer_provider=tracer_provider,
-    )
+    SQLAlchemyInstrumentor().instrument(engines=[app.state.engine.sync_engine], tracer_provider=tracer_provider)
     HTTPXClientInstrumentor().instrument(tracer_provider=tracer_provider)
     return tracer_provider
 

@@ -20,6 +20,8 @@ from fastapi import HTTPException
 from starlette.datastructures import QueryParams
 from starlette.responses import JSONResponse
 
+# COPIER:PUBLIC-IMPORT-BEGIN
+from fastapi_template.core.config import Settings
 from fastapi_template.core.tenants import (
     TenantContext,
     TenantIsolationMiddleware,
@@ -31,6 +33,8 @@ from fastapi_template.core.tenants import (
     get_tenant_context,
     validate_tenant_ownership,
 )
+
+# COPIER:PUBLIC-IMPORT-END
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
@@ -479,10 +483,14 @@ class TestTenantIsolationMiddleware:
         assert mock_request.state.tenant is None
         mock_call_next.assert_called_once_with(mock_request)
 
+    # COPIER:PUBLIC-BEGIN
     @pytest.mark.asyncio
     async def test_skips_when_enforcement_disabled(self) -> None:
         """Should skip tenant isolation when enforcement is disabled."""
-        middleware = TenantIsolationMiddleware(app=MagicMock())
+        middleware = TenantIsolationMiddleware(
+            app=MagicMock(),
+            configuration=Settings(ENFORCE_TENANT_ISOLATION=False),
+        )
 
         mock_request = MagicMock()
         mock_request.url.path = "/api/resources"
@@ -491,15 +499,12 @@ class TestTenantIsolationMiddleware:
         mock_response = MagicMock()
         mock_call_next = AsyncMock(return_value=mock_response)
 
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            monkeypatch.setattr("fastapi_template.core.tenants.settings.enforce_tenant_isolation", False)
-            # COPIER:PUBLIC-BEGIN
-            monkeypatch.setattr("fastapi_template.core.tenants.public_single_tenant_enabled", lambda: False)
-            # COPIER:PUBLIC-END
-            response = await middleware.dispatch(mock_request, mock_call_next)
+        response = await middleware.dispatch(mock_request, mock_call_next)
 
         assert response == mock_response
         assert mock_request.state.tenant is None
+
+    # COPIER:PUBLIC-END
 
     @pytest.mark.asyncio
     async def test_returns_401_when_no_user(self) -> None:

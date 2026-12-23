@@ -7,11 +7,13 @@ Tests cover:
 - Schema catalog endpoint (OpenAPI integration)
 """
 
+from __future__ import annotations
+
 import logging
 from collections.abc import Callable, Coroutine, Generator
 from dataclasses import dataclass, field
 from http import HTTPStatus
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
@@ -23,8 +25,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import fastapi_template.realtime.server as server_mod
 from fastapi_template.api.realtime_schemas import get_realtime_event_catalog
+from fastapi_template.core.config import Settings
 from fastapi_template.core.config import settings as app_settings
-from fastapi_template.main import app
+from fastapi_template.main import create_app
 from fastapi_template.realtime.contracts import (
     TASK_COMPLETED,
     TASK_FAILED,
@@ -37,6 +40,9 @@ from fastapi_template.realtime.contracts import (
 )
 from fastapi_template.realtime.events import emit_to_org
 from fastapi_template.realtime.server import get_sio, init_sio
+
+if TYPE_CHECKING:
+    from fastapi_template.tests.conftest import GatewayTokenSigner
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -247,6 +253,24 @@ class TestInitSio:
         mock_redis_manager.assert_called_once_with("redis://redis:6379/0")
         assert isinstance(sio, socketio.AsyncServer)
 
+    @patch("fastapi_template.realtime.server.socketio.AsyncRedisManager")
+    def test_init_sio_uses_injected_redis_url_for_manager_and_redacted_event(
+        self,
+        mock_redis_manager: MagicMock,
+        test_settings_factory: Callable[..., Settings],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        configuration = test_settings_factory(redis_url="redis://user:secret@redis.internal:6379/2")
+        mock_redis_manager.return_value = MagicMock()
+
+        with caplog.at_level(logging.INFO, logger="fastapi_template.realtime.server"):
+            init_sio(configuration=configuration)
+
+        mock_redis_manager.assert_called_once_with(configuration.redis_url)
+        record = next(record for record in caplog.records if record.getMessage() == "socketio_redis_manager_enabled")
+        assert record.__dict__["redis_url"] == "redis.internal:6379/2"
+        assert "user:secret" not in str(record.__dict__["redis_url"])
+
 
 class TestGetSio:
     """Tests for get_sio() accessor."""
@@ -280,6 +304,39 @@ class TestConnectHandler:
         # The connect handler is registered on the sio instance's handlers
         connect_handler = sio.handlers["/"]["connect"]
         return sio, connect_handler
+
+    @pytest.mark.asyncio
+    async def test_injected_settings_reject_global_only_gateway_trust(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        """App auth dispatch follows injected trust even when singleton trusts the token."""
+        configuration = test_settings_factory(
+            auth_provider_type="none",
+            oathkeeper_jwks_url=None,
+            oathkeeper_issuer=None,
+            oathkeeper_audience=None,
+        )
+        sio, _ = init_sio(configuration=configuration)
+        handler = sio.handlers["/"]["connect"]
+        sio.enter_room = AsyncMock()
+        sio.save_session = AsyncMock()
+
+        with patch(
+            "fastapi_template.core.auth.verify_gateway_token",
+            new_callable=AsyncMock,
+        ) as verify_gateway_token:
+            result = await handler(
+                "injected-settings-sid",
+                {"HTTP_AUTHORIZATION": f"Bearer {gateway_signer.sign()}"},
+                {},
+            )
+
+        assert result is False
+        verify_gateway_token.assert_not_awaited()
+        sio.enter_room.assert_not_awaited()
+        sio.save_session.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_connect_without_auth_rejected(self) -> None:
@@ -946,8 +1003,9 @@ class TestRealtimeSchemaEndpoint:
             await get_realtime_event_catalog()
 
     @pytest.mark.asyncio
-    async def test_realtime_schema_in_openapi(self) -> None:
+    async def test_realtime_schema_in_openapi(self, test_settings_factory: Callable[..., Settings]) -> None:
         """OpenAPI spec includes TaskStatusEvent and related schemas."""
+        app = create_app(test_settings_factory())
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.get("/openapi.json")

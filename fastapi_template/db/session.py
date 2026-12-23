@@ -4,7 +4,7 @@ import logging
 from collections.abc import AsyncGenerator
 from typing import Annotated
 
-from fastapi import Depends
+from fastapi import Depends, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import SQLModel
@@ -110,13 +110,9 @@ def create_session_maker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession
     )
 
 
-# Global engine and session maker for backward compatibility.
-# These are used by:
-# - core/activity_logging.py (fire-and-forget logging without request context)
-# - tests/conftest.py (test fixtures update these to point to worker database)
-#
-# For new code, prefer using app.state.engine and app.state.async_session_maker
-# via the get_session() dependency or request.app.state in middleware.
+# Module-level engine and session maker remain available for background work
+# without an HTTP request. Request dependencies use the current app's lifespan
+# resources through request.app.state.
 _default_pool = PoolConfig(
     size=settings.db_pool_size,
     max_overflow=settings.db_max_overflow,
@@ -132,7 +128,7 @@ engine = create_db_engine(
 async_session_maker: async_sessionmaker[AsyncSession] = create_session_maker(engine)
 
 
-async def get_session() -> AsyncGenerator[AsyncSession]:
+async def get_session(request: Request) -> AsyncGenerator[AsyncSession]:
     """Create async database session for request scope.
 
     The dependency creates and yields a session but does not commit on success.
@@ -140,10 +136,9 @@ async def get_session() -> AsyncGenerator[AsyncSession]:
     raises, the dependency rolls back and re-raises the exception. The context
     manager closes the session when the request finishes.
 
-    For pytest-xdist compatibility, test fixtures update the global
-    async_session_maker to use the worker-specific database. This allows
-    the same code path to work both in production and tests without
-    requiring request access in the dependency.
+    Request sessions use the maker owned by the current application's
+    lifespan. The module-level maker remains available to background work
+    that has no request or application context.
 
     Yields:
         AsyncSession for database operations
@@ -151,7 +146,8 @@ async def get_session() -> AsyncGenerator[AsyncSession]:
     context = get_logging_context()
     LOGGER.debug("session_created", extra=context)
 
-    async with async_session_maker() as session:
+    session_maker: async_sessionmaker[AsyncSession] = request.app.state.async_session_maker
+    async with session_maker() as session:
         try:
             yield session
             LOGGER.debug("session_completed", extra=context)

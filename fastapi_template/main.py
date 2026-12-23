@@ -40,6 +40,7 @@ import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from inspect import iscoroutinefunction
+from typing import cast
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -66,7 +67,8 @@ from fastapi_template.api.admin import webhooks_router as admin_webhooks_router
 from fastapi_template.api.routes import router as api_router
 from fastapi_template.cache import client as cache_client
 from fastapi_template.cache.client import create_redis_client
-from fastapi_template.core.config import ConfigurationError, settings
+from fastapi_template.core.config import ConfigurationError, Settings
+from fastapi_template.core.config import settings as default_settings
 from fastapi_template.core.logging import LoggingMiddleware
 from fastapi_template.core.metrics import metrics_app
 from fastapi_template.core.pagination import configure_pagination
@@ -76,7 +78,7 @@ from fastapi_template.core.tenants import TenantIsolationMiddleware, public_sing
 
 # COPIER:PUBLIC-IMPORT-END
 from fastapi_template.db.session import PoolConfig, create_db_engine, create_session_maker
-from fastapi_template.realtime.server import get_sio_app, init_sio
+from fastapi_template.realtime.server import init_sio
 
 # COPIER:PUBLIC-IMPORT-BEGIN
 from fastapi_template.services.single_tenant import provision_single_tenant_identity
@@ -92,19 +94,20 @@ _UNDEFINED_TABLE_SQLSTATE = "42P01"
 
 async def _initialize_database(app: FastAPI) -> None:
     """Create app database resources and complete database startup work."""
+    configuration: Settings = app.state.settings
     app.state.tracer_provider = None
     app.state.redis_client = None
 
     pool_config = PoolConfig(
-        size=settings.db_pool_size,
-        max_overflow=settings.db_max_overflow,
-        timeout=settings.db_pool_timeout,
-        recycle=settings.db_pool_recycle,
-        pre_ping=settings.db_pool_pre_ping,
+        size=configuration.db_pool_size,
+        max_overflow=configuration.db_max_overflow,
+        timeout=configuration.db_pool_timeout,
+        recycle=configuration.db_pool_recycle,
+        pre_ping=configuration.db_pool_pre_ping,
     )
     app.state.engine = create_db_engine(
-        settings.database_url,
-        echo=settings.sqlalchemy_echo,
+        configuration.database_url,
+        echo=configuration.sqlalchemy_echo,
         pool=pool_config,
     )
     app.state.async_session_maker = create_session_maker(app.state.engine)
@@ -112,15 +115,15 @@ async def _initialize_database(app: FastAPI) -> None:
     try:
         async with app.state.engine.begin() as connection:
             await connection.execute(text("SELECT 1"))
-        safe_url = str(settings.database_url).split("@")[-1]
+        safe_url = str(configuration.database_url).split("@")[-1]
         logger.info("Database connection successful: %s", safe_url)
     except Exception as exc:
-        db_url = settings.database_url
+        db_url = configuration.database_url
         error_msg = f"Failed to connect to database on startup: {exc}. Check DATABASE_URL={db_url}"
         raise RuntimeError(error_msg) from exc
 
     # COPIER:PUBLIC-BEGIN
-    if getattr(app.state, "public_single_tenant_enabled", False) and public_single_tenant_enabled():
+    if getattr(app.state, "public_single_tenant_enabled", False) and public_single_tenant_enabled(configuration):
         try:
             async with app.state.async_session_maker.begin() as session:
                 identity = await provision_single_tenant_identity(session)
@@ -138,18 +141,18 @@ async def _initialize_database(app: FastAPI) -> None:
 
 async def _initialize_optional_services(app: FastAPI) -> None:
     """Initialize Socket.IO, Redis and optional tracing for a ready app."""
-    init_sio(app.state.async_session_maker)
-    sio_app = get_sio_app()
+    configuration: Settings = app.state.settings
+    _, sio_app = init_sio(app.state.async_session_maker, configuration)
     app.mount("/ws", sio_app)
     logger.info("socketio_mounted", extra={"path": "/ws/socket.io/"})
 
-    app.state.redis_client = await create_redis_client()
+    app.state.redis_client = await create_redis_client(configuration)
     if app.state.redis_client is not None:
         logger.info("Redis caching enabled")
     else:
         logger.warning("Redis caching disabled - cache operations will be no-ops")
 
-    if settings.otel_enabled:
+    if configuration.otel_enabled:
         from fastapi_template.core.tracing import setup_tracing  # noqa: PLC0415
 
         app.state.tracer_provider = setup_tracing(app)
@@ -194,9 +197,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     Yields:
         None after startup completes, resumes for shutdown on context exit.
     """
+    configuration: Settings = app.state.settings
     # Startup: Validate configuration first (fail fast on misconfiguration)
     try:
-        config_warnings = settings.validate_config()
+        config_warnings = configuration.validate_config()
         for warning in config_warnings:
             logger.warning("Configuration warning: %s", warning)
     except ConfigurationError:
@@ -219,41 +223,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         yield
     finally:
         await _shutdown_resources(app)
-
-
-app = FastAPI(title=settings.app_name, lifespan=lifespan)
-app.include_router(api_router)
-# Internal/admin endpoints (/_admin namespace)
-# SECURITY: Must be blocked from external access via Traefik
-app.include_router(admin_internal_router)
-app.include_router(admin_webhooks_router)
-configure_pagination()
-add_pagination(app)
-
-if settings.enable_metrics:
-    app.mount("/metrics", metrics_app)
-
-# ============================================================================
-# Middleware Configuration
-# ============================================================================
-# Middleware is processed in REVERSE order (last added = first executed)
-# Order them carefully to ensure correct request processing flow
-
-# CORS Middleware
-# Cross-Origin Resource Sharing for frontend applications.
-# CRITICAL: In production, restrict origins to your actual frontend domains.
-# Never use allow_origins=["*"] in production (security risk).
-#
-# Configuration in .env:
-#   CORS_ALLOWED_ORIGINS=http://localhost:3000
-#
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_allowed_origins,  # ['http://localhost:3000']
-    allow_credentials=True,  # Allow cookies/auth headers
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],  # Explicit list
-    allow_headers=["Authorization", "Content-Type"],  # Explicit list
-)
 
 
 # Rate Limiting Middleware
@@ -279,7 +248,7 @@ app.add_middleware(
 #       ...
 #
 # Documentation: https://slowapi.readthedocs.io/
-def _rate_limit_storage_uri() -> str | None:
+def _rate_limit_storage_uri(configuration: Settings | None = None) -> str | None:
     """Resolve the slowapi storage backend from REDIS_URL.
 
     Mirrors realtime.server's REDIS_URL-presence convention: set -> Redis-
@@ -287,16 +256,17 @@ def _rate_limit_storage_uri() -> str | None:
     (per-worker limits only), which is safe only for a single-replica,
     single-worker deployment.
     """
-    if not settings.redis_url:
+    selected = configuration if configuration is not None else default_settings
+    if not selected.redis_url:
         logger.warning(
             "Rate limiting storage is in-process memory (REDIS_URL not set) - "
             "limits are per-worker and NOT shared across replicas"
         )
         return None
 
-    safe_url = settings.redis_url.split("@")[-1]
+    safe_url = selected.redis_url.split("@")[-1]
     logger.info("Rate limiting storage backend: Redis (%s)", safe_url)
-    return settings.redis_url
+    return selected.redis_url
 
 
 class AsyncRateLimitMiddleware(BaseHTTPMiddleware):
@@ -329,89 +299,14 @@ class AsyncRateLimitMiddleware(BaseHTTPMiddleware):
         return response
 
 
-def _rate_limit_storage_options() -> dict[str, int]:
+def _rate_limit_storage_options(configuration: Settings | None = None) -> dict[str, int]:
     """Return numeric Redis socket timeouts required by redis-py."""
+    selected = configuration if configuration is not None else default_settings
     return {
-        "socket_connect_timeout": settings.redis_socket_connect_timeout,
-        "socket_timeout": settings.redis_socket_timeout,
+        "socket_connect_timeout": selected.redis_socket_connect_timeout,
+        "socket_timeout": selected.redis_socket_timeout,
     }
 
-
-limiter = Limiter(
-    key_func=get_remote_address,
-    default_limits=["100/minute", "2000/hour"],
-    storage_uri=_rate_limit_storage_uri(),
-    # slowapi annotates these options as str-only, but redis-py requires numeric values.
-    storage_options=_rate_limit_storage_options(),
-    in_memory_fallback=["100/minute", "2000/hour"],
-    in_memory_fallback_enabled=True,
-)
-app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
-app.add_middleware(AsyncRateLimitMiddleware)
-
-# Tenant Isolation Middleware (DISABLED - Authentication Required)
-# Multi-tenant isolation requires authentication to be enabled first.
-#
-# ADD-ORDER NOTE: Starlette executes middleware in REVERSE of add order
-# (last added runs first). This call is placed BEFORE AuthMiddleware's
-# below so that, once both are uncommented, AuthMiddleware executes FIRST
-# and this middleware executes SECOND - auth populates request.state.user
-# before tenant isolation reads it.
-#
-# To enable:
-#   1. Regenerate project with copier and set auth_enabled=true
-#   2. Or manually enable AuthMiddleware below, then uncomment:
-#
-# from fastapi_template.core.tenants import TenantIsolationMiddleware
-# app.add_middleware(TenantIsolationMiddleware)
-# COPIER:PUBLIC-BEGIN
-app.state.public_single_tenant_enabled = public_single_tenant_enabled()
-if app.state.public_single_tenant_enabled:
-    app.add_middleware(TenantIsolationMiddleware)
-# COPIER:PUBLIC-END
-
-# Authentication Middleware (DISABLED)
-# To enable authentication:
-#   1. Regenerate project with copier and set auth_enabled=true
-#   2. Or manually uncomment the following and configure .env:
-#
-# ADD-ORDER NOTE: placed AFTER TenantIsolationMiddleware above so this
-# middleware executes BEFORE it (auth must run before tenant isolation).
-# See "Middleware Execution Order" in the module docstring.
-#
-# from fastapi_template.core.auth import AuthMiddleware
-# app.add_middleware(AuthMiddleware)
-#
-# Configuration required in .env:
-#   AUTH_PROVIDER_TYPE=ory|auth0|keycloak|cognito
-#   AUTH_PROVIDER_URL=https://your-auth-provider.com
-#   AUTH_PROVIDER_ISSUER=https://your-auth-provider.com/
-#   JWT_ALGORITHM=RS256
-#   JWT_PUBLIC_KEY=<your-public-key-pem>
-
-# Structured Logging Middleware
-# Automatically adds request_id, user_id, org_id to all logs
-# Configuration in .env:
-#   REQUEST_ID_HEADER=x-request-id (default)
-#   INCLUDE_REQUEST_CONTEXT_IN_LOGS=true (default)
-#
-# IMPORTANT: This middleware executes FIRST (before Auth/Tenant above) so
-# request context is available for the entire request lifecycle. Because
-# Starlette runs middleware in reverse of add order, this app.add_middleware
-# call is placed LAST (below AuthMiddleware/TenantIsolationMiddleware) -
-# execution order is Logging -> Auth -> Tenant, add order is the reverse.
-# The middleware will:
-# 1. Extract or generate request ID from X-Request-ID header
-# 2. Store request_id in ContextVar (available throughout request lifecycle)
-# 3. After auth completes, extract user_id and org_id from request.state.user
-# 4. Make all context available to services via get_logging_context()
-#
-# Example usage in services:
-#   from fastapi_template.core.logging import get_logging_context
-#   logger.info("operation", extra=get_logging_context())
-#
-app.add_middleware(LoggingMiddleware)
 
 # Global Exception Handlers
 # These provide consistent error responses across the entire API
@@ -434,10 +329,9 @@ def _validation_details(
     ]
 
 
-@app.exception_handler(RequestValidationError)
 async def validation_exception_handler(
     request: Request,  # noqa: ARG001 - Required by FastAPI signature
-    exc: RequestValidationError,
+    exc: Exception,
 ) -> JSONResponse:
     """Handle Pydantic validation errors from request payloads.
 
@@ -445,6 +339,9 @@ async def validation_exception_handler(
     and exception context. FastAPI uses RequestValidationError for request body
     validation failures.
     """
+    if not isinstance(exc, RequestValidationError):
+        msg = "Request validation handler received an unexpected exception"
+        raise TypeError(msg)
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         content={
@@ -456,10 +353,9 @@ async def validation_exception_handler(
     )
 
 
-@app.exception_handler(ValidationError)
 async def pydantic_validation_exception_handler(
     request: Request,  # noqa: ARG001 - Required by FastAPI signature
-    exc: ValidationError,
+    exc: Exception,
 ) -> JSONResponse:
     """Handle Pydantic validation errors from internal model validation.
 
@@ -467,6 +363,9 @@ async def pydantic_validation_exception_handler(
     and exception context. This catches ValidationError raised in the service
     layer or business logic.
     """
+    if not isinstance(exc, ValidationError):
+        msg = "Pydantic validation handler received an unexpected exception"
+        raise TypeError(msg)
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         content={
@@ -478,10 +377,9 @@ async def pydantic_validation_exception_handler(
     )
 
 
-@app.exception_handler(ValueError)
 async def value_error_exception_handler(
     request: Request,  # noqa: ARG001 - Required by FastAPI signature
-    exc: ValueError,
+    exc: Exception,
 ) -> JSONResponse:
     """Handle ValueError as 400 Bad Request.
 
@@ -489,6 +387,9 @@ async def value_error_exception_handler(
     validation but failed business logic validation (e.g., invalid UUID format,
     out-of-range values).
     """
+    if not isinstance(exc, ValueError):
+        msg = "ValueError handler received an unexpected exception"
+        raise TypeError(msg)
     error_message = str(exc) if str(exc) else "Invalid value provided"
     logger.warning("ValueError in request: %s", error_message, exc_info=exc)
     return JSONResponse(
@@ -501,16 +402,18 @@ async def value_error_exception_handler(
     )
 
 
-@app.exception_handler(TypeError)
 async def type_error_exception_handler(
     request: Request,  # noqa: ARG001 - Required by FastAPI signature
-    exc: TypeError,
+    exc: Exception,
 ) -> JSONResponse:
     """Handle TypeError as 400 Bad Request.
 
     TypeError typically indicates incorrect data types in the request,
     which suggests a client error in how the API is being called.
     """
+    if not isinstance(exc, TypeError):
+        msg = "TypeError handler received an unexpected exception"
+        raise TypeError(msg)
     error_message = str(exc) if str(exc) else "Invalid type provided"
     logger.warning("TypeError in request: %s", error_message, exc_info=exc)
     return JSONResponse(
@@ -523,7 +426,6 @@ async def type_error_exception_handler(
     )
 
 
-@app.exception_handler(Exception)
 async def generic_exception_handler(
     request: Request,  # noqa: ARG001 - Required by FastAPI signature
     exc: Exception,
@@ -547,3 +449,77 @@ async def generic_exception_handler(
             "message": sanitized_message,
         },
     )
+
+
+async def _rate_limit_exception_handler(request: Request, exc: Exception) -> Response:
+    """Adapt slowapi's handler to Starlette's application exception contract."""
+    if not isinstance(exc, RateLimitExceeded):
+        msg = "Rate limit handler received an unexpected exception"
+        raise TypeError(msg)
+    return _rate_limit_exceeded_handler(request, exc)
+
+
+def _create_limiter(configuration: Settings) -> Limiter:
+    """Create limiter state owned by one application instance."""
+    return Limiter(
+        key_func=get_remote_address,
+        default_limits=["100/minute", "2000/hour"],
+        storage_uri=_rate_limit_storage_uri(configuration),
+        # SlowAPI's annotation is string-only; the Redis backend requires numeric socket timeouts.
+        storage_options=cast(dict[str, str], _rate_limit_storage_options(configuration)),
+        in_memory_fallback=["100/minute", "2000/hour"],
+        in_memory_fallback_enabled=True,
+    )
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Build a fresh FastAPI application around one selected configuration."""
+    configuration = settings if settings is not None else default_settings
+    application = FastAPI(title=configuration.app_name, lifespan=lifespan)
+    application.state.settings = configuration
+
+    application.include_router(api_router)
+    # Internal/admin endpoints (/_admin namespace)
+    # SECURITY: Must be blocked from external access via Traefik
+    application.include_router(admin_internal_router)
+    application.include_router(admin_webhooks_router)
+    configure_pagination(configuration)
+    add_pagination(application)
+
+    if configuration.enable_metrics:
+        application.mount("/metrics", metrics_app)
+
+    # Middleware is processed in reverse order: last added executes first.
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=configuration.cors_allowed_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+    application.state.limiter = _create_limiter(configuration)
+    application.add_middleware(AsyncRateLimitMiddleware)
+
+    # COPIER:PUBLIC-BEGIN
+    application.state.public_single_tenant_enabled = public_single_tenant_enabled(configuration)
+    if application.state.public_single_tenant_enabled:
+        application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
+    # COPIER:PUBLIC-END
+
+    # Authentication remains opt-in. If enabled, pass this same configuration
+    # to AuthMiddleware and register it after tenant middleware so it executes first.
+    # from fastapi_template.core.auth import AuthMiddleware
+    # application.add_middleware(AuthMiddleware, configuration=configuration)
+
+    application.add_middleware(LoggingMiddleware, configuration=configuration)
+
+    application.add_exception_handler(RateLimitExceeded, _rate_limit_exception_handler)
+    application.add_exception_handler(RequestValidationError, validation_exception_handler)
+    application.add_exception_handler(ValidationError, pydantic_validation_exception_handler)
+    application.add_exception_handler(ValueError, value_error_exception_handler)
+    application.add_exception_handler(TypeError, type_error_exception_handler)
+    application.add_exception_handler(Exception, generic_exception_handler)
+    return application
+
+
+app = create_app()

@@ -47,8 +47,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp
 
-from fastapi_template.core.config import settings
+from fastapi_template.core.config import Settings, settings
 from fastapi_template.core.exemptions import is_exempt_path
 from fastapi_template.core.http_client import http_client
 from fastapi_template.core.logging import get_logging_context
@@ -166,18 +167,19 @@ class JWKSValidationError(ValueError):
     """Raised when a JWKS response does not have the expected outer shape."""
 
 
-def _gateway_trust_values() -> tuple[str | None, str | None, str | None]:
+def _gateway_trust_values(configuration: Settings | None = None) -> tuple[str | None, str | None, str | None]:
     """Return gateway trust settings without consulting provider settings."""
+    selected = configuration if configuration is not None else settings
     return (
-        getattr(settings, "oathkeeper_jwks_url", None),
-        getattr(settings, "oathkeeper_issuer", None),
-        getattr(settings, "oathkeeper_audience", None),
+        getattr(selected, "oathkeeper_jwks_url", None),
+        getattr(selected, "oathkeeper_issuer", None),
+        getattr(selected, "oathkeeper_audience", None),
     )
 
 
-def gateway_trust_configured() -> bool:
+def gateway_trust_configured(configuration: Settings | None = None) -> bool:
     """Whether all settings needed to validate Oathkeeper tokens are present."""
-    return all(isinstance(value, str) and bool(value.strip()) for value in _gateway_trust_values())
+    return all(isinstance(value, str) and bool(value.strip()) for value in _gateway_trust_values(configuration))
 
 
 def _extract_bearer_token(authorization_header: str | None) -> str | None:
@@ -198,7 +200,7 @@ def _extract_bearer_token(authorization_header: str | None) -> str | None:
     return authorization_header[len(BEARER_PREFIX) :].strip()
 
 
-async def _verify_token_local(token: str) -> dict[str, Any] | None:
+async def _verify_token_local(token: str, configuration: Settings | None = None) -> dict[str, Any] | None:
     """Verify JWT token using local public key validation (RS256).
 
     This validates the token signature, expiration, and issuer without
@@ -216,10 +218,11 @@ async def _verify_token_local(token: str) -> dict[str, Any] | None:
         if claims:
             user_id = claims["sub"]
     """
-    if settings.auth_provider_type == AuthProviderType.NONE:
+    selected = configuration if configuration is not None else settings
+    if selected.auth_provider_type == AuthProviderType.NONE:
         return None
 
-    if not settings.jwt_public_key:
+    if not selected.jwt_public_key:
         context = get_logging_context()
         LOGGER.warning(
             "jwt_public_key_not_configured",
@@ -234,9 +237,9 @@ async def _verify_token_local(token: str) -> dict[str, Any] | None:
         # Decode and verify JWT
         decoded = jwt.decode(
             token,
-            settings.jwt_public_key,
-            algorithms=[settings.jwt_algorithm],
-            issuer=settings.auth_provider_issuer,
+            selected.jwt_public_key,
+            algorithms=[selected.jwt_algorithm],
+            issuer=selected.auth_provider_issuer,
             leeway=TOKEN_EXPIRY_LEEWAY_SECONDS,
         )
     except jwt.ExpiredSignatureError:
@@ -282,7 +285,7 @@ async def get_jwks_cached(jwks_url: str) -> dict[str, Any]:
         httpx.HTTPStatusError: If JWKS endpoint returns non-200 status
 
     Example:
-        jwks_url = f"{settings.auth_provider_url}/.well-known/jwks.json"
+        jwks_url = f"{selected.auth_provider_url}/.well-known/jwks.json"
         jwks = await get_jwks_cached(jwks_url)
         # Use jwks['keys'] to find matching key for JWT 'kid' header
     """
@@ -347,7 +350,10 @@ def clear_jwks_cache() -> None:
     _jwks_cache_expires = None
 
 
-async def _verify_token_remote_ory(token: str) -> dict[str, Any] | None:
+async def _verify_token_remote_ory(
+    token: str,
+    configuration: Settings | None = None,
+) -> dict[str, Any] | None:
     """Verify token by calling Ory Hydra introspection endpoint.
 
     Ory pattern: POST to /oauth2/introspect with token
@@ -363,7 +369,8 @@ async def _verify_token_remote_ory(token: str) -> dict[str, Any] | None:
         AUTH_PROVIDER_URL=https://your-ory-instance.com
         AUTH_PROVIDER_ISSUER=https://your-ory-instance.com/
     """
-    if not settings.auth_provider_url:
+    selected = configuration if configuration is not None else settings
+    if not selected.auth_provider_url:
         context = get_logging_context()
         LOGGER.warning(
             "auth_provider_url_not_configured",
@@ -371,7 +378,7 @@ async def _verify_token_remote_ory(token: str) -> dict[str, Any] | None:
         )
         return None
 
-    introspection_url = f"{settings.auth_provider_url}/oauth2/introspect"
+    introspection_url = f"{selected.auth_provider_url}/oauth2/introspect"
 
     try:
         async with http_client(timeout=5.0) as client:
@@ -412,7 +419,10 @@ async def _verify_token_remote_ory(token: str) -> dict[str, Any] | None:
         return None
 
 
-async def _verify_token_remote_auth0(token: str) -> dict[str, Any] | None:
+async def _verify_token_remote_auth0(
+    token: str,
+    configuration: Settings | None = None,
+) -> dict[str, Any] | None:
     """Verify token by calling Auth0 userinfo endpoint.
 
     Auth0 pattern: GET /userinfo with Bearer token
@@ -429,7 +439,8 @@ async def _verify_token_remote_auth0(token: str) -> dict[str, Any] | None:
         AUTH_PROVIDER_ISSUER=https://your-tenant.auth0.com/
         JWT_PUBLIC_KEY=<your-auth0-public-key>
     """
-    if not settings.auth_provider_url:
+    selected = configuration if configuration is not None else settings
+    if not selected.auth_provider_url:
         context = get_logging_context()
         LOGGER.warning(
             "auth_provider_url_not_configured",
@@ -437,7 +448,7 @@ async def _verify_token_remote_auth0(token: str) -> dict[str, Any] | None:
         )
         return None
 
-    userinfo_url = f"{settings.auth_provider_url}/userinfo"
+    userinfo_url = f"{selected.auth_provider_url}/userinfo"
 
     try:
         async with http_client(timeout=5.0) as client:
@@ -470,7 +481,10 @@ async def _verify_token_remote_auth0(token: str) -> dict[str, Any] | None:
         return None
 
 
-async def _verify_token_remote_keycloak(token: str) -> dict[str, Any] | None:
+async def _verify_token_remote_keycloak(
+    token: str,
+    configuration: Settings | None = None,
+) -> dict[str, Any] | None:
     """Verify token by calling Keycloak introspection endpoint.
 
     Keycloak pattern: POST to /protocol/openid-connect/token/introspect
@@ -487,7 +501,8 @@ async def _verify_token_remote_keycloak(token: str) -> dict[str, Any] | None:
         AUTH_PROVIDER_ISSUER=https://keycloak.example.com/realms/your-realm
         JWT_PUBLIC_KEY=<your-keycloak-public-key>
     """
-    if not settings.auth_provider_url:
+    selected = configuration if configuration is not None else settings
+    if not selected.auth_provider_url:
         context = get_logging_context()
         LOGGER.warning(
             "auth_provider_url_not_configured",
@@ -495,7 +510,7 @@ async def _verify_token_remote_keycloak(token: str) -> dict[str, Any] | None:
         )
         return None
 
-    introspection_url = f"{settings.auth_provider_url}/protocol/openid-connect/token/introspect"
+    introspection_url = f"{selected.auth_provider_url}/protocol/openid-connect/token/introspect"
 
     try:
         async with http_client(timeout=5.0) as client:
@@ -651,6 +666,7 @@ def _decode_jwt_with_key(
     token: str,
     public_key: RSAPublicKey,
     policy: JWTDecodePolicy | None = None,
+    configuration: Settings | None = None,
 ) -> dict[str, Any] | None:
     """Decode and verify JWT token with public key.
 
@@ -662,9 +678,10 @@ def _decode_jwt_with_key(
         Decoded claims if valid, None if invalid
     """
     options = {"require": list(policy.required_claims)} if policy and policy.required_claims else None
+    selected = configuration if configuration is not None else settings
     decode_kwargs: dict[str, Any] = {
         "algorithms": ["RS256"],
-        "issuer": policy.issuer if policy and policy.issuer is not None else settings.auth_provider_issuer,
+        "issuer": policy.issuer if policy and policy.issuer is not None else selected.auth_provider_issuer,
         "leeway": TOKEN_EXPIRY_LEEWAY_SECONDS,
     }
     if policy and policy.audience is not None:
@@ -699,7 +716,10 @@ def _decode_jwt_with_key(
         return decoded
 
 
-async def _verify_token_remote_cognito(token: str) -> dict[str, Any] | None:
+async def _verify_token_remote_cognito(
+    token: str,
+    configuration: Settings | None = None,
+) -> dict[str, Any] | None:
     """Verify token using AWS Cognito JWKS.
 
     AWS Cognito uses JWT validation with JWKS (JSON Web Key Set).
@@ -720,7 +740,8 @@ async def _verify_token_remote_cognito(token: str) -> dict[str, Any] | None:
     JWKS endpoint pattern:
         {AUTH_PROVIDER_URL}/.well-known/jwks.json
     """
-    if not settings.auth_provider_url:
+    selected = configuration if configuration is not None else settings
+    if not selected.auth_provider_url:
         context = get_logging_context()
         LOGGER.warning(
             "auth_provider_url_not_configured",
@@ -729,11 +750,15 @@ async def _verify_token_remote_cognito(token: str) -> dict[str, Any] | None:
         return None
 
     # If JWT_PUBLIC_KEY is configured, use local validation (faster)
-    if settings.jwt_public_key:
-        return await _verify_token_local(token)
+    if selected.jwt_public_key:
+        if configuration is None:
+            local_claims = await _verify_token_local(token)
+        else:
+            local_claims = await _verify_token_local(token, selected)
+        return local_claims
 
     # Fetch JWKS for key lookup
-    jwks_url = f"{settings.auth_provider_url}/.well-known/jwks.json"
+    jwks_url = f"{selected.auth_provider_url}/.well-known/jwks.json"
     jwks_result = await _fetch_jwks_for_cognito(jwks_url)
     if not jwks_result.success or jwks_result.jwks is None:
         return None
@@ -749,7 +774,7 @@ async def _verify_token_remote_cognito(token: str) -> dict[str, Any] | None:
         return None
 
     # Verify and decode token
-    return _decode_jwt_with_key(token, public_key)
+    return _decode_jwt_with_key(token, public_key, configuration=selected)
 
 
 def _log_gateway_rejection(reason: str) -> None:
@@ -765,8 +790,8 @@ def _gateway_logging_context() -> dict[str, str]:
     return {"request_id": request_id} if request_id is not None else {}
 
 
-def _gateway_trust_config() -> tuple[str, str, str]:
-    values = _gateway_trust_values()
+def _gateway_trust_config(configuration: Settings | None = None) -> tuple[str, str, str]:
+    values = _gateway_trust_values(configuration)
     if not all(isinstance(value, str) and value.strip() for value in values):
         raise _gateway_error(GatewayTokenFailure.TRUST_NOT_CONFIGURED)
     jwks_url, issuer, audience = values
@@ -869,10 +894,13 @@ def _decode_gateway_claims(
     return claims
 
 
-async def verify_gateway_token(token: str) -> dict[str, Any] | None:
+async def verify_gateway_token(
+    token: str,
+    configuration: Settings | None = None,
+) -> dict[str, Any] | None:
     """Verify gateway identity without provider fallback or organization claims."""
     try:
-        jwks_url, issuer, audience = _gateway_trust_config()
+        jwks_url, issuer, audience = _gateway_trust_config(configuration)
         kid = _gateway_key_id(token)
         jwks = await _fetch_gateway_jwks(jwks_url)
         if jwks is None:
@@ -891,7 +919,7 @@ async def verify_gateway_token(token: str) -> dict[str, Any] | None:
     return claims
 
 
-async def verify_token(token: str) -> dict[str, Any] | None:
+async def verify_token(token: str, configuration: Settings | None = None) -> dict[str, Any] | None:
     """Verify JWT token and return decoded claims.
 
     This is the main entry point for token validation. It supports both
@@ -917,14 +945,18 @@ async def verify_token(token: str) -> dict[str, Any] | None:
         user_id = claims["sub"]
         email = claims.get("email")
     """
-    if settings.auth_provider_type == AuthProviderType.NONE:
+    selected = configuration if configuration is not None else settings
+    if selected.auth_provider_type == AuthProviderType.NONE:
         context = get_logging_context()
         LOGGER.debug("auth_disabled", extra={**context, "auth_provider_type": "none"})
         return None
 
     # Try local validation first (faster, no network call)
-    if settings.jwt_public_key:
-        claims = await _verify_token_local(token)
+    if selected.jwt_public_key:
+        if configuration is None:
+            claims = await _verify_token_local(token)
+        else:
+            claims = await _verify_token_local(token, selected)
         if claims:
             return claims
 
@@ -935,14 +967,16 @@ async def verify_token(token: str) -> dict[str, Any] | None:
         AuthProviderType.KEYCLOAK: _verify_token_remote_keycloak,
         AuthProviderType.COGNITO: _verify_token_remote_cognito,
     }
-    validator = provider_validators.get(AuthProviderType(settings.auth_provider_type))
+    validator = provider_validators.get(AuthProviderType(selected.auth_provider_type))
     if validator:
-        return await validator(token)
+        if configuration is None:
+            return await validator(token)
+        return await validator(token, selected)
 
     context = get_logging_context()
     LOGGER.warning(
         "no_validation_method_succeeded",
-        extra={**context, "auth_provider_type": settings.auth_provider_type},
+        extra={**context, "auth_provider_type": selected.auth_provider_type},
     )
     return None
 
@@ -1018,6 +1052,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
         app.add_middleware(AuthMiddleware)
     """
 
+    def __init__(self, app: ASGIApp, configuration: Settings | None = None) -> None:
+        super().__init__(app)
+        self.configuration = configuration
+
     async def dispatch(self, request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         """Process request and validate authentication.
 
@@ -1033,8 +1071,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
         token = _extract_bearer_token(auth_header)
 
         # If auth is disabled, skip validation
-        gateway_mode = gateway_trust_configured()
-        if settings.auth_provider_type == AuthProviderType.NONE and not gateway_mode:
+        configuration = self.configuration if self.configuration is not None else settings
+        gateway_mode = gateway_trust_configured(configuration)
+        if configuration.auth_provider_type == AuthProviderType.NONE and not gateway_mode:
             request.state.user = None
             return await call_next(request)
 
@@ -1051,7 +1090,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 content={"detail": msg},
             )
 
-        claims = await verify_gateway_token(token) if gateway_mode else await verify_token(token)
+        if self.configuration is None:
+            claims = await verify_gateway_token(token) if gateway_mode else await verify_token(token)
+        else:
+            claims = (
+                await verify_gateway_token(token, configuration)
+                if gateway_mode
+                else await verify_token(token, configuration)
+            )
         if not claims:
             msg = "Invalid or expired token"
             return JSONResponse(

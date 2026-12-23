@@ -43,7 +43,6 @@ from fastapi_template.core.config import Settings
 from fastapi_template.core.config import settings as app_settings
 from fastapi_template.core.tenants import TenantIsolationMiddleware
 from fastapi_template.db.session import get_session
-from fastapi_template.main import app
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 
@@ -73,6 +72,7 @@ KEYCLOAK_INTROSPECTION_PATH = "/protocol/openid-connect/token/introspect"
 
 @pytest.fixture
 async def auth_client(
+    app: FastAPI,
     session_maker: async_sessionmaker[AsyncSession],
 ) -> AsyncGenerator[AsyncClient]:
     """Client with real AuthMiddleware for testing authentication security.
@@ -83,23 +83,9 @@ async def auth_client(
     Enables auth by setting provider type to 'ory' (so auth is not bypassed).
     """
 
-    async def get_session_override() -> AsyncGenerator[AsyncSession]:
-        async with session_maker() as session:
-            yield session
-
-    # Override session dependency
-    app.dependency_overrides[get_session] = get_session_override
-
-    # Reset middleware stack to allow modifications
-    app.middleware_stack = None
-
-    # Remove all auth middleware and add real AuthMiddleware
-    auth_middleware_cls: object = AuthMiddleware
-    app.user_middleware = [m for m in app.user_middleware if m.cls != auth_middleware_cls]
+    # This per-test app has not built its stack yet, so the opt-in middleware
+    # can be added without mutating any other test's application.
     app.add_middleware(AuthMiddleware)
-
-    # Rebuild middleware stack
-    app.middleware_stack = app.build_middleware_stack()
 
     # Create test organization in database (needed for valid token tests)
     test_org_id = UUID("00000000-0000-0000-0000-000000000000")
@@ -120,8 +106,6 @@ async def auth_client(
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             yield client
-
-    app.dependency_overrides.clear()
 
 
 class TestJWTValidation:

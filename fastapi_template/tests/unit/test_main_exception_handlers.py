@@ -7,6 +7,7 @@ error responses across the API.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,7 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
-from fastapi_template.core.config import ConfigurationError
+from fastapi_template.core.config import ConfigurationError, Settings
 from fastapi_template.main import (
     generic_exception_handler,
     lifespan,
@@ -176,10 +177,14 @@ class TestLifespanEvents:
     """Tests for application lifespan startup/shutdown."""
 
     @pytest.mark.asyncio
-    async def test_lifespan_startup_validates_config(self) -> None:
+    async def test_lifespan_startup_validates_config(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
         """Should validate configuration on startup."""
         mock_app = MagicMock()
         mock_app.state = MagicMock()
+        mock_app.state.settings = test_settings_factory(database_url="postgresql://user:pass@host/db")
         # COPIER:PUBLIC-BEGIN
         mock_app.state.public_single_tenant_enabled = False
         # COPIER:PUBLIC-END
@@ -198,43 +203,47 @@ class TestLifespanEvents:
         mock_engine.dispose = AsyncMock()
 
         with (
-            patch("fastapi_template.main.settings") as mock_settings,
+            patch.object(
+                Settings,
+                "validate_config",
+                autospec=True,
+                return_value=["Warning 1", "Warning 2"],
+            ) as validate_config,
             patch("fastapi_template.main.create_db_engine", return_value=mock_engine),
             patch("fastapi_template.main.create_session_maker"),
+            patch("fastapi_template.main._initialize_optional_services", new=AsyncMock()),
         ):
-            mock_settings.validate_config.return_value = ["Warning 1", "Warning 2"]
-            mock_settings.db_pool_size = 5
-            mock_settings.db_max_overflow = 10
-            mock_settings.db_pool_timeout = 30
-            mock_settings.db_pool_recycle = 1800
-            mock_settings.db_pool_pre_ping = True
-            mock_settings.database_url = "postgresql://user:pass@host/db"
-            mock_settings.sqlalchemy_echo = False
-            mock_settings.otel_enabled = False
-
             async with lifespan(mock_app):
                 pass
 
-            mock_settings.validate_config.assert_called_once()
+            validate_config.assert_called_once_with(mock_app.state.settings)
             mock_engine.dispose.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_lifespan_startup_raises_on_config_error(self) -> None:
+    async def test_lifespan_startup_raises_on_config_error(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
         """Should raise ConfigurationError on invalid config."""
         mock_app = MagicMock()
+        mock_app.state.settings = test_settings_factory()
 
-        with patch("fastapi_template.main.settings") as mock_settings:
-            mock_settings.validate_config.side_effect = ConfigurationError("Invalid")
-
-            with pytest.raises(ConfigurationError):
-                async with lifespan(mock_app):
-                    pass
+        with (
+            patch.object(Settings, "validate_config", side_effect=ConfigurationError("Invalid")),
+            pytest.raises(ConfigurationError),
+        ):
+            async with lifespan(mock_app):
+                pass
 
     @pytest.mark.asyncio
-    async def test_lifespan_startup_raises_on_db_connection_failure(self) -> None:
+    async def test_lifespan_startup_raises_on_db_connection_failure(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
         """Should raise RuntimeError on database connection failure."""
         mock_app = MagicMock()
         mock_app.state = MagicMock()
+        mock_app.state.settings = test_settings_factory(database_url="postgresql://user:pass@host/db")
 
         mock_engine = AsyncMock()
         connection_error = ConnectionError("Connection refused")
@@ -245,19 +254,10 @@ class TestLifespanEvents:
         mock_engine.dispose = AsyncMock()
 
         with (
-            patch("fastapi_template.main.settings") as mock_settings,
             patch("fastapi_template.main.create_db_engine", return_value=mock_engine),
             patch("fastapi_template.main.create_session_maker"),
+            patch.object(Settings, "validate_config", return_value=[]),
         ):
-            mock_settings.validate_config.return_value = []
-            mock_settings.db_pool_size = 5
-            mock_settings.db_max_overflow = 10
-            mock_settings.db_pool_timeout = 30
-            mock_settings.db_pool_recycle = 1800
-            mock_settings.db_pool_pre_ping = True
-            mock_settings.database_url = "postgresql://user:pass@host/db"
-            mock_settings.sqlalchemy_echo = False
-
             with pytest.raises(RuntimeError, match="Failed to connect to database") as exc_info:
                 async with lifespan(mock_app):
                     pass

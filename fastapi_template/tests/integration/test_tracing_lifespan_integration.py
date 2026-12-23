@@ -21,7 +21,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from fastapi_template.core.config import Settings
-from fastapi_template.main import lifespan
+from fastapi_template.main import create_app, lifespan
 
 pytestmark = pytest.mark.integration
 
@@ -40,9 +40,9 @@ async def default_auth_user_in_org() -> None:
     """No-op: lifespan manages its own engine; no schema/rows needed."""
 
 
-def _build_probe_app() -> FastAPI:
-    """Build a throwaway app wired to the real lifespan with one probe route."""
-    probe_app = FastAPI(lifespan=lifespan)
+def _build_probe_app(configuration: Settings) -> FastAPI:
+    """Build a fresh application and add one tracing probe route."""
+    probe_app = create_app(configuration)
 
     @probe_app.get(PROBE_PATH)
     async def tracing_ping() -> dict[str, str]:
@@ -65,11 +65,8 @@ async def _assert_lifespan_runs_without_tracing(app: FastAPI) -> None:
 
 async def test_tracing_noop_when_otel_disabled_and_extra_absent(
     database_url: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("fastapi_template.main.settings.database_url", database_url)
-    monkeypatch.setattr("fastapi_template.main.settings.otel_enabled", False)
-    app = _build_probe_app()
+    app = _build_probe_app(Settings(DATABASE_URL=database_url, OTEL_ENABLED=False))
 
     await _assert_lifespan_runs_without_tracing(app)
 
@@ -81,7 +78,6 @@ async def test_tracing_noop_when_otel_enabled_unset(
     monkeypatch.delenv("OTEL_ENABLED", raising=False)
     default_settings = Settings(DATABASE_URL=database_url)
     assert default_settings.otel_enabled is False
-    monkeypatch.setattr("fastapi_template.main.settings", default_settings)
-    app = _build_probe_app()
+    app = _build_probe_app(default_settings)
 
     await _assert_lifespan_runs_without_tracing(app)

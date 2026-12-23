@@ -58,9 +58,10 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp
 
 from fastapi_template.core import auth as auth_module
-from fastapi_template.core.config import settings
+from fastapi_template.core.config import Settings, settings
 from fastapi_template.core.exemptions import is_exempt_path
 from fastapi_template.models.membership import Membership, MembershipRole
 
@@ -112,13 +113,14 @@ class SharedTenantContext(TenantContext):
     """Tenant context created only by the anonymous single-tenant path."""
 
 
-def public_single_tenant_enabled() -> bool:
+def public_single_tenant_enabled(configuration: Settings | None = None) -> bool:
     """Return whether this generated application can use its shared actor."""
+    selected = configuration if configuration is not None else settings
     return (
-        settings.public_single_tenant
-        and not settings.enforce_tenant_isolation
-        and settings.auth_provider_type == auth_module.AuthProviderType.NONE
-        and not auth_module.gateway_trust_configured()
+        selected.public_single_tenant
+        and not selected.enforce_tenant_isolation
+        and selected.auth_provider_type == auth_module.AuthProviderType.NONE
+        and not auth_module.gateway_trust_configured(selected)
     )
 
 
@@ -191,8 +193,8 @@ def _extract_org_id_from_jwt(current_user: object) -> UUID | None:
     Returns:
         UUID if found in JWT claims, None otherwise
     """
-    if hasattr(current_user, "organization_id") and current_user.organization_id:
-        organization_id: UUID = current_user.organization_id
+    organization_id = getattr(current_user, "organization_id", None)
+    if isinstance(organization_id, UUID):
         LOGGER.debug("Extracted tenant from JWT claims: %s", str(organization_id))
         return organization_id
     return None
@@ -414,6 +416,10 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
         app.add_middleware(AuthMiddleware)
     """
 
+    def __init__(self, app: ASGIApp, configuration: Settings | None = None) -> None:
+        super().__init__(app)
+        self.configuration = configuration
+
     async def dispatch(self, request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         """Process request and enforce tenant isolation.
 
@@ -432,13 +438,14 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
             request.state.tenant = None
             return await call_next(request)
 
+        configuration = self.configuration if self.configuration is not None else settings
         # COPIER:PUBLIC-BEGIN
-        if public_single_tenant_enabled():
+        if public_single_tenant_enabled(configuration):
             return await _dispatch_shared_tenant_request(request, call_next)
         # COPIER:PUBLIC-END
 
         # Skip tenant isolation if enforcement is disabled
-        if not settings.enforce_tenant_isolation:
+        if not configuration.enforce_tenant_isolation:
             LOGGER.debug("Tenant isolation enforcement disabled by configuration")
             request.state.tenant = None
             return await call_next(request)
