@@ -1,0 +1,80 @@
+services:
+  postgres:
+    image: postgres:18.1-alpine@sha256:aa6eb304ddb6dd26df23d05db4e5cb05af8951cda3e0dc57731b771e0ef4ab29
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    volumes:
+      - kratos-postgres-data:/var/lib/postgresql/data
+      - "${KRATOS_CONFIG_DIR:-build/kratos}/init.sql:/docker-entrypoint-initdb.d/kratos-init.sql:ro"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  app-migrate:
+    image: "${FASTAPI_IMAGE:-fastapi-kratos-api:local}"
+    env_file:
+      - "${KRATOS_CONFIG_DIR:-build/kratos}/app.env"
+    command: ["/app/.venv/bin/alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  fastapi-template:
+    image: "${FASTAPI_IMAGE:-fastapi-kratos-api:local}"
+    build:
+      context: .
+      target: runtime
+    env_file:
+      - "${KRATOS_CONFIG_DIR:-build/kratos}/app.env"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      app-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/.venv/bin/python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  kratos-migrate:
+    image: oryd/kratos:v1.1.0
+    env_file:
+      - "${KRATOS_CONFIG_DIR:-build/kratos}/kratos.env"
+    volumes:
+      - "${KRATOS_CONFIG_DIR:-build/kratos}/kratos.yaml:/etc/config/kratos.yaml:ro"
+      - "${KRATOS_CONFIG_DIR:-build/kratos}/identity.schema.json:/etc/config/identity.schema.json:ro"
+    command: ["-c", "/etc/config/kratos.yaml", "migrate", "sql", "-e", "--yes"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  kratos:
+    image: oryd/kratos:v1.1.0
+    env_file:
+      - "${KRATOS_CONFIG_DIR:-build/kratos}/kratos.env"
+    volumes:
+      - "${KRATOS_CONFIG_DIR:-build/kratos}/kratos.yaml:/etc/config/kratos.yaml:ro"
+      - "${KRATOS_CONFIG_DIR:-build/kratos}/identity.schema.json:/etc/config/identity.schema.json:ro"
+    command: ["serve", "-c", "/etc/config/kratos.yaml", "--dev"]
+    ports:
+      - "127.0.0.1:${KRATOS_PORT:-4433}:4433"
+    depends_on:
+      kratos-migrate:
+        condition: service_completed_successfully
+      fastapi-template:
+        condition: service_healthy
+
+volumes:
+  kratos-postgres-data:

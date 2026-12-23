@@ -70,7 +70,8 @@ data:
                   config:
                     url: http://fastapi-template:8000/_admin/webhooks/kratos/registration
                     method: POST
-                    body: base64://ewogICJpZGVudGl0eSI6IHt7IC50b0pTT04gfX0KfQ==
+                    # Jsonnet source: function(ctx) { identity: { id: ctx.identity.id, traits: ctx.identity.traits } }
+                    body: base64://ZnVuY3Rpb24oY3R4KSB7IGlkZW50aXR5OiB7IGlkOiBjdHguaWRlbnRpdHkuaWQsIHRyYWl0czogY3R4LmlkZW50aXR5LnRyYWl0cyB9IH0=
                     response:
                       ignore: false
 

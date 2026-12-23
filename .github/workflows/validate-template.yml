@@ -1228,6 +1228,14 @@ jobs:
       - name: Build Docker image
         run: cd "$GENERATED_PROJECT_DIR" && docker build -t test:latest .
 
+      - name: Exercise local Kratos registration
+        if: matrix.name == 'auth-ory'
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          ./scripts/test-kratos.sh
+
       - name: Verify runtime image excludes development dependencies
         run: |
           set -euo pipefail

@@ -95,6 +95,77 @@ OpenAPI docs:
 - Swagger UI: `http://localhost:8000/docs`
 - ReDoc: `http://localhost:8000/redoc`
 
+## Local Kratos registration
+
+The optional Compose stack runs native Kratos password registration against this
+project's runtime API and a disposable Postgres database. It needs Docker Compose
+v2, Python, `uv`, `curl`, and `jq`. From the project root:
+
+```bash
+uv sync --dev
+./scripts/prepare-kratos.sh
+docker compose --project-name fastapi-kratos --file compose.kratos.yaml up --build --detach
+```
+
+The preparation step reads the Kubernetes ConfigMaps, writes local config under
+the ignored `build/kratos/` directory, and creates private Kratos secrets there.
+It reuses those secrets until reset. Keep that directory on this machine; do not
+commit or share its environment file. Only the Kratos public API is published,
+on `127.0.0.1:4433`; the API, Postgres, and Kratos admin API stay on the private
+Compose network. This stack supports native password registration only. It does
+not provide a browser UI, email delivery, or Oathkeeper.
+
+Register one synthetic local identity with the native API flow:
+
+```bash
+flow_id=$(curl --fail --silent --show-error \
+  -H 'Accept: application/json' \
+  http://127.0.0.1:4433/self-service/registration/api | jq -r '.id')
+curl --fail --silent --show-error \
+  -H 'Accept: application/json' -H 'Content-Type: application/json' \
+  --data '{"method":"password","password":"local-only-test-password-47","traits.email":"kratos-local@example.test"}' \
+  "http://127.0.0.1:4433/self-service/registration?flow=${flow_id}" \
+  | jq '{identity_id: .identity.id, session_created: (.session_token | type == "string")}'
+```
+
+Check that Kratos's identity UUID maps to one application user, owner
+membership, and organization:
+
+```bash
+docker compose --project-name fastapi-kratos --file compose.kratos.yaml \
+  exec -T postgres psql -U app -d app -c \
+  "SELECT u.email, u.name, m.role, o.name AS organization
+   FROM app_user AS u
+   JOIN membership AS m ON m.user_id = u.id
+   JOIN organization AS o ON o.id = m.organization_id
+   WHERE u.kratos_identity_id = '<identity-uuid-from-response>';"
+```
+
+Follow startup logs with:
+
+```bash
+docker compose --project-name fastapi-kratos --file compose.kratos.yaml \
+  logs -f fastapi-template kratos
+```
+
+Stop services with the same Compose project and `down`; Postgres data remains
+for another startup. Set `KRATOS_PORT` before preparation and startup to publish
+the public API on a different loopback port. To reset the disposable database
+and its local secrets, run:
+
+```bash
+docker compose --project-name fastapi-kratos --file compose.kratos.yaml down --volumes --remove-orphans
+rm -rf build/kratos
+```
+
+The CI/local integration harness runs both named and missing-name registration,
+checks the committed database rows, restarts the stack to confirm persisted
+startup, and removes only its own Compose project and temporary config:
+
+```bash
+./scripts/test-kratos.sh
+```
+
 ## Quickstart (k3d + DevSpace)
 
 This is the default workflow for local Kubernetes:
