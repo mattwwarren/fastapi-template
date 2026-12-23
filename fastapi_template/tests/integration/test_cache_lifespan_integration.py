@@ -78,7 +78,7 @@ async def test_redis_dep_resolves_live_client_through_real_lifespan(
     redis_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app = _build_probe_app(Settings(DATABASE_URL=database_url, REDIS_URL=redis_url))
+    app = _build_probe_app(Settings(DATABASE_URL=database_url, ENFORCE_TENANT_ISOLATION=True, REDIS_URL=redis_url))
 
     disconnect: AsyncMock | None = None
     async with lifespan(app):
@@ -103,7 +103,7 @@ async def test_redis_dep_resolves_live_client_through_real_lifespan(
 async def test_redis_dep_yields_none_when_redis_unset(
     database_url: str,
 ) -> None:
-    app = _build_probe_app(Settings(DATABASE_URL=database_url, REDIS_URL=None))
+    app = _build_probe_app(Settings(DATABASE_URL=database_url, ENFORCE_TENANT_ISOLATION=True, REDIS_URL=None))
 
     async with lifespan(app):
         transport = ASGITransport(app=app)
