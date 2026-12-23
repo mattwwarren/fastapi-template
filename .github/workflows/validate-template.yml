@@ -1287,7 +1287,7 @@ jobs:
               --entrypoint sh test:dev -lc '
                 set -eu
                 original_files=$(find alembic/versions -maxdepth 1 -type f -name "*.py" | sort)
-                # Use the image's preinstalled env; offline uv run sync would
+                # Use the preinstalled env of the image; offline uv run sync would
                 # resolve an uncached PEP 517 build requirement.
                 original_heads=$(uv run --no-sync alembic heads)
                 [ -n "$original_files" ] && [ "$(printf "%s\n" "$original_heads" | awk "NF { count++ } END { print count + 0 }")" -eq 1 ] || exit 1
