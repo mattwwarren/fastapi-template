@@ -669,6 +669,13 @@ class TestCacheSetPiiEnforcement:
 
         assert await cache_set(redis_mock, "user", "structured-safe", projection) is True
 
+    async def test_nested_annotated_metadata_is_not_walked(self, redis_mock: AsyncMock) -> None:
+        # Pydantic strips a field's own Annotated, so only a nested one reaches the guard.
+        class _ListProjection(BaseModel):
+            payload: list[Annotated[_Sample, list[_PiiSample]]]
+
+        assert await cache_set(redis_mock, "user", "annotated", _ListProjection(payload=[])) is True
+
     async def test_unmarked_nested_projection_caches_normally(self, redis_mock: AsyncMock) -> None:
         projection = _SafeProjection(payload=_Sample(id=4, name="redacted"))
 
