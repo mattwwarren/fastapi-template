@@ -13,6 +13,7 @@ import jwt
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi_pagination import Page
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from slowapi.errors import RateLimitExceeded
@@ -43,6 +44,14 @@ if TYPE_CHECKING:
 
 GLOBAL_ISSUER = "https://global.test/"
 INJECTED_ISSUER = "https://injected.test/"
+
+
+class FirstPage[T](Page[T]):
+    """Page class selected by the first configuration."""
+
+
+class SecondPage[T](Page[T]):
+    """Page class selected by the second configuration."""
 
 
 def test_factory_keeps_the_export_and_instances_independent(
@@ -100,6 +109,16 @@ def test_factory_keeps_the_export_and_instances_independent(
     assert dependency_key in first.dependency_overrides
     assert dependency_key not in second.dependency_overrides
     assert dependency_key not in uvicorn_app.dependency_overrides
+
+
+def test_factory_configures_the_injected_pagination_page_class(
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    with patch("fastapi_template.core.pagination.set_page") as set_page:
+        create_app(test_settings_factory(pagination_page_class=f"{__name__}.FirstPage"))
+        create_app(test_settings_factory(pagination_page_class=f"{__name__}.SecondPage"))
+
+    assert [call.args for call in set_page.call_args_list] == [(FirstPage,), (SecondPage,)]
 
 
 @pytest.mark.asyncio
