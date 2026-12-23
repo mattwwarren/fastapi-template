@@ -86,7 +86,7 @@ def test_stale_root_markers_do_not_skip_startup_or_touch_another_run(
         "docker_project_name.txt": "old-project",
         "docker_ready.txt": "ready",
         "docker_refcount.txt": "1",
-        "postgres_port.txt": "54321",
+        test_conftest.POSTGRES_PORT_FILENAME: "54321",
     }
     other_run = tmp_path / _project_name("another-run")
     other_run.mkdir()
@@ -101,7 +101,7 @@ def test_stale_root_markers_do_not_skip_startup_or_touch_another_run(
         current_run = tmp_path / project_name
         executor_class.return_value.execute.assert_called_once_with("up --wait")
         assert (current_run / "docker_ready.txt").read_text() == "ready"
-        assert not (current_run / "postgres_port.txt").exists()
+        assert not (current_run / test_conftest.POSTGRES_PORT_FILENAME).exists()
         for filename, value in stale.items():
             assert (tmp_path / filename).read_text() == value
             assert (other_run / filename).read_text() == value
@@ -126,7 +126,7 @@ def test_last_worker_cleans_markers_and_same_run_can_start_again(
         coordination_dir = ready_files[0].parent
         ready_file = coordination_dir / "docker_ready.txt"
         count_file = coordination_dir / "docker_refcount.txt"
-        port_file = coordination_dir / "postgres_port.txt"
+        port_file = coordination_dir / test_conftest.POSTGRES_PORT_FILENAME
         port_file.write_text("54321")
 
         executor_class.return_value.execute.assert_has_calls([call("up --wait"), call("ps")])
@@ -167,12 +167,12 @@ def test_failed_startup_can_retry_and_failed_cleanup_still_invalidates_markers(
             next(_services_generator(tmp_path_factory, project_name))
         assert not (coordination_dir / "docker_ready.txt").exists()
         assert not (coordination_dir / "docker_refcount.txt").exists()
-        assert not (coordination_dir / "postgres_port.txt").exists()
+        assert not (coordination_dir / test_conftest.POSTGRES_PORT_FILENAME).exists()
 
         executor_class.return_value.execute.side_effect = None
         generator = _services_generator(tmp_path_factory, project_name)
         next(generator)
-        port_file = coordination_dir / "postgres_port.txt"
+        port_file = coordination_dir / test_conftest.POSTGRES_PORT_FILENAME
         port_file.write_text("54321")
         executor_class.return_value.execute.side_effect = RuntimeError("cleanup failed")
         with pytest.raises(RuntimeError, match="cleanup failed"):
@@ -206,7 +206,7 @@ def test_service_run_without_database_url_needs_no_postgres_port_marker(
         )
         next(generator)
         assert (coordination_dir / "docker_ready.txt").exists()
-        assert not (coordination_dir / "postgres_port.txt").exists()
+        assert not (coordination_dir / test_conftest.POSTGRES_PORT_FILENAME).exists()
         _finish_services(generator)
         if commands_enabled:
             executor_class.return_value.execute.assert_has_calls([call("up --wait"), call("down --volumes")])

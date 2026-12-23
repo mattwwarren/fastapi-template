@@ -220,6 +220,8 @@ def _coordination_dir(tmp_path_factory: pytest.TempPathFactory, project_name: st
 
 DOCKER_TIMEOUT_SECONDS = 30.0
 DOCKER_PAUSE_SECONDS = 0.5
+# Written by database_url and removed by docker_services' last worker.
+POSTGRES_PORT_FILENAME = "postgres_port.txt"
 
 
 # =============================================================================
@@ -277,7 +279,7 @@ def docker_services(  # noqa: PLR0913 - pytest fixture params can't be restructu
     lock_file = coordination_dir / "docker_startup.lock"
     ready_file = coordination_dir / "docker_ready.txt"
     refcount_file = coordination_dir / "docker_refcount.txt"
-    port_file = coordination_dir / "postgres_port.txt"
+    port_file = coordination_dir / POSTGRES_PORT_FILENAME
 
     # Start Compose before registering this worker, so failed setup is retryable.
     with filelock.FileLock(lock_file):
@@ -411,7 +413,7 @@ def database_url(
     """
     coordination_dir = _coordination_dir(tmp_path_factory, docker_compose_project_name)
     lock_file = coordination_dir / "postgres.lock"
-    port_file = coordination_dir / "postgres_port.txt"
+    port_file = coordination_dir / POSTGRES_PORT_FILENAME
 
     with filelock.FileLock(lock_file):
         if port_file.exists():
