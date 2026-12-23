@@ -47,6 +47,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import Response
 
 from fastapi_template.core.auth import (
+    AuthMiddleware,
     CurrentUser,
     _parse_user_headers,
     clear_jwks_cache,
@@ -717,6 +718,9 @@ def _install_test_auth(application: FastAPI) -> None:
         return CurrentUser(id=user_id, email=email, organization_id=organization_id)
 
     application.dependency_overrides[get_user_from_headers] = get_user_from_headers_test_override
+    # The real middleware would reset request.state.user after the test identity is set.
+    auth_middleware_cls: object = AuthMiddleware
+    application.user_middleware = [m for m in application.user_middleware if m.cls != auth_middleware_cls]
     application.add_middleware(TestAuthMiddleware)
 
 

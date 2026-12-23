@@ -36,6 +36,7 @@ from fastapi_template.main import (
 from fastapi_template.main import (
     app as uvicorn_app,
 )
+from fastapi_template.tests import conftest as shared_fixtures
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -494,3 +495,16 @@ async def test_logging_middleware_around_a_bare_asgi_app_keeps_module_defaults()
         response = await client.get("/", headers={settings.request_id_header: "bare"})
 
     assert response.headers[settings.request_id_header] == "bare"
+
+
+def test_install_test_auth_removes_the_real_auth_middleware(
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    application = create_app(test_settings_factory())
+    application.add_middleware(AuthMiddleware)
+
+    shared_fixtures._install_test_auth(application)
+
+    stack: list[object] = [middleware.cls for middleware in application.user_middleware]
+    assert AuthMiddleware not in stack
+    assert shared_fixtures.TestAuthMiddleware in stack
