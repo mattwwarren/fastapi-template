@@ -343,6 +343,7 @@ def test_main_reports_root_workflow_filters_for_nested_projects(
     assert exit_code == 0
     assert output.count(NESTED_CI_NOTICE) == 1
     assert "repository-root .github/workflows/" in output
+    assert "dedicated root workflow for this service" in output
     assert output.count(f"paths: [{json.dumps(expected_filter)}]") == ROOT_WORKFLOW_PATH_FILTER_COUNT
     assert '"on":' in output
     assert str(parent) not in output

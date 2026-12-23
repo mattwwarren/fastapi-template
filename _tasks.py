@@ -127,7 +127,9 @@ def _report_nested_ci() -> None:
     log_warning(
         "The generated .github/workflows/ci.yml is inside a project subdirectory, so GitHub ignores it. "
         "GitHub loads workflows only from the repository-root .github/workflows/ directory. "
-        "Add these filters to a root workflow:"
+        "Put these filters in a dedicated root workflow for this service, because path filters skip the "
+        "whole workflow. See the GitHub Actions section of GETTING-STARTED.md for jobs and "
+        "working-directory changes:"
     )
     print("```yaml")
     print('"on":')
