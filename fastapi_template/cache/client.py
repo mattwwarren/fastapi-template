@@ -20,9 +20,10 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator
 from functools import cache
-from typing import TYPE_CHECKING, Annotated, ForwardRef, Literal, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, ForwardRef, Literal, TypeAliasType, get_args, get_origin
 from uuid import UUID
 
+import typing_extensions
 from fastapi import Depends
 from pydantic import BaseModel
 from redis.asyncio import BlockingConnectionPool, Redis
@@ -121,6 +122,47 @@ _UNRESOLVED_REFUSAL = (
 )
 
 
+# typing_extensions ships its own class, distinct from typing's on some Pythons.
+_TYPE_ALIASES = (TypeAliasType, typing_extensions.TypeAliasType)
+
+
+class _UnresolvedAnnotationError(Exception):
+    """A declared type that cannot be inspected, so cannot be shown to be safe."""
+
+
+def _model_field_annotations(model_class: type[BaseModel]) -> list[object]:
+    # An incomplete model still holds ForwardRefs. Depth 0 stops Pydantic
+    # resolving those names against this function's local variables.
+    if not model_class.__pydantic_complete__ and not model_class.model_rebuild(
+        raise_errors=False, _parent_namespace_depth=0
+    ):
+        raise _UnresolvedAnnotationError
+    return [field.annotation for field in model_class.model_fields.values()]
+
+
+def _is_marked(annotation: object) -> bool:
+    return isinstance(annotation, type) and issubclass(annotation, BaseModel) and getattr(annotation, "pii", False)
+
+
+def _child_annotations(annotation: object) -> list[object]:
+    """Return the types one declared type refers to."""
+    if isinstance(annotation, str | ForwardRef):
+        raise _UnresolvedAnnotationError
+    if isinstance(annotation, _TYPE_ALIASES):
+        return [annotation.__value__]
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return _model_field_annotations(annotation)
+
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin is Literal:
+        return []
+    if origin is Annotated:
+        return [args[0]]
+    # The origin matters for subscripted generics such as a type alias ``M[int]``.
+    return list(args) if origin is None else [origin, *args]
+
+
 @cache
 def _pii_refusal_reason(model_class: type[BaseModel]) -> str | None:
     """Return why a model's declared field types make it uncacheable, if they do.
@@ -132,35 +174,21 @@ def _pii_refusal_reason(model_class: type[BaseModel]) -> str | None:
     for other model types.
     """
     pending: deque[object] = deque([model_class])
-    visited: set[type[BaseModel]] = set()
+    visited: set[object] = set()
 
     while pending:
         annotation = pending.popleft()
-        if isinstance(annotation, str | ForwardRef):
-            return _UNRESOLVED_REFUSAL
-        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        # Classes and type aliases are the nodes that can recur; expand each once.
+        if isinstance(annotation, (type, *_TYPE_ALIASES)):
             if annotation in visited:
                 continue
             visited.add(annotation)
-            if getattr(annotation, "pii", False):
+            if _is_marked(annotation):
                 return _PII_REFUSAL
-            # An incomplete model still holds ForwardRefs. Depth 0 stops Pydantic
-            # resolving those names against this function's local variables.
-            if not annotation.__pydantic_complete__ and not annotation.model_rebuild(
-                raise_errors=False, _parent_namespace_depth=0
-            ):
-                return _UNRESOLVED_REFUSAL
-            pending.extend(field.annotation for field in annotation.model_fields.values())
-            continue
-
-        origin = get_origin(annotation)
-        args = get_args(annotation)
-        if origin is Literal:
-            continue
-        if origin is Annotated:
-            pending.append(args[0])
-            continue
-        pending.extend(args)
+        try:
+            pending.extend(_child_annotations(annotation))
+        except (_UnresolvedAnnotationError, NameError, AttributeError):
+            return _UNRESOLVED_REFUSAL
 
     return None
 

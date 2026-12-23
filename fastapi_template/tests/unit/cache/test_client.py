@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
+import typing_extensions
 from pydantic import BaseModel
 
 from fastapi_template.cache import client as cache_client
@@ -125,6 +126,43 @@ class _ForwardOuter(BaseModel):
 
 class _LiteralProjection(BaseModel):
     status: Literal["active", "disabled"]
+
+
+type _UserList = list[UserRead]
+type _MaybeUser = CurrentUser | None
+type _Mapping[T] = dict[T, UserRead]
+type _RecursiveTree = list[_RecursiveTree] | _PiiSample
+type _SafeTree = list[_SafeTree] | int
+
+
+# The typing_extensions class is distinct from the one the ``type`` statement builds,
+# and a dependency may still hand us one.
+_ExtensionsAliasType = typing_extensions.TypeAliasType
+_ExtensionsUserList = _ExtensionsAliasType("_ExtensionsUserList", list[UserRead])
+
+
+class _ExtensionsAliasWrapper(BaseModel):
+    users: _ExtensionsUserList
+
+
+class _ListAliasWrapper(BaseModel):
+    users: _UserList
+
+
+class _OptionalAliasWrapper(BaseModel):
+    user: _MaybeUser = None
+
+
+class _GenericAliasWrapper(BaseModel):
+    users: _Mapping[str]
+
+
+class _RecursiveAliasWrapper(BaseModel):
+    tree: _RecursiveTree
+
+
+class _SafeAliasWrapper(BaseModel):
+    tree: _SafeTree
 
 
 def _hits(resource_type: str) -> float:
@@ -431,6 +469,26 @@ class TestCacheSetPiiEnforcement:
 
     async def test_literal_string_arguments_are_not_forward_references(self, redis_mock: AsyncMock) -> None:
         assert await cache_set(redis_mock, "user", "literal", _LiteralProjection(status="active")) is True
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [
+            _ListAliasWrapper(users=[]),
+            _OptionalAliasWrapper(),
+            _GenericAliasWrapper(users={}),
+            _RecursiveAliasWrapper(tree=[]),
+            _ExtensionsAliasWrapper(users=[]),
+        ],
+        ids=["list-alias", "optional-alias", "generic-alias", "recursive-alias", "typing-extensions-alias"],
+    )
+    async def test_type_alias_to_pii_model_is_refused(self, redis_mock: AsyncMock, wrapper: BaseModel) -> None:
+        with pytest.raises(CachePiiViolationError, match="reaches a model marked pii=True"):
+            await cache_set(redis_mock, "user", "alias", wrapper)
+
+        redis_mock.set.assert_not_called()
+
+    async def test_recursive_safe_type_alias_caches_normally(self, redis_mock: AsyncMock) -> None:
+        assert await cache_set(redis_mock, "user", "tree", _SafeAliasWrapper(tree=[[1]])) is True
 
     async def test_unmarked_nested_projection_caches_normally(self, redis_mock: AsyncMock) -> None:
         projection = _SafeProjection(payload=_Sample(id=4, name="redacted"))
