@@ -239,6 +239,28 @@ async def test_factory_cors_preflight_uses_selected_origins(
     assert response.headers["access-control-allow-origin"] == "https://ui.example"
 
 
+@pytest.mark.asyncio
+async def test_lifespan_passes_the_app_settings_to_socketio(
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    """Without them, Socket.IO falls back to global trust, Redis URL and CORS."""
+    configuration = test_settings_factory(cors_allowed_origins_raw="https://injected.test")
+    application = create_app(configuration)
+    engine = MagicMock()
+    engine.begin.return_value.__aenter__.return_value = AsyncMock()
+    engine.dispose = AsyncMock()
+
+    with (
+        patch("fastapi_template.main.create_db_engine", return_value=engine),
+        patch("fastapi_template.main.create_session_maker") as create_maker,
+        patch("fastapi_template.main.init_sio", return_value=(MagicMock(), Starlette())) as init_sio,
+    ):
+        async with application.router.lifespan_context(application):
+            pass
+
+    init_sio.assert_called_once_with(create_maker.return_value, configuration)
+
+
 def _identity_claims(issuer: str) -> dict[str, str]:
     return {"sub": str(uuid4()), "email": "probe@example.com", "iss": issuer}
 
