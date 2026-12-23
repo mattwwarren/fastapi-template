@@ -32,8 +32,10 @@ uploads/
 # Sphinx documentation build
 docs/_build/
 
+# COPIER:MAINTAINER-BEGIN
 # Templatization output
 .templatized/
+# COPIER:MAINTAINER-END
 
 # cw session-scratch state (local worktree paths, session ids — never commit)
 .claude/cw-context.json*

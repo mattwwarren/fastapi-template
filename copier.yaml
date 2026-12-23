@@ -1,14 +1,28 @@
-_min_copier_version: "9.0.0"
+_min_copier_version: "9.6.0"
 _templates_suffix: ""
 _envops:
   keep_trailing_newline: true
 _exclude:
-  # Template-maintainer tooling config (cw / auto-dev tracker pin), not for generated projects
+  # Template-maintainer inputs and generated artifacts, not for project output.
+  - ".github/workflows/validate-template.yml"
+  - ".github/workflows/publish-template.yml"
+  - ".github/README.md"
+  - ".claude/TEMPLATE-TESTING.md"
+  - ".claude/commands/ship-it.md"
   - ".claude/project-config.yaml"
   - ".claude/cw-context.json*"
   - ".claude/review-verdict.*"
+  - ".copierignore"
+  - "copier.yaml"
+  # Copy only: copier update re-renders the previous revision with this list,
+  # and revisions that ran `python3 _tasks.py` need the file in that render.
+  - "{% if _copier_operation == 'copy' %}_tasks.py{% endif %}"
   - "scripts/templatize.sh"
   - "tests/test_tasks.py"
+  - "INSTANCES.md"
+  - "docs/type-checker-comparison.md"
+  - ".cw"
+  - ".cw/**"
   - ".git"
   - ".git/**"
   - ".templatized"
@@ -24,7 +38,14 @@ project_name:
 project_slug:
   type: str
   help: "Python package name (auto-generated, lowercase with underscores)"
-  default: "{{ project_name | lower | replace(' ', '_') | replace('-', '_') }}"
+  # copier update drops a recorded answer that fails the validator, then renders
+  # this default. The default context still holds the recorded slug, so return it
+  # and let validation fail instead of silently renaming the package.
+  default: "{{ project_slug if project_slug is defined else project_name | lower | replace(' ', '_') | replace('-', '_') }}"
+  validator: >-
+    {%- set state = namespace(valid=true, has_alnum=false) -%}
+    {%- for character in project_slug -%}{%- if character not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' -%}{%- set state.valid = false -%}{%- endif -%}{%- if character in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' -%}{%- set state.has_alnum = true -%}{%- endif -%}{%- endfor -%}
+    {%- if not project_slug or not state.valid or not state.has_alnum or project_slug | trim('_-') | length > 63 -%}Project slug must use ASCII letters, numbers, underscores, and hyphens and produce a 1-63 character DNS label after trimming edge separators.{%- endif -%}
 
 description:
   type: str
@@ -96,7 +117,7 @@ enable_activity_logging:
   default: true
 
 _tasks:
-  - "python3 _tasks.py"
+  - [python3, "{{ _copier_conf.src_path }}/_tasks.py"]
 
 _message_after: |
 

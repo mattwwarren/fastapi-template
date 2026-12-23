@@ -1,6 +1,6 @@
 # Quick Start Guide
 
-Welcome! This is a production-ready FastAPI template with a runnable-first architecture.
+Run and develop your FastAPI microservice with PostgreSQL, migrations, and the local development tools.
 
 ## Prerequisites
 
@@ -337,8 +337,7 @@ Before deploying to production, verify all items:
 - **Tenant Isolation Details**: [docs/TENANT_ISOLATION.md](docs/TENANT_ISOLATION.md)
 - **Activity Logging**: [docs/activity_logging.md](docs/activity_logging.md)
 - **Deployment Guide**: [docs/deployment.md](docs/deployment.md)
-- **Testing Patterns**: [.claude/TEMPLATE-TESTING.md](.claude/TEMPLATE-TESTING.md)
-- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) if developing on this template
+- **Testing Guide**: [TESTING_GUIDE.md](TESTING_GUIDE.md)
 
 ---
 
@@ -356,7 +355,7 @@ If you encounter issues:
 
 ## Background Tasks: Implementation Required
 
-This template includes **placeholder background tasks** that require implementation before production use.
+This project includes **placeholder background tasks** that require implementation before production use.
 
 ### Placeholder Functions
 

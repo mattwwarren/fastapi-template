@@ -143,7 +143,7 @@ uv run mypy .
 
 The generated hook and direct CI check both run mypy without lenient flags. Fix errors in the template source and regenerate the project.
 
-## Generated project gates
+### Phase 5: Generated project gates
 
 Run these from the generated project root. The workflow first installs from the generated lock, then checks that the rendered CI unit and integration commands target `test_project`, that mypy targets the rendered package, and that coverage combines both artifacts at 90%. It also checks DevSpace's API probes target `/health` and `/healthz` on port 8000.
 
@@ -155,7 +155,7 @@ The fresh base install runs the unit suite:
 uv run pytest test_project/tests/unit/ \
   -v --tb=short -o "addopts=" \
   --cov=test_project --cov-report=term-missing
-mv .coverage .coverage.unit
+mv .coverage unit.covdata
 ```
 
 Then install the integration extra from the same lock and run the integration suite in a separate process:
@@ -168,7 +168,7 @@ uv run --locked --extra otel pytest test_project/tests/integration/ \
   -v --tb=short -n auto -o "addopts=" \
   --cov=test_project --cov-report=term-missing
 mv .coverage .coverage.integration
-uv run coverage combine .coverage.unit .coverage.integration
+uv run coverage combine unit.covdata .coverage.integration
 uv run coverage report --fail-under=90
 ```
 
@@ -177,6 +177,7 @@ Pytest's non-zero exit on zero collected tests makes an empty unit, integration,
 Run the generated project's own hooks and direct required checks:
 
 ```bash
+git add -A
 uv run pre-commit run --all-files
 uv run ruff check .
 uv run mypy .
@@ -234,9 +235,12 @@ uv run pytest
 
 The workflow needs Docker Engine and Compose. It builds the generated production image, starts Postgres using the generated `tests/docker-compose.yml`, upgrades migrations using the same image, then boots the unchanged image command with a read-only root filesystem and a writable `/tmp` tmpfs. It publishes the API on a dynamically assigned loopback port.
 
-Both live probes must complete a successful curl and return HTTP 200 within 60 seconds. If the image declares a Docker healthcheck, that status must also become `healthy`. A stopped container, failed inspect, unhealthy healthcheck, failed migration, or timeout fails the job. On boot failure, the workflow prints app-container logs and removes the app and Compose project. For manual runs, keep the Compose project name unique and always clean it up:
+Both live probes must complete a successful curl and return HTTP 200 within 60 seconds. If the image declares a Docker healthcheck, that status must also become `healthy`. A stopped container, failed inspect, unhealthy healthcheck, failed migration, or timeout fails the job. The [validation workflow](../.github/workflows/validate-template.yml) contains the exact image build, migration, read-only launch, bounded probe loop, and cleanup commands. On boot failure, it prints app-container logs and removes the app and Compose project. For a manual run, reuse the same unique Compose project name for startup and cleanup:
 
 ```bash
+PROJECT="template-validation-local-$$"
+docker compose -p "$PROJECT" -f "$PROJECT_DIR/tests/docker-compose.yml" up -d --wait --wait-timeout 60 postgres
+# Run the migration, read-only app, and bounded probe steps from validate-template.yml.
 docker compose -p "$PROJECT" -f "$PROJECT_DIR/tests/docker-compose.yml" down -v
 ```
 
@@ -338,7 +342,7 @@ For every fault push, restoration push, and final clean run:
 3. For a fault, require a completed failure in the expected validation job and log evidence of the intended step. For a restoration, require all five validation jobs to complete successfully. Skipped, cancelled, missing, unrelated, or mixed-attempt results do not count. Record check IDs, conclusions, and log links with the expected SHA, run ID, and attempt.
 4. Immediately before accepting results, read the PR head SHA again. If it changed, discard the results and repeat for the intended fault or restoration at the new SHA. If a rerun superseded the selected attempt, repeat against the new attempt without mixing evidence.
 
-Verify that main's required status checks still include exactly the intended baseline names: `Validate (default)`, `Validate (auth-ory)`, and `Validate (auth-auth0)`. Do not change branch protection in this task. Confirm the final clean PR results against the current PR head using the same SHA, run, attempt, and check-link procedure, and report any protection drift.
+Verify that main's required status checks still include exactly the intended baseline names: `Validate (default)`, `Validate (auth-ory)`, and `Validate (auth-auth0)`. Confirm the final clean PR results against the current PR head using the same SHA, run, attempt, and check-link procedure, and report any protection drift.
 
 ---
 
@@ -349,7 +353,7 @@ Use the following commands from the appropriate source or generated project root
 - `./scripts/templatize.sh .templatized` prepares a candidate Copier source.
 - `copier copy ... --vcs-ref ... --defaults --trust` runs a fresh project copy.
 - `uv sync --locked --dev` resolves generated dependencies from its lock.
-- `uv run pytest test_project/tests/unit/` runs generated unit tests.
-- `uv run --locked --extra otel pytest test_project/tests/integration/ -n auto` runs generated integration tests.
+- `uv run pytest test_project/tests/unit/ -o "addopts="` runs generated unit tests.
+- `uv run --locked --extra otel pytest test_project/tests/integration/ -n auto -o "addopts="` runs generated integration tests.
 - `uv run ruff check .` and `uv run mypy .` run required code checks.
 - `uv run alembic upgrade head` applies migrations.

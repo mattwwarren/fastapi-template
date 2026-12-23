@@ -136,7 +136,7 @@ jobs:
           cp -a .templatized/. /tmp/copier-content/
 
           # Add a README for the copier branch
-          cat > /tmp/copier-content/README.md << 'EOF'
+          cat > /tmp/copier-content/.github/README.md << 'EOF'
           # FastAPI Template (Copier Branch)
 
           This branch contains the Copier template generated from the main branch.
@@ -178,6 +178,11 @@ jobs:
           See the [main branch](https://github.com/mattwwarren/fastapi-template) for
           development instructions and contribution guidelines.
           EOF
+
+          if ! cmp -s .templatized/README.md /tmp/copier-content/README.md; then
+            echo "ERROR: Published Copier content changed the validated project README."
+            exit 1
+          fi
 
       - name: Configure copier branch repository
         env:
