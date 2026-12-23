@@ -19,7 +19,7 @@ compose=(docker compose --project-name "$project" --file "$PROJECT_ROOT/compose.
 compose_started=false
 
 report_services() {
-  "${compose[@]}" ps --all --format 'service={{.Service}} state={{.State}} exit={{.ExitCode}}' >&2 || true
+  "${compose[@]}" ps --all >&2 || true
 }
 
 cleanup() {
