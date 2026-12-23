@@ -253,6 +253,40 @@ async def _gateway_stack(
             realtime_server._sio_app = previous_app
 
 
+@asynccontextmanager
+async def _server_stack(redis_url: str) -> AsyncIterator[tuple[int, socketio.AsyncServer, asyncio.Task[None]]]:
+    """Run the minimal Redis-backed app and stop it on any exit."""
+    port = _find_free_port()
+    app, sio = _build_server_app(redis_url)
+    server, task = _launch_server(app, port)
+    try:
+        await _wait_for_server(server, task)
+        yield port, sio, task
+    finally:
+        await _stop_server(sio, server, task)
+
+
+@asynccontextmanager
+async def _emitter_stack(redis_url: str) -> AsyncIterator[socketio.AsyncServer]:
+    """Provide a write-only emitter and release its Redis handles on any exit."""
+    manager = socketio.AsyncRedisManager(redis_url, write_only=True)
+    emitter = socketio.AsyncServer(async_mode="asgi", client_manager=manager)
+    try:
+        yield emitter
+    finally:
+        await _shutdown_socketio(emitter)
+
+
+@asynccontextmanager
+async def _client_list() -> AsyncIterator[list[socketio.AsyncClient]]:
+    """Provide a client registry and disconnect every entry on any exit."""
+    clients: list[socketio.AsyncClient] = []
+    try:
+        yield clients
+    finally:
+        await _close_clients(clients)
+
+
 def _tenant_rooms(sio: socketio.AsyncServer, sid: str) -> list[str]:
     return [room for room in sio.rooms(sid) if room.startswith("org:")]
 
@@ -424,33 +458,20 @@ class TestRealtimeRoundTrip:
     ) -> AsyncGenerator[list[socketio.AsyncClient]]:
         """Register clients before connection so every exit path closes them."""
         _ = server_stack
-        clients: list[socketio.AsyncClient] = []
-        try:
+        async with _client_list() as clients:
             yield clients
-        finally:
-            await _close_clients(clients)
 
     @pytest.fixture
     async def server_stack(self, redis_url: str) -> AsyncGenerator[tuple[int, socketio.AsyncServer], None]:  # noqa: UP043
         """Start a test Socket.IO server backed by Redis."""
-        port = _find_free_port()
-        app, sio = _build_server_app(redis_url)
-        server, task = _launch_server(app, port)
-        try:
-            await _wait_for_server(server, task)
+        async with _server_stack(redis_url) as (port, sio, _task):
             yield port, sio
-        finally:
-            await _stop_server(sio, server, task)
 
     @pytest.fixture
     async def emitter(self, redis_url: str) -> AsyncGenerator[socketio.AsyncServer]:
         """Create a write-only emitter backed by the same Redis."""
-        mgr = socketio.AsyncRedisManager(redis_url, write_only=True)
-        emitter = socketio.AsyncServer(async_mode="asgi", client_manager=mgr)
-        try:
+        async with _emitter_stack(redis_url) as emitter:
             yield emitter
-        finally:
-            await _shutdown_socketio(emitter)
 
     async def test_emitter_to_client_round_trip(
         self,
@@ -667,70 +688,82 @@ class TestRealtimeTeardown:
     async def default_auth_user_in_org(self) -> None:
         """Teardown tests do not use the database."""
 
-    async def test_stop_server_releases_listening_manager(self, redis_url: str) -> None:
-        """Stopping the server joins both tasks and closes the listener's Redis handles."""
-        port = _find_free_port()
-        app, sio = _build_server_app(redis_url)
-        server, task = _launch_server(app, port)
-        clients: list[socketio.AsyncClient] = []
-        try:
-            await _wait_for_server(server, task)
-            await _connect_client(port, str(uuid4()), clients)
-            manager = sio.manager
-            for _ in range(200):
-                if manager.pubsub is not None and manager.pubsub.subscribed:
-                    break
-                await asyncio.sleep(0.05)
-            assert manager.pubsub is not None
-            assert manager.pubsub.subscribed
-            listener = manager.thread
-            assert not listener.done()
-            await _close_clients(clients)
+    async def test_early_exit_stops_server_stack_and_releases_listener(
+        self,
+        redis_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An error inside the server stack still joins both tasks and closes the Redis handles."""
+        message = "early exit"
+        entered: list[tuple[socketio.AsyncServer, asyncio.Task[None], asyncio.Task[None]]] = []
+        spies: list[AsyncMock] = []
 
-            with (
-                patch.object(sio, "shutdown", wraps=sio.shutdown) as shutdown,
-                patch.object(manager.pubsub, "aclose", wraps=manager.pubsub.aclose) as pubsub_close,
-                patch.object(manager.redis, "aclose", wraps=manager.redis.aclose) as redis_close,
-            ):
-                await _stop_server(sio, server, task)
+        async def _fail_inside_stack() -> None:
+            async with _server_stack(redis_url) as (port, sio, task), _client_list() as clients:
+                await _connect_client(port, str(uuid4()), clients)
+                manager = sio.manager
+                for _ in range(200):
+                    if manager.pubsub is not None and manager.pubsub.subscribed:
+                        break
+                    await asyncio.sleep(0.05)
+                assert manager.pubsub is not None
+                assert manager.pubsub.subscribed
+                listener = manager.thread
+                assert not listener.done()
+                for target, name in ((sio, "shutdown"), (manager.pubsub, "aclose"), (manager.redis, "aclose")):
+                    spy = AsyncMock(wraps=getattr(target, name))
+                    monkeypatch.setattr(target, name, spy)
+                    spies.append(spy)
+                entered.append((sio, task, listener))
+                raise RuntimeError(message)
 
-            assert task.done()
-            assert listener.done()
-            shutdown.assert_awaited_once_with()
-            pubsub_close.assert_awaited_once_with()
-            redis_close.assert_awaited_once_with()
-            assert manager.pubsub is None
-            assert manager.redis is None
-        finally:
-            await _close_clients(clients)
-            if not task.done():
-                await _stop_server(sio, server, task)
+        with pytest.raises(RuntimeError, match=message):
+            await _fail_inside_stack()
 
-    async def test_shutdown_releases_write_only_manager(self, redis_url: str) -> None:
+        [(sio, task, listener)] = entered
+        assert task.done()
+        assert listener.done()
+        shutdown, pubsub_close, redis_close = spies
+        shutdown.assert_awaited_once_with()
+        pubsub_close.assert_awaited_once_with()
+        redis_close.assert_awaited_once_with()
+        assert sio.manager.pubsub is None
+        assert sio.manager.redis is None
+
+    async def test_early_exit_releases_write_only_emitter(
+        self,
+        redis_url: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """A publisher has Redis handles but no listener, and both handles are closed."""
-        manager = socketio.AsyncRedisManager(redis_url, write_only=True)
-        emitter = socketio.AsyncServer(async_mode="asgi", client_manager=manager)
-        try:
-            await emitter.emit(TASK_COMPLETED, {}, room=f"org:{uuid4()}")
-            assert manager.redis is not None
-            assert manager.pubsub is not None
-            assert "thread" not in vars(manager)
+        message = "early exit"
+        entered: list[socketio.AsyncServer] = []
+        spies: list[AsyncMock] = []
 
-            with (
-                patch.object(emitter, "shutdown", wraps=emitter.shutdown) as shutdown,
-                patch.object(manager.pubsub, "aclose", wraps=manager.pubsub.aclose) as pubsub_close,
-                patch.object(manager.redis, "aclose", wraps=manager.redis.aclose) as redis_close,
-            ):
-                await _shutdown_socketio(emitter)
+        async def _fail_inside_stack() -> None:
+            async with _emitter_stack(redis_url) as emitter:
+                await emitter.emit(TASK_COMPLETED, {}, room=f"org:{uuid4()}")
+                manager = emitter.manager
+                assert manager.redis is not None
+                assert manager.pubsub is not None
+                assert "thread" not in vars(manager)
+                for target, name in ((emitter, "shutdown"), (manager.pubsub, "aclose"), (manager.redis, "aclose")):
+                    spy = AsyncMock(wraps=getattr(target, name))
+                    monkeypatch.setattr(target, name, spy)
+                    spies.append(spy)
+                entered.append(emitter)
+                raise RuntimeError(message)
 
-            shutdown.assert_awaited_once_with()
-            pubsub_close.assert_awaited_once_with()
-            redis_close.assert_awaited_once_with()
-            assert manager.pubsub is None
-            assert manager.redis is None
-        finally:
-            if manager.redis is not None:
-                await _shutdown_socketio(emitter)
+        with pytest.raises(RuntimeError, match=message):
+            await _fail_inside_stack()
+
+        [emitter] = entered
+        shutdown, pubsub_close, redis_close = spies
+        shutdown.assert_awaited_once_with()
+        pubsub_close.assert_awaited_once_with()
+        redis_close.assert_awaited_once_with()
+        assert emitter.manager.pubsub is None
+        assert emitter.manager.redis is None
 
     async def test_shutdown_accepts_uninitialized_redis_manager(self, redis_url: str) -> None:
         """A manager that never connected has nothing to close."""
@@ -787,25 +820,26 @@ class TestRealtimeTeardown:
         assert realtime_server._sio is previous_server
         assert realtime_server._sio_app is previous_app
 
-    async def test_close_clients_disconnects_every_registered_client(self, redis_url: str) -> None:
-        """Every registered client is disconnected with reconnection disabled."""
-        port = _find_free_port()
-        app, sio = _build_server_app(redis_url)
-        server, task = _launch_server(app, port)
-        clients: list[socketio.AsyncClient] = []
-        try:
-            await _wait_for_server(server, task)
-            await _connect_client(port, str(uuid4()), clients)
-            await _connect_client(port, str(uuid4()), clients)
-            assert [client.connected for client in clients] == [True, True]
+    async def test_early_exit_disconnects_every_registered_client(self, redis_url: str) -> None:
+        """An error inside the registry still disconnects every client, reconnection disabled."""
+        message = "early exit"
+        entered: list[socketio.AsyncClient] = []
 
-            await _close_clients(clients)
+        async def _fail_inside_registry(port: int) -> None:
+            async with _client_list() as clients:
+                await _connect_client(port, str(uuid4()), clients)
+                await _connect_client(port, str(uuid4()), clients)
+                assert [client.connected for client in clients] == [True, True]
+                entered.extend(clients)
+                raise RuntimeError(message)
 
-            assert [client.connected for client in clients] == [False, False]
-            assert [client.reconnection for client in clients] == [False, False]
-        finally:
-            await _close_clients(clients)
-            await _stop_server(sio, server, task)
+        # The server stays up, so only the registry can have disconnected the clients.
+        async with _server_stack(redis_url) as (port, _sio, _task):
+            with pytest.raises(RuntimeError, match=message):
+                await _fail_inside_registry(port)
+
+            assert [client.connected for client in entered] == [False, False]
+            assert [client.reconnection for client in entered] == [False, False]
 
 
 @pytest.mark.integration
@@ -819,11 +853,9 @@ class TestGatewayRealtime:
     ) -> AsyncGenerator[None]:
         """Register connection attempts before connect and close all clients after."""
         _ = gateway_server_stack
-        self._managed_clients: list[socketio.AsyncClient] = []
-        try:
+        async with _client_list() as clients:
+            self._managed_clients = clients
             yield
-        finally:
-            await _close_clients(self._managed_clients)
 
     @pytest.fixture
     async def gateway_server_stack(
