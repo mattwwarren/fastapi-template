@@ -45,8 +45,20 @@ DevSpace targets the wrong cluster or namespace
      export IMAGE_NAME=my-api
 
 Health endpoint hangs
-  The health endpoint enforces a short DB timeout. If it hangs, ensure the
-  DB connection is healthy and the timeout setting is applied.
+  Pytest has a 120-second per-test timeout that includes fixture setup and
+  teardown. For a slow test, rerun its node with ``--timeout=240`` to collect
+  more diagnostics. This suite timeout is separate from the health endpoint's
+  two-second database deadline. Check the database connection and the
+  ``health_check_timeout`` log when readiness fails.
+
+Warnings fail pytest
+  The test suite treats warnings as errors so leaked coroutines, sockets and
+  Redis resources fail near their source. Rerun the affected test with
+  ``uv run pytest <test-path>::<test-name> -vv -o addopts=``; the project
+  warning policy remains active when ``addopts`` is cleared. For a delayed
+  unawaited-coroutine warning, use ``PYTHONTRACEMALLOC=10`` to capture its
+  allocation site. Close resources in fixture teardown; do not add a broad
+  warning ignore.
 
 Logging level mismatch
   Set ``LOG_LEVEL`` in the service environment and restart the app. Uvicorn
