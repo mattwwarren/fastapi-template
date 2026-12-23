@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import socket as stdlib_socket
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Generator, Mapping
-from contextlib import suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -221,6 +221,36 @@ async def _connect_client(
         wait_timeout=EVENT_TIMEOUT,
     )
     return client
+
+
+@asynccontextmanager
+async def _gateway_stack(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[tuple[int, socketio.AsyncServer]]:
+    """Run the production Socket.IO app and restore the gateway globals on any exit."""
+    previous_server = realtime_server._sio
+    previous_app = realtime_server._sio_app
+    sio: socketio.AsyncServer | None = None
+    server: uvicorn.Server | None = None
+    task: asyncio.Task[None] | None = None
+    try:
+        sio_instance, sio_app = realtime_server.init_sio(session_maker)
+        sio = sio_instance
+        mounted_app = FastAPI()
+        mounted_app.mount("/ws", sio_app)
+        port = _find_free_port()
+        server, task = _launch_server(mounted_app, port)
+        await _wait_for_server(server, task)
+        yield port, sio_instance
+    finally:
+        try:
+            if sio is not None and server is not None and task is not None:
+                await _stop_server(sio, server, task)
+            elif sio is not None:
+                await _shutdown_socketio(sio)
+        finally:
+            realtime_server._sio = previous_server
+            realtime_server._sio_app = previous_app
 
 
 def _tenant_rooms(sio: socketio.AsyncServer, sid: str) -> list[str]:
@@ -626,6 +656,159 @@ class TestRealtimeRoundTrip:
 
 
 @pytest.mark.integration
+class TestRealtimeTeardown:
+    """The test-owned stacks release every task, connection and global they acquire."""
+
+    @pytest.fixture(autouse=True)
+    def reset_db(self) -> None:
+        """Teardown tests do not use the database."""
+
+    @pytest.fixture(autouse=True)
+    async def default_auth_user_in_org(self) -> None:
+        """Teardown tests do not use the database."""
+
+    async def test_stop_server_releases_listening_manager(self, redis_url: str) -> None:
+        """Stopping the server joins both tasks and closes the listener's Redis handles."""
+        port = _find_free_port()
+        app, sio = _build_server_app(redis_url)
+        server, task = _launch_server(app, port)
+        clients: list[socketio.AsyncClient] = []
+        try:
+            await _wait_for_server(server, task)
+            await _connect_client(port, str(uuid4()), clients)
+            manager = sio.manager
+            for _ in range(200):
+                if manager.pubsub is not None and manager.pubsub.subscribed:
+                    break
+                await asyncio.sleep(0.05)
+            assert manager.pubsub is not None
+            assert manager.pubsub.subscribed
+            listener = manager.thread
+            assert not listener.done()
+            await _close_clients(clients)
+
+            with (
+                patch.object(sio, "shutdown", wraps=sio.shutdown) as shutdown,
+                patch.object(manager.pubsub, "aclose", wraps=manager.pubsub.aclose) as pubsub_close,
+                patch.object(manager.redis, "aclose", wraps=manager.redis.aclose) as redis_close,
+            ):
+                await _stop_server(sio, server, task)
+
+            assert task.done()
+            assert listener.done()
+            shutdown.assert_awaited_once_with()
+            pubsub_close.assert_awaited_once_with()
+            redis_close.assert_awaited_once_with()
+            assert manager.pubsub is None
+            assert manager.redis is None
+        finally:
+            await _close_clients(clients)
+            if not task.done():
+                await _stop_server(sio, server, task)
+
+    async def test_shutdown_releases_write_only_manager(self, redis_url: str) -> None:
+        """A publisher has Redis handles but no listener, and both handles are closed."""
+        manager = socketio.AsyncRedisManager(redis_url, write_only=True)
+        emitter = socketio.AsyncServer(async_mode="asgi", client_manager=manager)
+        try:
+            await emitter.emit(TASK_COMPLETED, {}, room=f"org:{uuid4()}")
+            assert manager.redis is not None
+            assert manager.pubsub is not None
+            assert "thread" not in vars(manager)
+
+            with (
+                patch.object(emitter, "shutdown", wraps=emitter.shutdown) as shutdown,
+                patch.object(manager.pubsub, "aclose", wraps=manager.pubsub.aclose) as pubsub_close,
+                patch.object(manager.redis, "aclose", wraps=manager.redis.aclose) as redis_close,
+            ):
+                await _shutdown_socketio(emitter)
+
+            shutdown.assert_awaited_once_with()
+            pubsub_close.assert_awaited_once_with()
+            redis_close.assert_awaited_once_with()
+            assert manager.pubsub is None
+            assert manager.redis is None
+        finally:
+            if manager.redis is not None:
+                await _shutdown_socketio(emitter)
+
+    async def test_shutdown_accepts_uninitialized_redis_manager(self, redis_url: str) -> None:
+        """A manager that never connected has nothing to close."""
+        manager = socketio.AsyncRedisManager(redis_url)
+        sio = socketio.AsyncServer(async_mode="asgi", client_manager=manager)
+
+        with patch.object(sio, "shutdown", wraps=sio.shutdown) as shutdown:
+            await _shutdown_socketio(sio)
+
+        shutdown.assert_awaited_once_with()
+        assert manager.redis is None
+        assert manager.pubsub is None
+        assert "thread" not in vars(manager)
+
+    async def test_shutdown_accepts_in_memory_manager(self) -> None:
+        """A server without Redis only needs the Socket.IO shutdown."""
+        sio = socketio.AsyncServer(async_mode="asgi")
+
+        with patch.object(sio, "shutdown", wraps=sio.shutdown) as shutdown:
+            await _shutdown_socketio(sio)
+
+        shutdown.assert_awaited_once_with()
+
+    async def test_early_exit_stops_gateway_stack_and_restores_globals(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An error inside the stack still stops the server and restores the globals."""
+        previous_server, previous_app = object(), object()
+        monkeypatch.setattr(realtime_server, "_sio", previous_server)
+        monkeypatch.setattr(realtime_server, "_sio_app", previous_app)
+        message = "early exit"
+        entered: list[socketio.AsyncServer] = []
+
+        async def _fail_inside_stack() -> None:
+            async with _gateway_stack(session_maker) as (_port, sio):
+                entered.append(sio)
+                assert realtime_server._sio is sio
+                assert realtime_server._sio_app is not previous_app
+                raise RuntimeError(message)
+
+        with (
+            patch(f"{__name__}._stop_server", wraps=_stop_server) as stop_server,
+            pytest.raises(RuntimeError, match=message),
+        ):
+            await _fail_inside_stack()
+
+        stop_server.assert_awaited_once()
+        assert stop_server.await_args is not None
+        stopped_sio, _server, task = stop_server.await_args.args
+        assert entered == [stopped_sio]
+        assert task.done()
+        assert realtime_server._sio is previous_server
+        assert realtime_server._sio_app is previous_app
+
+    async def test_close_clients_disconnects_every_registered_client(self, redis_url: str) -> None:
+        """Every registered client is disconnected with reconnection disabled."""
+        port = _find_free_port()
+        app, sio = _build_server_app(redis_url)
+        server, task = _launch_server(app, port)
+        clients: list[socketio.AsyncClient] = []
+        try:
+            await _wait_for_server(server, task)
+            await _connect_client(port, str(uuid4()), clients)
+            await _connect_client(port, str(uuid4()), clients)
+            assert [client.connected for client in clients] == [True, True]
+
+            await _close_clients(clients)
+
+            assert [client.connected for client in clients] == [False, False]
+            assert [client.reconnection for client in clients] == [False, False]
+        finally:
+            await _close_clients(clients)
+            await _stop_server(sio, server, task)
+
+
+@pytest.mark.integration
 class TestGatewayRealtime:
     """Exercise the production connect handler through the mounted FastAPI path."""
 
@@ -647,29 +830,8 @@ class TestGatewayRealtime:
         self,
         session_maker: async_sessionmaker[AsyncSession],
     ) -> AsyncGenerator[tuple[int, socketio.AsyncServer]]:
-        previous_server = realtime_server._sio
-        previous_app = realtime_server._sio_app
-        sio: socketio.AsyncServer | None = None
-        server: uvicorn.Server | None = None
-        task: asyncio.Task[None] | None = None
-        try:
-            sio_instance, sio_app = realtime_server.init_sio(session_maker)
-            sio = sio_instance
-            mounted_app = FastAPI()
-            mounted_app.mount("/ws", sio_app)
-            port = _find_free_port()
-            server, task = _launch_server(mounted_app, port)
-            await _wait_for_server(server, task)
-            yield port, sio_instance
-        finally:
-            try:
-                if sio is not None and server is not None and task is not None:
-                    await _stop_server(sio, server, task)
-                elif sio is not None:
-                    await _shutdown_socketio(sio)
-            finally:
-                realtime_server._sio = previous_server
-                realtime_server._sio_app = previous_app
+        async with _gateway_stack(session_maker) as stack:
+            yield stack
 
     @pytest.fixture
     async def gateway_tenants(
