@@ -283,22 +283,6 @@ and database-error handlers remained cold. A real Postgres
 `test_read_organization` run covered `session.execute`, result handling and
 the service's post-await metric update.
 
-### Generated template combined coverage gate
-
-On 2026-12-23, generated default and auth-ory projects from main and the
-candidate template output by running `scripts/templatize.sh` before Copier.
-Then ran the Validate Template unit and integration commands, saved their
-coverage data separately, combined both files and compared JSON line sets.
-Main and candidate matched exactly for executed and missing lines in every
-file. Both default projects reported 95% (150 of 3,011 statements missing);
-both auth-ory projects reported 95% (140 of 2,879 missing).
-
-The individual suite reports were lower: default unit/integration were
-72%/78%, and auth-ory unit/integration were 74%/77%. The 78% and 77% figures
-are integration-only reports; they are not the combined gate result. Keeping
-the separately saved unit and integration files in `coverage combine` produces
-95% for both variants and passes the 90% gate.
-
 ## Adding New Tests
 
 When adding a new endpoint:
