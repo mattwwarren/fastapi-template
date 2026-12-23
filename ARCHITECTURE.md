@@ -1,0 +1,378 @@
+# Architecture
+
+This document describes how the FastAPI project is put together: the layering
+rules, the request lifecycle, the cross-cutting subsystems, and the invariants
+that keep projects consistent. For "how do I run it" see
+[README.md](README.md); for "how do I add a feature" see
+[docs/howto_add_feature.rst](docs/howto_add_feature.rst).
+
+
+## Layering
+
+```
+HTTP request
+    │
+    ▼
+Middleware stack (logging → rate limit → [auth] → [tenant] → CORS)
+    │
+    ▼
+api/          routers — HTTP concerns only: routing, status codes,
+    │         serialization, pagination, transaction ownership
+    ▼
+services/     business logic and data access helpers — flush, never commit
+    │
+    ▼
+models/       SQLModel tables + Pydantic schemas (Create/Read/Update)
+    │
+    ▼
+db/           async engine, session dependency, Alembic model registry
+    │
+    ▼
+Postgres 18 (asyncpg)
+```
+
+The dependency direction is strictly downward. Two rules carry most of the
+weight:
+
+1. **Request code owns the transaction.** Services call `session.flush()` so
+   IDs and constraint errors surface early. Undecorated endpoints commit once;
+   endpoints with `log_activity_decorator` rely on the wrapper to stage activity
+   and commit once after the handler returns. `db/session.py:get_session` does
+   not commit on success and rolls back and re-raises on exceptions.
+2. **No business logic in `api/`.** Routers translate HTTP ↔ domain calls
+   (including mapping `IntegrityError` to 409, validation to 422) and nothing
+   else.
+
+### Directory map
+
+- `{{ project_slug }}/main.py` — app factory, lifespan, middleware stack,
+  global exception handlers
+- `{{ project_slug }}/api/` — one router per resource (`organizations`,
+  `users`, `memberships`, `documents`, `health`, `ping`,
+  `realtime_schemas`), composed in `api/routes.py`; `api/admin.py` is the
+  internal-only `/_admin` surface
+- `{{ project_slug }}/services/` — CRUD/business helpers per resource
+- `{{ project_slug }}/models/` — SQLModel tables and schemas; `base.py`
+  defines `TimestampedTable`; `shared.py` holds cross-resource schemas to
+  break circular imports
+- `{{ project_slug }}/db/` — engine/session factories, retry decorator,
+  `base.py` model registry for Alembic
+- `{{ project_slug }}/core/` — cross-cutting subsystems (auth, tenants,
+  permissions, logging, metrics, storage, activity logging, background
+  tasks, HTTP client, pagination)
+- `{{ project_slug }}/cache/` — Redis caching package
+- `{{ project_slug }}/realtime/` — Socket.IO server, event contracts
+- `alembic/` — migrations (generated artifacts, never hand-edited)
+- `k8s/`, `devspace.yaml`, `Dockerfile` — deployment surface
+
+## Application lifecycle
+
+`main.py` uses the lifespan context manager (not deprecated `on_event`):
+
+1. **Validate configuration** — `settings.validate_config()` fails fast on
+   misconfiguration, logs non-fatal warnings.
+2. **Create DB engine + session maker into `app.state`** — pool settings come
+   from `PoolConfig` (a frozen, validated Pydantic model). Connectivity is
+   verified with `SELECT 1`; startup aborts if the database is unreachable.
+3. **Mount Socket.IO** at `/ws` (`realtime/server.py`).
+4. **Create Redis client** — optional; if `REDIS_URL` is unset or Redis is
+   unreachable, cache operations degrade to silent no-ops.
+5. On shutdown: dispose the engine pool, close Redis.
+
+`db/session.py` also keeps module-level `engine` / `async_session_maker`
+globals. These exist for two consumers — fire-and-forget activity logging
+(no request context) and test fixtures that swap in per-worker databases for
+pytest-xdist. New code should reach for `app.state` / `SessionDep` instead.
+
+## Request lifecycle
+
+Middleware executes in reverse order of addition (last added runs first).
+Verified request flow for the active stack:
+
+1. **LoggingMiddleware** — extracts/generates `X-Request-ID`, stores
+   `request_id` (and post-auth `user_id`/`org_id`) in ContextVars so every
+   log line in the request — including in services — carries the context via
+   `get_logging_context()`
+2. **SlowAPIMiddleware** — per-IP rate limiting (current limits: see the
+   `Limiter` config in `main.py`). Storage backend follows the `REDIS_URL`
+   convention: set → Redis-backed, shared across replicas/workers; unset →
+   in-process memory (per-worker only), with a startup warning. Redis outages
+   use slowapi's in-process fallback with the same default limits after the
+   configured socket timeouts expire.
+3. **CORSMiddleware** — explicit method/header lists, configured origins
+4. Route handler, with dependencies injected
+
+**AuthMiddleware** (JWT validation for Ory/Auth0/Keycloak/Cognito, populates
+`request.state.user`) remains a documented manual integration. Ordinary
+**TenantIsolationMiddleware** (gated on `multi_tenant`, requires auth) also
+remains a documented manual integration. Eligible generated auth-disabled
+single-tenant projects register that middleware automatically for their
+server-created shared actor. Beware the reverse-execution rule when placing
+authenticated middleware: the narrative comments in `main.py` describe the
+intended order (logging → auth → tenant), which requires adding them in the
+opposite order.
+
+### Auth-disabled single-tenant mode
+
+Fresh Copier output with `auth_enabled=false` and `multi_tenant=false` sets
+`PUBLIC_SINGLE_TENANT=true`, `AUTH_PROVIDER_TYPE=none`, and
+`ENFORCE_TENANT_ISOLATION=false`. Existing `.env` files are preserved by
+Copier updates, so an existing deployment must opt in explicitly (see below). Projects
+with authentication enabled or explicit tenant isolation do not contain the
+shared-actor service, startup wiring, tenant fallback, route checks, or its
+integration test.
+
+Public mode is active wherever the rendered `.env` file is loaded, such as a
+local `uv run` or pytest from the project root. Container, DevSpace and
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
+`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
+variables there.
+
+After migrations, startup uses a PostgreSQL transaction to insert a reserved
+unlinked user (`shared-actor@example.com`), a `Standalone workspace`, and one
+`MEMBER` relationship. A unique-email insert serializes concurrent workers;
+subsequent startups verify and reuse the same database IDs. Startup rejects
+missing, linked, renamed, elevated, or extra membership records without
+repairing them, and logs once for each successful application startup. Run
+`alembic upgrade head` before starting the app; startup fails on an unmigrated
+database.
+
+Every anonymous caller shares that actor and workspace. Reads are limited to
+the designated organization, and document upload is the only shared write.
+Organization creation and document deletion are denied. Middleware checks the
+full membership set on every request. Organization and membership list routes
+and organization detail recheck within a `REPEATABLE READ` request transaction;
+document upload and download do the same before database or storage access.
+The fixed organization filter keeps an in-flight response within the
+authorization snapshot even if another membership is granted concurrently.
+This mode is intended for local or standalone use and is unsuitable for
+multi-user deployments.
+
+`PUBLIC_SINGLE_TENANT=false` opts out in an eligible generated project.
+`multi_tenant=true` preserves isolated behavior and removes this code at
+generation. Complete Oathkeeper JWT trust settings disable the public path
+even when the provider is `none`; partial trust settings remain configuration
+errors. The shared actor provides tenant context, never an authenticated
+principal, so `CurrentUserDep` and other principal dependencies still require
+authentication middleware and a real user.
+
+An existing project cannot opt in by adding the key alone: builds generated with
+authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
+startup rejects unknown `.env` keys (`extra_forbidden`). First run
+`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
+`.copier-answers.yml`; otherwise regenerate the project), then add
+`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
+`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
+build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
+`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
+database after opting out.
+
+### Standard endpoint dependencies
+
+- `SessionDep` — request-scoped `AsyncSession`
+- `CurrentUserDep` / `CurrentUserFromHeaders` — authenticated principal
+- `TenantDep` — tenant context (see below)
+- `ParamsDep` — pagination params (`fastapi-pagination`; list endpoints
+  return `Page` with stable `created_at` ordering)
+
+### Error contract
+
+Global exception handlers in `main.py` guarantee a uniform error envelope:
+
+```json
+{ "status_code": 422, "error_code": "VALIDATION_ERROR", "message": "...", "details": [...] }
+```
+
+- `RequestValidationError` / Pydantic `ValidationError` → 422
+- `ValueError` → 400 `INVALID_VALUE`; `TypeError` → 400 `INVALID_TYPE`
+- Anything else → 500 `INTERNAL_ERROR`, fully logged server-side, sanitized
+  message to the client
+
+## Security model
+
+Three layers, each fail-closed:
+
+1. **Authentication** (`core/auth.py`) — JWT middleware + dependencies;
+   provider-agnostic via configuration. The Ory gateway variant has two
+   separate backend contracts: HTTP `CurrentUserFromHeaders` consumes
+   Oathkeeper identity headers, while the optional `AuthMiddleware` validates
+   bearer JWTs. Header dependencies are not JWT middleware.
+2. **Tenant isolation** (`core/tenants.py`) — deny by default: endpoints
+   opt into tenant context via `TenantDep`; services apply
+   `add_tenant_filter` to queries; public endpoints must be explicitly
+   listed. Missing tenant context returns 401/403, never data.
+3. **RBAC** (`core/permissions.py`) — role hierarchy OWNER > ADMIN > MEMBER
+   within an organization; `require_role(...)` dependency factory for
+   dangerous operations.
+
+The `/_admin` routers (webhooks for Kratos/Oathkeeper, internal lookups) are
+**not** protected in-app — they must be blocked at the edge (Traefik /
+Oathkeeper rules in `k8s/`). The same applies to `/metrics`.
+
+Tenant scoping is threaded **explicitly** everywhere (cache keys, queries,
+storage paths); there is deliberately no ambient/implicit tenant detection.
+
+## Data layer
+
+- **SQLModel** models double as tables and schemas, following the
+  `ModelBase` → `Model(table=True)` / `ModelCreate` / `ModelRead` /
+  `ModelUpdate` pattern (see `models/CLAUDE.md`).
+- **`TimestampedTable`** (`models/base.py`) gives every table a
+  server-generated UUID PK (`gen_random_uuid()`) and timezone-aware
+  `created_at` / `updated_at`. `updated_at` is maintained by a Postgres
+  trigger — never set from Python.
+- **Migrations are ORM-exclusive.** Alembic autogenerate reads
+  `SQLModel.metadata`; `db/base.py` imports every table module so metadata
+  is complete — a new model that isn't imported there is invisible to
+  autogenerate (and to tests). Files in `alembic/versions/` are generated
+  artifacts. Hand-written SQL is an escalation, not a default.
+- **Resilience:** `db/retry.py` provides `@db_retry` for transient failures
+  (connection drops, deadlocks); the pool uses `pre_ping` plus recycling.
+- **N+1 discipline:** relationship expansion happens as explicit follow-up
+  queries (batch functions for lists), not ORM eager-loading.
+
+## Cross-cutting subsystems (`core/`, `cache/`, `realtime/`)
+
+- **Observability** — ECS JSON logging configured solely by
+  `core/logging.yaml`; ContextVar-based request context; Prometheus metrics
+  as a mounted ASGI app at `/metrics` with custom business metrics
+  (counters/histograms recorded in services), designed to coexist with
+  OpenTelemetry auto-instrumentation. Grafana dashboard and alerting rules
+  ship in `k8s/` / `docs/`.
+- **Caching** (`cache/`) — Redis with tenant-isolated key building
+  (`build_cache_key(..., organization_id=...)`), explicit
+  `cache_get`/`cache_set`/`cache_delete`, a `@cached` decorator, and
+  serialization helpers. Optional by construction: no Redis → no-ops.
+  Caching is not a data-classification boundary by default — see
+  Invariant 10.
+
+### Oathkeeper identity and realtime tenant selection
+
+Browsers send the Ory session cookie to Oathkeeper. Its `id_token` mutator
+forwards a signed bearer JWT to FastAPI. The backend verifies that JWT against
+the dedicated `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER`, and
+`OATHKEEPER_AUDIENCE` settings. Complete gateway settings enable this verifier
+even when `AUTH_PROVIDER_TYPE=none`; partial settings fail configuration
+validation.
+
+For HTTP, `CurrentUserFromHeaders` receives the trusted Kratos identity UUID
+from `X-User-ID`. Only when `X-Selected-Org` is present does it resolve that
+identity to the application `User.id` (401 if unmapped) and check database
+membership; the principal's `id` is then `User.id`. Without a selection there is
+no lookup and `id` stays the `X-User-ID` value. This dependency remains distinct
+from `AuthMiddleware`, which is opt-in and does not activate globally.
+
+For Socket.IO, the browser sends `auth: { org_id }` when connecting to
+`/ws/socket.io/`. FastAPI takes identity from the gateway `Authorization:
+Bearer` header, requires an explicit UUID selector, resolves the verified
+Kratos subject to an application user, and checks membership before joining
+`org:<org_id>`. A JWT organization claim, query parameter, or HTTP selector
+cannot replace the Socket.IO payload. If a gateway header is present, it wins;
+invalid gateway credentials never fall back to a payload token.
+
+Direct non-browser clients may continue using `auth.token` through the
+configured provider verifier. Their room remains based on the verified
+token's `org_id`; a client payload override is ignored. A valid direct token
+without an organization is accepted without joining a tenant room.
+
+The Socket.IO saved session's `user_id` is the verified Kratos subject. The
+membership check and gateway connection audit's `user_id` are the resolved
+application user UUID. React's `SocketProvider` must pass the selected
+organization from `getSelectedOrganization()` in the handshake auth payload.
+
+- **Realtime** (`realtime/`) — Socket.IO mounted at
+  `/ws`; uses Redis pub/sub as the cross-process message manager when
+  `REDIS_URL` is set, in-memory otherwise. Event payloads are typed
+  contracts (`realtime/contracts.py`) and their JSON schemas are exposed via
+  the `realtime_schemas` API for frontend codegen.
+- **Storage** (`core/storage.py`, `core/storage_providers.py`) — provider
+  abstraction (protocol + factory) over local/S3/Azure/GCS, selected by the
+  `storage_provider` Copier variable; provider SDKs are optional
+  dependencies. The `documents` API is the reference consumer.
+- **Activity logging** (`core/activity_logging.py`) — audit trail via
+  `@log_activity_decorator` on endpoints; the wrapper commits staged activity
+  with the request operation. Direct helper calls stage into a supplied session
+  for the caller to commit; fire-and-forget logging uses its own transaction.
+  Structured activity events include nullable `request_id`, `user_id`, and
+  `org_id` context; staging events do not claim a successful commit.
+- **Background work** (`core/background_tasks.py`) — FastAPI `BackgroundTasks`
+  for work that must follow a successful response commit, plus fire-and-forget
+  `asyncio.create_task` patterns with logging context; distributed queues
+  (Celery/RQ) are documented but out of scope — that's what `worker-template`
+  is for.
+- **Cross-service HTTP** (`core/http_client.py`) — shared async httpx client
+  factory; integration examples live as commented reference implementations
+  with docs in `docs/service_integration_patterns.md`.
+
+## Testing architecture
+
+Tests live in `{{ project_slug }}/tests/` and run against **real
+infrastructure**, not mocks of our own code:
+
+- `pytest-docker` starts Postgres from the repo-root `tests/docker-compose.yml`
+  (a separate top-level directory from `{{ project_slug }}/tests/`);
+  migrations run via Alembic before tests.
+- `pytest-alembic` guards against model/migration drift.
+- pytest-xdist compatibility comes from the lifespan/`app.state` design:
+  each worker's fixtures swap the engine/session maker to a worker-specific
+  database.
+- `{{ project_slug }}/tests/unit/` — pure logic (config, middleware,
+  pagination, cache, retry…); `{{ project_slug }}/tests/integration/` — API +
+  DB, including dedicated suites for tenant isolation, RBAC, SQL injection,
+  XSS, and race conditions.
+- Mocks exist only at boundaries we don't own:
+  `{{ project_slug }}/tests/mocks/` fakes auth providers and storage
+  providers.
+
+## Deployment
+
+- Non-root Docker image; `scripts/start.sh` launches uvicorn with
+  `--log-config` (no ad-hoc log level overrides).
+- Local Kubernetes is the default dev flow: k3d cluster + DevSpace
+  (`devspace.yaml`); all cluster operations go through DevSpace commands
+  (raw kubectl/k3d is blocked for agents by `.claude/settings.json`).
+- `k8s/` carries Postgres StatefulSet manifests and the Ory stack config
+  (Kratos identity schema, Oathkeeper rules) for the gateway-auth variant;
+  see `docs/deployment_variants.md` and `docs/DEPLOYMENT.md`.
+
+## Invariants (the short list)
+
+See also §7 Principles and §8 Anti-patterns below for the reasoning behind these invariants and additional guidance not captured as hard rules.
+
+1. Async-only, end to end — API, DB (asyncpg), HTTP client, cache.
+2. Endpoints commit; services flush; `get_session` rolls back.
+3. Every table extends `TimestampedTable`; UUIDs and timestamps are
+   DB-generated.
+4. Every new model is imported in `db/base.py`; every schema change goes
+   through `alembic revision --autogenerate`.
+5. Tenant scoping is explicit at every layer; isolation fails closed.
+6. `core/logging.yaml` is the single source of logging truth; logs are ECS
+   JSON with request context.
+7. Errors leave the API only through the uniform error envelope.
+8. Internal surfaces (`/_admin`, `/metrics`) are protected by the edge, and
+   must be configured as such in any real deployment.
+9. Optional infrastructure (Redis, storage SDKs) degrades gracefully or is
+   feature-gated — the template boots with nothing but Postgres.
+10. Caching is not a data-classification boundary. `@cached`/`cache_set`
+    serialize a model to plaintext JSON in Redis; adding caching to a model
+    does not change what protections its sensitive fields need. Before
+    caching a model containing PII or other sensitive personal data, apply
+    the same at-rest controls it would need in Postgres, or exclude it from
+    caching. This is enforced in code: a model class that declares
+    `pii: ClassVar[bool] = True` is refused by `cache_set` (and so by
+    `@cached`), which raises `CachePiiViolationError` before Redis is touched
+    (see `docs/caching.md`; tests in
+    `{{ project_slug }}/tests/unit/cache/test_client.py`). The marker is opt-in
+    and checked on the top-level cached object only.
+
+## 7. Principles
+
+1. **Single Postgres driver in the runtime path.** The application talks to Postgres exclusively via `asyncpg` (`pyproject.toml`: `"asyncpg>=0.31.0"`, used through the async SQLAlchemy engine in `{{ project_slug }}/db/`); `psycopg[binary]` is a dev-only dependency used solely by `{{ project_slug }}/tests/conftest.py` for synchronous per-worker test-database setup. Keeping a single driver in the request path avoids two connection-pooling/error-handling models coexisting in production code. (Relates to Invariant 1.)
+2. **Generated primitives are refreshed via CLI, never hand-edited.** `alembic/CLAUDE.md` states migration files are generated artifacts, never hand-edited — use the migration-creator agent or `devspace run alembic-revision`, enforced by `.claude/settings.json` deny rules. Regenerating via `alembic revision --autogenerate` keeps the artifact in sync with `SQLModel.metadata` instead of drifting from hand-patches. (Extends Invariant 4.)
+3. **Dependency ceilings carry an expiry, not just a floor.** A ceiling must pin a `# Why:` comment naming the tracking issue and the condition that lifts it. A ceiling without a named tracking issue and removal condition becomes permanent by default. Historical example: `pyproject.toml`'s dev group pinned `"ruff>=0.15.22,<0.16"` (#49/#50) until #60 lifted it once the underlying PLR0917 sites in `tests/conftest.py` and the 0.16 Markdown formatter were handled.
+
+## 8. Anti-patterns
+
+1. **Adding a second synchronous Postgres driver to runtime code.** Do not import `psycopg` (or any sync driver) outside `{{ project_slug }}/tests/`; runtime code goes through the async engine only. (Mirrors Principle 1; relates to Invariant 1.)
+2. **Hand-editing `alembic/versions/*.py`.** Enforced by `.claude/settings.json` deny rules; a hand-edited migration can pass locally while silently diverging from `SQLModel.metadata`, which `pytest-alembic` and `{{ project_slug }}/tests/integration/test_migrations.py` exist to catch. (Mirrors Principle 2; extends Invariant 4.)
+3. **Bumping a dependency ceiling without a tracking issue or expiry condition.** State the reason and the issue that removes it — see Principle 3's ruff-ceiling history (#49/#50/#60) for the pattern. (Mirrors Principle 3.)

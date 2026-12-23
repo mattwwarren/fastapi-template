@@ -1,0 +1,26 @@
+version: 1
+disable_existing_loggers: false
+formatters:
+  ecs:
+    class: ecs_logging.StdlibFormatter
+handlers:
+  default:
+    class: logging.StreamHandler
+    formatter: ecs
+    stream: ext://sys.stdout
+loggers:
+  uvicorn:
+    handlers: [default]
+    level: &app_log_level ext://{{ project_slug }}.core.config.settings.logging_level_name
+    propagate: false
+  uvicorn.error:
+    handlers: [default]
+    level: *app_log_level
+    propagate: false
+  uvicorn.access:
+    handlers: [default]
+    level: *app_log_level
+    propagate: false
+root:
+  handlers: [default]
+  level: *app_log_level

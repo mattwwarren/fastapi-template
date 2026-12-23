@@ -1,0 +1,40 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+.venv/
+.env
+.env.*
+
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.json
+htmlcov/
+
+.build/
+.dist/
+build/
+dist/
+
+.DS_Store
+.devspace/*
+
+# Local file uploads
+uploads/
+
+# Sphinx documentation build
+docs/_build/
+
+
+# cw session-scratch state (local worktree paths, session ids — never commit)
+.claude/cw-context.json*
+
+# cw review-verdict artifacts (session-local reviewer output — never commit)
+.claude/review-verdict.*

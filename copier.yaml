@@ -1,0 +1,145 @@
+_min_copier_version: "9.6.0"
+_templates_suffix: ""
+_envops:
+  keep_trailing_newline: true
+_exclude:
+  # Template-maintainer inputs and generated artifacts, not for project output.
+  - ".github/workflows/validate-template.yml"
+  - ".github/workflows/publish-template.yml"
+  - ".github/README.md"
+  - ".claude/TEMPLATE-TESTING.md"
+  - ".claude/commands/ship-it.md"
+  - ".claude/project-config.yaml"
+  - ".claude/cw-context.json*"
+  - ".claude/review-verdict.*"
+  - ".copierignore"
+  - "copier.yaml"
+  # Copy only: copier update re-renders the previous revision with this list,
+  # and revisions that ran `python3 _tasks.py` need the file in that render.
+  - "{% if _copier_operation == 'copy' %}_tasks.py{% endif %}"
+  - "scripts/templatize.sh"
+  - "tests/test_tasks.py"
+  - "INSTANCES.md"
+  - "docs/type-checker-comparison.md"
+  - ".cw"
+  - ".cw/**"
+  - ".git"
+  - ".git/**"
+  - ".templatized"
+  - ".templatized/**"
+  - "REMEDIATION-STATUS.md"
+  - "REVERSE-SYNC-QUICK-START.md"
+
+project_name:
+  type: str
+  help: "Project name (e.g., 'User Auth Service')"
+  validator: "{% if not project_name %}Required{% endif %}"
+
+project_slug:
+  type: str
+  help: "Python package name (auto-generated, lowercase with underscores)"
+  # copier update drops a recorded answer that fails the validator, then renders
+  # this default. The default context still holds the recorded slug, so return it
+  # and let validation fail instead of silently renaming the package.
+  default: "{{ project_slug if project_slug is defined else project_name | lower | replace(' ', '_') | replace('-', '_') }}"
+  validator: >-
+    {%- set state = namespace(valid=true, has_alnum=false) -%}
+    {%- for character in project_slug -%}{%- if character not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' -%}{%- set state.valid = false -%}{%- endif -%}{%- if character in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' -%}{%- set state.has_alnum = true -%}{%- endif -%}{%- endfor -%}
+    {%- if not project_slug or not state.valid or not state.has_alnum or project_slug | trim('_-') | length > 63 -%}Project slug must use ASCII letters, numbers, underscores, and hyphens and produce a 1-63 character DNS label after trimming edge separators.{%- endif -%}
+
+description:
+  type: str
+  help: "Brief project description"
+  default: "A FastAPI microservice"
+
+port:
+  type: int
+  help: "Development server port"
+  default: 8000
+  validator: "{% if port < 1024 or port > 65535 %}Port must be 1024-65535{% endif %}"
+
+auth_enabled:
+  type: bool
+  help: "Enable authentication middleware? (Requires auth provider configuration)"
+  default: false
+
+auth_provider:
+  type: str
+  help: |
+    Authentication provider:
+      - none: No authentication (public API)
+      - ory: Ory (open source, self-hosted)
+      - auth0: Auth0 (commercial SaaS)
+      - keycloak: Keycloak (open source)
+      - cognito: AWS Cognito (AWS managed)
+  default: none
+  choices:
+    - none
+    - ory
+    - auth0
+    - keycloak
+    - cognito
+  when: "{{ auth_enabled }}"
+
+multi_tenant:
+  type: bool
+  help: "Enable multi-tenant isolation? (Requires authentication)"
+  default: "{{ auth_enabled }}"
+
+storage_provider:
+  type: str
+  help: |
+    Storage provider for file uploads:
+      - local: Local filesystem (development)
+      - s3: AWS S3 (production)
+      - azure: Azure Blob Storage (production)
+      - gcs: Google Cloud Storage (production)
+  default: local
+  choices:
+    - local
+    - s3
+    - azure
+    - gcs
+
+cors_origins:
+  type: str
+  help: "CORS allowed origins (comma-separated, e.g., 'http://localhost:3000')"
+  default: "http://localhost:3000"
+
+enable_metrics:
+  type: bool
+  help: "Enable Prometheus metrics endpoint at /metrics?"
+  default: true
+
+enable_activity_logging:
+  type: bool
+  help: "Enable activity logging for audit trails?"
+  default: true
+
+_tasks:
+  - [python3, "{{ _copier_conf.src_path }}/_tasks.py"]
+
+_message_after: |
+
+  🎉 Project {{ project_name }} generated successfully!
+
+  Quick Start:
+    1. Edit .env - Set DATABASE_URL to your PostgreSQL connection
+    2. Start development server:
+       From the generated project directory, run:
+       uv run fastapi dev {{ project_slug }}/main.py
+    3. View API docs: http://localhost:{{ port }}/docs
+
+  Configuration Summary:
+    • Authentication: {{ 'Enabled (' + auth_provider + ')' if auth_enabled else 'Disabled' }}
+    • Multi-tenant: {{ 'Enabled' if multi_tenant else 'Disabled' }}
+    • Storage: {{ storage_provider }}
+    • Metrics: {{ 'Enabled at /metrics' if enable_metrics else 'Disabled' }}
+    • Activity Logging: {{ 'Enabled' if enable_activity_logging else 'Disabled' }}
+
+  Next Steps:
+    • Review QUICKSTART.md for detailed setup instructions
+    • See CONFIGURATION-GUIDE.md for advanced configuration
+    • Check docs/TENANT_ISOLATION.md if using multi-tenant mode
+
+  Happy coding! 🚀

@@ -1,0 +1,304 @@
+# FastAPI Microservice
+
+A production-ready FastAPI microservice with async database access, multi-tenant isolation, and comprehensive testing.
+
+## What you get
+
+- Async-only API and data access
+- SQLModel models with UUID primary keys and timezone-aware timestamps
+- Alembic migrations with drift detection in tests
+- Postgres 18 (dev/test), asyncpg driver
+- ECS JSON logging via `logging.yaml`
+- `/health`, `/healthz`, `/ping`, and `/metrics` endpoints
+- Pagination via `fastapi-pagination`
+- Local Kubernetes dev with k3d + DevSpace
+- Non-root container image
+
+## Requirements
+
+- Python 3.13
+- [uv](https://docs.astral.sh/uv/)
+- Docker
+- k3d, kubectl, and DevSpace (for the default local dev flow)
+
+
+---
+
+## Quickstart (local)
+
+```bash
+uv sync --dev
+cp .env.example .env
+uv run alembic upgrade head
+uv run uvicorn {{ project_slug }}.main:app --reload --log-config {{ project_slug }}/core/logging.yaml
+```
+
+OpenAPI docs:
+- Swagger UI: `http://localhost:8000/docs`
+- ReDoc: `http://localhost:8000/redoc`
+
+## Quickstart (k3d + DevSpace)
+
+This is the default workflow for local Kubernetes:
+
+```bash
+devspace build
+devspace dev -p dev
+```
+
+Project slug sets cluster, namespace, and image defaults (lowercase, underscores
+to hyphens, edge separators trimmed). Use DNS-safe overrides for existing
+resources and check `CLUSTER_NAME` before teardown.
+
+Local logging defaults to `debug`. Set `LOG_LEVEL` before starting DevSpace to
+change the log threshold; Uvicorn reads it when loading the shipped logging
+configuration.
+
+```bash
+export CLUSTER_NAME=my-existing-cluster
+export NAMESPACE=my-existing-namespace
+export IMAGE_NAME=my-api
+export IMAGE_TAG=dev
+export APP_NAME={{ project_slug }}
+export ENVIRONMENT=dev
+export LOG_LEVEL=debug
+export POSTGRES_DB=app
+export POSTGRES_USER=app
+export POSTGRES_PASSWORD=app
+```
+
+### DevSpace helpers
+
+```bash
+devspace run alembic-revision -- "initial"
+devspace run alembic-upgrade
+devspace run k3d-down
+```
+
+## Configuration
+
+Configuration is driven by environment variables (see `.env.example`).
+Key values:
+
+- `DATABASE_URL`: async SQLAlchemy URL, e.g. `postgresql+asyncpg://app:app@localhost:5432/app`
+- `APP_NAME`, `ENVIRONMENT`
+- `ENABLE_METRICS`, `SQLALCHEMY_ECHO`
+- Pagination defaults: `PAGINATION_PAGE_SIZE`, `PAGINATION_PAGE_SIZE_MAX`
+
+### Auth-disabled single-tenant generation
+
+When `auth_enabled=false` and `multi_tenant=false`, fresh generated projects
+are configured for public single-tenant mode. Every caller shares one workspace and acts
+as its default MEMBER. This mode suits local or standalone use; it is not
+suitable for multi-user deployments.
+
+Public mode is active wherever the rendered `.env` file is loaded, such as a
+local `uv run` or pytest from the project root. Container, DevSpace and
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
+`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
+variables there.
+
+After migrations run, startup creates the shared actor, workspace and MEMBER
+relationship. The reserved email `shared-actor@example.com` identifies the
+actor. Database-generated IDs stay stable across restarts. Concurrent workers
+coordinate through the unique email constraint. Startup logs the active mode;
+conflicting or partially provisioned records fail startup without being
+rewritten. Run `alembic upgrade head` before starting the app; startup fails on
+an unmigrated database.
+
+Callers can read the shared workspace and upload documents. They cannot create
+organizations or delete documents. For example:
+
+```bash
+curl -F 'file=@notes.txt' http://localhost:8000/documents
+curl http://localhost:8000/documents/DOCUMENT_ID
+```
+
+Set `PUBLIC_SINGLE_TENANT=false` to opt out in an eligible generated project.
+Choosing `multi_tenant=true` explicitly keeps tenant isolation enabled and
+omits the shared-actor implementation. Configured Oathkeeper gateway trust also
+disables public mode, even when `AUTH_PROVIDER_TYPE=none`. The shared actor
+provides tenant context only; dependencies requiring an authenticated principal
+still require authentication middleware and a real authenticated user.
+
+An existing project cannot opt in by adding the key alone: builds generated with
+authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
+startup rejects unknown `.env` keys (`extra_forbidden`). First run
+`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
+`.copier-answers.yml`; otherwise regenerate the project), then add
+`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
+`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
+build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
+`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
+database after opting out.
+
+## Logging
+
+Logging is configured **only** via `{{ project_slug }}/core/logging.yaml` and is ECS JSON.
+The runtime entrypoint (`scripts/start.sh`) uses `--log-config` and does not
+apply its own log level overrides.
+
+The default level is `debug`. Set `LOG_LEVEL` before startup to change the
+threshold; Uvicorn reads it while loading `{{ project_slug }}/core/logging.yaml`.
+
+## Database model behavior
+
+- All tables use UUID primary keys with `gen_random_uuid()` defaults.
+- `created_at` and `updated_at` are timezone-aware.
+- `updated_at` is maintained by a Postgres trigger, not by ORM code.
+
+### Model registration for Alembic
+
+Alembic autogenerate uses `SQLModel.metadata`. The module `{{ project_slug }}/db/base.py`
+imports every model that should be included in migrations. When you add a new
+SQLModel table, **also add it to `{{ project_slug }}/db/base.py`** so Alembic can detect it.
+
+## Database migrations
+
+```bash
+alembic upgrade head
+```
+
+Never hand-write migrations. Always use:
+
+```bash
+alembic revision --autogenerate -m "your message"
+```
+
+`init_db()` is test-only; production and local dev should always run Alembic.
+
+## API endpoints
+
+- `GET /health`
+- `GET /healthz`
+- `GET /ping`
+- `GET /organizations`
+- `POST /organizations`
+- `GET /organizations/{organization_id}`
+- `PATCH /organizations/{organization_id}`
+- `DELETE /organizations/{organization_id}`
+- `GET /users`
+- `POST /users`
+- `GET /users/{user_id}`
+- `PATCH /users/{user_id}`
+- `DELETE /users/{user_id}`
+- `GET /memberships`
+- `POST /memberships`
+- `DELETE /memberships/{membership_id}`
+- `GET /metrics` (internal-only via infra)
+
+List endpoints use `fastapi-pagination` and return `Page` responses with stable
+ordering by `created_at`.
+
+## Health and metrics
+
+- `/health` validates DB connectivity with a short timeout and returns 503 on
+  failure.
+- `/healthz` is a DB-independent liveness check for the Kubernetes
+  livenessProbe — always returns 200 if the process is responsive.
+- `/metrics` exports Prometheus metrics (intended for internal networking only).
+
+## Tests
+
+Tests use `pytest-docker` to launch Postgres (`tests/docker-compose.yml`) and
+`pytest-alembic` to ensure schema drift is caught.
+
+### Running the Test Suite
+
+**Always run tests from the project root** (where `pyproject.toml` is located):
+
+```bash
+# From project root - pytest-docker starts Postgres automatically
+uv run pytest
+```
+
+**Run with coverage**:
+
+```bash
+uv run pytest --cov
+```
+
+**Run specific test file**:
+
+```bash
+uv run pytest {{ project_slug }}/tests/test_health.py
+```
+
+`pytest-docker` will automatically:
+- Start a Postgres container from `tests/docker-compose.yml`
+- Wait for it to be ready
+- Run migrations via Alembic
+- Clean up after tests finish
+
+### Troubleshooting Tests
+
+**"No 'script_location' key found in configuration"**
+→ You're running pytest from the wrong directory. Run from project root where `pyproject.toml` is located.
+
+**"Cannot connect to Docker daemon"**
+→ Docker is not running. Start Docker and try again. `pytest-docker` requires Docker to launch the database container.
+
+## Code quality
+
+```bash
+uv run ruff check
+uv run mypy {{ project_slug }}
+uv run pre-commit run --all-files
+```
+
+## Project layout
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full directory map, layering
+rules, and design invariants. Quick orientation: routers in
+`{{ project_slug }}/api/`, business logic in `{{ project_slug }}/services/`,
+SQLModel models in `{{ project_slug }}/models/`, engine/session + Alembic
+registry in `{{ project_slug }}/db/`.
+
+## Documentation (Sphinx)
+
+Build the full docs locally:
+
+```bash
+uv run sphinx-build -b html docs docs/_build/html
+```
+
+Key docs live in `docs/`:
+
+- `docs/conventions.rst`
+- `docs/howto_add_feature.rst`
+- `docs/troubleshooting.rst`
+- `docs/decision_log.rst`
+- `docs/architecture.rst`
+
+## Decision log (summary)
+
+(The full, maintained invariant list lives in
+[ARCHITECTURE.md](ARCHITECTURE.md); this is the historical summary.)
+
+- Async-only API + DB access.
+- SQLModel + Alembic for schema lifecycle.
+- UUID primary keys; DB-managed `updated_at`.
+- ECS JSON logging from `logging.yaml`.
+- k3d + DevSpace for local Kubernetes.
+
+## How to add a model/endpoint (summary)
+
+1. Create the SQLModel table + schemas in `{{ project_slug }}/models/`.
+2. Import the model in `{{ project_slug }}/db/base.py` so Alembic sees it.
+3. Generate a migration via `alembic revision --autogenerate`.
+4. Add service helpers in `{{ project_slug }}/services/`.
+5. Add endpoints in `{{ project_slug }}/api/`.
+6. Add tests under `{{ project_slug }}/tests/`.
+
+## Troubleshooting (quick hits)
+
+- Missing tables in tests: ensure the model is imported in `{{ project_slug }}/db/base.py`.
+- DevSpace can't find pods: check image selector and run `devspace build`.
+- Logs look wrong: `{{ project_slug }}/core/logging.yaml` is the single source of truth.
+
+## Notes
+
+- Authentication is intentionally excluded. Use a separate auth service (e.g.
+  Ory) and integrate via API gateway or shared identity flow.
+- Kubernetes manifests are currently static for Postgres credentials; update
+  `k8s/postgres-secret.yaml` if you change these values.
