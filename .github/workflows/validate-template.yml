@@ -357,6 +357,28 @@ jobs:
             echo "ERROR: generated package references were not rendered"
             exit 1
           fi
+          if ! grep -Fq 'test_project/main.py' "$root/AGENTS.md" || \
+             ! grep -Fq 'test_project/api/' "$root/AGENTS.md" || \
+             ! grep -Fq 'test_project.main:app' "$root/AGENTS.md"; then
+            echo "ERROR: generated AGENTS.md does not reference the rendered project package."
+            exit 1
+          fi
+          if ! grep -Fq 'test_project/main.py' "$root/docs/conventions.rst" || \
+             ! grep -Fq 'test_project/api/' "$root/docs/conventions.rst"; then
+            echo "ERROR: generated conventions do not reference the rendered project package."
+            exit 1
+          fi
+          if ! grep -Fq 'test_project.main:app' "$root/docs/metrics.rst" || \
+             ! grep -Fq 'test_project.main:app' "$root/test_project/core/metrics.py"; then
+            echo "ERROR: generated OpenTelemetry commands do not reference the rendered project package."
+            exit 1
+          fi
+          if ! grep -Fq 'test_project/' "$root/CLAUDE.md" || \
+             ! grep -Fq 'test_project/' "$root/.claude/README.md" || \
+             ! grep -Fq 'test_project/' "$root/.claude/agents/backend-implementer.md"; then
+            echo "ERROR: generated Claude guidance does not reference the rendered project package."
+            exit 1
+          fi
 
           deny_rules="$(jq -er '.permissions.deny[]' "$root/.claude/settings.json")"
           for required_rule in \
@@ -384,6 +406,36 @@ jobs:
           )
           if [[ ${#generated_files[@]} -eq 0 ]]; then
             echo "ERROR: generated project has no files to scan"
+            exit 1
+          fi
+
+          legacy_package_paths_found=false
+          for file in "${generated_files[@]}"; do
+            if [[ "$file" != *.md && "$file" != *.rst ]]; then
+              continue
+            fi
+            if grep -HnwF \
+              -e 'app/main.py' \
+              -e 'app/api' \
+              -e 'app.main:app' \
+              -e 'app/models' \
+              -e 'app/services' \
+              -e 'app/db' \
+              -e 'app/core' \
+              -e 'app/tests' \
+              -e 'app.services' \
+              -- "$file"; then
+              legacy_package_paths_found=true
+            else
+              grep_status=$?
+              if [[ $grep_status -ne 1 ]]; then
+                echo "ERROR: grep failed while checking generated documentation: $file (exit $grep_status)"
+                exit "$grep_status"
+              fi
+            fi
+          done
+          if [[ "$legacy_package_paths_found" == true ]]; then
+            echo "ERROR: generated documentation refers to the legacy app package; use the rendered project package path."
             exit 1
           fi
 

@@ -141,8 +141,10 @@ from unittest.mock import AsyncMock, patch
 
 
 # Mock AWS S3 upload
+# Example patch path; replace module and symbol with the external
+# boundary used by the feature.
 @pytest.mark.asyncio
-@patch("app.services.storage.s3_client.upload_file")
+@patch("fastapi_template.services.storage.s3_client.upload_file")
 async def test_upload_avatar(mock_upload, db_session, test_user):
     mock_upload.return_value = AsyncMock(
         return_value={"url": "https://s3.amazonaws.com/avatar.jpg"}
