@@ -389,6 +389,13 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
     }
     assert all(row["full_gates"] is True for row in rows)
 
+    steps = cast(list[dict[str, object]], validate_job["steps"])
+    (provider_step,) = [step for step in steps if str(step.get("name", "")).startswith("Provider suite passes alone")]
+    assert provider_step["if"] == "matrix.name == 'auth-auth0' || matrix.name == 'auth-ory'"
+    alone, _, auth0_only = str(provider_step["run"]).partition('if [[ "${{ matrix.name }}" == "auth-auth0" ]]; then')
+    assert "test_auth_security.py -v" in alone
+    assert "-k 'auth0 or Auth0'" in auth0_only
+
 
 TOCTREE_ENTRIES = (
     "../QUICKSTART",

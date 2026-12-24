@@ -1212,17 +1212,19 @@ jobs:
           uv run --locked --extra otel pytest \
             test_project/tests/integration/test_public_single_tenant.py -v -o "addopts="
 
-      - name: Provider suite passes alone, including Auth0
-        if: matrix.name == 'auth-auth0'
+      - name: Provider suite passes alone, plus Auth0 cases on external
+        if: matrix.name == 'auth-auth0' || matrix.name == 'auth-ory'
         run: |
           set -euo pipefail
           unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
           cd "$GENERATED_PROJECT_DIR"
           uv run --locked --extra otel pytest \
             test_project/tests/integration/test_auth_security.py -v -o "addopts="
-          uv run --locked --extra otel pytest \
-            test_project/tests/integration/test_auth_security.py \
-            test_project/tests/unit/test_auth_unit.py -k 'auth0 or Auth0' -v -o "addopts="
+          if [[ "${{ matrix.name }}" == "auth-auth0" ]]; then
+            uv run --locked --extra otel pytest \
+              test_project/tests/integration/test_auth_security.py \
+              test_project/tests/unit/test_auth_unit.py -k 'auth0 or Auth0' -v -o "addopts="
+          fi
 
       - name: Combine generated unit and integration coverage
         if: matrix.full_gates
