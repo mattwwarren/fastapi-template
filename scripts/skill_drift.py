@@ -628,6 +628,12 @@ def changed_skill_rows(
         and path != README_PATH
         and len(parts := path.split("/")) >= SKILL_PATH_PARTS
     }
+    # A lock bumped outside this workflow can move only the inventory row, with identical skill files.
+    skill_names |= {
+        name
+        for name, row in new_rows.items()
+        if (old := old_rows.get(name)) is None or (old.package, old.version) != (row.package, row.version)
+    }
     package_names: set[str] = set()
     skill_lines: list[str] = []
     for name in sorted(skill_names):

@@ -684,6 +684,22 @@ def test_summary_dedupes_package_spellings_and_reports_the_version_bump(
     assert "version unchanged" not in body
 
 
+def test_summary_reports_a_readme_only_version_bump(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _, source_sha = publishing_repo(repo)
+    readme = repo / ".claude" / "skills" / "README.md"
+    readme.write_text(readme.read_text(encoding="utf-8").replace("FastAPI 0.1.0", "FastAPI 0.2.0"), encoding="utf-8")
+    git(repo, "add", ".claude/skills/README.md")
+
+    title, body = drift.summary_content(repo, source_sha)
+
+    assert title == drift.TITLE_PREFIX + "FastAPI"
+    assert "`fastapi/` from FastAPI 0.1.0 → 0.2.0" in body
+
+
 def test_summary_marks_a_newly_vendored_skill(
     publishing_repo: Callable[[Path], tuple[Path, str]],
     skill: SkillFactory,
