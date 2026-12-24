@@ -11,7 +11,7 @@ import socketio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from fastapi_template.core import auth as auth_core
-from fastapi_template.core.config import settings
+from fastapi_template.core.config import Settings, settings
 from fastapi_template.services import user_service
 
 LOGGER = logging.getLogger(__name__)
@@ -30,15 +30,23 @@ class GatewayRejectionContext:
     org_id: UUID | None = None
 
 
-def _build_cors_origins() -> str | list[str]:
+@dataclass(frozen=True)
+class _ConnectionContext:
+    session_maker: async_sessionmaker[AsyncSession] | None
+    configuration: Settings | None
+
+
+def _build_cors_origins(configuration: Settings | None = None) -> str | list[str]:
     """Determine CORS origins for Socket.IO."""
-    if settings.socketio_cors_origins is not None:
-        return [o.strip() for o in settings.socketio_cors_origins.split(",") if o.strip()]
-    return settings.cors_allowed_origins
+    selected = configuration if configuration is not None else settings
+    if selected.socketio_cors_origins is not None:
+        return [o.strip() for o in selected.socketio_cors_origins.split(",") if o.strip()]
+    return selected.cors_allowed_origins
 
 
 def init_sio(
     session_maker: async_sessionmaker[AsyncSession] | None = None,
+    configuration: Settings | None = None,
 ) -> tuple[socketio.AsyncServer, socketio.ASGIApp]:
     """Create and configure the Socket.IO server.
 
@@ -47,7 +55,8 @@ def init_sio(
     """
     global _sio, _sio_app  # noqa: PLW0603
 
-    cors = _build_cors_origins()
+    selected = configuration if configuration is not None else settings
+    cors = _build_cors_origins(selected)
 
     kwargs: dict[str, Any] = {
         "async_mode": "asgi",
@@ -56,13 +65,13 @@ def init_sio(
         "engineio_logger": False,
     }
 
-    if settings.redis_url:
-        mgr = socketio.AsyncRedisManager(settings.redis_url)
+    if selected.redis_url:
+        mgr = socketio.AsyncRedisManager(selected.redis_url)
         kwargs["client_manager"] = mgr
-        LOGGER.info("socketio_redis_manager_enabled", extra={"redis_url": settings.redis_url.split("@")[-1]})
+        LOGGER.info("socketio_redis_manager_enabled", extra={"redis_url": selected.redis_url.split("@")[-1]})
 
     sio = socketio.AsyncServer(**kwargs)
-    _register_handlers(sio, session_maker)
+    _register_handlers(sio, session_maker, configuration)
 
     sio_app = socketio.ASGIApp(sio, socketio_path="/ws/socket.io")
     _sio = sio
@@ -202,9 +211,13 @@ async def _connect_gateway(
     sio: socketio.AsyncServer,
     token: str,
     auth_payload: dict[str, Any] | None,
-    session_maker: async_sessionmaker[AsyncSession] | None,
+    context: _ConnectionContext,
 ) -> bool:
-    claims = await auth_core.verify_gateway_token(token)
+    configuration = context.configuration
+    if configuration is None:
+        claims = await auth_core.verify_gateway_token(token)
+    else:
+        claims = await auth_core.verify_gateway_token(token, configuration)
     if claims is None:
         _log_gateway_rejection(sid, "invalid_token")
         return False
@@ -212,7 +225,7 @@ async def _connect_gateway(
     org_id = _parse_gateway_organization(sid, auth_payload, subject)
     if org_id is None:
         return False
-    user_id = await _resolve_gateway_user_id(sid, session_maker, subject, org_id)
+    user_id = await _resolve_gateway_user_id(sid, context.session_maker, subject, org_id)
     if user_id is None:
         return False
 
@@ -237,6 +250,7 @@ async def _connect_direct(
     sid: str,
     sio: socketio.AsyncServer,
     auth_payload: dict[str, Any] | None,
+    configuration: Settings | None = None,
 ) -> bool:
     if not isinstance(auth_payload, dict):
         LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": "no_auth"})
@@ -245,7 +259,10 @@ async def _connect_direct(
     if not isinstance(token, str) or not token:
         LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": "no_token"})
         return False
-    claims = await auth_core.verify_token(token)
+    if configuration is None:
+        claims = await auth_core.verify_token(token)
+    else:
+        claims = await auth_core.verify_token(token, configuration)
     if claims is None:
         LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": "invalid_token"})
         return False
@@ -265,8 +282,10 @@ async def _connect_direct(
 def _register_handlers(
     sio: socketio.AsyncServer,
     session_maker: async_sessionmaker[AsyncSession] | None,
+    configuration: Settings | None = None,
 ) -> None:
     """Register Socket.IO event handlers."""
+    context = _ConnectionContext(session_maker=session_maker, configuration=configuration)
 
     @sio.event  # type: ignore[untyped-decorator]  # python-socketio ships no py.typed marker; AsyncServer.event() has no upstream type annotations
     async def connect(
@@ -275,15 +294,15 @@ def _register_handlers(
         auth: dict[str, Any] | None = None,
     ) -> bool | None:
         """Handle client connection with JWT auth."""
-        if auth_core.gateway_trust_configured():
+        if auth_core.gateway_trust_configured(configuration):
             has_authorization, authorization, duplicate_authorization = _authorization_from_environ(environ)
             if has_authorization:
                 token = auth_core._extract_bearer_token(authorization) if not duplicate_authorization else None
                 if not token or any(character.isspace() for character in token):
                     _log_gateway_rejection(sid, "invalid_authorization")
                     return False
-                return await _connect_gateway(sid, sio, token, auth, session_maker)
-        return await _connect_direct(sid, sio, auth)
+                return await _connect_gateway(sid, sio, token, auth, context)
+        return await _connect_direct(sid, sio, auth, configuration)
 
     @sio.event  # type: ignore[untyped-decorator]  # python-socketio ships no py.typed marker; AsyncServer.event() has no upstream type annotations
     async def disconnect(sid: str) -> None:

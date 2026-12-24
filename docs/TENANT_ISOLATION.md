@@ -231,18 +231,24 @@ ENFORCE_TENANT_ISOLATION=true
 
 ### Main Application Setup
 
-```python
-# fastapi_template/main.py
+Both middleware ship commented out. Uncomment the imports at the top of
+`fastapi_template/main.py` and the calls inside `create_app()`:
 
+```python
+# Top of fastapi_template/main.py
+from fastapi_template.core.auth import AuthMiddleware
+from fastapi_template.core import tenants as tenant_isolation
+
+# Inside create_app()
 # Add in this order because Starlette executes middleware in reverse add order:
 # TenantIsolationMiddleware executes second, after AuthMiddleware.
 # 1. Add TenantIsolationMiddleware first
-from fastapi_template.core.tenants import TenantIsolationMiddleware
-app.add_middleware(TenantIsolationMiddleware)
+application.add_middleware(tenant_isolation.TenantIsolationMiddleware, configuration=configuration)
 
 # 2. Add AuthMiddleware second; it executes first and populates user context
-from fastapi_template.core.auth import AuthMiddleware
-app.add_middleware(AuthMiddleware)
+application.add_middleware(AuthMiddleware, configuration=configuration)
+
+# LoggingMiddleware is already added below these calls and must stay last.
 ```
 
 **CRITICAL:** Add TenantIsolationMiddleware BEFORE AuthMiddleware. It executes after AuthMiddleware because Starlette runs middleware in reverse add order.

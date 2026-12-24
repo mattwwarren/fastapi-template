@@ -36,7 +36,11 @@ from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy.ext.asyncio import AsyncSession
+
+    from fastapi_template.core.config import Settings
 
 
 # Test UUIDs
@@ -480,9 +484,12 @@ class TestTenantIsolationMiddleware:
         mock_call_next.assert_called_once_with(mock_request)
 
     @pytest.mark.asyncio
-    async def test_skips_when_enforcement_disabled(self) -> None:
+    async def test_skips_when_enforcement_disabled(self, test_settings_factory: Callable[..., Settings]) -> None:
         """Should skip tenant isolation when enforcement is disabled."""
-        middleware = TenantIsolationMiddleware(app=MagicMock())
+        middleware = TenantIsolationMiddleware(
+            app=MagicMock(),
+            configuration=test_settings_factory(enforce_tenant_isolation=False),
+        )
 
         mock_request = MagicMock()
         mock_request.url.path = "/api/resources"
@@ -491,12 +498,7 @@ class TestTenantIsolationMiddleware:
         mock_response = MagicMock()
         mock_call_next = AsyncMock(return_value=mock_response)
 
-        with pytest.MonkeyPatch.context() as monkeypatch:
-            monkeypatch.setattr("fastapi_template.core.tenants.settings.enforce_tenant_isolation", False)
-            # COPIER:PUBLIC-BEGIN
-            monkeypatch.setattr("fastapi_template.core.tenants.public_single_tenant_enabled", lambda: False)
-            # COPIER:PUBLIC-END
-            response = await middleware.dispatch(mock_request, mock_call_next)
+        response = await middleware.dispatch(mock_request, mock_call_next)
 
         assert response == mock_response
         assert mock_request.state.tenant is None

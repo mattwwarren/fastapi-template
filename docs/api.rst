@@ -1,6 +1,17 @@
 API Reference
 =============
 
+Application factory
+-------------------
+
+``fastapi_template.main:create_app(settings=None)`` builds a fresh FastAPI
+application. An explicit ``Settings`` instance controls app construction,
+middleware, startup services, and request-scoped database sessions. Omitting
+the argument selects the existing module default. ``fastapi_template.main:app``
+remains the Uvicorn and OpenAPI entry point, so the launch command does not
+change. Tests can create an app with test settings and attach their worker
+engine and session maker to that app's state.
+
 Tenant-scoped collection endpoints
 ----------------------------------
 

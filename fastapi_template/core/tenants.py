@@ -12,11 +12,12 @@ Key Security Principles:
 
 Usage:
 
-    # In main.py - add this BEFORE AuthMiddleware's app.add_middleware call.
-    # Starlette executes middleware in reverse of add order, so adding
-    # Tenant before Auth makes Auth execute FIRST and Tenant SECOND.
+    # In main.py, inside create_app() - add this BEFORE AuthMiddleware's
+    # add_middleware call, and both above LoggingMiddleware. Starlette executes
+    # middleware in reverse of add order, so adding Tenant, then Auth, then
+    # Logging makes Logging execute FIRST, Auth SECOND and Tenant THIRD.
     from fastapi_template.core.tenants import TenantIsolationMiddleware
-    app.add_middleware(TenantIsolationMiddleware)
+    application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
 
     # In endpoints - Require tenant isolation
     from fastapi_template.core.tenants import TenantDep
@@ -58,9 +59,10 @@ from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp
 
 from fastapi_template.core import auth as auth_module
-from fastapi_template.core.config import settings
+from fastapi_template.core.config import Settings, injected_settings, settings
 from fastapi_template.core.exemptions import is_exempt_path
 from fastapi_template.models.membership import Membership, MembershipRole
 
@@ -112,13 +114,14 @@ class SharedTenantContext(TenantContext):
     """Tenant context created only by the anonymous single-tenant path."""
 
 
-def public_single_tenant_enabled() -> bool:
+def public_single_tenant_enabled(configuration: Settings | None = None) -> bool:
     """Return whether this generated application can use its shared actor."""
+    selected = configuration if configuration is not None else settings
     return (
-        settings.public_single_tenant
-        and not settings.enforce_tenant_isolation
-        and settings.auth_provider_type == auth_module.AuthProviderType.NONE
-        and not auth_module.gateway_trust_configured()
+        selected.public_single_tenant
+        and not selected.enforce_tenant_isolation
+        and selected.auth_provider_type == auth_module.AuthProviderType.NONE
+        and not auth_module.gateway_trust_configured(selected)
     )
 
 
@@ -191,8 +194,8 @@ def _extract_org_id_from_jwt(current_user: object) -> UUID | None:
     Returns:
         UUID if found in JWT claims, None otherwise
     """
-    if hasattr(current_user, "organization_id") and current_user.organization_id:
-        organization_id: UUID = current_user.organization_id
+    organization_id = getattr(current_user, "organization_id", None)
+    if isinstance(organization_id, UUID):
         LOGGER.debug("Extracted tenant from JWT claims: %s", str(organization_id))
         return organization_id
     return None
@@ -404,15 +407,20 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
     - Skips validation only for routes exempt from the tenant layer's shared policy
     - Stores tenant in request.state for downstream access
 
-    Usage in main.py:
+    Usage in main.py, inside create_app():
         from fastapi_template.core.tenants import TenantIsolationMiddleware
         from fastapi_template.core.auth import AuthMiddleware
 
-        # ADD-ORDER NOTE: add TenantIsolationMiddleware BEFORE AuthMiddleware.
-        # Starlette executes middleware in reverse add order, so Auth runs first.
-        app.add_middleware(TenantIsolationMiddleware)
-        app.add_middleware(AuthMiddleware)
+        # ADD-ORDER NOTE: add TenantIsolationMiddleware BEFORE AuthMiddleware,
+        # and both above LoggingMiddleware. Starlette executes middleware in
+        # reverse add order, so Auth runs before Tenant.
+        application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
+        application.add_middleware(AuthMiddleware, configuration=configuration)
     """
+
+    def __init__(self, app: ASGIApp, configuration: Settings | None = None) -> None:
+        super().__init__(app)
+        self.configuration = configuration
 
     async def dispatch(self, request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         """Process request and enforce tenant isolation.
@@ -432,13 +440,15 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
             request.state.tenant = None
             return await call_next(request)
 
+        injected = injected_settings(request, self.configuration)
+        configuration = injected if injected is not None else settings
         # COPIER:PUBLIC-BEGIN
-        if public_single_tenant_enabled():
+        if public_single_tenant_enabled(configuration):
             return await _dispatch_shared_tenant_request(request, call_next)
         # COPIER:PUBLIC-END
 
         # Skip tenant isolation if enforcement is disabled
-        if not settings.enforce_tenant_isolation:
+        if not configuration.enforce_tenant_isolation:
             LOGGER.debug("Tenant isolation enforcement disabled by configuration")
             request.state.tenant = None
             return await call_next(request)

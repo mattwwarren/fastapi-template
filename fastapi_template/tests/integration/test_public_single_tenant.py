@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import importlib
 import logging
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -15,15 +14,18 @@ from typing import Protocol, cast
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import func, make_url, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlmodel import col
 
-from fastapi_template import main as main_module
 from fastapi_template.api import documents, memberships, organizations
-from fastapi_template.core.config import ConfigurationError, settings
-from fastapi_template.core.tenants import TenantContext
+from fastapi_template.core.config import ConfigurationError, Settings, settings
+from fastapi_template.core.storage import get_storage_service
+from fastapi_template.core.storage_providers import LocalStorageService
+from fastapi_template.core.tenants import TenantContext, TenantIsolationMiddleware
+from fastapi_template.main import create_app
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
@@ -55,6 +57,13 @@ class TenantCoreModule(Protocol):
 
 class RevalidationModule(Protocol):
     tenant_core: TenantCoreModule
+
+
+def _has_tenant_middleware(application: FastAPI) -> bool:
+    return any(
+        isinstance(middleware.cls, type) and issubclass(middleware.cls, TenantIsolationMiddleware)
+        for middleware in application.user_middleware
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -99,91 +108,104 @@ async def public_test_context(
     )
 
 
-def _configure_public_mode(
-    monkeypatch: pytest.MonkeyPatch,
+def _public_configuration(
     database_url: str,
     storage_path: Path,
-) -> None:
-    """Use rendered settings in generation CI and explicit settings in source tests."""
-    monkeypatch.setattr(settings, "database_url", database_url)
-    monkeypatch.setattr(settings, "storage_local_path", str(storage_path))
+    **overrides: bool | str | None,
+) -> Settings:
+    """Build explicit public settings while retaining generated-render assertions."""
+    values: dict[str, bool | str | None] = {
+        "database_url": database_url,
+        "storage_local_path": str(storage_path),
+    }
     if os.getenv("GENERATED_TEMPLATE_EXPECTED") == "1":
         assert settings.public_single_tenant is True
         assert settings.auth_provider_type == "none"
         assert settings.enforce_tenant_isolation is False
     else:
-        monkeypatch.setattr(settings, "public_single_tenant", True)
-        monkeypatch.setattr(settings, "auth_provider_type", "none")
-        monkeypatch.setattr(settings, "enforce_tenant_isolation", False)
+        values.update(
+            public_single_tenant=True,
+            auth_provider_type="none",
+            enforce_tenant_isolation=False,
+        )
+    values.update(overrides)
+    return settings.model_copy(update=values)
 
 
 async def test_real_app_provisions_and_serves_one_shared_workspace(
-    monkeypatch: pytest.MonkeyPatch,
     public_test_context: PublicTestContext,
     session: AsyncSession,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Exercise anonymous uploads and tenant reads with production middleware."""
-    _configure_context(monkeypatch, public_test_context)
+    configuration = _configure_context(public_test_context, include_request_context_in_logs=True)
     existing_user = await session.scalar(select(User).where(col(User.email) == SHARED_ACTOR_EMAIL))
     assert existing_user is None
 
-    original_app = main_module.app
     caplog.set_level(logging.INFO)
-    try:
-        fresh_main = importlib.reload(main_module)
-        app = fresh_main.app
-        async with app.router.lifespan_context(app):
-            async with public_test_context.session_maker() as read_session:
-                identity = await _read_shared_identity(read_session)
-                assert identity is not None
-                assert app.state.single_tenant_identity == identity
+    app = _build_public_app(configuration, public_test_context.storage_path)
+    async with app.router.lifespan_context(app):
+        async with public_test_context.session_maker() as read_session:
+            identity = await _read_shared_identity(read_session)
+            assert identity is not None
+            assert app.state.single_tenant_identity == identity
 
-            transport = ASGITransport(app=app)
-            async with AsyncClient(transport=transport, base_url="http://test") as client:
-                document_id = await _exercise_primary_requests(
-                    client,
-                    identity,
-                    public_test_context.other_organization,
-                    public_test_context.other_document_id,
-                )
-            await _exercise_second_anonymous_client(
-                transport,
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            document_id = await _exercise_primary_requests(
+                client,
                 identity,
-                document_id,
+                public_test_context.other_organization,
                 public_test_context.other_document_id,
             )
-
-        startup_messages = [
-            record.getMessage()
-            for record in caplog.records
-            if "single-tenant mode with shared default actor" in record.getMessage()
-        ]
-        assert startup_messages == ["Application running in single-tenant mode with shared default actor"]
-
-        restarted_main = importlib.reload(main_module)
-        restarted_app = restarted_main.app
-        async with (
-            restarted_app.router.lifespan_context(restarted_app),
-            public_test_context.session_maker() as read_session,
-        ):
-            assert await _read_shared_identity(read_session) == identity
-            membership_count = await read_session.scalar(
-                select(func.count()).select_from(Membership).where(col(Membership.user_id) == identity.user_id)
+            completion_events: list[logging.LogRecord] = []
+            for record in caplog.records:
+                if record.msg == "request_completed" and record.pathname.endswith("logging.py"):
+                    completion_events.append(record)
+            assert completion_events
+            assert all(
+                not hasattr(record, "user_id") and not hasattr(record, "org_id") for record in completion_events
             )
-            assert membership_count == 1
-        startup_messages = [
-            record.getMessage()
-            for record in caplog.records
-            if "single-tenant mode with shared default actor" in record.getMessage()
-        ]
-        assert len(startup_messages) == 2
-    finally:
-        main_module.app = original_app
+        await _exercise_second_anonymous_client(
+            transport,
+            identity,
+            document_id,
+            public_test_context.other_document_id,
+        )
+
+    startup_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if "single-tenant mode with shared default actor" in record.getMessage()
+    ]
+    assert startup_messages == ["Application running in single-tenant mode with shared default actor"]
+
+    restarted_app = _build_public_app(configuration, public_test_context.storage_path)
+    async with (
+        restarted_app.router.lifespan_context(restarted_app),
+        public_test_context.session_maker() as read_session,
+    ):
+        assert await _read_shared_identity(read_session) == identity
+        membership_count = await read_session.scalar(
+            select(func.count()).select_from(Membership).where(col(Membership.user_id) == identity.user_id)
+        )
+        assert membership_count == 1
+    startup_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if "single-tenant mode with shared default actor" in record.getMessage()
+    ]
+    assert len(startup_messages) == 2
 
 
-def _configure_context(monkeypatch: pytest.MonkeyPatch, context: PublicTestContext) -> None:
-    _configure_public_mode(monkeypatch, context.database_url, context.storage_path)
+def _configure_context(context: PublicTestContext, **overrides: bool | str | None) -> Settings:
+    return _public_configuration(context.database_url, context.storage_path, **overrides)
+
+
+def _build_public_app(configuration: Settings, storage_path: Path) -> FastAPI:
+    application = create_app(configuration)
+    application.dependency_overrides[get_storage_service] = lambda: LocalStorageService(base_path=str(storage_path))
+    return application
 
 
 async def _exercise_primary_requests(
@@ -408,35 +430,35 @@ async def _seed_incompatible_records(
         )
 
 
-@pytest.mark.usefixtures("gateway_signer")
+@pytest.mark.usefixtures("gateway_signer_unconfigured")
 async def test_configured_gateway_disables_public_provisioning(
-    monkeypatch: pytest.MonkeyPatch,
     public_test_context: PublicTestContext,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Complete Oathkeeper trust wins even when provider is none."""
-    _configure_context(monkeypatch, public_test_context)
-    original_app = main_module.app
+    configuration = _configure_context(
+        public_test_context,
+        oathkeeper_jwks_url="https://oathkeeper.example/jwks.json",
+        oathkeeper_issuer="https://oathkeeper.example/",
+        oathkeeper_audience="fastapi-template",
+    )
+    assert not settings.oathkeeper_jwks_url
+    app = _build_public_app(configuration, public_test_context.storage_path)
     caplog.set_level(logging.INFO)
-    try:
-        fresh_main = importlib.reload(main_module)
-        app = fresh_main.app
-        assert not any(m.cls is fresh_main.TenantIsolationMiddleware for m in app.user_middleware)
-        async with app.router.lifespan_context(app):
-            assert getattr(app.state, "single_tenant_identity", None) is None
-            transport = ASGITransport(app=app)
-            async with AsyncClient(transport=transport, base_url="http://test") as client:
-                response = await client.get("/organizations")
-            assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert not _has_tenant_middleware(app)
+    async with app.router.lifespan_context(app):
+        assert getattr(app.state, "single_tenant_identity", None) is None
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/organizations")
+        assert response.status_code == HTTPStatus.UNAUTHORIZED
 
-        async with public_test_context.session_maker() as session:
-            assert await session.scalar(select(User).where(col(User.email) == SHARED_ACTOR_EMAIL)) is None
-        startup_announced = any(
-            "single-tenant mode with shared default actor" in record.getMessage() for record in caplog.records
-        )
-        assert not startup_announced
-    finally:
-        main_module.app = original_app
+    async with public_test_context.session_maker() as session:
+        assert await session.scalar(select(User).where(col(User.email) == SHARED_ACTOR_EMAIL)) is None
+    startup_announced = any(
+        "single-tenant mode with shared default actor" in record.getMessage() for record in caplog.records
+    )
+    assert not startup_announced
 
 
 @pytest.fixture
@@ -457,21 +479,15 @@ async def unmigrated_database_url(database_url: str) -> AsyncGenerator[str]:
 
 
 async def test_unmigrated_database_fails_startup_with_remedy(
-    monkeypatch: pytest.MonkeyPatch,
     unmigrated_database_url: str,
     tmp_path: Path,
 ) -> None:
     """Provisioning before migrations names the fix and publishes nothing."""
-    _configure_public_mode(monkeypatch, unmigrated_database_url, tmp_path)
-    original_app = main_module.app
-    try:
-        app = importlib.reload(main_module).app
-        with pytest.raises(RuntimeError, match='run "alembic upgrade head" before starting the app'):
-            async with app.router.lifespan_context(app):
-                pytest.fail("Startup accepted an unmigrated database")
-        assert getattr(app.state, "single_tenant_identity", None) is None
-    finally:
-        main_module.app = original_app
+    app = _build_public_app(_public_configuration(unmigrated_database_url, tmp_path), tmp_path)
+    with pytest.raises(RuntimeError, match='run "alembic upgrade head" before starting the app'):
+        async with app.router.lifespan_context(app):
+            pytest.fail("Startup accepted an unmigrated database")
+    assert getattr(app.state, "single_tenant_identity", None) is None
 
 
 @pytest.mark.parametrize(
@@ -485,31 +501,26 @@ async def test_unmigrated_database_fails_startup_with_remedy(
 )
 async def test_invalid_gateway_trust_fails_before_provisioning(
     trust_values: tuple[str, str | None, str | None],
-    monkeypatch: pytest.MonkeyPatch,
     public_test_context: PublicTestContext,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Incomplete or blank trust is a configuration error that creates nothing."""
-    _configure_context(monkeypatch, public_test_context)
     jwks_url, issuer, audience = trust_values
-    monkeypatch.setattr(settings, "oathkeeper_jwks_url", jwks_url)
-    monkeypatch.setattr(settings, "oathkeeper_issuer", issuer)
-    monkeypatch.setattr(settings, "oathkeeper_audience", audience)
-    original_app = main_module.app
+    configuration = _configure_context(
+        public_test_context,
+        oathkeeper_jwks_url=jwks_url,
+        oathkeeper_issuer=issuer,
+        oathkeeper_audience=audience,
+    )
+    app = _build_public_app(configuration, public_test_context.storage_path)
     caplog.set_level(logging.INFO)
-    try:
-        app = importlib.reload(main_module).app
-        with pytest.raises(ConfigurationError):
-            async with app.router.lifespan_context(app):
-                pytest.fail("Startup accepted invalid gateway trust")
+    with pytest.raises(ConfigurationError):
+        async with app.router.lifespan_context(app):
+            pytest.fail("Startup accepted invalid gateway trust")
 
-        async with public_test_context.session_maker() as session:
-            assert await session.scalar(select(User).where(col(User.email) == SHARED_ACTOR_EMAIL)) is None
-        assert not any(
-            "single-tenant mode with shared default actor" in record.getMessage() for record in caplog.records
-        )
-    finally:
-        main_module.app = original_app
+    async with public_test_context.session_maker() as session:
+        assert await session.scalar(select(User).where(col(User.email) == SHARED_ACTOR_EMAIL)) is None
+    assert not any("single-tenant mode with shared default actor" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.parametrize(
@@ -518,106 +529,84 @@ async def test_invalid_gateway_trust_fails_before_provisioning(
 )
 async def test_ineligible_settings_do_not_provision_shared_identity(
     settings_values: tuple[bool, bool, str],
-    monkeypatch: pytest.MonkeyPatch,
     public_test_context: PublicTestContext,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Opt-out, explicit isolation and authentication keep public mode off."""
     public_enabled, enforce_isolation, auth_provider = settings_values
-    _configure_context(monkeypatch, public_test_context)
-    monkeypatch.setattr(settings, "public_single_tenant", public_enabled)
-    monkeypatch.setattr(settings, "enforce_tenant_isolation", enforce_isolation)
-    monkeypatch.setattr(settings, "auth_provider_type", auth_provider)
+    overrides: dict[str, bool | str | None] = {
+        "public_single_tenant": public_enabled,
+        "enforce_tenant_isolation": enforce_isolation,
+        "auth_provider_type": auth_provider,
+    }
     if auth_provider != "none":
-        monkeypatch.setattr(settings, "auth_provider_url", "https://test-ory.example.com")
-        monkeypatch.setattr(settings, "auth_provider_issuer", "https://test-ory.example.com")
-
-    original_app = main_module.app
+        overrides["auth_provider_url"] = "https://test-ory.example.com"
+        overrides["auth_provider_issuer"] = "https://test-ory.example.com"
+    app = _build_public_app(_configure_context(public_test_context, **overrides), public_test_context.storage_path)
     caplog.set_level(logging.INFO)
-    try:
-        fresh_main = importlib.reload(main_module)
-        app = fresh_main.app
-        assert not any(m.cls is fresh_main.TenantIsolationMiddleware for m in app.user_middleware)
-        async with app.router.lifespan_context(app):
-            assert getattr(app.state, "single_tenant_identity", None) is None
-            transport = ASGITransport(app=app)
-            async with AsyncClient(transport=transport, base_url="http://test") as client:
-                assert (await client.get("/organizations")).status_code == HTTPStatus.UNAUTHORIZED
+    assert not _has_tenant_middleware(app)
+    async with app.router.lifespan_context(app):
+        assert getattr(app.state, "single_tenant_identity", None) is None
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get("/organizations")).status_code == HTTPStatus.UNAUTHORIZED
 
-        async with public_test_context.session_maker() as session:
-            assert await session.scalar(select(User).where(col(User.email) == SHARED_ACTOR_EMAIL)) is None
-        assert not any(
-            "single-tenant mode with shared default actor" in record.getMessage() for record in caplog.records
-        )
-    finally:
-        main_module.app = original_app
+    async with public_test_context.session_maker() as session:
+        assert await session.scalar(select(User).where(col(User.email) == SHARED_ACTOR_EMAIL)) is None
+    assert not any("single-tenant mode with shared default actor" in record.getMessage() for record in caplog.records)
 
 
 async def test_missing_initialized_public_identity_fails_closed(
-    monkeypatch: pytest.MonkeyPatch,
     public_test_context: PublicTestContext,
 ) -> None:
     """Requests cannot use public middleware without a committed startup identity."""
-    _configure_context(monkeypatch, public_test_context)
-    original_app = main_module.app
-    try:
-        fresh_main = importlib.reload(main_module)
-        app = fresh_main.app
-        async with app.router.lifespan_context(app):
-            app.state.single_tenant_identity = None
-            transport = ASGITransport(app=app)
-            async with AsyncClient(transport=transport, base_url="http://test") as client:
-                response = await client.get("/organizations")
-            assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
-    finally:
-        main_module.app = original_app
+    app = _build_public_app(_configure_context(public_test_context), public_test_context.storage_path)
+    async with app.router.lifespan_context(app):
+        app.state.single_tenant_identity = None
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/organizations")
+        assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
 
 
 @pytest.mark.parametrize("mutation", ["deleted", "elevated", "extra_membership"])
 async def test_membership_mutation_after_startup_denies_requests_and_restart(
     mutation: str,
-    monkeypatch: pytest.MonkeyPatch,
     public_test_context: PublicTestContext,
 ) -> None:
     """Membership removal, elevation or expansion cannot retain public access."""
-    _configure_context(monkeypatch, public_test_context)
-    original_app = main_module.app
-    try:
-        fresh_main = importlib.reload(main_module)
-        app = fresh_main.app
-        async with app.router.lifespan_context(app):
-            identity = app.state.single_tenant_identity
-            assert isinstance(identity, SingleTenantIdentity)
-            async with public_test_context.session_maker.begin() as writer:
-                membership = await writer.scalar(select(Membership).where(col(Membership.user_id) == identity.user_id))
-                assert membership is not None
-                if mutation == "deleted":
-                    await writer.delete(membership)
-                elif mutation == "elevated":
-                    membership.role = MembershipRole.OWNER
-                else:
-                    other_organization_id = public_test_context.other_organization.id
-                    assert other_organization_id is not None
-                    writer.add(
-                        Membership(
-                            user_id=identity.user_id,
-                            organization_id=other_organization_id,
-                            role=MembershipRole.MEMBER,
-                        )
+    configuration = _configure_context(public_test_context)
+    app = _build_public_app(configuration, public_test_context.storage_path)
+    async with app.router.lifespan_context(app):
+        identity = app.state.single_tenant_identity
+        assert isinstance(identity, SingleTenantIdentity)
+        async with public_test_context.session_maker.begin() as writer:
+            membership = await writer.scalar(select(Membership).where(col(Membership.user_id) == identity.user_id))
+            assert membership is not None
+            if mutation == "deleted":
+                await writer.delete(membership)
+            elif mutation == "elevated":
+                membership.role = MembershipRole.OWNER
+            else:
+                other_organization_id = public_test_context.other_organization.id
+                assert other_organization_id is not None
+                writer.add(
+                    Membership(
+                        user_id=identity.user_id,
+                        organization_id=other_organization_id,
+                        role=MembershipRole.MEMBER,
                     )
+                )
 
-            transport = ASGITransport(app=app)
-            async with AsyncClient(transport=transport, base_url="http://test") as client:
-                assert (await client.get("/organizations")).status_code == HTTPStatus.FORBIDDEN
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get("/organizations")).status_code == HTTPStatus.FORBIDDEN
 
-        restarted_main = importlib.reload(main_module)
-        restarted_app = restarted_main.app
-        with pytest.raises(SingleTenantInvariantError):
-            async with restarted_app.router.lifespan_context(restarted_app):
-                pytest.fail("Startup accepted incompatible shared-actor membership")
-        assert getattr(restarted_app.state, "single_tenant_identity", None) is None
-    finally:
-        main_module.app = original_app
+    restarted_app = _build_public_app(configuration, public_test_context.storage_path)
+    with pytest.raises(SingleTenantInvariantError):
+        async with restarted_app.router.lifespan_context(restarted_app):
+            pytest.fail("Startup accepted incompatible shared-actor membership")
+    assert getattr(restarted_app.state, "single_tenant_identity", None) is None
 
 
 @pytest.mark.parametrize("endpoint", ["organizations", "memberships", "detail", "download", "upload"])
@@ -627,8 +616,8 @@ async def test_membership_change_before_route_recheck_fails_closed(
     public_test_context: PublicTestContext,
 ) -> None:
     """A grant after middleware but before route validation yields 403."""
-    _configure_context(monkeypatch, public_test_context)
-    original_app = main_module.app
+    configuration = _configure_context(public_test_context)
+    app = _build_public_app(configuration, public_test_context.storage_path)
     route_module = _route_module(endpoint)
     original_recheck = route_module.tenant_core.revalidate_shared_tenant
     entered = asyncio.Event()
@@ -643,8 +632,6 @@ async def test_membership_change_before_route_recheck_fails_closed(
 
     monkeypatch.setattr(route_module.tenant_core, "revalidate_shared_tenant", pause_before_check)
     try:
-        fresh_main = importlib.reload(main_module)
-        app = fresh_main.app
         async with app.router.lifespan_context(app):
             transport = ASGITransport(app=app)
             async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -684,7 +671,7 @@ async def test_membership_change_before_route_recheck_fails_closed(
                 next_request = await client.get("/organizations")
                 assert next_request.status_code == HTTPStatus.FORBIDDEN
     finally:
-        main_module.app = original_app
+        release.set()
 
 
 @pytest.mark.parametrize("endpoint", ["organizations", "memberships", "detail"])
@@ -694,8 +681,8 @@ async def test_membership_change_after_route_snapshot_cannot_expand_results(
     public_test_context: PublicTestContext,
 ) -> None:
     """Route recheck snapshot and explicit IDs keep current response scoped."""
-    _configure_context(monkeypatch, public_test_context)
-    original_app = main_module.app
+    configuration = _configure_context(public_test_context)
+    app = _build_public_app(configuration, public_test_context.storage_path)
     route_module = _route_module(endpoint)
     original_recheck = route_module.tenant_core.revalidate_shared_tenant
     entered = asyncio.Event()
@@ -708,8 +695,6 @@ async def test_membership_change_after_route_snapshot_cannot_expand_results(
 
     monkeypatch.setattr(route_module.tenant_core, "revalidate_shared_tenant", pause_after_check)
     try:
-        fresh_main = importlib.reload(main_module)
-        app = fresh_main.app
         async with app.router.lifespan_context(app):
             transport = ASGITransport(app=app)
             async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -741,7 +726,7 @@ async def test_membership_change_after_route_snapshot_cannot_expand_results(
                     assert item_org_id == identity.organization_id
                 assert (await client.get("/organizations")).status_code == HTTPStatus.FORBIDDEN
     finally:
-        main_module.app = original_app
+        release.set()
 
 
 def _stored_files(storage_path: Path) -> set[Path]:

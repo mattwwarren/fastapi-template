@@ -27,8 +27,9 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import Depends, Request
+from fastapi import Depends, FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 from psycopg import sql
 from pytest_docker.plugin import DockerComposeExecutor, Services
@@ -52,22 +53,24 @@ from fastapi_template.core.auth import (
     clear_jwks_cache,
     get_user_from_headers,
 )
+from fastapi_template.core.config import Settings
 from fastapi_template.core.config import settings as app_settings
 from fastapi_template.core.tenants import TenantContext
-
-# COPIER:PUBLIC-IMPORT-BEGIN
-from fastapi_template.core.tenants import TenantIsolationMiddleware as PublicTenantMiddleware
-
-# COPIER:PUBLIC-IMPORT-END
-from fastapi_template.db import session as db_session
-from fastapi_template.db.session import create_session_maker, get_session
-from fastapi_template.main import app
+from fastapi_template.main import create_app
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 
-# Import settings fixtures for test isolation and pytest-xdist compatibility
-from fastapi_template.tests.fixtures.settings import (  # noqa: F401
+# Import settings fixtures for test isolation and pytest-xdist compatibility.
+from fastapi_template.tests.fixtures.settings import (
+    test_settings,
+    test_settings_factory,
+    test_settings_with_activity_logging_disabled,
+    test_settings_with_auth,
+    test_settings_with_storage,
+)
+
+_SETTINGS_FIXTURES = (
     test_settings,
     test_settings_factory,
     test_settings_with_activity_logging_disabled,
@@ -83,29 +86,6 @@ REDIS_PORT = 6379
 SOCKET_TIMEOUT_SECONDS = 1
 
 
-# COPIER:PUBLIC-BEGIN
-@pytest.fixture(autouse=True)
-def ordinary_app_stack(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
-    """Run every test on the ordinary stack, whatever the ambient .env says.
-
-    A rendered public-mode .env makes main.py register TenantIsolationMiddleware
-    on the shared app at import time, so flipping settings is not enough. The
-    registration is removed for the test and the original list restored after,
-    which also discards middleware that client fixtures add. Modules that test
-    public mode opt out by overriding this fixture.
-    """
-    monkeypatch.setattr(app_settings, "public_single_tenant", False)
-    monkeypatch.setattr(app_settings, "enforce_tenant_isolation", True)
-    registered = list(app.user_middleware)
-    public_tenant_middleware_cls: object = PublicTenantMiddleware
-    app.user_middleware = [m for m in registered if m.cls is not public_tenant_middleware_cls]
-    app.middleware_stack = None
-    yield
-    app.user_middleware = registered
-    app.middleware_stack = None
-
-
-# COPIER:PUBLIC-END
 @dataclass
 class GatewayTokenSigner:
     """Ephemeral local signer and public JWKS for gateway authentication tests."""
@@ -158,6 +138,39 @@ def gateway_signer(monkeypatch: pytest.MonkeyPatch) -> Generator[GatewayTokenSig
     monkeypatch.setattr(app_settings, "oathkeeper_jwks_url", signer.jwks_url)
     monkeypatch.setattr(app_settings, "oathkeeper_issuer", signer.issuer)
     monkeypatch.setattr(app_settings, "oathkeeper_audience", signer.audience)
+    yield signer
+    clear_jwks_cache()
+
+
+@pytest.fixture
+def rsa_key_pair_factory() -> Callable[[], tuple[rsa.RSAPrivateKey, str]]:
+    """Generate independent signing keys with their PEM-encoded public halves."""
+
+    def create_key_pair() -> tuple[rsa.RSAPrivateKey, str]:
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        public_pem = private_key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return private_key, public_pem.decode()
+
+    return create_key_pair
+
+
+@pytest.fixture
+def gateway_signer_unconfigured() -> Generator[GatewayTokenSigner]:
+    """Provide gateway keys without mutating the singleton trust settings."""
+    clear_jwks_cache()
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk.update({"kid": "gateway-test-key", "alg": "RS256", "use": "sig"})
+    signer = GatewayTokenSigner(
+        private_key=private_key,
+        public_jwks={"keys": [jwk]},
+        jwks_url="https://oathkeeper.test/.well-known/jwks.json",
+        issuer="https://oathkeeper.test/",
+        audience="fastapi-template-test",
+    )
     yield signer
     clear_jwks_cache()
 
@@ -380,7 +393,7 @@ def drop_database_if_exists(host: str, port: int, db_name: str) -> None:
 @pytest.fixture(scope="session")
 def database_url(
     docker_ip: str,
-    docker_services: object,
+    docker_services: Services,
     docker_compose_project_name: str,
     worker_id: str,
     tmp_path_factory: pytest.TempPathFactory,
@@ -422,7 +435,7 @@ def database_url(
             port = int(port_file.read_text())
         else:
             # First worker - start Docker and save port
-            port = docker_services.port_for("postgres", POSTGRES_PORT)  # type: ignore[attr-defined]
+            port = docker_services.port_for("postgres", POSTGRES_PORT)
 
             def is_responsive() -> bool:
                 # A bare TCP connect is not enough: Docker's port proxy accepts
@@ -436,7 +449,7 @@ def database_url(
                     return False
                 return True
 
-            docker_services.wait_until_responsive(  # type: ignore[attr-defined]
+            docker_services.wait_until_responsive(
                 timeout=DOCKER_TIMEOUT_SECONDS,
                 pause=DOCKER_PAUSE_SECONDS,
                 check=is_responsive,
@@ -463,14 +476,14 @@ def database_url(
 @pytest.fixture(scope="session")
 def redis_url(
     docker_ip: str,
-    docker_services: object,
+    docker_services: Services,
 ) -> str:
     """Get Redis URL from Docker Compose service.
 
     Safe to call from any xdist worker — docker_services already coordinates
     container startup via refcounting, and port_for() is a read-only lookup.
     """
-    port = docker_services.port_for("redis", REDIS_PORT)  # type: ignore[attr-defined]
+    port = docker_services.port_for("redis", REDIS_PORT)
 
     def is_responsive() -> bool:
         try:
@@ -479,7 +492,7 @@ def redis_url(
             return False
         return True
 
-    docker_services.wait_until_responsive(  # type: ignore[attr-defined]
+    docker_services.wait_until_responsive(
         timeout=DOCKER_TIMEOUT_SECONDS,
         pause=DOCKER_PAUSE_SECONDS,
         check=is_responsive,
@@ -546,9 +559,8 @@ async def engine(
 ) -> AsyncGenerator[AsyncEngine]:
     """Create async database engine for test session.
 
-    This fixture is pytest-xdist compatible: it does NOT mutate the global
-    db_session.engine or db_session.async_session_maker. Instead, tests
-    use the fixtures directly and client fixtures inject them into app.state.
+    This fixture is pytest-xdist compatible: each app fixture receives this
+    worker-specific engine and session maker through app.state.
 
     Args:
         database_url: Worker-specific database URL from database_url fixture
@@ -563,12 +575,6 @@ async def engine(
 
     # Create async engine for this worker (NullPool avoids connection leaks)
     test_engine = create_async_engine(database_url, poolclass=NullPool)
-
-    # Update global session maker to use test engine for backward compatibility
-    # with code that accesses db_session.async_session_maker directly
-    # (e.g., activity_logging.py, tenants.py)
-    db_session.engine = test_engine
-    db_session.async_session_maker = create_session_maker(test_engine)
 
     yield test_engine
 
@@ -600,6 +606,48 @@ async def reset_db(engine: AsyncEngine) -> None:
     ACCESS EXCLUSIVE locks and allow concurrent xdist workers.
     """
     await delete_all_rows(engine)
+
+
+@pytest.fixture
+def app(
+    engine: AsyncEngine,
+    session_maker: async_sessionmaker[AsyncSession],
+    database_url: str,
+    request: pytest.FixtureRequest,
+) -> FastAPI:
+    """Build one isolated app configured for the current xdist database."""
+    test_settings_factory: Callable[..., Settings] = request.getfixturevalue("test_settings_factory")
+    configuration = test_settings_factory(database_url=database_url)
+    application = create_app(configuration)
+    application.state.engine = engine
+    application.state.async_session_maker = session_maker
+    return application
+
+
+@pytest.fixture
+def authenticated_app(
+    engine: AsyncEngine,
+    session_maker: async_sessionmaker[AsyncSession],
+    database_url: str,
+) -> FastAPI:
+    """Build the app behind ``authenticated_client``, with authentication on.
+
+    Copy module settings so a real provider from ``.env``, or one a test patches
+    in, reaches AuthMiddleware without changing the settings singleton.
+    """
+    configuration = app_settings.model_copy(
+        update={
+            "database_url": database_url,
+            "enforce_tenant_isolation": True,
+            # COPIER:PUBLIC-BEGIN
+            "public_single_tenant": False,
+            # COPIER:PUBLIC-END
+        },
+    )
+    application = create_app(configuration)
+    application.state.engine = engine
+    application.state.async_session_maker = session_maker
+    return application
 
 
 class TestAuthMiddleware(BaseHTTPMiddleware):
@@ -673,8 +721,12 @@ class TestAuthMiddleware(BaseHTTPMiddleware):
                 user_role = MembershipRole.OWNER
 
             # Set tenant context with actual role from database
+            organization_id = test_user.organization_id
+            if organization_id is None:
+                msg = "TestAuthMiddleware requires an organization for tenant context"
+                raise RuntimeError(msg)
             request.state.tenant = TenantContext(
-                organization_id=test_user.organization_id,  # type: ignore[arg-type]
+                organization_id=organization_id,
                 user_id=test_user.id,
                 role=user_role,
             )
@@ -682,10 +734,30 @@ class TestAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+def remove_auth_middleware(application: FastAPI) -> None:
+    """Drop any AuthMiddleware that ``create_app()`` opted into."""
+    auth_middleware_cls: object = AuthMiddleware
+    application.user_middleware = [m for m in application.user_middleware if m.cls != auth_middleware_cls]
+
+
+def _install_test_auth(application: FastAPI) -> None:
+    """Install test identity injection on one factory-created application."""
+
+    async def get_user_from_headers_test_override(
+        parsed_headers: Annotated[tuple[UUID, str, UUID | None], Depends(_parse_user_headers)],
+    ) -> CurrentUser:
+        user_id, email, organization_id = parsed_headers
+        return CurrentUser(id=user_id, email=email, organization_id=organization_id)
+
+    application.dependency_overrides[get_user_from_headers] = get_user_from_headers_test_override
+    # The real middleware would reset request.state.user after the test identity is set.
+    remove_auth_middleware(application)
+    application.add_middleware(TestAuthMiddleware)
+
+
 @pytest.fixture
 async def client_bypass_auth(
-    engine: AsyncEngine,
-    session_maker: async_sessionmaker[AsyncSession],
+    app: FastAPI,
 ) -> AsyncGenerator[AsyncClient]:
     """Test client that injects Oathkeeper-style auth headers.
 
@@ -697,47 +769,7 @@ async def client_bypass_auth(
     - X-Email: testuser@example.com
     """
 
-    async def get_session_override() -> AsyncGenerator[AsyncSession]:
-        async with session_maker() as session:
-            yield session
-
-    # Set app.state for pytest-xdist compatibility (lifespan pattern)
-    app.state.engine = engine
-    app.state.async_session_maker = session_maker
-
-    # Override session dependency
-    app.dependency_overrides[get_session] = get_session_override
-
-    # Phase 4: Override get_user_from_headers to bypass org membership validation in tests
-    # TestAuthMiddleware already validates membership when setting request.state.user
-    async def get_user_from_headers_test_override(
-        parsed_headers: Annotated[tuple[UUID, str, UUID | None], Depends(_parse_user_headers)],
-    ) -> CurrentUser:
-        """Test override that skips database membership validation.
-
-        TestAuthMiddleware already ensures the default test user has a valid
-        membership to the test organization. This override bypasses the database
-        query while still parsing headers correctly.
-
-        For tests that override headers (X-User-ID, X-Email), we construct a new
-        CurrentUser from the parsed headers rather than using request.state.user.
-        """
-        user_id, email, organization_id = parsed_headers
-        return CurrentUser(id=user_id, email=email, organization_id=organization_id)
-
-    # We need both dependencies - parse headers normally, but skip DB validation
-    app.dependency_overrides[get_user_from_headers] = get_user_from_headers_test_override
-
-    # Reset middleware stack to allow modifications
-    app.middleware_stack = None
-
-    # Remove AuthMiddleware if present and add TestAuthMiddleware that injects test user
-    auth_middleware_cls: object = AuthMiddleware
-    app.user_middleware = [m for m in app.user_middleware if m.cls != auth_middleware_cls]
-    app.add_middleware(TestAuthMiddleware)
-
-    # Need to rebuild the middleware stack
-    app.middleware_stack = app.build_middleware_stack()
+    _install_test_auth(app)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -757,8 +789,7 @@ async def client_bypass_auth(
 
 @pytest.fixture
 async def authenticated_client(
-    engine: AsyncEngine,
-    session_maker: async_sessionmaker[AsyncSession],
+    authenticated_app: FastAPI,
 ) -> AsyncGenerator[AsyncClient]:
     """Test client that keeps AuthMiddleware and requires valid JWT tokens.
 
@@ -774,34 +805,16 @@ async def authenticated_client(
             assert response.status_code == 200
     """
 
-    async def get_session_override() -> AsyncGenerator[AsyncSession]:
-        async with session_maker() as session:
-            yield session
-
-    # Set app.state for pytest-xdist compatibility (lifespan pattern)
-    app.state.engine = engine
-    app.state.async_session_maker = session_maker
-
-    # Override session dependency
-    app.dependency_overrides[get_session] = get_session_override
-
-    # Reset middleware stack to allow modifications
-    app.middleware_stack = None
-
-    # Keep AuthMiddleware but rebuild stack to apply overrides
-    app.middleware_stack = app.build_middleware_stack()
-
-    transport = ASGITransport(app=app)
+    transport = ASGITransport(app=authenticated_app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
 
-    app.dependency_overrides.clear()
+    authenticated_app.dependency_overrides.clear()
 
 
 @pytest.fixture
 async def client(
-    engine: AsyncEngine,
-    session_maker: async_sessionmaker[AsyncSession],
+    app: FastAPI,
 ) -> AsyncGenerator[AsyncClient]:
     """HTTP client that injects Oathkeeper-style auth headers.
 
@@ -825,47 +838,7 @@ async def client(
     through this client. Override by passing custom headers as shown above.
     """
 
-    async def get_session_override() -> AsyncGenerator[AsyncSession]:
-        async with session_maker() as session:
-            yield session
-
-    # Set app.state for pytest-xdist compatibility (lifespan pattern)
-    app.state.engine = engine
-    app.state.async_session_maker = session_maker
-
-    # Override session dependency
-    app.dependency_overrides[get_session] = get_session_override
-
-    # Phase 4: Override get_user_from_headers to bypass org membership validation in tests
-    # TestAuthMiddleware already validates membership when setting request.state.user
-    async def get_user_from_headers_test_override(
-        parsed_headers: Annotated[tuple[UUID, str, UUID | None], Depends(_parse_user_headers)],
-    ) -> CurrentUser:
-        """Test override that skips database membership validation.
-
-        TestAuthMiddleware already ensures the default test user has a valid
-        membership to the test organization. This override bypasses the database
-        query while still parsing headers correctly.
-
-        For tests that override headers (X-User-ID, X-Email), we construct a new
-        CurrentUser from the parsed headers rather than using request.state.user.
-        """
-        user_id, email, organization_id = parsed_headers
-        return CurrentUser(id=user_id, email=email, organization_id=organization_id)
-
-    # We need both dependencies - parse headers normally, but skip DB validation
-    app.dependency_overrides[get_user_from_headers] = get_user_from_headers_test_override
-
-    # Reset middleware stack to allow modifications
-    app.middleware_stack = None
-
-    # Remove AuthMiddleware if present and add TestAuthMiddleware that injects test user
-    auth_middleware_cls: object = AuthMiddleware
-    app.user_middleware = [m for m in app.user_middleware if m.cls != auth_middleware_cls]
-    app.add_middleware(TestAuthMiddleware)
-
-    # Need to rebuild the middleware stack
-    app.middleware_stack = app.build_middleware_stack()
+    _install_test_auth(app)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

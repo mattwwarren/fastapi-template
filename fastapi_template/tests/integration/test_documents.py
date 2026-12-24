@@ -5,6 +5,7 @@ from io import BytesIO
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import FastAPI
 from httpx import AsyncClient
 
 from fastapi_template.core.config import settings
@@ -13,7 +14,6 @@ from fastapi_template.core.storage import (
     StorageProvider,
     get_storage_service,
 )
-from fastapi_template.main import app
 
 # Test file sizes
 TEST_BINARY_FILE_SIZE = 256  # bytes - size of test binary data (0-255)
@@ -302,7 +302,7 @@ class TestDocumentStorageErrors:
     """
 
     @pytest.mark.asyncio
-    async def test_upload_storage_error_rollback(self, client: AsyncClient) -> None:
+    async def test_upload_storage_error_rollback(self, client: AsyncClient, app: FastAPI) -> None:
         """Upload fails gracefully when storage service raises StorageError.
 
         Verifies:
@@ -333,7 +333,7 @@ class TestDocumentStorageErrors:
                 app.dependency_overrides.pop(get_storage_service, None)
 
     @pytest.mark.asyncio
-    async def test_download_storage_error(self, client: AsyncClient) -> None:
+    async def test_download_storage_error(self, client: AsyncClient, app: FastAPI) -> None:
         """Download fails gracefully when storage service raises StorageError.
 
         Verifies:
@@ -366,7 +366,7 @@ class TestDocumentStorageErrors:
                 app.dependency_overrides.pop(get_storage_service, None)
 
     @pytest.mark.asyncio
-    async def test_download_file_missing_from_storage(self, client: AsyncClient) -> None:
+    async def test_download_file_missing_from_storage(self, client: AsyncClient, app: FastAPI) -> None:
         """Download returns 404 when file exists in DB but missing from storage.
 
         This handles orphaned metadata (document deleted from storage but
@@ -403,7 +403,7 @@ class TestDocumentStorageErrors:
                 app.dependency_overrides.pop(get_storage_service, None)
 
     @pytest.mark.asyncio
-    async def test_delete_storage_error(self, client: AsyncClient) -> None:
+    async def test_delete_storage_error(self, client: AsyncClient, app: FastAPI) -> None:
         """Delete fails gracefully when storage service raises StorageError.
 
         Verifies:
@@ -444,7 +444,7 @@ class TestDocumentCloudProviderPaths:
     """
 
     @pytest.mark.asyncio
-    async def test_download_cloud_provider_redirect(self, client: AsyncClient) -> None:
+    async def test_download_cloud_provider_redirect(self, client: AsyncClient, app: FastAPI) -> None:
         """Cloud provider download returns redirect to presigned URL.
 
         Tests the redirect path when storage_provider is a cloud provider.
@@ -483,7 +483,7 @@ class TestDocumentCloudProviderPaths:
                 app.dependency_overrides.pop(get_storage_service, None)
 
     @pytest.mark.asyncio
-    async def test_download_cloud_provider_url_generation_error(self, client: AsyncClient) -> None:
+    async def test_download_cloud_provider_url_generation_error(self, client: AsyncClient, app: FastAPI) -> None:
         """Cloud provider download fails gracefully when URL generation fails.
 
         Verifies:
