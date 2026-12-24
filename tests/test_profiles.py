@@ -407,6 +407,12 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
     assert "test_auth_security.py -v" in alone
     assert "-k 'auth0 or Auth0'" in auth0_only
 
+    # Shipped migration tests check fresh output only when this step enables them.
+    (integration_step,) = [
+        step for step in steps if step.get("name") == "Generated project passes integration tests with fresh install"
+    ]
+    assert integration_step["env"] == {"GENERATED_TEMPLATE_EXPECTED": "1"}
+
 
 TOCTREE_ENTRIES = (
     "../QUICKSTART",

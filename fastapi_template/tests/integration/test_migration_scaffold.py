@@ -7,10 +7,18 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from sqlalchemy import Engine, inspect
 from sqlmodel import SQLModel
 
 PROJECT_ROOT = Path(__file__).parents[3]
+
+# These describe freshly generated output and stop holding once a project adds
+# its first model, so only the template maintainers' workflow enables them.
+pytestmark = pytest.mark.skipif(
+    os.getenv("GENERATED_TEMPLATE_EXPECTED") != "1",
+    reason="checks freshly generated template output",
+)
 
 
 def test_no_revisions_and_no_application_tables(alembic_engine: Engine) -> None:
