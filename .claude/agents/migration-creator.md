@@ -86,6 +86,6 @@ When autogenerate cannot express a schema change, follow the skill's escalation 
 ## Important Notes
 
 - This agent has **no Edit or Write tools** — it cannot modify migration files directly
-- Migration files in `alembic/versions/` and `.templatized/alembic/versions/` are protected by `.claude/settings.json` deny rules
+- Migration files in `alembic/versions/` are protected by `.claude/settings.json` deny rules
 - Always use `--autogenerate` flag — never create empty revisions for manual editing
 - Review the database-migration-reviewer agent's checklist after generation
