@@ -288,8 +288,8 @@ def _assert_profile_guide_imports(destination: Path, profile: str) -> None:
         text = guide.read_text(encoding="utf-8")
         for module in ("core.auth", "core.http_client"):
             assert module not in text, f"{guide.relative_to(destination)}: {module}"
-    for guide in ("QUICKSTART.md", "CONFIGURATION-GUIDE.md", "ARCHITECTURE.md"):
-        assert "service_integration_patterns" not in (destination / guide).read_text(encoding="utf-8"), guide
+    for name in ("QUICKSTART.md", "CONFIGURATION-GUIDE.md", "ARCHITECTURE.md"):
+        assert "service_integration_patterns" not in (destination / name).read_text(encoding="utf-8"), name
 
 
 def _assert_profile_dependencies(destination: Path, profile: str) -> None:
