@@ -9,11 +9,9 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-# Loaded at run time: the hook supplies PyYAML, and generated projects have no stubs for mypy.
-yaml = importlib.import_module("yaml")
-
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-PACKAGE_ROW = re.compile(r"- `(?P<name>[a-z0-9]+(?:-[a-z0-9]+)*)/` from .+")
+PACKAGE_ROW = re.compile(r"- `(?P<name>[a-z0-9]+(?:-[a-z0-9]+)*)/` from (?P<source>.+)")
+HEADING = "# Vendored package skills"
 SKIP = "Skip each conflicting upstream skill before copying; leave the hand-authored skill untouched."
 
 
@@ -36,39 +34,44 @@ def read(path: Path) -> str:
         raise CheckError(message) from error
 
 
-def package_claims(path: Path, root: Path) -> dict[str, str]:
-    if not path.exists():
-        return {}
-    lines = read(path).splitlines()
+def package_rows(lines: Sequence[str], shown: str) -> list[tuple[int, re.Match[str]]]:
+    """Return each inventory row's line index and match; `shown` names the source in errors."""
     try:
-        start = lines.index("# Vendored package skills") + 1
+        start = lines.index(HEADING) + 1
     except ValueError as error:
-        message = f"{display(path, root)} is missing '# Vendored package skills'"
+        message = f"{shown} is missing '{HEADING}'"
         raise CheckError(message) from error
 
-    claims: dict[str, str] = {}
-    listing = False
-    for number, line in enumerate(lines[start:], start=start + 1):
+    rows: list[tuple[int, re.Match[str]]] = []
+    names: set[str] = set()
+    for index, line in enumerate(lines[start:], start=start):
         row = line.strip()
         bullet = row.startswith(("-", "*"))
-        if not listing and not bullet:
+        if not rows and not bullet:
             continue
-        if listing and not row:
+        if rows and not row:
             continue
-        if listing and not bullet:
+        if rows and not bullet:
             break
-        listing = True
         match = PACKAGE_ROW.fullmatch(row)
-        source = f"{display(path, root)}:{number}"
+        source = f"{shown}:{index + 1}"
         if match is None:
             message = f"malformed package row in {source}; expected '- `name/` from package version'"
             raise CheckError(message)
         name = match.group("name")
-        if name in claims:
+        if name in names:
             message = f"duplicate upstream claim {name!r} in {source}"
             raise CheckError(message)
-        claims[name] = display(path, root)
-    return claims
+        names.add(name)
+        rows.append((index, match))
+    return rows
+
+
+def package_claims(path: Path, root: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    shown = display(path, root)
+    return {match.group("name"): shown for _, match in package_rows(read(path).splitlines(), shown)}
 
 
 def entry_for(directory: Path, root: Path, incoming: bool) -> Path | None:
@@ -130,6 +133,9 @@ def validate_entry(path: Path, name: str, root: Path) -> None:
     except ValueError as error:
         message = f"{shown} has no closing YAML frontmatter delimiter"
         raise CheckError(message) from error
+    # Loaded at run time: the hook supplies PyYAML, generated projects have no stubs for mypy,
+    # and skill_drift.py imports this module's inventory grammar without PyYAML installed.
+    yaml = importlib.import_module("yaml")
     try:
         frontmatter: object = yaml.safe_load("\n".join(lines[1:end]))
     except yaml.YAMLError as error:

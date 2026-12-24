@@ -10,39 +10,11 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from conftest import LowercaseImplementFactory, ProjectFactory, SkillFactory
 
 CHECKER = Path(__file__).resolve().parents[1] / "scripts" / "check_skill_collisions.py"
 SKIP = "Skip each conflicting upstream skill before copying"
 EXPECTED_COLLISIONS = 2
-
-
-def skill(root: Path, name: str, filename: str = "SKILL.md", declared: str | None = "default") -> Path:
-    entry = root / name / filename
-    entry.parent.mkdir(parents=True, exist_ok=True)
-    frontmatter = f"name: {name if declared == 'default' else declared}\n" if declared else ""
-    entry.write_text(f'---\n{frontmatter}description: "Test skill."\n---\n', encoding="utf-8")
-    return entry
-
-
-def project(
-    root: Path,
-    local: tuple[str, ...],
-    packages: tuple[str, ...] = (),
-    *,
-    readme: bool = True,
-) -> Path:
-    skills = root / ".claude" / "skills"
-    skills.mkdir(parents=True)
-    (skills / "hand-authored.txt").write_text("".join(f"{name}\n" for name in local), encoding="utf-8")
-    if readme:
-        rows = "".join(f"- `{name}/` from Test Package 1.0\n" for name in packages)
-        (skills / "README.md").write_text(
-            f"# Vendored package skills\n\n{rows}\nKeep upstream skills directly under `.claude/skills/<name>/`.\n",
-            encoding="utf-8",
-        )
-    for name in (*local, *packages):
-        skill(skills, name)
-    return skills
 
 
 def run(root: Path, incoming: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -72,7 +44,11 @@ def ignoring_case(lookup: Callable[[Path], bool]) -> Callable[[Path], bool]:
     return wrapper
 
 
-def test_case_insensitive_lookup_accepts_lone_skill_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_case_insensitive_lookup_accepts_lone_skill_entry(
+    project: ProjectFactory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     project(tmp_path, ("local-skill",))
     checker = load_checker()
     for method in ("exists", "is_file", "is_symlink"):
@@ -81,7 +57,11 @@ def test_case_insensitive_lookup_accepts_lone_skill_entry(tmp_path: Path, monkey
     assert checker.check(tmp_path, None) == 0
 
 
-def test_disjoint_ownership_allows_package_refresh_and_new_candidate(tmp_path: Path) -> None:
+def test_disjoint_ownership_allows_package_refresh_and_new_candidate(
+    project: ProjectFactory,
+    skill: SkillFactory,
+    tmp_path: Path,
+) -> None:
     project(tmp_path, ("local-skill",), ("fastapi",))
     incoming = tmp_path / "candidate" / ".claude" / "skills"
     skill(incoming, "fastapi")
@@ -92,12 +72,12 @@ def test_disjoint_ownership_allows_package_refresh_and_new_candidate(tmp_path: P
     assert result.returncode == 0, result.stderr
 
 
-def test_package_collision_with_lowercase_implement_is_read_only(tmp_path: Path) -> None:
-    skills = project(tmp_path, ("implement",))
-    (skills / "implement" / "SKILL.md").unlink()
-    entry = skill(skills, "implement", "skill.md")
+def test_package_collision_with_lowercase_implement_is_read_only(
+    lowercase_implement: LowercaseImplementFactory,
+    tmp_path: Path,
+) -> None:
+    skills, entry = lowercase_implement(tmp_path)
     readme = skills / "README.md"
-    readme.write_text("# Vendored package skills\n\n- `implement/` from Future Package 1.0\n", encoding="utf-8")
     before = (skills / "hand-authored.txt").read_bytes(), readme.read_bytes(), entry.read_bytes()
 
     result = run(tmp_path)
@@ -112,7 +92,11 @@ def test_package_collision_with_lowercase_implement_is_read_only(tmp_path: Path)
     )
 
 
-def test_incoming_collision_fails_before_copy_without_package_row(tmp_path: Path) -> None:
+def test_incoming_collision_fails_before_copy_without_package_row(
+    project: ProjectFactory,
+    skill: SkillFactory,
+    tmp_path: Path,
+) -> None:
     skills = project(tmp_path, ("implement",))
     candidate = tmp_path / "incoming" / ".claude" / "skills"
     entry = skill(candidate, "implement")
@@ -125,7 +109,7 @@ def test_incoming_collision_fails_before_copy_without_package_row(tmp_path: Path
     assert (skills / "implement" / "SKILL.md").is_file()
 
 
-def test_local_only_checkout_ignores_nested_skill_references(tmp_path: Path) -> None:
+def test_local_only_checkout_ignores_nested_skill_references(project: ProjectFactory, tmp_path: Path) -> None:
     skills = project(tmp_path, ("local-skill",), readme=False)
     nested = skills / "local-skill" / "references" / "examples" / "SKILL.md"
     nested.parent.mkdir(parents=True)
@@ -145,7 +129,13 @@ def test_local_only_checkout_ignores_nested_skill_references(tmp_path: Path) -> 
         ("missing-readme", "README.md is missing"),
     ],
 )
-def test_rejects_invalid_ownership_and_skill_inputs(tmp_path: Path, case: str, expected: str) -> None:
+def test_rejects_invalid_ownership_and_skill_inputs(
+    project: ProjectFactory,
+    skill: SkillFactory,
+    tmp_path: Path,
+    case: str,
+    expected: str,
+) -> None:
     local = () if case == "missing-readme" else ("local-skill",)
     skills = project(tmp_path, local, readme=case != "missing-readme")
     if case == "unclaimed":
@@ -172,7 +162,7 @@ def test_rejects_invalid_ownership_and_skill_inputs(tmp_path: Path, case: str, e
         assert ".claude/skills/hand-authored.txt" in claim
 
 
-def test_reports_all_collisions_in_sorted_order(tmp_path: Path) -> None:
+def test_reports_all_collisions_in_sorted_order(project: ProjectFactory, tmp_path: Path) -> None:
     project(tmp_path, ("zeta-skill", "alpha-skill"), ("zeta-skill", "alpha-skill"))
 
     result = run(tmp_path)

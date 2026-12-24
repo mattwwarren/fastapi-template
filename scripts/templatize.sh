@@ -96,7 +96,15 @@ EXCLUDE_PATTERNS=(
     # Template infrastructure files (not for generated projects)
     ".github/workflows/publish-template.yml"
     ".github/workflows/validate-template.yml"
+    ".github/workflows/skill-drift.yml"
+    "scripts/skill_drift.py"
     "scripts/templatize.sh"
+    # Why: anchor these maintainer suites at the repository root so nested
+    # application test fixtures remain in the generated project.
+    "/tests/conftest.py"
+    "/tests/test_tasks.py"
+    "/tests/test_skill_collisions.py"
+    "/tests/test_skill_drift.py"
     # Input to the maintainer-only profile tests.
     "tests/fixtures/pre_profile_dotenv.txt"
 )
