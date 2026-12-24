@@ -58,6 +58,7 @@ class SecondPage[T](Page[T]):
 def test_factory_keeps_the_export_and_instances_independent(
     test_settings_factory: Callable[..., Settings],
 ) -> None:
+    singleton_before = settings.model_dump()
     default_app = create_app()
     none_app = create_app(None)
     first_settings = test_settings_factory(app_name="First", enable_metrics=False)
@@ -110,6 +111,7 @@ def test_factory_keeps_the_export_and_instances_independent(
     assert dependency_key in first.dependency_overrides
     assert dependency_key not in second.dependency_overrides
     assert dependency_key not in uvicorn_app.dependency_overrides
+    assert settings.model_dump() == singleton_before
 
 
 def test_factory_configures_the_injected_pagination_page_class(
