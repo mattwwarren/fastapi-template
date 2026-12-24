@@ -1,5 +1,6 @@
 """Contract for the minimal profile: an empty Alembic scaffold."""
 
+import importlib
 import os
 import shutil
 import subprocess
@@ -7,6 +8,7 @@ import sys
 from pathlib import Path
 
 from sqlalchemy import Engine, inspect
+from sqlmodel import SQLModel
 
 PROJECT_ROOT = Path(__file__).parents[3]
 
@@ -14,6 +16,11 @@ PROJECT_ROOT = Path(__file__).parents[3]
 def test_no_revisions_and_no_application_tables(alembic_engine: Engine) -> None:
     assert not list((PROJECT_ROOT / "alembic" / "versions").glob("*.py"))
     assert set(inspect(alembic_engine).get_table_names()) - {"alembic_version"} == set()
+
+
+def test_model_registry_is_empty() -> None:
+    importlib.import_module("fastapi_template.db.base")
+    assert not SQLModel.metadata.tables
 
 
 def test_first_revision_autogenerates(database_url: str, tmp_path: Path) -> None:
