@@ -65,6 +65,9 @@ def _normalize_schema(value: object, schemas: Mapping[str, object]) -> object:
         if key not in value:
             continue
         item = value[key]
+        # FastAPI's exported OpenAPI omits null defaults; Pydantic keeps them.
+        if key == "default" and item is None:
+            continue
         if key in {"anyOf", "oneOf"} and isinstance(item, list):
             normalized[key] = sorted(
                 (_normalize_schema(child, schemas) for child in item),
