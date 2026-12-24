@@ -32,7 +32,10 @@ API_EVENT_MODELS: dict[str, type[BaseModel]] = {
     "task_completed": ApiTaskCompletedEvent,
     "task_failed": ApiTaskFailedEvent,
 }
-SCHEMA_KEYS = ("type", "format", "enum", "const", "default", "items", "anyOf", "oneOf")
+# Everything else constrains or shapes a payload, so it takes part in the comparison.
+METADATA_KEYS = frozenset({"title", "description", "examples"})
+REFERENCE_PREFIXES = ("#/components/schemas/", "#/$defs/")
+UNORDERED_KEYS = frozenset({"anyOf", "oneOf", "enum", "required"})
 
 
 class WorkerEmitter(Protocol):
@@ -52,46 +55,37 @@ def _mapping(value: object, *, where: str) -> dict[str, object]:
 
 
 def _normalize_schema(value: object, schemas: Mapping[str, object]) -> object:
+    if isinstance(value, list):
+        return [_normalize_schema(item, schemas) for item in value]
     if not isinstance(value, dict):
         return value
     reference = value.get("$ref")
-    if isinstance(reference, str) and reference.startswith("#/components/schemas/"):
+    if isinstance(reference, str):
+        assert reference.startswith(REFERENCE_PREFIXES), f"Unsupported schema reference: {reference}"
         name = reference.rsplit("/", maxsplit=1)[-1]
-        assert name in schemas, f"OpenAPI schema reference is missing: {reference}"
-        return _normalize_schema(schemas[name], schemas)
+        assert name in schemas, f"Schema reference is missing: {reference}"
+        siblings = {key: item for key, item in value.items() if key != "$ref"}
+        return _normalize_schema({**_mapping(schemas[name], where=reference), **siblings}, schemas)
 
     normalized: dict[str, object] = {}
-    for key in SCHEMA_KEYS:
-        if key not in value:
-            continue
-        item = value[key]
+    for key, item in value.items():
         # FastAPI's exported OpenAPI omits null defaults; Pydantic keeps them.
-        if key == "default" and item is None:
+        if key in METADATA_KEYS or key == "$defs" or (key == "default" and item is None):
             continue
-        if key in {"anyOf", "oneOf"} and isinstance(item, list):
+        if key == "properties":
+            # Keys here are field names, so a field called "title" must survive.
+            fields = _mapping(item, where="properties")
+            normalized[key] = {name: _normalize_schema(field, schemas) for name, field in fields.items()}
+        elif key in {"default", "const"}:
+            normalized[key] = item
+        elif key in UNORDERED_KEYS and isinstance(item, list):
             normalized[key] = sorted(
                 (_normalize_schema(child, schemas) for child in item),
                 key=lambda child: json.dumps(child, sort_keys=True),
             )
-        elif key == "items":
-            normalized[key] = _normalize_schema(item, schemas)
-        elif key == "enum" and isinstance(item, list):
-            normalized[key] = sorted(item, key=lambda child: json.dumps(child, sort_keys=True))
         else:
-            normalized[key] = item
+            normalized[key] = _normalize_schema(item, schemas)
     return normalized
-
-
-def _model_shape(schema_value: object, schemas: Mapping[str, object], *, label: str) -> dict[str, object]:
-    schema = _mapping(schema_value, where=label)
-    properties = _mapping(schema.get("properties", {}), where=f"{label}.properties")
-    required_value = schema.get("required", [])
-    assert isinstance(required_value, list), f"Expected a list at {label}.required"
-    assert not any(not isinstance(name, str) for name in required_value), f"Expected string values at {label}.required"
-    return {
-        "properties": {name: _normalize_schema(value, schemas) for name, value in sorted(properties.items())},
-        "required": sorted(required_value),
-    }
 
 
 def _assert_catalog_matches_worker(openapi_path: Path, worker_module: object, worker_package: str) -> None:
@@ -102,12 +96,10 @@ def _assert_catalog_matches_worker(openapi_path: Path, worker_module: object, wo
     for event_name, api_model in API_EVENT_MODELS.items():
         assert api_model.__name__ in schemas, f"OpenAPI event catalog is missing {api_model.__name__}"
         worker_model = cast(type[BaseModel], getattr(worker_module, api_model.__name__))
-        api_shape = _model_shape(schemas[api_model.__name__], schemas, label=f"OpenAPI.{api_model.__name__}")
-        worker_shape = _model_shape(
-            worker_model.model_json_schema(),
-            {},
-            label=f"{worker_package}.{api_model.__name__}",
-        )
+        api_shape = _normalize_schema(schemas[api_model.__name__], schemas)
+        worker_schema = worker_model.model_json_schema()
+        worker_definitions = _mapping(worker_schema.get("$defs", {}), where=f"{worker_package}.$defs")
+        worker_shape = _normalize_schema(worker_schema, worker_definitions)
         assert api_shape == worker_shape, (
             f"Worker schema drift for {event_name}: API={api_shape!r}, worker={worker_shape!r}"
         )
