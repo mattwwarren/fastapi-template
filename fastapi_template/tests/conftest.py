@@ -28,13 +28,12 @@ from collections.abc import (
     Sequence,
 )
 
-# COPIER:PROFILE-INTEGRATION-END
-# COPIER:PROFILE-DEMO-BEGIN
-from contextlib import AbstractContextManager
-
 # COPIER:PROFILE-INTEGRATION-BEGIN
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
 from http import HTTPStatus
 
 # COPIER:PROFILE-DEMO-END
@@ -333,7 +332,7 @@ def provider_identity_factory(
 
 
 @pytest.fixture
-def count_identity_queries(engine: AsyncEngine) -> Callable[[], AbstractContextManager[dict[str, int]]]:
+def count_identity_queries(engine: AsyncEngine) -> Callable[[], contextlib.AbstractContextManager[dict[str, int]]]:
     """Count identity and membership SELECTs inside isolated measurement scopes."""
 
     @contextlib.contextmanager
