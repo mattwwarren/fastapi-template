@@ -296,6 +296,28 @@ def _assert_profile_readme_claims(destination: Path, profile: str) -> None:
     assert ("Authentication is intentionally excluded" in readme) is (profile not in INTEGRATION_PROFILES)
 
 
+def _assert_profile_guide_metrics(destination: Path, profile: str) -> None:
+    """Check that the guides list custom metrics only where core/metrics.py defines them."""
+    demo_metrics = {
+        "CONFIGURATION-GUIDE.md": (
+            "users_created_total",
+            "organizations_created_total",
+            "documents_uploaded_total",
+            "db_query_duration_seconds",
+        ),
+        "QUICKSTART.md": (
+            "users_created_total",
+            "organizations_created_total",
+            "documents_uploaded_total",
+            "Database query duration",
+        ),
+    }
+    for name, metrics in demo_metrics.items():
+        guide = (destination / name).read_text(encoding="utf-8")
+        for metric in metrics:
+            assert (metric in guide) is (profile in DEMO_PROFILES), f"{name}: {metric}"
+
+
 def _assert_profile_guide_imports(destination: Path, profile: str) -> None:
     """Check that no guide tells a profile to import a module it omits."""
     if profile in INTEGRATION_PROFILES:
@@ -503,6 +525,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_architecture(destination, profile)
     _assert_profile_readme_endpoints(destination, profile)
     _assert_profile_readme_claims(destination, profile)
+    _assert_profile_guide_metrics(destination, profile)
     _assert_profile_guide_imports(destination, profile)
     _assert_profile_summary(result, profile)
 

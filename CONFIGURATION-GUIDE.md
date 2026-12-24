@@ -534,11 +534,15 @@ curl http://localhost:8000/metrics
 ```
 
 **Metrics include**:
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - `users_created_total` - Total users created
 - `organizations_created_total` - Total organizations
 - `documents_uploaded_total` - File uploads
+<!-- COPIER:PROFILE-DEMO-END -->
 - `http_requests_duration_seconds` - Request latency
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - `db_query_duration_seconds` - Query duration
+<!-- COPIER:PROFILE-DEMO-END -->
 
 **Logging levels**:
 - `debug` - All messages (development default)

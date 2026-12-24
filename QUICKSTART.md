@@ -193,10 +193,12 @@ All create, read, update, and delete operations are logged with:
 **Access**: http://localhost:8000/metrics
 
 Metrics include:
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - User operations (users_created_total, users_updated_total)
 - Organization operations (organizations_created_total)
 - Document uploads (documents_uploaded_total)
 - Database query duration
+<!-- COPIER:PROFILE-DEMO-END -->
 - HTTP request latency
 
 ---
