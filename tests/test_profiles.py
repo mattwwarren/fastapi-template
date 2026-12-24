@@ -258,6 +258,25 @@ def _assert_profile_toctrees(destination: Path, profile: str) -> None:
         assert list((destination / "docs").glob(f"{entry}.*")), entry
 
 
+def _assert_profile_architecture(destination: Path, profile: str) -> None:
+    """Check that the architecture guide describes only shipped code."""
+    guide = (destination / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    integration_terms = (
+        "CurrentUserDep",
+        "CurrentUserFromHeaders",
+        "core/auth.py",
+        "core/http_client.py",
+        "realtime_schemas",
+        "realtime/",
+        "Socket.IO",
+    )
+    for term in integration_terms:
+        assert (term in guide) is (profile in INTEGRATION_PROFILES), term
+    assert ("api/admin.py" in guide) is (profile == "ory")
+    assert ("Tenant isolation" in guide) is (profile in DEMO_PROFILES)
+    assert ("RBAC" in guide) is (profile in DEMO_PROFILES)
+
+
 def _assert_profile_dependencies(destination: Path, profile: str) -> None:
     """Check generated package metadata and optional dependencies."""
     pyproject = tomllib.loads((destination / "pyproject.toml").read_text(encoding="utf-8"))
@@ -431,6 +450,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_runtime_source(package, profile)
     _assert_profile_postgres_references(destination, profile)
     _assert_profile_toctrees(destination, profile)
+    _assert_profile_architecture(destination, profile)
     _assert_profile_summary(result, profile)
 
 
