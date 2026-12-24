@@ -127,12 +127,13 @@ async def create_user(data: UserCreate, db: AsyncSession):
 - [ ] All async functions use `async def`
 - [ ] All async calls use `await`
 - [ ] Database sessions are `AsyncSession`
-- [ ] No blocking I/O in async functions
+- [ ] Apply [template async endpoint guidance](../../CLAUDE.md#async-endpoints-and-blocking-sdks): flag unexplained sync handlers and event-loop blocking; accept safely offloaded SDK calls
 - [ ] Parallel operations use `asyncio.gather()`
 - [ ] Error handling in async contexts
 - [ ] No sync database calls (`.query()`, `.all()`, etc.)
 - [ ] Sessions properly yielded from dependencies
+- [ ] Ask the user before proposing plain `def` when a wrapper blocks outside the handler or safe offloading is not possible
 
 ---
 
-Reference FastAPI async best practices and SQLAlchemy async documentation.
+Apply local guidance when upstream FastAPI advice conflicts; use FastAPI and SQLAlchemy async docs for context.

@@ -291,6 +291,36 @@ For production instance creation:
 - Proper async context manager usage
 - Session lifecycle management
 
+#### Async endpoints and blocking SDKs
+
+Use `async def` for endpoints by default, including those that call a synchronous SDK. This rule
+overrides upstream FastAPI skill advice to use plain `def` for blocking handlers: it keeps dispatch
+consistent, matches established async test patterns, and avoids per-endpoint handler choices.
+
+Prefer native async I/O. For a synchronous SDK, keep the endpoint async and offload only the blocking
+operation inside the provider. [`upload_document`](fastapi_template/api/documents.py#L94) awaits the
+storage service; [`GCSStorageService.upload`](fastapi_template/core/storage_providers.py#L927) wraps
+the GCS call like this:
+
+```python
+import asyncio
+
+await asyncio.to_thread(
+    blob.upload_from_string,
+    file_data,
+    content_type=content_type,
+)
+```
+
+Pass the callable and arguments separately so `to_thread` can run the call in a worker thread
+without blocking the event loop.
+
+Ask the user before switching to plain `def` when blocking work happens outside the handler or
+cannot safely run in a worker thread. The per-route SlowAPI wrapper in
+[`main.py`](fastapi_template/main.py#L265) blocks on Redis before the handler body, so offloading
+inside the handler cannot protect the event loop. Describe the constraint and ask before adding a
+similar exception.
+
 ### DevSpace Abstraction Layer
 
 **All cluster operations go through DevSpace or the devspace-mcp server. Raw kubectl/k3d/docker/helm commands are blocked by `.claude/settings.json` deny rules.**
