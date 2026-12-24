@@ -1496,6 +1496,9 @@ jobs:
 
   stack-contract:
     name: Validate generated FastAPI, React, and worker stack
+    # Publication must not depend on the live main of the sibling templates. In a
+    # reused workflow github.workflow names the caller, so the publisher skips this.
+    if: github.workflow == 'Validate Template'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout FastAPI candidate
