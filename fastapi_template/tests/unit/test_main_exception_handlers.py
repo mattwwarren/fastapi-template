@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.exceptions import RequestValidationError
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError, field_validator
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from fastapi_template.core.config import ConfigurationError, Settings
@@ -24,7 +24,31 @@ from fastapi_template.main import (
     validation_exception_handler,
     value_error_exception_handler,
 )
-from fastapi_template.models.user import MAX_NAME_LENGTH, UserCreate
+
+MAX_NAME_LENGTH = 64
+
+
+class ValidationProbe(BaseModel):
+    """Local validation contract for response redaction coverage."""
+
+    email: str
+    name: str
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        if "@" not in value:
+            message = "Email must contain @"
+            raise ValueError(message)
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        if len(value) > MAX_NAME_LENGTH:
+            message = f"Name must be {MAX_NAME_LENGTH} characters or fewer"
+            raise ValueError(message)
+        return value
 
 
 def _invalid_user_validation() -> tuple[ValidationError, str, str]:
@@ -32,7 +56,7 @@ def _invalid_user_validation() -> tuple[ValidationError, str, str]:
     invalid_name = "RejectedSensitiveName-" + ("x" * MAX_NAME_LENGTH)
 
     with pytest.raises(ValidationError) as exc_info:
-        UserCreate(email=invalid_email, name=invalid_name)
+        ValidationProbe(email=invalid_email, name=invalid_name)
 
     errors = exc_info.value.errors()
     assert len(errors) == 2

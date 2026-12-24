@@ -19,6 +19,8 @@ _exclude:
   - "{% if _copier_operation == 'copy' %}_tasks.py{% endif %}"
   - "scripts/templatize.sh"
   - "tests/test_tasks.py"
+  - "tests/test_profiles.py"
+  - "scripts/template_profiles.py"
   - "INSTANCES.md"
   - "docs/type-checker-comparison.md"
   - ".cw"
@@ -52,94 +54,103 @@ description:
   help: "Brief project description"
   default: "A FastAPI microservice"
 
-port:
-  type: int
-  help: "Development server port"
-  default: 8000
-  validator: "{% if port < 1024 or port > 65535 %}Port must be 1024-65535{% endif %}"
-
-auth_enabled:
-  type: bool
-  help: "Enable authentication middleware? (Requires auth provider configuration)"
-  default: false
-
-auth_provider:
+profile:
   type: str
   help: |
-    Authentication provider:
-      - none: No authentication (public API)
-      - ory: Ory (open source, self-hosted)
-      - auth0: Auth0 (commercial SaaS)
-      - keycloak: Keycloak (open source)
-      - cognito: AWS Cognito (AWS managed)
-  default: none
+    Which application profile should Copier generate?
+      - minimal: FastAPI and PostgreSQL essentials without demo data, authentication or tenant isolation. Protect exposed endpoints at the network edge.
+      - standalone (default): One shared workspace without sign-in. Everyone has the same MEMBER access to read shared data and upload documents. Restrict access at the network edge.
+      - external: Demo APIs and realtime with an external identity provider. Tenant isolation is enabled with no anonymous fallback. Configure authentication middleware and provider trust manually before deployment.
+      - ory: The external profile with bundled Ory infrastructure and admin endpoints. Tenant isolation is enabled with no anonymous fallback. Configure authentication middleware and gateway trust manually and block public access to admin endpoints.
+    Generating a project does not secure a deployment.
+  # _copier_operation is not available to questions; only updates set overwrite.
+  default: >-
+    {%- set previous = _external_data.previous if _copier_conf.overwrite else {} -%}
+    {%- if auth_enabled is defined or multi_tenant is defined or (previous and not previous.get('profile')) -%}
+    {%- else -%}
+    standalone
+    {%- endif -%}
   choices:
-    - none
+    - minimal
+    - standalone
+    - external
     - ory
-    - auth0
-    - keycloak
-    - cognito
-  when: "{{ auth_enabled }}"
+  validator: >-
+    {%- set previous = _external_data.previous if _copier_conf.overwrite else {} -%}
+    {%- if profile not in ['minimal', 'standalone', 'external', 'ory'] -%}
+    Choose minimal, standalone, external, ory; existing projects must select a compatible profile explicitly.
+    {%- elif previous.get('profile') -%}
+      {%- if profile != previous.get('profile') -%}
+    Profile changes are not supported by in-place updates; generate a separate project and migrate data deliberately.
+      {%- endif -%}
+    {%- elif previous -%}
+      {%- set old_auth = previous.get('auth_enabled') in [true, 'true', 'True', 1] -%}
+      {%- set old_isolated = previous.get('multi_tenant') in [true, 'true', 'True', 1] -%}
+      {%- if old_auth or old_isolated -%}
+        {%- if previous.get('auth_provider') == 'ory' and profile != 'ory' -%}
+    This legacy project used Ory; choose ory to keep its deployment files and admin webhooks.
+        {%- elif profile not in ['external', 'ory'] -%}
+    This legacy project used authentication or tenant isolation; choose external or ory.
+        {%- endif -%}
+      {%- elif 'auth_enabled' in previous or 'multi_tenant' in previous -%}
+        {%- if profile != 'standalone' -%}
+    This legacy public demo project can update only to standalone. Create a new minimal project separately.
+        {%- endif -%}
+      {%- else -%}
+    Legacy profile compatibility cannot be determined from the saved answers; generate a new project or restore the original answers file.
+      {%- endif -%}
+    {%- endif -%}
 
-multi_tenant:
-  type: bool
-  help: "Enable multi-tenant isolation? (Requires authentication)"
-  default: "{{ auth_enabled }}"
+_external_data:
+  previous: "{{ _copier_conf.answers_file }}"
 
-storage_provider:
-  type: str
-  help: |
-    Storage provider for file uploads:
-      - local: Local filesystem (development)
-      - s3: AWS S3 (production)
-      - azure: Azure Blob Storage (production)
-      - gcs: Google Cloud Storage (production)
-  default: local
-  choices:
-    - local
-    - s3
-    - azure
-    - gcs
-
-cors_origins:
-  type: str
-  help: "CORS allowed origins (comma-separated, e.g., 'http://localhost:3000')"
-  default: "http://localhost:3000"
-
-enable_metrics:
-  type: bool
-  help: "Enable Prometheus metrics endpoint at /metrics?"
-  default: true
-
-enable_activity_logging:
-  type: bool
-  help: "Enable activity logging for audit trails?"
-  default: true
+_message_before_update: >-
+  Profiles cannot be changed by an update. A project generated before profiles existed:
+  existing projects must select a compatible profile explicitly with --data profile=NAME
+  (ory if its provider was Ory, external or ory if it otherwise used authentication or
+  tenant isolation, otherwise standalone).
 
 _tasks:
   - [python3, "{{ _copier_conf.src_path }}/_tasks.py"]
 
-_message_after: |
+_message_after_copy: &summary |
 
   🎉 Project {{ project_name }} generated successfully!
 
   Quick Start:
     1. Edit .env - Set DATABASE_URL to your PostgreSQL connection
-    2. Start development server:
-       cd {{ _copier_conf.dst_path }}
+    2. cd {{ _copier_conf.dst_path }}
+  {% if profile != 'minimal' %}
+    3. Run uv run alembic upgrade head before starting the server.
+    4. Start development server:
        uv run fastapi dev {{ project_slug }}/main.py
-    3. View API docs: http://localhost:{{ port }}/docs
+    5. View API docs: http://localhost:8000/docs
+  {% else %}
+    3. Start development server:
+       uv run fastapi dev {{ project_slug }}/main.py
+    4. View API docs: http://localhost:8000/docs
+  {% endif %}
 
   Configuration Summary:
-    • Authentication: {{ 'Enabled (' + auth_provider + ')' if auth_enabled else 'Disabled' }}
-    • Multi-tenant: {{ 'Enabled' if multi_tenant else 'Disabled' }}
-    • Storage: {{ storage_provider }}
-    • Metrics: {{ 'Enabled at /metrics' if enable_metrics else 'Disabled' }}
-    • Activity Logging: {{ 'Enabled' if enable_activity_logging else 'Disabled' }}
+    • Profile: {{ profile }}
+    • Development port: 8000
+    • Metrics: Enabled at /metrics by default
+  {% if profile == 'minimal' %}    • Application: FastAPI and PostgreSQL essentials without demo tables or APIs.
+    • Access: No authentication or tenant isolation. Protect exposed endpoints at the network edge.
+  {% elif profile == 'standalone' %}    • Application: Shared workspace (default) with local storage and activity logging enabled by default.
+    • Access: No sign-in. Everyone shares one MEMBER identity and can read shared data and upload documents. Other writes are denied. Restrict access at the network edge.
+  {% elif profile == 'external' %}    • Application: Demo APIs and realtime with an external identity provider. Ory infrastructure is omitted.
+    • Access: Tenant isolation is enabled with no anonymous fallback. Configure authentication middleware and provider trust manually before deployment.
+  {% elif profile == 'ory' %}    • Application: Demo APIs and realtime with bundled Ory infrastructure and admin endpoints.
+    • Access: Tenant isolation is enabled with no anonymous fallback. Configure authentication middleware and gateway trust manually before deployment. Block public access to /_admin.
+  {% endif %}    • Security: Generating a project does not secure a deployment.
 
   Next Steps:
     • Review QUICKSTART.md for detailed setup instructions
     • See CONFIGURATION-GUIDE.md for advanced configuration
-    • Check docs/TENANT_ISOLATION.md if using multi-tenant mode
+  {% if profile != 'minimal' %}    • Check docs/TENANT_ISOLATION.md for tenant behavior
+  {% endif %}
 
   Happy coding! 🚀
+
+_message_after_update: *summary

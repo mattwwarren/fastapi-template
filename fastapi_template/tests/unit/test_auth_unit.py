@@ -26,7 +26,6 @@ from fastapi import HTTPException
 from fastapi_template.core.auth import (
     AuthMiddleware,
     AuthProviderType,
-    CurrentUser,
     TokenValidationError,
     _decode_jwt_with_key,
     _extract_token_kid,
@@ -46,6 +45,7 @@ from fastapi_template.core.auth import (
     verify_gateway_token,
     verify_token,
 )
+from fastapi_template.models.shared import CurrentUser
 
 if TYPE_CHECKING:
     from collections.abc import Generator

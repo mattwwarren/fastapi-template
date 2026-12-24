@@ -4,8 +4,19 @@ from datetime import datetime
 from typing import ClassVar
 from uuid import UUID
 
-from pydantic import ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlmodel import SQLModel
+
+
+class CurrentUser(BaseModel):
+    """Authenticated user context extracted from a trusted request identity."""
+
+    id: UUID = Field(..., description="User ID from token 'sub' claim")
+    email: str = Field(..., description="User email from token claims")
+    organization_id: UUID | None = Field(default=None, description="Organization/tenant ID from token claims")
+
+    # Contains PII (email) -- see ARCHITECTURE.md Invariant 10; enforced in cache_set
+    pii: ClassVar[bool] = True
 
 
 class OrganizationInfo(SQLModel):

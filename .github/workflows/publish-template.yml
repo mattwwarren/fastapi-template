@@ -157,8 +157,7 @@ jobs:
           ```bash
           copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-project \
             --data project_name="My API Service" \
-            --data auth_enabled=true \
-            --data auth_provider=ory
+            --data profile=ory
           ```
 
           ## Template Variables

@@ -35,7 +35,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Annotated, Any, ClassVar, cast
+from typing import Annotated, Any, cast
 from uuid import UUID
 
 import httpx
@@ -43,17 +43,24 @@ import jwt
 import jwt.algorithms
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from fastapi import Depends, Header, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
-from fastapi_template.core.config import Settings, injected_settings, settings
+from fastapi_template.core.config import (
+    Settings,
+    gateway_trust_configured,
+    gateway_trust_values,
+    injected_settings,
+    settings,
+)
 from fastapi_template.core.exemptions import is_exempt_path
 from fastapi_template.core.http_client import http_client
 from fastapi_template.core.logging import get_logging_context
 from fastapi_template.db.session import get_session
+from fastapi_template.models.shared import CurrentUser
 from fastapi_template.services.membership_service import is_user_member
 from fastapi_template.services.user_service import get_user_by_kratos_identity_id
 
@@ -98,26 +105,6 @@ class GatewayTokenFailure(StrEnum):
     INVALID_SIGNATURE = "invalid_signature"
     INVALID = "invalid_token"
     INVALID_SUBJECT = "invalid_subject"
-
-
-class CurrentUser(BaseModel):
-    """Authenticated user context extracted from JWT token.
-
-    This model represents the authenticated user for the current request.
-    It's populated by the auth middleware and available via dependency injection.
-
-    Attributes:
-        id: Unique user identifier (from 'sub' claim)
-        email: User email address (from 'email' claim)
-        organization_id: Tenant/organization ID (from 'org_id' claim)
-    """
-
-    id: UUID = Field(..., description="User ID from token 'sub' claim")
-    email: str = Field(..., description="User email from token claims")
-    organization_id: UUID | None = Field(default=None, description="Organization/tenant ID from token claims")
-
-    # Contains PII (email) -- see ARCHITECTURE.md Invariant 10; enforced in cache_set
-    pii: ClassVar[bool] = True
 
 
 class TokenValidationError(Exception):
@@ -165,21 +152,6 @@ def _gateway_error(reason: GatewayTokenFailure) -> GatewayVerificationError:
 
 class JWKSValidationError(ValueError):
     """Raised when a JWKS response does not have the expected outer shape."""
-
-
-def _gateway_trust_values(configuration: Settings | None = None) -> tuple[str | None, str | None, str | None]:
-    """Return gateway trust settings without consulting provider settings."""
-    selected = configuration if configuration is not None else settings
-    return (
-        getattr(selected, "oathkeeper_jwks_url", None),
-        getattr(selected, "oathkeeper_issuer", None),
-        getattr(selected, "oathkeeper_audience", None),
-    )
-
-
-def gateway_trust_configured(configuration: Settings | None = None) -> bool:
-    """Whether all settings needed to validate Oathkeeper tokens are present."""
-    return all(isinstance(value, str) and bool(value.strip()) for value in _gateway_trust_values(configuration))
 
 
 def _extract_bearer_token(authorization_header: str | None) -> str | None:
@@ -791,7 +763,7 @@ def _gateway_logging_context() -> dict[str, str]:
 
 
 def _gateway_trust_config(configuration: Settings | None = None) -> tuple[str, str, str]:
-    values = _gateway_trust_values(configuration)
+    values = gateway_trust_values(configuration)
     if not all(isinstance(value, str) and value.strip() for value in values):
         raise _gateway_error(GatewayTokenFailure.TRUST_NOT_CONFIGURED)
     jwks_url, issuer, audience = values

@@ -25,9 +25,15 @@ using the template as the foundation for new services.
    :caption: Configuration
 
    configuration
-   TENANT_ISOLATION
    DATABASE_POOLING
 
+.. COPIER:PROFILE-DEMO-BEGIN
+.. toctree::
+   :maxdepth: 2
+
+   TENANT_ISOLATION
+
+.. COPIER:PROFILE-DEMO-END
 .. toctree::
    :maxdepth: 2
    :caption: Operations
@@ -36,15 +42,32 @@ using the template as the foundation for new services.
    PRODUCTION_CHECKLIST
    alerting_rules
    metrics
+
+.. COPIER:PROFILE-DEMO-BEGIN
+.. toctree::
+   :maxdepth: 2
+
    activity_logging
 
+.. COPIER:PROFILE-DEMO-END
 .. toctree::
    :maxdepth: 2
    :caption: Features
 
-   background_jobs
-   caching
    resilience_patterns
+
+.. COPIER:PROFILE-DEMO-BEGIN
+.. toctree::
+   :maxdepth: 2
+
+   caching
+
+.. COPIER:PROFILE-DEMO-END
+.. COPIER:PROFILE-INTEGRATION-BEGIN
+.. toctree::
+   :maxdepth: 2
+
+   background_jobs
    service_integration_patterns
 
 .. toctree::
@@ -55,6 +78,7 @@ using the template as the foundation for new services.
    implementing_log_archival
    implementing_reports
 
+.. COPIER:PROFILE-INTEGRATION-END
 .. toctree::
    :maxdepth: 2
    :caption: API Reference
@@ -66,4 +90,10 @@ using the template as the foundation for new services.
    :caption: Troubleshooting
 
    troubleshooting
+
+.. COPIER:PROFILE-DEMO-BEGIN
+.. toctree::
+   :maxdepth: 2
+
    testing_external_services
+.. COPIER:PROFILE-DEMO-END

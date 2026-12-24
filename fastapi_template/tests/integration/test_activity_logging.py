@@ -13,10 +13,24 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from httpx import AsyncClient
-from sqlalchemy import Connection, event, select
+
+# COPIER:PROFILE-INTEGRATION-END
+from sqlalchemy import (
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    Connection,
+    event,
+    # COPIER:PROFILE-INTEGRATION-END
+    select,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from sqlalchemy.orm import Mapper
+
+# COPIER:PROFILE-INTEGRATION-END
 from sqlmodel import col
 
 from fastapi_template.core.activity_logging import (
@@ -24,7 +38,11 @@ from fastapi_template.core.activity_logging import (
     log_activity_decorator,
 )
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.models.user import User
+
+# COPIER:PROFILE-INTEGRATION-END
 
 
 class TestLogActivityDisabled:
@@ -398,6 +416,7 @@ class TestLogActivityDecorator:
         # No activity logged because session was not passed
         assert activity is None
 
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("reset_db", "default_auth_user_in_org")
     async def test_create_user_and_activity_roll_back_when_activity_commit_fails(
@@ -494,3 +513,6 @@ class TestLogActivityDecorator:
             and record.__dict__.get("email") == email
         ]
         assert len(welcome_events) == 1
+
+
+# COPIER:PROFILE-INTEGRATION-END

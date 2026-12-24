@@ -66,7 +66,7 @@ async def _assert_lifespan_runs_without_tracing(app: FastAPI) -> None:
 async def test_tracing_noop_when_otel_disabled_and_extra_absent(
     database_url: str,
 ) -> None:
-    app = _build_probe_app(Settings(DATABASE_URL=database_url, ENFORCE_TENANT_ISOLATION=True, OTEL_ENABLED=False))
+    app = _build_probe_app(Settings(DATABASE_URL=database_url, OTEL_ENABLED=False))
 
     await _assert_lifespan_runs_without_tracing(app)
 
@@ -76,7 +76,7 @@ async def test_tracing_noop_when_otel_enabled_unset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("OTEL_ENABLED", raising=False)
-    default_settings = Settings(DATABASE_URL=database_url, ENFORCE_TENANT_ISOLATION=True)
+    default_settings = Settings(DATABASE_URL=database_url)
     assert default_settings.otel_enabled is False
     app = _build_probe_app(default_settings)
 

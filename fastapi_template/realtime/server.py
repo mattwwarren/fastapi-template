@@ -11,7 +11,7 @@ import socketio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from fastapi_template.core import auth as auth_core
-from fastapi_template.core.config import Settings, settings
+from fastapi_template.core.config import Settings, gateway_trust_configured, settings
 from fastapi_template.services import user_service
 
 LOGGER = logging.getLogger(__name__)
@@ -294,7 +294,7 @@ def _register_handlers(
         auth: dict[str, Any] | None = None,
     ) -> bool | None:
         """Handle client connection with JWT auth."""
-        if auth_core.gateway_trust_configured(configuration):
+        if gateway_trust_configured(configuration):
             has_authorization, authorization, duplicate_authorization = _authorization_from_environ(environ)
             if has_authorization:
                 token = auth_core._extract_bearer_token(authorization) if not duplicate_authorization else None

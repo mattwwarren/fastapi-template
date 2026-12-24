@@ -29,7 +29,6 @@ from fastapi_template.core import tenants as tenants_module
 from fastapi_template.core.auth import (
     AuthMiddleware,
     AuthProviderType,
-    CurrentUser,
     CurrentUserFromHeaders,
     OptionalUserFromHeaders,
     TokenValidationError,
@@ -42,6 +41,7 @@ from fastapi_template.core.config import settings as app_settings
 from fastapi_template.core.tenants import TenantIsolationMiddleware
 from fastapi_template.db.session import get_session
 from fastapi_template.models.organization import Organization
+from fastapi_template.models.shared import CurrentUser
 from fastapi_template.models.user import User
 from fastapi_template.tests.conftest import remove_auth_middleware
 

@@ -15,6 +15,7 @@ OpenTelemetry Auto-Instrumentation:
         pip install opentelemetry-distro opentelemetry-exporter-prometheus
         opentelemetry-instrument python -m uvicorn fastapi_template.main:app
 
+# COPIER:PROFILE-DEMO-BEGIN
 Business Domain Metrics:
     This module defines CUSTOM metrics for application-specific operations that
     are not covered by auto-instrumentation. These track business logic events,
@@ -77,9 +78,11 @@ Usage Examples:
         action="delete"
     ).inc()
 
+# COPIER:PROFILE-DEMO-END
 Viewing Metrics:
     Metrics are exposed at GET /metrics in Prometheus exposition format.
 
+# COPIER:PROFILE-DEMO-BEGIN
     Example output:
         # HELP users_created_total Total number of users created
         # TYPE users_created_total counter
@@ -92,10 +95,19 @@ Viewing Metrics:
         database_query_duration_seconds_bucket{query_type="select",le="0.01"} 456
         database_query_duration_seconds_sum{query_type="select"} 12.34
         database_query_duration_seconds_count{query_type="select"} 500
+# COPIER:PROFILE-DEMO-END
 """
 
-from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
+from prometheus_client import (
+    # COPIER:PROFILE-DEMO-BEGIN
+    Counter,
+    Gauge,
+    Histogram,
+    # COPIER:PROFILE-DEMO-END
+    make_asgi_app,
+)
 
+# COPIER:PROFILE-DEMO-BEGIN
 # Business domain metrics (HTTP metrics come from OpenTelemetry auto-instrumentor)
 users_created_total = Counter(
     "users_created_total",
@@ -165,5 +177,6 @@ cache_operation_duration_seconds = Histogram(
     ["operation"],
     buckets=[0.001, 0.005, 0.01, 0.05, 0.1, 0.5],
 )
+# COPIER:PROFILE-DEMO-END
 
 metrics_app = make_asgi_app()

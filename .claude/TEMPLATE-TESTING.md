@@ -60,10 +60,10 @@ test -z "$(git remote)"
 uv sync --locked --dev
 ```
 
-For the non-default `auth-ory` copy, use a second empty project directory, select `--vcs-ref HEAD`, and add these arguments to `copier copy`:
+For every other row, use a new empty project directory, select `--vcs-ref HEAD`, and add the row's profile argument to `copier copy` (`minimal`, `external` for `auth-auth0`, `ory` for `auth-ory`):
 
 ```bash
---data auth_enabled=true --data auth_provider=ory
+--data profile=ory
 ```
 
 Use an empty generated directory and isolated `UV_CACHE_DIR` for each copy. Keep `VIRTUAL_ENV` and `UV_PROJECT_ENVIRONMENT` unset from `copier copy` through the generated project's checks. The normal Copier tasks must run; do not use `--skip-tasks`.
@@ -76,7 +76,7 @@ Use an empty generated directory and isolated `UV_CACHE_DIR` for each copy. Keep
 
 Use the fresh-copy sequence above to templatize the candidate, create a local committed Copier source, and copy into an empty temporary directory with trusted tasks enabled. It never supplies a remote to the generated project.
 
-The CI matrix retains default, auth-single-tenant, auth-disabled-isolated, auth-ory, and auth-auth0. The default variant copies the previous local ref and updates to the candidate; the other variants copy the candidate directly. Default and auth-ory run the complete unit and integration gates.
+The CI matrix has one row per profile: `default` (standalone), `minimal`, `auth-auth0` (external) and `auth-ory` (ory). The default row copies the previous local ref and updates to the candidate; the others copy the candidate directly. Every row runs the full gates, image build, migrations and a read-only boot. `tests/test_profiles.py` checks the rendered contract of each profile and needs `TEMPLATE_PATH` set to the committed templatized source.
 
 ### Phase 2: Environment Setup
 

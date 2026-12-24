@@ -25,13 +25,14 @@ which features ship enabled.
   for `project_name` unless supplied with `--data project_name=...`, then
   derives `project_slug` from it.
 
-Copier variables (`copier.yaml`) gate features rather than change
-architecture: `auth_enabled`/`auth_provider` (Ory, Auth0, Keycloak, Cognito),
-`multi_tenant`, `storage_provider` (local, S3, Azure, GCS),
-`enable_metrics`, `enable_activity_logging`. In the runnable template the
-authenticated middleware examples remain commented out in `main.py`. Eligible
-auth-disabled generated projects register tenant middleware for the shared
-default actor; authenticated and explicitly isolated projects omit that path.
+One Copier question, `profile` (`minimal`, `standalone`, `external`, `ory`),
+selects features; the other questions are project metadata.
+`scripts/template_profiles.py` turns `COPIER:PROFILE-*` markers and its path
+lists into Jinja during templatization. Demo features ship in every profile but
+`minimal`; provider authentication and realtime ship in `external` and `ory`;
+admin endpoints and Ory infrastructure ship only in `ory`. In the runnable
+template the authenticated middleware examples remain commented out in
+`main.py`.
 
 <!-- COPIER:MAINTAINER-END -->
 
@@ -75,21 +76,36 @@ weight:
 
 - `fastapi_template/main.py` — app factory, lifespan, middleware stack,
   global exception handlers
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+- `fastapi_template/api/` — health and ping routers, composed in
+  `api/routes.py`
+- `fastapi_template/models/` — `base.py` defines `TimestampedTable`
+- `fastapi_template/db/` — engine/session factories, retry decorator,
+  `base.py` model registry for Alembic
+- `fastapi_template/core/` — configuration, logging, metrics, tracing,
+  pagination
+<!-- COPIER:PROFILE-MINIMAL-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - `fastapi_template/api/` — one router per resource (`organizations`,
-  `users`, `memberships`, `documents`, `health`, `ping`,
-  `realtime_schemas`), composed in `api/routes.py`; `api/admin.py` is the
-  internal-only `/_admin` surface
+  `memberships`, `documents`, `health`, `ping`), composed in `api/routes.py`
 - `fastapi_template/services/` — CRUD/business helpers per resource
 - `fastapi_template/models/` — SQLModel tables and schemas; `base.py`
   defines `TimestampedTable`; `shared.py` holds cross-resource schemas to
   break circular imports
 - `fastapi_template/db/` — engine/session factories, retry decorator,
   `base.py` model registry for Alembic
-- `fastapi_template/core/` — cross-cutting subsystems (auth, tenants,
-  permissions, logging, metrics, storage, activity logging, background
-  tasks, HTTP client, pagination)
+- `fastapi_template/core/` — cross-cutting subsystems (tenants, permissions,
+  logging, metrics, storage, activity logging, pagination)
 - `fastapi_template/cache/` — Redis caching package
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+- `users` and `realtime_schemas` routers in `api/`; `core/auth.py`,
+  `core/background_tasks.py` and `core/http_client.py`
 - `fastapi_template/realtime/` — Socket.IO server, event contracts
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+- `fastapi_template/api/admin.py` — the internal-only `/_admin` surface
+<!-- COPIER:PROFILE-ORY-END -->
 - `alembic/` — migrations (generated artifacts, never hand-edited)
 - `k8s/`, `devspace.yaml`, `Dockerfile` — deployment surface
 
@@ -112,11 +128,19 @@ or module-level settings.
 2. **Create DB engine + session maker into `app.state`** — pool settings come
    from `PoolConfig` (a frozen, validated Pydantic model). Connectivity is
    verified with `SELECT 1`; startup aborts if the database is unreachable.
-3. **Mount Socket.IO** at `/ws` (`realtime/server.py`).
-4. **Create Redis client** — optional; if `REDIS_URL` is unset or Redis is
-   unreachable, cache operations degrade to silent no-ops.
-5. On shutdown: dispose the engine pool, close Redis.
+3. On shutdown: dispose the engine pool.
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+After the database check, the lifespan also creates the optional Redis client
+and closes it on shutdown. If `REDIS_URL` is unset or Redis is unreachable,
+cache operations degrade to silent no-ops.
+
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+After the database check, the lifespan also mounts
+Socket.IO at `/ws` (`realtime/server.py`).
+
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 `db/session.py` also keeps module-level `engine` / `async_session_maker`
 globals for background work without an HTTP request context. HTTP and websocket
 sessions come from the maker created by the current app lifespan at
@@ -140,31 +164,25 @@ Verified request flow for the active stack:
 3. **CORSMiddleware** — explicit method/header lists, configured origins
 4. Route handler, with dependencies injected
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 **AuthMiddleware** (JWT validation for Ory/Auth0/Keycloak/Cognito, populates
-`request.state.user`) remains a documented manual integration. Ordinary
-**TenantIsolationMiddleware** (gated on `multi_tenant`, requires auth) also
-remains a documented manual integration. Eligible generated auth-disabled
-single-tenant projects register that middleware automatically for their
-server-created shared actor. Beware the reverse-execution rule when placing
-authenticated middleware: the narrative comments in `main.py` describe the
-intended order (logging → auth → tenant), which requires adding them in the
-opposite order.
+`request.state.user`) and **TenantIsolationMiddleware** (requires auth) are
+documented manual integrations. Beware the reverse-execution rule when placing
+them: the narrative comments in `main.py` describe the intended order (logging
+→ auth → tenant), which requires adding them in the opposite order.
 
-### Auth-disabled single-tenant mode
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+### Standalone shared workspace
 
-Fresh Copier output with `auth_enabled=false` and `multi_tenant=false` sets
-`PUBLIC_SINGLE_TENANT=true`, `AUTH_PROVIDER_TYPE=none`, and
-`ENFORCE_TENANT_ISOLATION=false`. Existing `.env` files are preserved by
-Copier updates, so an existing deployment must opt in explicitly (see below). Projects
-with authentication enabled or explicit tenant isolation do not contain the
-shared-actor service, startup wiring, tenant fallback, route checks, or its
-integration test.
+The standalone profile sets `PUBLIC_SINGLE_TENANT=true` and
+`ENFORCE_TENANT_ISOLATION=false` and registers tenant middleware for one shared
+actor. Existing `.env` files are preserved by Copier updates.
 
 Public mode is active wherever the rendered `.env` file is loaded, such as a
 local `uv run` or pytest from the project root. Container, DevSpace and
 Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
-`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
-variables there.
+`ENFORCE_TENANT_ISOLATION=false` as environment variables there.
 
 After migrations, startup uses a PostgreSQL transaction to insert a reserved
 unlinked user (`shared-actor@example.com`), a `Standalone workspace`, and one
@@ -186,33 +204,24 @@ authorization snapshot even if another membership is granted concurrently.
 This mode is intended for local or standalone use and is unsuitable for
 multi-user deployments.
 
-`PUBLIC_SINGLE_TENANT=false` opts out in an eligible generated project.
-`multi_tenant=true` preserves isolated behavior and removes this code at
-generation. Complete Oathkeeper JWT trust settings disable the public path
-even when the provider is `none`; partial trust settings remain configuration
-errors. The shared actor provides tenant context, never an authenticated
-principal, so `CurrentUserDep` and other principal dependencies still require
-authentication middleware and a real user.
+`PUBLIC_SINGLE_TENANT=false` opts out. Complete Oathkeeper JWT trust settings
+disable the public path; partial trust settings remain configuration errors. The
+shared actor provides tenant context, never an authenticated principal, so
+principal dependencies still require authentication and a real user.
 
-An existing project cannot opt in by adding the key alone: builds generated with
-authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
-startup rejects unknown `.env` keys (`extra_forbidden`). First run
-`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
-`.copier-answers.yml`; otherwise regenerate the project), then add
-`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
-`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
-build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
-`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
-database after opting out.
-
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ### Standard endpoint dependencies
 
 - `SessionDep` — request-scoped `AsyncSession`
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - `CurrentUserDep` / `CurrentUserFromHeaders` — authenticated principal
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 - `TenantDep` — tenant context (see below)
 - `ParamsDep` — pagination params (`fastapi-pagination`; list endpoints
   return `Page` with stable `created_at` ordering)
 
+<!-- COPIER:PROFILE-DEMO-END -->
 ### Error contract
 
 Global exception handlers in `main.py` guarantee a uniform error envelope:
@@ -226,30 +235,38 @@ Global exception handlers in `main.py` guarantee a uniform error envelope:
 - Anything else → 500 `INTERNAL_ERROR`, fully logged server-side, sanitized
   message to the client
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ## Security model
 
-Three layers, each fail-closed:
+Each layer is fail-closed:
 
-1. **Authentication** (`core/auth.py`) — JWT middleware + dependencies;
-   provider-agnostic via configuration. The Ory gateway variant has two
-   separate backend contracts: HTTP `CurrentUserFromHeaders` consumes
-   Oathkeeper identity headers, while the optional `AuthMiddleware` validates
-   bearer JWTs. Header dependencies are not JWT middleware.
-2. **Tenant isolation** (`core/tenants.py`) — deny by default: endpoints
-   opt into tenant context via `TenantDep`; services apply
-   `add_tenant_filter` to queries; public endpoints must be explicitly
-   listed. Missing tenant context returns 401/403, never data.
-3. **RBAC** (`core/permissions.py`) — role hierarchy OWNER > ADMIN > MEMBER
-   within an organization; `require_role(...)` dependency factory for
-   dangerous operations.
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+- **Authentication** (`core/auth.py`) — JWT middleware + dependencies;
+  provider-agnostic via configuration. The Ory gateway variant has two
+  separate backend contracts: HTTP `CurrentUserFromHeaders` consumes
+  Oathkeeper identity headers, while the optional `AuthMiddleware` validates
+  bearer JWTs. Header dependencies are not JWT middleware.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+- **Tenant isolation** (`core/tenants.py`) — deny by default: endpoints
+  opt into tenant context via `TenantDep`; services apply
+  `add_tenant_filter` to queries; public endpoints must be explicitly
+  listed. Missing tenant context returns 401/403, never data.
+- **RBAC** (`core/permissions.py`) — role hierarchy OWNER > ADMIN > MEMBER
+  within an organization; `require_role(...)` dependency factory for
+  dangerous operations.
 
+<!-- COPIER:PROFILE-ORY-BEGIN -->
 The `/_admin` routers (webhooks for Kratos/Oathkeeper, internal lookups) are
 **not** protected in-app — they must be blocked at the edge (Traefik /
-Oathkeeper rules in `k8s/`). The same applies to `/metrics`.
+Oathkeeper rules in `k8s/`).
+
+<!-- COPIER:PROFILE-ORY-END -->
+`/metrics` is **not** protected in-app; block it at the edge.
 
 Tenant scoping is threaded **explicitly** everywhere (cache keys, queries,
 storage paths); there is deliberately no ambient/implicit tenant detection.
 
+<!-- COPIER:PROFILE-DEMO-END -->
 ## Data layer
 
 - **SQLModel** models double as tables and schemas, following the
@@ -269,7 +286,7 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
 - **N+1 discipline:** relationship expansion happens as explicit follow-up
   queries (batch functions for lists), not ORM eager-loading.
 
-## Cross-cutting subsystems (`core/`, `cache/`, `realtime/`)
+## Cross-cutting subsystems
 
 - **Observability** — ECS JSON logging configured solely by
   `core/logging.yaml`; ContextVar-based request context; Prometheus metrics
@@ -277,13 +294,16 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
   (counters/histograms recorded in services), designed to coexist with
   OpenTelemetry auto-instrumentation. Grafana dashboard and alerting rules
   ship in `k8s/` / `docs/`.
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - **Caching** (`cache/`) — Redis with tenant-isolated key building
   (`build_cache_key(..., organization_id=...)`), explicit
   `cache_get`/`cache_set`/`cache_delete`, a `@cached` decorator, and
   serialization helpers. Optional by construction: no Redis → no-ops.
   Caching is not a data-classification boundary by default — see
   Invariant 10.
+<!-- COPIER:PROFILE-DEMO-END -->
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Oathkeeper identity and realtime tenant selection
 
 Browsers send the Ory session cookie to Oathkeeper. Its `id_token` mutator
@@ -328,9 +348,11 @@ fastapi-template#124.
   `REDIS_URL` is set, in-memory otherwise. Event payloads are typed
   contracts (`realtime/contracts.py`) and their JSON schemas are exposed via
   the `realtime_schemas` API for frontend codegen.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - **Storage** (`core/storage.py`, `core/storage_providers.py`) — provider
   abstraction (protocol + factory) over local/S3/Azure/GCS, selected by the
-  `storage_provider` Copier variable; provider SDKs are optional
+  `STORAGE_PROVIDER` setting; provider SDKs are optional
   dependencies. The `documents` API is the reference consumer.
 - **Activity logging** (`core/activity_logging.py`) — audit trail via
   `@log_activity_decorator` on endpoints; the wrapper commits staged activity
@@ -338,14 +360,19 @@ fastapi-template#124.
   for the caller to commit; fire-and-forget logging uses its own transaction.
   Structured activity events include nullable `request_id`, `user_id`, and
   `org_id` context; staging events do not claim a successful commit.
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - **Background work** (`core/background_tasks.py`) — FastAPI `BackgroundTasks`
   for work that must follow a successful response commit, plus fire-and-forget
   `asyncio.create_task` patterns with logging context; distributed queues
   (Celery/RQ) are documented but out of scope — that's what `worker-template`
   is for.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - **Cross-service HTTP** (`core/http_client.py`) — shared async httpx client
   factory; integration examples live as commented reference implementations
   with docs in `docs/service_integration_patterns.md`.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 ## Testing architecture
 
@@ -361,11 +388,18 @@ infrastructure**, not mocks of our own code:
   database.
 - `fastapi_template/tests/unit/` — pure logic (config, middleware,
   pagination, cache, retry…); `fastapi_template/tests/integration/` — API +
-  DB, including dedicated suites for tenant isolation, RBAC, SQL injection,
-  XSS, and race conditions.
-- Mocks exist only at boundaries we don't own:
-  `fastapi_template/tests/mocks/` fakes auth providers and storage
-  providers.
+  DB.
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+- The integration tests include dedicated suites for tenant isolation, RBAC,
+  SQL injection, XSS, and race conditions.
+<!-- COPIER:PROFILE-DEMO-END -->
+- Mocks exist only at boundaries we don't own.
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+- `fastapi_template/tests/mocks/storage_providers.py` fakes storage providers.
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+- `fastapi_template/tests/mocks/auth_providers.py` fakes auth providers.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 ## Deployment
 
@@ -374,9 +408,14 @@ infrastructure**, not mocks of our own code:
 - Local Kubernetes is the default dev flow: k3d cluster + DevSpace
   (`devspace.yaml`); all cluster operations go through DevSpace commands
   (raw kubectl/k3d is blocked for agents by `.claude/settings.json`).
-- `k8s/` carries Postgres StatefulSet manifests and the Ory stack config
-  (Kratos identity schema, Oathkeeper rules) for the gateway-auth variant;
-  see `docs/deployment_variants.md` and `docs/DEPLOYMENT.md`.
+- `k8s/` carries Postgres StatefulSet manifests; see `docs/DEPLOYMENT.md`.
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+- `k8s/` also carries the Ory stack config (Kratos identity schema,
+  Oathkeeper rules) for the gateway-auth variant.
+<!-- COPIER:PROFILE-ORY-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+- `docs/deployment_variants.md` compares the deployment variants.
+<!-- COPIER:PROFILE-DEMO-END -->
 
 ## Invariants (the short list)
 
@@ -388,14 +427,16 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
    DB-generated.
 4. Every new model is imported in `db/base.py`; every schema change goes
    through `alembic revision --autogenerate`.
-5. Tenant scoping is explicit at every layer; isolation fails closed.
+5. Where tenancy ships, scoping is explicit at every layer and isolation fails
+   closed.
 6. `core/logging.yaml` is the single source of logging truth; logs are ECS
    JSON with request context.
 7. Errors leave the API only through the uniform error envelope.
-8. Internal surfaces (`/_admin`, `/metrics`) are protected by the edge, and
-   must be configured as such in any real deployment.
+8. Internal surfaces (`/metrics`, and `/_admin` where it ships) are protected
+   by the edge, and must be configured as such in any real deployment.
 9. Optional infrastructure (Redis, storage SDKs) degrades gracefully or is
    feature-gated — the template boots with nothing but Postgres.
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 10. Caching is not a data-classification boundary. `@cached`/`cache_set`
     serialize a model to plaintext JSON in Redis; adding caching to a model
     does not change what protections its sensitive fields need. Before
@@ -415,6 +456,7 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
     Redis is touched (see `docs/caching.md`; tests in
     `fastapi_template/tests/unit/cache/test_client.py`). The marker is opt-in;
     use a redacted projection whose field types contain no marked models.
+<!-- COPIER:PROFILE-DEMO-END -->
 
 ## 7. Principles
 

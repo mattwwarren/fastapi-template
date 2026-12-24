@@ -15,9 +15,14 @@ import pytest
 from pydantic import ValidationError
 
 from fastapi_template.core.config import ConfigurationError, Settings
+
+# COPIER:PROFILE-DEMO-BEGIN
 from fastapi_template.core.storage import StorageProvider
 
+# COPIER:PROFILE-DEMO-END
 
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 class TestJwtAlgorithmValidator:
     """Tests for JWT algorithm validation."""
 
@@ -89,6 +94,9 @@ class TestJwtAlgorithmValidator:
         for algo in rsapss_algorithms:
             settings = test_settings_factory(jwt_algorithm=algo)
             assert settings.jwt_algorithm == algo
+
+
+# COPIER:PROFILE-INTEGRATION-END
 
 
 class TestCorsAllowedOrigins:
@@ -170,6 +178,7 @@ class TestRedisConfig:
 
         assert settings.redis_url is None
 
+    # COPIER:PROFILE-DEMO-BEGIN
     def test_redis_tunable_defaults(self, test_settings_factory: Callable[..., Settings]) -> None:
         """The six Redis tunables carry the documented defaults."""
         settings = test_settings_factory()
@@ -204,6 +213,9 @@ class TestRedisConfig:
         assert "redis_enabled" not in Settings.model_fields
 
 
+# COPIER:PROFILE-DEMO-END
+
+
 class TestValidateConfig:
     """Tests for validate_config method."""
 
@@ -222,8 +234,6 @@ class TestValidateConfig:
         """Valid minimal configuration should return empty warnings list."""
         settings = test_settings_factory(
             database_url="postgresql+psycopg://app:app@localhost:5432/app",
-            auth_provider_type="none",
-            storage_provider=StorageProvider.LOCAL,
         )
 
         warnings = settings.validate_config()
@@ -243,6 +253,7 @@ class TestValidateConfig:
 
         assert "DATABASE_URL" in str(exc_info.value)
 
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     def test_auth_provider_requires_url(
         self,
         test_settings_factory: Callable[..., Settings],
@@ -274,6 +285,9 @@ class TestValidateConfig:
 
         assert "AUTH_PROVIDER_ISSUER" in str(exc_info.value)
 
+    # COPIER:PROFILE-INTEGRATION-END
+
+    # COPIER:PROFILE-DEMO-BEGIN
     def test_azure_storage_requires_container(
         self,
         test_settings_factory: Callable[..., Settings],
@@ -370,6 +384,8 @@ class TestValidateConfig:
 
         assert "STORAGE_GCS_PROJECT_ID" in str(exc_info.value)
 
+    # COPIER:PROFILE-DEMO-END
+
     def test_production_localhost_cors_warning(
         self,
         test_settings_factory: Callable[..., Settings],
@@ -413,6 +429,7 @@ class TestValidateConfig:
 
         assert any("SQLALCHEMY_ECHO" in w for w in warnings)
 
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     def test_auth_provider_warns_missing_jwt_public_key(
         self,
         test_settings_factory: Callable[..., Settings],
@@ -445,6 +462,8 @@ class TestValidateConfig:
 
         # Cognito uses JWKS, so no warning about missing JWT_PUBLIC_KEY
         assert not any("JWT_PUBLIC_KEY" in w for w in warnings)
+
+    # COPIER:PROFILE-INTEGRATION-END
 
     def test_otel_enabled_warns_missing_exporter_endpoint(
         self,
@@ -530,8 +549,9 @@ class TestOtelConfig:
             Settings()
 
 
+# COPIER:PROFILE-DEMO-BEGIN
 class TestOathkeeperGatewayConfig:
-    def test_gateway_trust_can_be_absent_or_complete_with_provider_disabled(
+    def test_gateway_trust_can_be_absent_or_complete_without_provider_fields(
         self,
         test_settings_factory: Callable[..., Settings],
     ) -> None:
@@ -543,7 +563,6 @@ class TestOathkeeperGatewayConfig:
             oathkeeper_issuer="https://oathkeeper.example/",
             oathkeeper_audience="fastapi-template",
         )
-        assert complete.auth_provider_type == "none"
         assert complete.validate_config() == []
 
     @pytest.mark.parametrize(
@@ -563,6 +582,7 @@ class TestOathkeeperGatewayConfig:
         with pytest.raises(ConfigurationError, match="OATHKEEPER_JWKS_URL"):
             settings.validate_config()
 
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     def test_gateway_trust_does_not_replace_provider_configuration(
         self,
         test_settings_factory: Callable[..., Settings],
@@ -580,3 +600,7 @@ class TestOathkeeperGatewayConfig:
         assert settings.validate_config() == [
             "JWT_PUBLIC_KEY not configured - will use remote validation (slower, more network calls)"
         ]
+
+
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-END
