@@ -138,6 +138,16 @@ assert_migrations_succeeded() {
   done
 }
 
+# Oathkeeper v26.2.0 serves no HTTP version route, so ask the running binary.
+assert_oathkeeper_version() {
+  local output
+  output="$("${compose[@]}" exec -T oathkeeper oathkeeper version)" || return 1
+  if ! grep -Eq '(^|[[:space:]])v26\.2\.0([[:space:]]|$)' <<< "$output"; then
+    echo "Running Oathkeeper is not v26.2.0: $output" >&2
+    return 1
+  fi
+}
+
 compose_up() {
   compose_started=true
   if ! "${compose[@]}" config --quiet; then
@@ -151,6 +161,7 @@ compose_up() {
   fi
   assert_migrations_succeeded
   wait_until_ready
+  assert_oathkeeper_version
 }
 
 compose_restart() {
@@ -166,6 +177,7 @@ compose_restart() {
   fi
   assert_migrations_succeeded
   wait_until_ready
+  assert_oathkeeper_version
 }
 
 assert_empty_rules_fail_gate() {

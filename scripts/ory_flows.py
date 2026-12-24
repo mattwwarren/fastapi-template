@@ -249,15 +249,14 @@ def check_ready() -> None:
             if client.get(path).status_code != HTTP_OK:
                 fail(f"{service} readiness check failed")
         kratos_version = version(admin.get("/version"), "Kratos")
-        oathkeeper_version = version(oathkeeper.get("/version"), "Oathkeeper")
-        if kratos_version != "v26.2.0" or oathkeeper_version != "v26.2.0":
-            fail(f"Ory version mismatch: Kratos={kratos_version}, Oathkeeper={oathkeeper_version}")
+        if kratos_version != "v26.2.0":
+            fail(f"Ory version mismatch: Kratos={kratos_version}")
         kratos_config = object_value(load_json("/etc/ory-config/kratos.json", "Kratos config"), "Kratos config")
         origins = configured_origins(kratos_config)
         verify_cors_origins(kratos, origins)
         verify_browser_returns(origins)
         verify_loaded_artifacts(kratos, oathkeeper)
-    print(json.dumps({"status": "ready", "kratos": "v26.2.0", "oathkeeper": "v26.2.0"}))
+    print(json.dumps({"status": "ready", "kratos": "v26.2.0"}))
 
 
 def check_oathkeeper_health() -> None:
