@@ -89,7 +89,7 @@ services:
     volumes:
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.yaml:/etc/config/kratos.yaml:ro"
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/identity.schema.json:/etc/config/identity.schema.json:ro"
-    command: ["serve", "-c", "/etc/config/kratos.yaml", "--dev"]
+    command: ["serve", "-c", "/etc/config/kratos.yaml", "--dev", "--watch-courier"]
     ports:
       - "127.0.0.1:${KRATOS_PORT:-4433}:4433"
     depends_on:

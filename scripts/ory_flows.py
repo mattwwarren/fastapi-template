@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import NoReturn
@@ -37,6 +38,8 @@ KRATOS_PUBLIC = "http://kratos:4433"
 KRATOS_ADMIN = "http://kratos:4434"
 OATHKEEPER_API = "http://oathkeeper:4456"
 APP_API = "http://127.0.0.1:8000"
+MAILPIT_API = "http://mailpit:8025"
+MAIL_DELIVERY_SECONDS = 30
 
 
 def fail(message: str) -> NoReturn:
@@ -591,6 +594,26 @@ def initialize_contact_flows(client: httpx.Client, email: str) -> list[JsonObjec
     return results
 
 
+def verify_mail_delivery(email: str, expected: int) -> int:
+    """Wait for the courier to hand queued messages to the isolated Mailpit."""
+    delivered = 0
+    deadline = time.monotonic() + MAIL_DELIVERY_SECONDS
+    with api_client(MAILPIT_API) as mailpit:
+        while time.monotonic() < deadline:
+            response = mailpit.get("/api/v1/search", params={"query": f"to:{email}"})
+            if response.status_code != HTTP_OK:
+                fail(f"Mailpit search returned HTTP {response.status_code}")
+            found = object_value(json_response(response, "Mailpit search"), "Mailpit search")
+            messages = found.get("messages")
+            if not isinstance(messages, list):
+                fail("Mailpit search omitted its message list")
+            delivered = len(messages)
+            if delivered >= expected:
+                return delivered
+            time.sleep(1)
+    fail(f"Mailpit received {delivered} of {expected} recovery and verification messages")
+
+
 def expected_snapshot() -> list[JsonObject]:
     raw = os.environ.get("ORY_EXPECTED_IDENTITIES")
     if raw is None:
@@ -645,6 +668,7 @@ def shared_run(prefix: str) -> None:
                 if login(login_client, email, run_password) != created[suffix]:
                     fail("Kratos login returned a different active identity")
         contact_results = initialize_contact_flows(public, f"{prefix}-named@example.invalid")
+        delivered = verify_mail_delivery(f"{prefix}-named@example.invalid", len(contact_results))
         with api_client(KRATOS_PUBLIC) as inactive_client:
             inactive_response, inactive_flow = browser_flow(inactive_client, "login")
             if inactive_response.status_code != HTTP_OK:
@@ -678,6 +702,7 @@ def shared_run(prefix: str) -> None:
                     "identities": snapshot,
                     "disabled_registration": disabled_results,
                     "contact_flows": contact_results,
+                    "delivered_messages": delivered,
                     "inactive_login_http": HTTP_BAD_REQUEST,
                     "inactive_ui_message_ids": inactive_ids,
                 }
