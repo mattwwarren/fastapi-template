@@ -99,7 +99,6 @@ data:
       cookie:
         path: /
         same_site: Lax
-        secure: false
 
     courier:
       smtp:

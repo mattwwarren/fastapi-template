@@ -569,7 +569,7 @@ def _assert_ory_browser_contract(destination: Path, origins: list[str]) -> None:
     assert logout_after["default_browser_return_url"] == f"{origins[0]}/login"
     cookie = cast(dict[str, object], cast(dict[str, object], kratos["session"])["cookie"])
     assert "domain" not in cookie
-    assert cookie["secure"] is False
+    assert "secure" not in cookie
     assert cookie["same_site"] == "Lax"
 
 

@@ -205,8 +205,9 @@ if logout_after.get("default_browser_return_url") != f"{origins[0]}/login":
     raise SystemExit("Kratos logout must return to the primary login page")
 session = mapping(kratos_config.get("session"), "Kratos session configuration")
 cookie = mapping(session.get("cookie"), "Kratos cookie")
-if "domain" in cookie or cookie.get("secure") is not False:
-    raise SystemExit("Local Kratos cookies must be host-only and support the HTTP reference endpoint")
+# v26.2.0 has no boolean session.cookie.secure key; `serve --dev` drops the Secure flag.
+if "domain" in cookie or "secure" in cookie:
+    raise SystemExit("Local Kratos cookies must be host-only with no secure override")
 if cookie.get("same_site") != "Lax":
     raise SystemExit("Local Kratos cookies must retain the Lax same-site policy")
 courier = mapping(kratos_config.get("courier"), "Kratos courier configuration")
