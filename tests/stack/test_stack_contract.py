@@ -549,8 +549,10 @@ def _install_generated_dependencies(projects: StackProjects) -> None:
     _run(["uv", "sync", "--dev"], cwd=projects.worker, env=_project_env(), timeout=600)
     npm_command = ["npm", "ci"] if (projects.react / "package-lock.json").is_file() else ["npm", "install"]
     _run(npm_command, cwd=projects.react, env=_project_env(), timeout=600)
+    # --with-deps installs system packages through sudo, which only CI runners allow.
+    system_deps = ["--with-deps"] if os.environ.get("CI") else []
     _run(
-        ["npm", "exec", "--", "playwright", "install", "--with-deps", "chromium"],
+        ["npm", "exec", "--", "playwright", "install", *system_deps, "chromium"],
         cwd=projects.react,
         env=_project_env(),
         timeout=600,
