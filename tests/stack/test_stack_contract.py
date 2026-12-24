@@ -450,6 +450,16 @@ def _assert_api_project_defaults(api_project: Path, custom_api_project: Path) ->
             f"Generated API CORS origin did not reach {path}"
         )
 
+    # The API has no port answer, so the contract port lives in its runtime files.
+    for relative_path, declaration in (
+        ("scripts/start.sh", f'port="${{PORT:-{API_PORT}}}"'),
+        ("Dockerfile", f"EXPOSE {API_PORT}\n"),
+        ("devspace.yaml", f"containerPort: {API_PORT}\n"),
+    ):
+        assert declaration in (api_project / relative_path).read_text(encoding="utf-8"), (
+            f"Generated API default port drifted from {API_PORT} in {relative_path}"
+        )
+
     custom_answers = _load_yaml_mapping(custom_api_project / ".copier-answers.yml")
     custom_origins = "http://localhost:5174,https://app.example.com"
     assert custom_answers.get("cors_origins") == custom_origins, (
