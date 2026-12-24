@@ -22,3 +22,5 @@ For an endpoint decorated with `log_activity_decorator`, the handler stages its 
 ## Background work
 
 Background work has no request connection. Open a separate session from the module-level `fastapi_template.db.session.async_session_maker` with its async context manager; do not retain or reuse a request's `SessionDep` after the request ends.
+
+The background task owns its transaction. Services only flush, and `get_session` is not involved, so closing the session without a commit discards the write. Call `await session.commit()` after the service succeeds, or open the session with `async_session_maker.begin()`, which commits on success and rolls back if the block raises.
