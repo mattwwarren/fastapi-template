@@ -473,6 +473,30 @@ def _assert_react_project_defaults(react_project: Path) -> None:
     )
 
 
+def _assert_vite_runtime_defaults(react_project: Path) -> None:
+    """Resolve the Vite config with no VITE_API_URL in the environment or env files."""
+    isolated = react_project / "__stack_defaults"
+    isolated.mkdir()
+    env = {name: value for name, value in _project_env().items() if not name.startswith("VITE_")}
+    script = (
+        "import { loadConfigFromFile } from 'vite';"
+        "const { config } = await loadConfigFromFile("
+        "{ command: 'serve', mode: 'development' }, '__stack_defaults/vite.config.ts');"
+        "console.log('STACK_VITE_DEFAULTS=' + JSON.stringify("
+        "{ port: config.server.port, apiTarget: config.server.proxy['/api'].target }))"
+    )
+    try:
+        shutil.copy2(react_project / "vite.config.ts", isolated / "vite.config.ts")
+        result = _run(["node", "--input-type=module", "-e", script], cwd=react_project, env=env)
+    finally:
+        shutil.rmtree(isolated)
+    match = re.search(r"^STACK_VITE_DEFAULTS=(.*)$", result.stdout, re.MULTILINE)
+    assert match is not None, f"Could not resolve the React Vite defaults:\n{result.stdout}"
+    assert json.loads(match.group(1)) == {"port": VITE_PORT, "apiTarget": f"http://localhost:{API_PORT}"}, (
+        f"React runtime defaults drifted from the stack contract: {match.group(1)}"
+    )
+
+
 def _assert_worker_project_defaults(worker_project: Path) -> None:
     worker_answers = _load_yaml_mapping(worker_project / ".copier-answers.yml")
     assert worker_answers.get("port") == WORKER_HEALTH_PORT, (
@@ -624,8 +648,7 @@ def _run_live_stack(projects: StackProjects, service_env: dict[str, str], redis_
                 "--",
                 "--host",
                 "127.0.0.1",
-                "--port",
-                str(VITE_PORT),
+                # No --port: the generated config's own default must be the contract port.
                 "--strictPort",
             ],
             cwd=projects.react,
@@ -656,6 +679,7 @@ def test_generated_stack_contract(
     projects = _generate_stack_projects(output_root, react_source, worker_source)
     _assert_project_contracts(projects, react_source, worker_source)
     _install_generated_dependencies(projects)
+    _assert_vite_runtime_defaults(projects.react)
     browser_files = _write_browser_harness(projects.react)
     try:
         _prepare_openapi_and_types(projects)
