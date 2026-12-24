@@ -6,6 +6,9 @@ Complete reference for all environment variables and feature configuration optio
 
 ## Environment Variables Quick Reference
 
+The generated `dotenv.example` lists exactly the variables this project reads.
+Rows for features outside the selected profile do not apply.
+
 | Variable | Type | Default | Required | Purpose |
 |----------|------|---------|----------|---------|
 | `SECRET_KEY` | str | (none) | ✅ Prod only | JWT signing key, min 32 chars |
@@ -15,22 +18,39 @@ Complete reference for all environment variables and feature configuration optio
 | `LOG_LEVEL` | str | debug | ❌ | Logging level (debug, info, warning, error, critical) |
 | `LOG_FORMAT` | str | json | ❌ | Log output format (json or text) |
 | `STRUCTURED_LOGGING` | bool | true | ❌ | Include request context in logs |
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 | `AUTH_PROVIDER_TYPE` | str | none | ❌ | Auth provider (none, ory, auth0, keycloak, cognito) |
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `ENFORCE_TENANT_ISOLATION` | bool | true (generated public mode: false) | ❌ | Enable tenant isolation |
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
 | `PUBLIC_SINGLE_TENANT` | bool | false (generated auth-disabled default: true) | ❌ | Enable shared-actor tenant context in eligible generated projects |
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `ACTIVITY_LOGGING_ENABLED` | bool | true | ❌ | Enable audit trail logging |
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `ACTIVITY_LOG_RETENTION_DAYS` | int | 90 | ❌ | Archive logs older than N days |
+<!-- COPIER:PROFILE-DEMO-END -->
 | `METRICS_ENABLED` | bool | true | ❌ | Enable Prometheus metrics |
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `STORAGE_PROVIDER` | str | local | ❌ | Storage backend (local, s3, azure, gcs) |
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `STORAGE_LOCAL_PATH` | str | ./uploads | ❌ | Local storage directory (if local) |
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `MAX_FILE_SIZE_BYTES` | int | 52428800 | ❌ | Maximum file upload size (50MB default) |
+<!-- COPIER:PROFILE-DEMO-END -->
 | `CORS_ORIGINS` | str | ["http://localhost:3000"] | ❌ | CORS allowed origins (JSON array) |
-| `REDIS_URL` | str | (none) | ❌ | Redis URL — shared by Socket.IO pub/sub and the cache backend; caching is enabled when set |
+| `REDIS_URL` | str | (none) | ❌ | Redis URL — shared rate limiting and any optional Redis-backed services |
 | `OTEL_ENABLED` | bool | false | ❌ | Enable OpenTelemetry distributed tracing (requires `pip install .[otel]`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | str | (none) | ❌ | OTLP gRPC collector endpoint; spans are exported only when set |
 
 ---
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Authentication Configuration
 
 Choose one authentication provider or disable authentication for local development.
@@ -227,59 +247,44 @@ For detailed setup, see the [AWS Cognito documentation](https://docs.aws.amazon.
 
 ---
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ## Tenant Isolation Configuration
 
 Control whether your application supports single-tenant or multi-tenant isolation.
 
-### Auth-disabled generated single-tenant application
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+### Standalone shared workspace
 
-Fresh generation with authentication disabled and `multi_tenant=false` creates
-one shared MEMBER actor and workspace after migrations. Every caller shares
-that workspace. This is for local or standalone use and is not suitable for
-multi-user deployments.
-
-```bash
-# .env
-PUBLIC_SINGLE_TENANT=true
-ENFORCE_TENANT_ISOLATION=false
-```
+Every caller of the standalone profile acts as the same MEMBER in one shared
+workspace (`PUBLIC_SINGLE_TENANT=true`, `ENFORCE_TENANT_ISOLATION=false`). Use
+it for local or standalone deployments only, behind an access-controlled
+network edge; it is not suitable for multi-user deployments. Startup creates
+the reserved shared user, workspace and membership after migrations and reuses
+their stable database IDs on restart.
 
 Public mode is active wherever the rendered `.env` file is loaded, such as a
 local `uv run` or pytest from the project root. Container, DevSpace and
-Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
-`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
-variables there.
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true` and
+`ENFORCE_TENANT_ISOLATION=false` as environment variables there.
 
-The actor is looked up by `shared-actor@example.com`; its database IDs remain
-stable across restarts. Concurrent startup uses the unique email constraint.
-Callers can read the workspace and upload documents, but cannot create
-organizations or delete documents. A configured Oathkeeper trust set disables
-this mode even when `AUTH_PROVIDER_TYPE=none`. The actor supplies tenant
-context only; authenticated-principal dependencies still require
-authentication middleware and a real user.
+Callers can read the workspace and upload documents. Organization creation and
+document deletion are denied. Example without credentials:
 
 ```bash
 curl -F 'file=@notes.txt' http://localhost:8000/documents
 curl http://localhost:8000/documents/DOCUMENT_ID
 ```
 
-Set `PUBLIC_SINGLE_TENANT=false` to opt out. Setting `multi_tenant=true`
-explicitly retains isolation and omits the shared-actor code from generated
-projects. Existing `.env` files remain unchanged during Copier updates.
-
-An existing project cannot opt in by adding the key alone: builds generated with
-authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
-startup rejects unknown `.env` keys (`extra_forbidden`). First run
-`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
-`.copier-answers.yml`; otherwise regenerate the project), then add
-`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
-`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
-build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
-`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
-database after opting out.
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Complete Oathkeeper gateway trust
+also disables public mode. The shared actor does not satisfy dependencies that
+require an authenticated principal. The shared user and workspace rows remain
+in the database after opting out.
 
 ---
 
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Multi-Tenant Application (SaaS)
 
 For SaaS with multiple independent organizations:
@@ -322,6 +327,10 @@ application.add_middleware(AuthMiddleware, configuration=configuration)
 
 ---
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ## Storage Configuration
 
 Choose where to store uploaded files.
@@ -506,6 +515,7 @@ For details, see [docs/activity_logging.md](docs/activity_logging.md).
 
 ---
 
+<!-- COPIER:PROFILE-DEMO-END -->
 ## Observability Configuration
 
 Enable monitoring and debugging features.
@@ -566,6 +576,7 @@ made while handling it. The service name on every span is `APP_NAME`.
 
 ---
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ## Redis Caching Configuration
 
 Optional Redis caching for read-heavy endpoints. Caching is **enabled by the
@@ -606,6 +617,7 @@ key isolation, and metrics.
 
 ---
 
+<!-- COPIER:PROFILE-DEMO-END -->
 ## CORS Configuration
 
 Control which domains can access your API.
@@ -647,6 +659,7 @@ LOG_LEVEL=debug
 CORS_ORIGINS=["http://localhost:3000", "http://localhost:8000"]
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Production Setup (Auth0 + S3)
 
 ```bash
@@ -689,6 +702,7 @@ LOG_LEVEL=info
 
 ---
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Validation Checklist
 
 **Before deploying to production**, verify:
@@ -697,13 +711,25 @@ LOG_LEVEL=info
 - [ ] `SECRET_KEY` is NOT committed to git
 - [ ] `DEBUG=false`
 - [ ] `DATABASE_URL` points to production database (not local)
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - [ ] `AUTH_PROVIDER_TYPE` is configured (not `none`)
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - [ ] Auth provider credentials are set (JWKS URL, etc.)
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - [ ] `ENFORCE_TENANT_ISOLATION=true` (if multi-tenant)
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - [ ] `STORAGE_PROVIDER` is configured (S3, Azure, or GCS - not local)
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - [ ] All storage credentials are set
+<!-- COPIER:PROFILE-DEMO-END -->
 - [ ] `.env` file is in `.gitignore` (never commit)
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - [ ] `ACTIVITY_LOGGING_ENABLED=true` (for compliance)
+<!-- COPIER:PROFILE-DEMO-END -->
 - [ ] `METRICS_ENABLED=true` (for monitoring)
 - [ ] `LOG_LEVEL=info` (not debug)
 - [ ] `ENVIRONMENT=production`
@@ -736,6 +762,7 @@ LOG_LEVEL=info
 
 ## Troubleshooting Configuration
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### "Invalid AUTH_PROVIDER_TYPE"
 
 Check spelling and ensure it's one of: `none`, `ory`, `auth0`, `keycloak`, `cognito`
@@ -751,6 +778,8 @@ Verify:
 curl https://your-domain/.well-known/jwks.json
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ### "Storage provider fails"
 
 Verify credentials and permissions:
@@ -758,6 +787,7 @@ Verify credentials and permissions:
 - Azure: Check connection string is valid
 - GCS: Check service account key file exists and is readable
 
+<!-- COPIER:PROFILE-DEMO-END -->
 ### "CORS errors from frontend"
 
 Update `CORS_ORIGINS` to include your frontend domain:
@@ -768,6 +798,7 @@ CORS_ORIGINS=["https://your-frontend.com"]
 
 ---
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Placeholder Features
 
 ### Background Tasks Requiring Implementation
@@ -814,6 +845,7 @@ grep -n "asyncio.sleep(0.1)" fastapi_template/core/background_tasks.py
 
 ---
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Next Steps
 
 See [QUICKSTART.md](QUICKSTART.md) for post-generation setup.

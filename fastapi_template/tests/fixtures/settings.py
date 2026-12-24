@@ -18,11 +18,18 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import pytest
+
+# COPIER:PROFILE-DEMO-BEGIN
 from pydantic import ValidationError
 from pydantic_core import InitErrorDetails
 
+# COPIER:PROFILE-DEMO-END
 from fastapi_template.core.config import Settings
+
+# COPIER:PROFILE-DEMO-BEGIN
 from fastapi_template.core.storage import StorageProvider
+
+# COPIER:PROFILE-DEMO-END
 
 
 @pytest.fixture
@@ -48,33 +55,48 @@ def test_settings_factory() -> Callable[..., Settings]:
             "database_url": "postgresql+psycopg://app:app@localhost:5432/app_test",
             "environment": "test",
             "log_level": "debug",
+            # COPIER:PROFILE-DEMO-BEGIN
             "activity_logging_enabled": True,
+            # COPIER:PROFILE-DEMO-END
+            # COPIER:PROFILE-INTEGRATION-BEGIN
             "auth_provider_type": "none",
+            # COPIER:PROFILE-INTEGRATION-END
             "app_name": "fastapi_template",
             "sqlalchemy_echo": False,
             "enable_metrics": True,
             "pagination_page_size": 50,
             "pagination_page_size_max": 200,
             "pagination_page_class": None,
+            # COPIER:PROFILE-DEMO-BEGIN
             "activity_log_retention_days": 90,
             "max_file_size_bytes": 50 * 1024 * 1024,
+            # COPIER:PROFILE-DEMO-END
+            # COPIER:PROFILE-INTEGRATION-BEGIN
             "auth_provider_url": None,
             "auth_provider_issuer": None,
             "jwt_algorithm": "RS256",
             "jwt_public_key": None,
+            # COPIER:PROFILE-INTEGRATION-END
             "cors_allowed_origins_raw": "http://localhost:3000",
+            # COPIER:PROFILE-DEMO-BEGIN
             "enforce_tenant_isolation": True,
+            # COPIER:PROFILE-DEMO-END
             "redis_url": None,
+            # COPIER:PROFILE-DEMO-BEGIN
             "redis_pool_size": 10,
             "redis_pool_timeout": 5,
+            # COPIER:PROFILE-DEMO-END
             "redis_socket_connect_timeout": 5,
             "redis_socket_timeout": 5,
+            # COPIER:PROFILE-DEMO-BEGIN
             "redis_default_ttl": 3600,
             "cache_key_prefix": "",
+            # COPIER:PROFILE-DEMO-END
             "request_id_header": "X-Request-ID",
             "include_request_context_in_logs": False,
             "otel_enabled": False,
             "otel_exporter_endpoint": None,
+            # COPIER:PROFILE-DEMO-BEGIN
             "storage_provider": "local",
             "storage_local_path": "./uploads",
             "storage_azure_container": None,
@@ -83,11 +105,13 @@ def test_settings_factory() -> Callable[..., Settings]:
             "storage_aws_region": None,
             "storage_gcs_bucket": None,
             "storage_gcs_project_id": None,
+            # COPIER:PROFILE-DEMO-END
         }
 
         # Apply overrides
         fields.update(overrides)
 
+        # COPIER:PROFILE-DEMO-BEGIN
         # Validate enum fields before construction
         # storage_provider must be a valid StorageProvider enum
         if "storage_provider" in overrides:
@@ -111,6 +135,7 @@ def test_settings_factory() -> Callable[..., Settings]:
                         ],
                     ) from err
 
+        # COPIER:PROFILE-DEMO-END
         # NOTE: BaseSettings has extra='forbid' which prevents normal instantiation with kwargs.
         # In tests, we must use model_construct with validated field data.
         # This is acceptable in test context where we control all inputs.
@@ -137,6 +162,7 @@ def test_settings(test_settings_factory: Callable[..., Settings]) -> Settings:
     return test_settings_factory()
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 @pytest.fixture
 def test_settings_with_auth(test_settings_factory: Callable[..., Settings]) -> Settings:
     """Settings configured for authentication testing.
@@ -158,6 +184,10 @@ def test_settings_with_auth(test_settings_factory: Callable[..., Settings]) -> S
     )
 
 
+# COPIER:PROFILE-INTEGRATION-END
+
+
+# COPIER:PROFILE-DEMO-BEGIN
 @pytest.fixture
 def test_settings_with_storage(test_settings_factory: Callable[..., Settings]) -> Settings:
     """Settings configured for cloud storage testing.
@@ -174,6 +204,9 @@ def test_settings_with_storage(test_settings_factory: Callable[..., Settings]) -
     )
 
 
+# COPIER:PROFILE-DEMO-END
+
+
 @pytest.fixture
 def test_settings_with_redis(test_settings_factory: Callable[..., Settings]) -> Settings:
     """Settings configured with a Redis URL for cache testing.
@@ -186,6 +219,7 @@ def test_settings_with_redis(test_settings_factory: Callable[..., Settings]) -> 
     return test_settings_factory(redis_url="redis://localhost:6379/0")
 
 
+# COPIER:PROFILE-DEMO-BEGIN
 @pytest.fixture
 def test_settings_with_activity_logging_disabled(
     test_settings_factory: Callable[..., Settings],
@@ -199,3 +233,6 @@ def test_settings_with_activity_logging_disabled(
         Fresh Settings instance with activity logging disabled
     """
     return test_settings_factory(activity_logging_enabled=False)
+
+
+# COPIER:PROFILE-DEMO-END

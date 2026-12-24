@@ -12,6 +12,7 @@ remains the Uvicorn and OpenAPI entry point, so the launch command does not
 change. Tests can create an app with test settings and attach their worker
 engine and session maker to that app's state.
 
+.. COPIER:PROFILE-DEMO-BEGIN
 Tenant-scoped collection endpoints
 ----------------------------------
 
@@ -26,8 +27,10 @@ PostgreSQL ``REPEATABLE READ`` snapshot. A membership change committed before
 the first snapshot-taking query is reflected in that request. A revocation
 committed after the snapshot begins may remain visible to the in-flight
 request, which finishes with a consistent view; the next request observes the
-revocation. The runnable template does not enable tenant middleware by default,
-so deployments must provide tenant context for these endpoints.
+revocation. Tenant context comes from tenant middleware or, in the standalone profile, the
+shared actor.
+
+.. COPIER:PROFILE-DEMO-END
 
 Validation error responses
 --------------------------
@@ -59,6 +62,7 @@ Core modules (auto-documented):
 .. automodule:: fastapi_template.api.routes
    :members:
 
+.. COPIER:PROFILE-DEMO-BEGIN
 .. automodule:: fastapi_template.models.user
    :members:
 
@@ -76,3 +80,4 @@ Core modules (auto-documented):
 
 .. automodule:: fastapi_template.services.membership_service
    :members:
+.. COPIER:PROFILE-DEMO-END

@@ -236,7 +236,9 @@ deployments:
     namespace: ${NAMESPACE}
     kubectl:
       manifests:
+# COPIER:PROFILE-ORY-BEGIN
         - k8s/postgres-init-configmap.yaml
+# COPIER:PROFILE-ORY-END
         - k8s/postgres-service.yaml
         - k8s/postgres-statefulset.yaml
 

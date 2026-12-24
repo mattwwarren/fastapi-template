@@ -12,6 +12,8 @@ Quick Start
 2. Edit values as needed for your environment
 3. The application loads settings automatically on startup
 
+.. COPIER:PROFILE-ORY-BEGIN
+
 Local Kratos registration
 -------------------------
 
@@ -19,6 +21,8 @@ For an optional native password-registration stack using the runtime API, see
 the `Local Kratos registration quickstart in README.md
 <../README.md#local-kratos-registration>`_. Run ``uv sync --dev`` before
 preparing the Compose config so Docker has a lock file to build from.
+
+.. COPIER:PROFILE-ORY-END
 
 Uvicorn Proxy Trust
 -------------------
@@ -73,20 +77,30 @@ for local development.
    - ``DB_POOL_RECYCLE`` - Connection recycle time (default: ``3600``)
    - ``DB_POOL_PRE_PING`` - Test connections before use (default: ``true``)
 
+   .. COPIER:PROFILE-DEMO-BEGIN
+
    .. rubric:: Authentication Settings
+
+   .. COPIER:PROFILE-INTEGRATION-BEGIN
 
    - ``AUTH_PROVIDER_TYPE`` - Auth provider (``none``, ``ory``, ``auth0``, ``keycloak``, ``cognito``)
    - ``AUTH_PROVIDER_URL`` - Auth provider base URL
    - ``AUTH_PROVIDER_ISSUER`` - Expected JWT issuer
    - ``JWT_ALGORITHM`` - JWT signing algorithm (default: ``RS256``)
    - ``JWT_PUBLIC_KEY`` - Public key for JWT validation
+
+   .. COPIER:PROFILE-INTEGRATION-END
+
    - ``OATHKEEPER_JWKS_URL`` - Public JWKS endpoint for gateway-signed JWTs
    - ``OATHKEEPER_ISSUER`` - Expected issuer for gateway JWTs
    - ``OATHKEEPER_AUDIENCE`` - Expected audience for gateway JWTs
 
-   Configure all three Oathkeeper settings together. They are independent of
-   ``AUTH_PROVIDER_TYPE`` and enable gateway JWT verification even when that
-   provider is ``none``. Browser Socket.IO clients send the Ory session cookie
+   Configure all three Oathkeeper settings together. They enable gateway JWT
+   verification.
+
+   .. COPIER:PROFILE-INTEGRATION-BEGIN
+
+   Browser Socket.IO clients send the Ory session cookie
    to Oathkeeper; FastAPI verifies the forwarded bearer JWT and requires
    ``auth: { org_id }`` in the Socket.IO handshake. The selected organization
    is checked against application-user membership before the socket joins its
@@ -94,6 +108,12 @@ for local development.
    configured provider verifier. See ``ARCHITECTURE.md`` for credential
    precedence and the distinction between the saved Kratos subject and the
    application user ID used for membership.
+
+   .. COPIER:PROFILE-INTEGRATION-END
+
+   .. COPIER:PROFILE-DEMO-END
+
+   .. COPIER:PROFILE-DEMO-BEGIN
 
    .. rubric:: Storage Settings
 
@@ -106,41 +126,46 @@ for local development.
    - ``STORAGE_GCS_BUCKET`` - GCS bucket name
    - ``STORAGE_GCS_PROJECT_ID`` - Google Cloud project ID
 
+   .. COPIER:PROFILE-DEMO-END
+
    .. rubric:: Security Settings
 
-   - ``ENFORCE_TENANT_ISOLATION`` - Enforce tenant isolation (source default: ``true``; eligible generated auth-disabled default: ``false``)
-   - ``PUBLIC_SINGLE_TENANT`` - Enable shared-actor tenant context (eligible generated auth-disabled default: ``true``)
+   .. COPIER:PROFILE-DEMO-BEGIN
+
+   - ``ENFORCE_TENANT_ISOLATION`` - Enforce tenant isolation (default: ``true``; standalone: ``false``)
+
+   .. COPIER:PROFILE-DEMO-END
+
+   .. COPIER:PROFILE-STANDALONE-BEGIN
+
+   - ``PUBLIC_SINGLE_TENANT`` - Enable shared-actor tenant context (default: ``true``)
+
+   .. COPIER:PROFILE-STANDALONE-END
+
    - ``CORS_ALLOWED_ORIGINS`` - Allowed CORS origins (comma-separated)
 
-Auth-disabled generation with ``multi_tenant=false`` creates one shared MEMBER
-workspace after migrations. This mode is for local or standalone use and is
-not suitable for multi-user deployments. Callers can read the workspace and
-upload documents; organization creation and document deletion are denied.
-Set ``PUBLIC_SINGLE_TENANT=false`` to opt out. Explicit ``multi_tenant=true``
-omits the public implementation, and configured Oathkeeper trust disables it
-even when ``AUTH_PROVIDER_TYPE=none``. The shared actor does not satisfy
-dependencies that require an authenticated principal. See ``README.md`` for
-the credential-free upload and download example.
+.. COPIER:PROFILE-STANDALONE-BEGIN
+
+The standalone profile runs one shared MEMBER workspace after migrations. This
+mode is for local or standalone use and is not suitable for multi-user
+deployments. Callers can read the workspace and upload documents; organization
+creation and document deletion are denied. Set ``PUBLIC_SINGLE_TENANT=false``
+to opt out. Configured Oathkeeper trust also disables it. The shared actor does
+not satisfy dependencies that require an authenticated principal. See
+``README.md`` for the credential-free upload and download example.
 
 Public mode is active wherever the rendered ``.env`` file is loaded, such as a
 local ``uv run`` or pytest from the project root. Container, DevSpace and
-Kubernetes deployments do not read ``.env``; set ``PUBLIC_SINGLE_TENANT=true``,
-``ENFORCE_TENANT_ISOLATION=false`` and ``AUTH_PROVIDER_TYPE=none`` as environment
-variables there.
+Kubernetes deployments do not read ``.env``; set ``PUBLIC_SINGLE_TENANT=true``
+and ``ENFORCE_TENANT_ISOLATION=false`` as environment variables there.
 
-An existing project cannot opt in by adding the key alone: builds generated with
-authentication or ``multi_tenant=true`` do not define ``PUBLIC_SINGLE_TENANT``, and
-startup rejects unknown ``.env`` keys (``extra_forbidden``). First run
-``copier update --data auth_enabled=false --data multi_tenant=false`` (this needs a
-``.copier-answers.yml``; otherwise regenerate the project), then add
-``PUBLIC_SINGLE_TENANT=true`` and set ``ENFORCE_TENANT_ISOLATION=false`` and
-``AUTH_PROVIDER_TYPE=none``. Before switching to an authenticated or isolated
-build, or rolling back, remove ``PUBLIC_SINGLE_TENANT`` from ``.env`` and restore
-``ENFORCE_TENANT_ISOLATION=true``. The shared user and workspace rows remain in the
-database after opting out.
+.. COPIER:PROFILE-STANDALONE-END
 
 Copier records the Git template source, selected revision, and remembered
-answers in the generated ``.copier-answers.yml``. Commit this file with the
+answers in the generated ``.copier-answers.yml``. The profile cannot be changed
+by an update; a project generated before profiles existed must pass one
+explicitly with ``--data profile=...`` (``external`` or ``ory`` if it used
+authentication or tenant isolation, otherwise ``standalone``). Commit this file with the
 project. Generate from a Git-backed template to track its revision, then run
 ``copier update --defaults --trust --vcs-ref <tag-or-commit>`` from a clean
 working tree using a trusted, versioned template. Projects without
@@ -149,8 +174,12 @@ working tree using a trusted, versioned template. Projects without
    .. rubric:: Feature Flags
 
    - ``ENABLE_METRICS`` - Enable Prometheus metrics (default: ``true``)
+   .. COPIER:PROFILE-DEMO-BEGIN
+
    - ``ACTIVITY_LOGGING_ENABLED`` - Enable audit logging (default: ``true``)
    - ``ACTIVITY_LOG_RETENTION_DAYS`` - Log retention period (default: ``90``)
+
+   .. COPIER:PROFILE-DEMO-END
 
 GitHub Actions for Nested Projects
 ----------------------------------

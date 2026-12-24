@@ -38,12 +38,14 @@ docker run -d \
   postgres:15
 ```
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ### 4. Run Database Migrations
 
 ```bash
 uv run alembic upgrade head
 ```
 
+<!-- COPIER:PROFILE-DEMO-END -->
 ### 5. Start Development Server
 
 ```bash
@@ -60,9 +62,25 @@ Verify the server is running by visiting http://localhost:8000/health in your br
 
 All configuration is done via environment variables in `.env`. See [dotenv.example](dotenv.example) for the full list.
 
+### Access
+
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+This project has no authentication or tenant isolation. Protect exposed
+endpoints at the network edge.
+<!-- COPIER:PROFILE-MINIMAL-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+This project has no sign-in. Everyone shares one MEMBER identity. See
+[Tenant mode](#tenant-mode) and restrict access at the network edge.
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+This project ships provider integrations. The middleware is not enabled for
+you: follow [Authentication](#authentication) before deployment.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Authentication
 
-**Default**: Disabled (public API mode)
+**Default**: `AUTH_PROVIDER_TYPE=none`. Configure a provider and the middleware before deployment.
 
 To enable authentication:
 1. Set `AUTH_PROVIDER_TYPE` to your provider (ory, auth0, keycloak, cognito)
@@ -83,20 +101,22 @@ curl http://localhost:8000/docs
 
 ---
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ### Tenant mode
 
-Fresh auth-disabled projects are configured for one public workspace
-(`PUBLIC_SINGLE_TENANT=true`, `ENFORCE_TENANT_ISOLATION=false`). Every caller
-acts as the same MEMBER. Use this only for local or standalone deployments;
-it is not suitable for multi-user deployments. Startup creates the reserved
-shared user, workspace and membership after migrations and reuses their stable
-database IDs on restart.
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+Every caller of the standalone profile acts as the same MEMBER in one shared
+workspace (`PUBLIC_SINGLE_TENANT=true`, `ENFORCE_TENANT_ISOLATION=false`). Use
+it for local or standalone deployments only, behind an access-controlled
+network edge; it is not suitable for multi-user deployments. Startup creates
+the reserved shared user, workspace and membership after migrations and reuses
+their stable database IDs on restart.
 
 Public mode is active wherever the rendered `.env` file is loaded, such as a
 local `uv run` or pytest from the project root. Container, DevSpace and
-Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
-`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
-variables there.
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true` and
+`ENFORCE_TENANT_ISOLATION=false` as environment variables there.
 
 Callers can read the workspace and upload documents. Organization creation and
 document deletion are denied. Example without credentials:
@@ -106,25 +126,16 @@ curl -F 'file=@notes.txt' http://localhost:8000/documents
 curl http://localhost:8000/documents/DOCUMENT_ID
 ```
 
-Set `PUBLIC_SINGLE_TENANT=false` to opt out. Selecting `multi_tenant=true`
-explicitly keeps tenant isolation enabled and omits the shared-actor code.
-Complete Oathkeeper gateway trust also disables public mode, even with
-`AUTH_PROVIDER_TYPE=none`. The shared actor does not satisfy dependencies that
-require an authenticated principal.
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Complete Oathkeeper gateway trust
+also disables public mode. The shared actor does not satisfy dependencies that
+require an authenticated principal. The shared user and workspace rows remain
+in the database after opting out.
 
-An existing project cannot opt in by adding the key alone: builds generated with
-authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
-startup rejects unknown `.env` keys (`extra_forbidden`). First run
-`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
-`.copier-answers.yml`; otherwise regenerate the project), then add
-`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
-`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
-build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
-`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
-database after opting out.
-
-For authenticated multi-tenant deployments, set `ENFORCE_TENANT_ISOLATION=true`
-and enable authentication middleware.
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+The external and ory profiles keep `ENFORCE_TENANT_ISOLATION=true` and have no
+anonymous fallback. Enable the authentication and tenant middleware before
+deployment.
 
 **Tenant isolation**:
 
@@ -133,12 +144,15 @@ and enable authentication middleware.
 - Applies WHERE clauses to all database queries
 - Protects documents, users, memberships, and custom data
 
-Multi-tenant isolation requires authentication for full functionality.
-
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 For details, see [docs/TENANT_ISOLATION.md](docs/TENANT_ISOLATION.md)
+<!-- COPIER:PROFILE-DEMO-END -->
 
 ---
 
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ### Storage Provider
 
 **Default**: Local storage (`STORAGE_PROVIDER=local`)
@@ -171,6 +185,7 @@ All create, read, update, and delete operations are logged with:
 
 ---
 
+<!-- COPIER:PROFILE-DEMO-END -->
 ### Metrics (Prometheus)
 
 **Default**: Enabled (`ENABLE_METRICS=true`)
@@ -230,7 +245,9 @@ All three must pass before pushing to repository.
 1. **Read the Architecture**: [docs/architecture.rst](docs/architecture.rst) explains the project structure
 2. **Add Your First Endpoint**: Follow [docs/howto_add_feature.rst](docs/howto_add_feature.rst)
 3. **Configure Features**: See [CONFIGURATION-GUIDE.md](CONFIGURATION-GUIDE.md) for detailed options
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 4. **Review Security**: See [docs/TENANT_ISOLATION.md](docs/TENANT_ISOLATION.md) if using multi-tenant
+<!-- COPIER:PROFILE-DEMO-END -->
 
 ---
 
@@ -335,8 +352,12 @@ Before deploying to production, verify all items:
 ## Additional Resources
 
 - **Configuration Reference**: [CONFIGURATION-GUIDE.md](CONFIGURATION-GUIDE.md)
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - **Tenant Isolation Details**: [docs/TENANT_ISOLATION.md](docs/TENANT_ISOLATION.md)
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - **Activity Logging**: [docs/activity_logging.md](docs/activity_logging.md)
+<!-- COPIER:PROFILE-DEMO-END -->
 - **Deployment Guide**: [docs/deployment.md](docs/deployment.md)
 - **Testing Guide**: [TESTING_GUIDE.md](TESTING_GUIDE.md)
 
@@ -354,6 +375,7 @@ If you encounter issues:
 
 ---
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Background Tasks: Implementation Required
 
 This project includes **placeholder background tasks** that require implementation before production use.
@@ -397,6 +419,7 @@ grep -r "asyncio.sleep(0.1)" fastapi_template/
 
 ---
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## What's Next?
 
 Your FastAPI application is ready. Start building!

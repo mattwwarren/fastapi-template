@@ -4,11 +4,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from pydantic import Field, PrivateAttr, field_validator
+from pydantic import (
+    Field,
+    PrivateAttr,
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    field_validator,
+    # COPIER:PROFILE-INTEGRATION-END
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# COPIER:PROFILE-DEMO-BEGIN
 from fastapi_template.core.storage import StorageProvider
 
+# COPIER:PROFILE-DEMO-END
 if TYPE_CHECKING:
     from starlette.requests import Request
 
@@ -80,6 +88,7 @@ class Settings(BaseSettings):
     pagination_page_size: int = 50
     pagination_page_size_max: int = 200
     pagination_page_class: str | None = None
+    # COPIER:PROFILE-DEMO-BEGIN
     activity_logging_enabled: bool = Field(
         default=True,
         alias="ACTIVITY_LOGGING_ENABLED",
@@ -95,6 +104,8 @@ class Settings(BaseSettings):
         alias="MAX_FILE_SIZE_BYTES",
         description="Maximum file size for document uploads in bytes (default: 50MB)",
     )
+    # COPIER:PROFILE-DEMO-END
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     auth_provider_type: str = Field(
         default="none",
         alias="AUTH_PROVIDER_TYPE",
@@ -109,6 +120,90 @@ class Settings(BaseSettings):
         default=None,
         alias="AUTH_PROVIDER_ISSUER",
         description="Expected token issuer (iss claim) for JWT validation",
+    )
+    jwt_algorithm: str = Field(
+        default="RS256",
+        alias="JWT_ALGORITHM",
+        description="JWT algorithm for token validation (RS256, HS256, etc.)",
+    )
+    jwt_public_key: str | None = Field(
+        default=None,
+        alias="JWT_PUBLIC_KEY",
+        description="Public key for JWT validation (PEM format) or path to key file",
+    )
+    # COPIER:PROFILE-INTEGRATION-END
+    redis_url: str | None = Field(
+        default=None,
+        alias="REDIS_URL",
+        description="Redis URL for shared rate limiting and optional profile services",
+    )
+    # Redis caching tunables (the cache backend shares REDIS_URL above).
+    # Cache enablement is derived from redis_url presence, not a separate flag.
+    # COPIER:PROFILE-DEMO-BEGIN
+    redis_pool_size: int = Field(
+        default=10,
+        ge=1,
+        le=100,
+        alias="REDIS_POOL_SIZE",
+        description="Maximum number of connections in the Redis cache pool",
+    )
+    redis_pool_timeout: int = Field(
+        default=5,
+        ge=1,
+        alias="REDIS_POOL_TIMEOUT",
+        description="Timeout in seconds for acquiring a connection from the pool",
+    )
+    # COPIER:PROFILE-DEMO-END
+    redis_socket_connect_timeout: int = Field(
+        default=5,
+        ge=1,
+        alias="REDIS_SOCKET_CONNECT_TIMEOUT",
+        description="Timeout in seconds for establishing a Redis socket connection",
+    )
+    redis_socket_timeout: int = Field(
+        default=5,
+        ge=1,
+        alias="REDIS_SOCKET_TIMEOUT",
+        description="Timeout in seconds for Redis socket operations",
+    )
+    # COPIER:PROFILE-DEMO-BEGIN
+    redis_default_ttl: int = Field(
+        default=3600,
+        ge=60,
+        le=86400,
+        alias="REDIS_DEFAULT_TTL",
+        description="Default cache TTL in seconds (1 hour default, max 24 hours)",
+    )
+    cache_key_prefix: str = Field(
+        default="",
+        alias="CACHE_KEY_PREFIX",
+        description="Cache key prefix for namespace isolation (defaults to app_name when empty)",
+    )
+    # COPIER:PROFILE-DEMO-END
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    socketio_cors_origins: str | None = Field(
+        default=None,
+        alias="SOCKETIO_CORS_ORIGINS",
+        description="Socket.IO CORS origins (comma-separated). Defaults to cors_allowed_origins when not set.",
+    )
+    # COPIER:PROFILE-INTEGRATION-END
+    cors_allowed_origins_raw: str | list[str] = Field(
+        default="http://localhost:3000",
+        alias="CORS_ALLOWED_ORIGINS",
+        description="List of allowed CORS origins (comma-separated string or list)",
+    )
+    _cors_allowed_origins_cache: list[str] | None = PrivateAttr(default=None)
+    # COPIER:PROFILE-DEMO-BEGIN
+    enforce_tenant_isolation: bool = Field(
+        default=True,
+        alias="ENFORCE_TENANT_ISOLATION",
+        description=(
+            "Enforce tenant isolation for multi-tenant applications. "
+            "When True, all endpoints (except public paths) require tenant context. "
+            "Disable only for single-tenant deployments or public APIs. "
+            "WARNING: Disabling this in a multi-tenant environment creates "
+            "severe data leak vulnerabilities."
+        ),
     )
     oathkeeper_jwks_url: str | None = Field(
         default=None,
@@ -125,82 +220,6 @@ class Settings(BaseSettings):
         alias="OATHKEEPER_AUDIENCE",
         description="Expected audience for Oathkeeper id_token JWTs",
     )
-    jwt_algorithm: str = Field(
-        default="RS256",
-        alias="JWT_ALGORITHM",
-        description="JWT algorithm for token validation (RS256, HS256, etc.)",
-    )
-    jwt_public_key: str | None = Field(
-        default=None,
-        alias="JWT_PUBLIC_KEY",
-        description="Public key for JWT validation (PEM format) or path to key file",
-    )
-    redis_url: str | None = Field(
-        default=None,
-        alias="REDIS_URL",
-        description="Redis URL for Socket.IO cross-process pub/sub and as the cache backend (optional)",
-    )
-    # Redis caching tunables (the cache backend shares REDIS_URL above).
-    # Cache enablement is derived from redis_url presence, not a separate flag.
-    redis_pool_size: int = Field(
-        default=10,
-        ge=1,
-        le=100,
-        alias="REDIS_POOL_SIZE",
-        description="Maximum number of connections in the Redis cache pool",
-    )
-    redis_pool_timeout: int = Field(
-        default=5,
-        ge=1,
-        alias="REDIS_POOL_TIMEOUT",
-        description="Timeout in seconds for acquiring a connection from the pool",
-    )
-    redis_socket_connect_timeout: int = Field(
-        default=5,
-        ge=1,
-        alias="REDIS_SOCKET_CONNECT_TIMEOUT",
-        description="Timeout in seconds for establishing a Redis socket connection",
-    )
-    redis_socket_timeout: int = Field(
-        default=5,
-        ge=1,
-        alias="REDIS_SOCKET_TIMEOUT",
-        description="Timeout in seconds for Redis socket operations",
-    )
-    redis_default_ttl: int = Field(
-        default=3600,
-        ge=60,
-        le=86400,
-        alias="REDIS_DEFAULT_TTL",
-        description="Default cache TTL in seconds (1 hour default, max 24 hours)",
-    )
-    cache_key_prefix: str = Field(
-        default="",
-        alias="CACHE_KEY_PREFIX",
-        description="Cache key prefix for namespace isolation (defaults to app_name when empty)",
-    )
-    socketio_cors_origins: str | None = Field(
-        default=None,
-        alias="SOCKETIO_CORS_ORIGINS",
-        description="Socket.IO CORS origins (comma-separated). Defaults to cors_allowed_origins when not set.",
-    )
-    cors_allowed_origins_raw: str | list[str] = Field(
-        default="http://localhost:3000",
-        alias="CORS_ALLOWED_ORIGINS",
-        description="List of allowed CORS origins (comma-separated string or list)",
-    )
-    _cors_allowed_origins_cache: list[str] | None = PrivateAttr(default=None)
-    enforce_tenant_isolation: bool = Field(
-        default=True,
-        alias="ENFORCE_TENANT_ISOLATION",
-        description=(
-            "Enforce tenant isolation for multi-tenant applications. "
-            "When True, all endpoints (except public paths) require tenant context. "
-            "Disable only for single-tenant deployments or public APIs. "
-            "WARNING: Disabling this in a multi-tenant environment creates "
-            "severe data leak vulnerabilities."
-        ),
-    )
     # COPIER:PUBLIC-BEGIN
     public_single_tenant: bool = Field(
         default=False,
@@ -208,6 +227,7 @@ class Settings(BaseSettings):
         description="Enable the generated shared-actor single-tenant mode",
     )
     # COPIER:PUBLIC-END
+    # COPIER:PROFILE-DEMO-END
 
     # Logging configuration
     request_id_header: str = Field(
@@ -233,6 +253,7 @@ class Settings(BaseSettings):
         description="OTLP gRPC collector endpoint for exported spans (e.g. http://otel-collector:4317)",
     )
 
+    # COPIER:PROFILE-DEMO-BEGIN
     # Storage configuration
     storage_provider: StorageProvider = Field(
         default=StorageProvider.LOCAL,
@@ -280,7 +301,9 @@ class Settings(BaseSettings):
         alias="STORAGE_GCS_PROJECT_ID",
         description="Google Cloud project ID",
     )
+    # COPIER:PROFILE-DEMO-END
 
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     @field_validator("jwt_algorithm")
     @classmethod
     def validate_jwt_algorithm(cls, value: str) -> str:
@@ -314,6 +337,8 @@ class Settings(BaseSettings):
             error_msg = f"JWT algorithm '{value}' not allowed. Must be one of: {', '.join(allowed_algorithms)}"
             raise ValueError(error_msg)
         return value
+
+    # COPIER:PROFILE-INTEGRATION-END
 
     @property
     def logging_level_name(self) -> str:
@@ -355,16 +380,9 @@ class Settings(BaseSettings):
         self._cors_allowed_origins_cache = parsed
         return parsed
 
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     def _validate_auth_config(self, errors: list[str], warnings: list[str]) -> None:
         """Validate authentication configuration."""
-        gateway_values = (self.oathkeeper_jwks_url, self.oathkeeper_issuer, self.oathkeeper_audience)
-        if any(value is not None for value in gateway_values) and not all(
-            isinstance(value, str) and bool(value.strip()) for value in gateway_values
-        ):
-            errors.append(
-                "OATHKEEPER_JWKS_URL, OATHKEEPER_ISSUER, and OATHKEEPER_AUDIENCE must be configured together"
-            )
-
         if self.auth_provider_type == "none":
             return
 
@@ -376,6 +394,20 @@ class Settings(BaseSettings):
         if not self.jwt_public_key and self.auth_provider_type != "cognito":
             warnings.append("JWT_PUBLIC_KEY not configured - will use remote validation (slower, more network calls)")
 
+    # COPIER:PROFILE-INTEGRATION-END
+
+    # COPIER:PROFILE-DEMO-BEGIN
+    def _validate_gateway_trust_config(self, errors: list[str]) -> None:
+        """Require all gateway trust settings when any one is configured."""
+        values = gateway_trust_values(self)
+        if any(value is not None for value in values) and not gateway_trust_configured(self):
+            errors.append(
+                "OATHKEEPER_JWKS_URL, OATHKEEPER_ISSUER, and OATHKEEPER_AUDIENCE must be configured together"
+            )
+
+    # COPIER:PROFILE-DEMO-END
+
+    # COPIER:PROFILE-DEMO-BEGIN
     def _validate_storage_config(self, errors: list[str]) -> None:
         """Validate storage provider configuration."""
         if self.storage_provider == StorageProvider.AZURE:
@@ -393,6 +425,8 @@ class Settings(BaseSettings):
                 errors.append("STORAGE_GCS_BUCKET required for GCS storage")
             if not self.storage_gcs_project_id:
                 errors.append("STORAGE_GCS_PROJECT_ID required for GCS storage")
+
+    # COPIER:PROFILE-DEMO-END
 
     def _validate_production_config(self, warnings: list[str]) -> None:
         """Validate production environment configuration."""
@@ -441,8 +475,15 @@ class Settings(BaseSettings):
         if not self.database_url:
             errors.append("DATABASE_URL is required")
 
+        # COPIER:PROFILE-DEMO-BEGIN
+        self._validate_gateway_trust_config(errors)
+        # COPIER:PROFILE-DEMO-END
+        # COPIER:PROFILE-INTEGRATION-BEGIN
         self._validate_auth_config(errors, warnings)
+        # COPIER:PROFILE-INTEGRATION-END
+        # COPIER:PROFILE-DEMO-BEGIN
         self._validate_storage_config(errors)
+        # COPIER:PROFILE-DEMO-END
         self._validate_production_config(warnings)
         self._validate_otel_config(warnings)
 
@@ -455,6 +496,21 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+# COPIER:PROFILE-DEMO-BEGIN
+def gateway_trust_values(configuration: Settings | None = None) -> tuple[str | None, str | None, str | None]:
+    """Return gateway trust settings without consulting provider settings."""
+    selected = configuration if configuration is not None else settings
+    return (selected.oathkeeper_jwks_url, selected.oathkeeper_issuer, selected.oathkeeper_audience)
+
+
+def gateway_trust_configured(configuration: Settings | None = None) -> bool:
+    """Whether every setting needed to trust gateway-issued JWTs is present."""
+    return all(isinstance(value, str) and bool(value.strip()) for value in gateway_trust_values(configuration))
+
+
+# COPIER:PROFILE-DEMO-END
 
 
 def injected_settings(request: Request, explicit: Settings | None) -> Settings | None:

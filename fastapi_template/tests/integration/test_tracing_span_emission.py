@@ -79,7 +79,6 @@ async def test_health_request_emits_server_span_with_db_child_span(
     configuration = Settings(
         app_name=PROBE_SERVICE_NAME,
         DATABASE_URL=database_url,
-        ENFORCE_TENANT_ISOLATION=True,
         OTEL_ENABLED=True,
         OTEL_EXPORTER_OTLP_ENDPOINT=UNREACHABLE_OTLP_ENDPOINT,
     )

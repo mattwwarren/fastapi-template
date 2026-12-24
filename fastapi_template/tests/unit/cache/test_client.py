@@ -25,14 +25,13 @@ from fastapi_template.cache.client import (
     get_redis,
 )
 from fastapi_template.cache.exceptions import CachePiiViolationError
-from fastapi_template.core.auth import CurrentUser
 from fastapi_template.core.metrics import (
     cache_errors_total,
     cache_hits_total,
     cache_misses_total,
 )
 from fastapi_template.models.organization import OrganizationRead
-from fastapi_template.models.shared import UserInfo
+from fastapi_template.models.shared import CurrentUser, UserInfo
 from fastapi_template.models.user import User, UserRead
 
 ORG_ID = UUID("11111111-1111-1111-1111-111111111111")

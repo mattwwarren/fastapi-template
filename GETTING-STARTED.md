@@ -35,9 +35,7 @@ copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-new-serv
 # Or with explicit options
 copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-new-service \
   --data project_name="My API Service" \
-  --data port=8001 \
-  --data auth_enabled=true \
-  --data auth_provider=ory
+  --data profile=ory
 ```
 
 The `copier` branch is published automatically after application CI and template
@@ -48,35 +46,62 @@ Maintainers can recover a failed or superseded publication by dispatching
 ### Configuration Options
 
 | Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `project_name` | string | (required) | Human-readable project name |
-| `project_slug` | string | (auto) | Python package name (auto-generated from project_name) |
+|----------|------|---------|-------------|
+| `project_name` | string | required | Project name (e.g., "User Auth Service") |
+| `project_slug` | string | auto | Python package name (lowercase with underscores) |
 | `description` | string | "A FastAPI microservice" | Brief project description |
-| `port` | int | 8000 | Development server port |
-| `auth_enabled` | bool | false | Enable authentication middleware |
-| `auth_provider` | string | none | Auth provider: none, ory, auth0, keycloak, cognito |
-| `multi_tenant` | bool | follows `auth_enabled` | Enable multi-tenant isolation |
-| `storage_provider` | string | local | Storage: local, s3, azure, gcs |
-| `cors_origins` | string | "http://localhost:3000" | CORS allowed origins |
-| `enable_metrics` | bool | true | Enable Prometheus metrics at /metrics |
-| `enable_activity_logging` | bool | true | Enable audit trail logging |
+| `profile` | choice | standalone | `minimal`, `standalone`, `external` or `ory` |
+
+Profiles:
+
+- `minimal`: FastAPI and PostgreSQL essentials; no demo data or authentication.
+- `standalone`: demo APIs with one shared workspace and no sign-in.
+- `external`: demo APIs and realtime with an external identity provider.
+- `ory`: `external` plus bundled Ory infrastructure and admin endpoints.
+
+A profile cannot be changed by `copier update`. A project generated before
+profiles existed must pass one explicitly: `external` or `ory` if it used
+authentication or tenant isolation, otherwise `standalone`.
 <!-- COPIER:MAINTAINER-END -->
 
 ## Quick Start
 
 ### Initial Setup
 
-Auth-disabled projects with `multi_tenant=false` are configured for one shared
-MEMBER workspace. Every caller sees the same tenant, so use this mode only for local
-or standalone deployments, not multi-user services. Startup provisions the
-shared records after migrations. See [README.md](README.md#auth-disabled-single-tenant-generation)
-for its upload/read limits, opt-out setting and gateway behavior.
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+Every caller of the standalone profile acts as the same MEMBER in one shared
+workspace (`PUBLIC_SINGLE_TENANT=true`, `ENFORCE_TENANT_ISOLATION=false`). Use
+it for local or standalone deployments only, behind an access-controlled
+network edge; it is not suitable for multi-user deployments. Startup creates
+the reserved shared user, workspace and membership after migrations and reuses
+their stable database IDs on restart.
 
 Public mode is active wherever the rendered `.env` file is loaded, such as a
 local `uv run` or pytest from the project root. Container, DevSpace and
-Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
-`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
-variables there.
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true` and
+`ENFORCE_TENANT_ISOLATION=false` as environment variables there.
+
+Callers can read the workspace and upload documents. Organization creation and
+document deletion are denied. Example without credentials:
+
+```bash
+curl -F 'file=@notes.txt' http://localhost:8000/documents
+curl http://localhost:8000/documents/DOCUMENT_ID
+```
+
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Complete Oathkeeper gateway trust
+also disables public mode. The shared actor does not satisfy dependencies that
+require an authenticated principal. The shared user and workspace rows remain
+in the database after opting out.
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+This project has no authentication or tenant isolation. Protect exposed
+endpoints at the network edge.
+<!-- COPIER:PROFILE-MINIMAL-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+Tenant isolation is enabled with no anonymous fallback. Configure the
+authentication middleware and provider trust before deployment.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 For a standalone project outside an existing Git repository, initialize Git and install hooks from your project root:
 
@@ -358,7 +383,9 @@ pre-commit run --all-files
 ## Next Steps
 
 - Review [CONFIGURATION-GUIDE.md](CONFIGURATION-GUIDE.md) for advanced configuration
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - Check [docs/TENANT_ISOLATION.md](docs/TENANT_ISOLATION.md) if using multi-tenant mode
+<!-- COPIER:PROFILE-DEMO-END -->
 - See [TESTING_GUIDE.md](TESTING_GUIDE.md) for testing best practices
 
 ## License

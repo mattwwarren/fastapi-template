@@ -1,0 +1,551 @@
+"""Contract tests for generated application profiles.
+
+Git isolation inventory: ``tests/test_tasks.py::isolated_git`` masks developer
+Git config for task tests, while its ``_git``, ``_git_path``, ``_init_repo`` and
+``_init_repo_with_worktree`` helpers cover setup-task repositories. This module
+uses a local isolated Git environment because it renders the separate committed
+Copier source. It does not extract a shared helper. Generated app fixtures live
+in ``fastapi_template/tests/conftest.py``: every profile keeps the plain ASGI
+``client``; demo profiles keep ``tenant_factory``; integration profiles keep
+authenticated clients and user/org seeding; standalone keeps public-context
+configuration without auth header injection.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import shutil
+import subprocess
+import textwrap
+import tomllib
+from collections.abc import Mapping
+from pathlib import Path
+from typing import NamedTuple, cast
+
+import pytest
+import yaml
+
+PROFILES = ("minimal", "standalone", "external", "ory")
+DEMO_PROFILES = {"standalone", "external", "ory"}
+INTEGRATION_PROFILES = {"external", "ory"}
+LEGACY_METADATA = {"project_name": "Test Project", "project_slug": "test_project"}
+PROFILE_HELP = (
+    """Which application profile should Copier generate?
+  - minimal: FastAPI and PostgreSQL essentials without demo data, authentication or tenant isolation. """
+    """Protect exposed endpoints at the network edge.
+  - standalone (default): One shared workspace without sign-in. Everyone has the same MEMBER access to read shared """
+    """data and upload documents. Restrict access at the network edge.
+  - external: Demo APIs and realtime with an external identity provider. """
+    """Tenant isolation is enabled with no anonymous """
+    """fallback. Configure authentication middleware and provider trust manually before deployment.
+  - ory: The external profile with bundled Ory infrastructure and admin endpoints. """
+    """Tenant isolation is enabled with no anonymous fallback. Configure authentication middleware """
+    """and gateway trust """
+    """manually and block public access to """
+    """admin endpoints.
+Generating a project does not secure a deployment."""
+)
+SUMMARY_DETAILS = {
+    "minimal": (
+        "Application: FastAPI and PostgreSQL essentials without demo tables or APIs.",
+        "Access: No authentication or tenant isolation. Protect exposed endpoints at the network edge.",
+    ),
+    "standalone": (
+        "Application: Shared workspace (default) with local storage and activity logging enabled by default.",
+        "Access: No sign-in. Everyone shares one MEMBER identity and can read shared data and upload documents. "
+        "Other writes are denied. Restrict access at the network edge.",
+    ),
+    "external": (
+        "Application: Demo APIs and realtime with an external identity provider. Ory infrastructure is omitted.",
+        "Access: Tenant isolation is enabled with no anonymous fallback. Configure authentication middleware and "
+        "provider trust manually before deployment.",
+    ),
+    "ory": (
+        "Application: Demo APIs and realtime with bundled Ory infrastructure and admin endpoints.",
+        "Access: Tenant isolation is enabled with no anonymous fallback. Configure authentication middleware and "
+        "gateway trust manually before deployment. Block public access to /_admin.",
+    ),
+}
+
+
+@pytest.fixture(autouse=True)
+def isolated_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent render/update subprocesses from reading developer Git config."""
+    git_config = tmp_path / "isolated.gitconfig"
+    git_config.write_text(
+        "[user]\n\tname = Profile Validation\n\temail = profile-validation@example.invalid\n"
+        "[init]\n\tdefaultBranch = main\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(git_config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+
+
+@pytest.fixture(scope="session")
+def template_path() -> Path:
+    """Return the committed local template built by validate-template CI."""
+    value = os.environ.get("TEMPLATE_PATH")
+    if not value:
+        pytest.fail("TEMPLATE_PATH must point to the committed local Copier source")
+    path = Path(value).resolve()
+    if not path.is_dir():
+        pytest.fail(f"TEMPLATE_PATH is not a directory: {path}")
+    return path
+
+
+def copy_project(
+    template_path: Path,
+    destination: Path,
+    *,
+    profile: str | None = None,
+    answers: Mapping[str, str] | None = None,
+    extra_answers: tuple[str, ...] = (),
+) -> subprocess.CompletedProcess[str]:
+    """Render one profile without running setup tasks or installing packages."""
+    project_answers = answers or {}
+    copier = shutil.which("copier")
+    if copier is None:
+        pytest.fail("Copier executable is required for profile contract tests")
+    command = [
+        copier,
+        "copy",
+        str(template_path),
+        str(destination),
+        "--vcs-ref",
+        "HEAD",
+        "--defaults",
+        "--trust",
+        "--skip-tasks",
+        "--data",
+        f"project_name={project_answers.get('project_name', 'Test Project')}",
+        "--data",
+        f"project_slug={project_answers.get('project_slug', 'test_project')}",
+        "--data",
+        f"description={project_answers.get('description', 'A FastAPI microservice')}",
+    ]
+    if profile is not None:
+        command.extend(("--data", f"profile={profile}"))
+    command.extend(extra_answers)
+    return subprocess.run(command, capture_output=True, text=True, check=False)
+
+
+def assert_copy_succeeded(result: subprocess.CompletedProcess[str], profile: str) -> None:
+    """Report Copier's own diagnostic when a supported profile fails to render."""
+    assert result.returncode == 0, f"{profile} render failed:\n{result.stdout}\n{result.stderr}"
+
+
+def read_yaml(path: Path) -> dict[str, object]:
+    """Read one rendered YAML mapping."""
+    value = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(value, dict)
+    return cast(dict[str, object], value)
+
+
+class LegacyProfileConfig(NamedTuple):
+    """Legacy answers and compatible explicit profile choices."""
+
+    auth_enabled: bool
+    multi_tenant: bool
+    accepted_profiles: tuple[str, ...]
+    rejected_profile: str
+
+
+def _assert_profile_package_files(package: Path, profile: str) -> None:
+    """Check profile-specific Python modules and generated tests."""
+    core_files = (
+        "main.py",
+        "api/health.py",
+        "api/ping.py",
+        "tests/unit/test_app_factory.py",
+        "core/metrics.py",
+        "db/session.py",
+    )
+    for relative_path in core_files:
+        assert (package / relative_path).is_file()
+
+    demo_files = (
+        "api/documents.py",
+        "core/activity_logging.py",
+        "core/permissions.py",
+        "core/storage.py",
+        "core/tenants.py",
+        "models/document.py",
+        "models/membership.py",
+        "models/organization.py",
+        "models/shared.py",
+        "models/user.py",
+        "services/user_service.py",
+        "tests/integration/test_memberships.py",
+        "tests/integration/test_migrations.py",
+    )
+    for relative_path in demo_files:
+        assert (package / relative_path).is_file() is (profile in DEMO_PROFILES), relative_path
+    assert (package / "tests/integration/test_migration_scaffold.py").is_file() is (profile == "minimal")
+    assert (package / "services/single_tenant.py").is_file() is (profile == "standalone")
+    assert (package / "tests/integration/test_public_single_tenant.py").is_file() is (profile == "standalone")
+
+    integration_files = (
+        "api/users.py",
+        "api/realtime_schemas.py",
+        "core/auth.py",
+        "core/http_client.py",
+        "realtime/server.py",
+        "tests/integration/test_auth_security.py",
+        "tests/integration/test_users.py",
+        "tests/unit/test_exemptions.py",
+        "tests/unit/test_auth_unit.py",
+    )
+    for relative_path in integration_files:
+        assert (package / relative_path).is_file() is (profile in INTEGRATION_PROFILES), relative_path
+
+    ory_files = (
+        "api/admin.py",
+        "tests/integration/test_admin_webhook.py",
+    )
+    for relative_path in ory_files:
+        assert (package / relative_path).is_file() is (profile == "ory"), relative_path
+
+
+def _assert_profile_support_files(destination: Path, profile: str) -> None:
+    """Check profile-specific migrations, docs and bundled infrastructure."""
+    revisions = list((destination / "alembic/versions").glob("*.py"))
+    assert len(revisions) == (7 if profile in DEMO_PROFILES else 0)
+    assert (destination / "docs/TENANT_ISOLATION.md").is_file() is (profile in DEMO_PROFILES)
+    assert (destination / "docs/copier_auth_configuration.md").is_file() is (profile in INTEGRATION_PROFILES)
+    assert (destination / "compose.kratos.yaml").is_file() is (profile == "ory")
+
+    manifests = (
+        "k8s/kratos-config.yaml",
+        "k8s/kratos-identity-schema.yaml",
+        "k8s/oathkeeper-config.yaml",
+        "k8s/oathkeeper-rules.yaml",
+        "k8s/postgres-init-configmap.yaml",
+    )
+    for manifest in manifests:
+        assert (destination / manifest).is_file() is (profile == "ory"), manifest
+
+
+def _assert_profile_dependencies(destination: Path, profile: str) -> None:
+    """Check generated package metadata and optional dependencies."""
+    pyproject = tomllib.loads((destination / "pyproject.toml").read_text(encoding="utf-8"))
+    project = cast(dict[str, object], pyproject["project"])
+    dependencies = cast(list[str], project["dependencies"])
+    dependency_names = {dependency.split(">=", 1)[0].lower() for dependency in dependencies}
+    assert ("pyjwt[crypto]" in dependency_names) is (profile in INTEGRATION_PROFILES)
+    assert ("python-socketio" in dependency_names) is (profile in INTEGRATION_PROFILES)
+    assert ("python-multipart" in dependency_names) is (profile in DEMO_PROFILES)
+    assert project["name"] == "test_project"
+    assert cast(dict[str, object], cast(dict[str, object], pyproject["tool"])["hatch"])
+
+
+def _assert_profile_runtime_source(package: Path, profile: str) -> None:
+    """Check profile-specific settings and lifecycle messages in source."""
+    config_source = (package / "core/config.py").read_text(encoding="utf-8")
+    assert ("storage_provider:" in config_source) is (profile in DEMO_PROFILES)
+    assert ("auth_provider_type:" in config_source) is (profile in INTEGRATION_PROFILES)
+    assert ("oathkeeper_jwks_url:" in config_source) is (profile in DEMO_PROFILES)
+    assert ("public_single_tenant:" in config_source) is (profile == "standalone")
+
+    main_source = (package / "main.py").read_text(encoding="utf-8")
+    assert ("socketio_mounted" in main_source) is (profile in INTEGRATION_PROFILES)
+    assert ("Redis caching enabled" in main_source) is (profile in DEMO_PROFILES)
+    assert "Rate limiting storage backend: Redis (%s)" in main_source
+    assert ("Application running in single-tenant mode with shared default actor" in main_source) is (
+        profile == "standalone"
+    )
+
+
+def _assert_profile_postgres_references(destination: Path, profile: str) -> None:
+    """Check init manifest references agree with the profile's Ory files."""
+    devspace = read_yaml(destination / "devspace.yaml")
+    deployments = cast(dict[str, object], devspace["deployments"])
+    postgres = cast(dict[str, object], deployments["postgres"])
+    kubectl = cast(dict[str, object], postgres["kubectl"])
+    manifests = cast(list[str], kubectl["manifests"])
+    assert ("k8s/postgres-init-configmap.yaml" in manifests) is (profile == "ory")
+
+    statefulset = read_yaml(destination / "k8s/postgres-statefulset.yaml")
+    spec = cast(dict[str, object], statefulset["spec"])
+    template = cast(dict[str, object], spec["template"])
+    pod_spec = cast(dict[str, object], template["spec"])
+    volume_names = {str(volume["name"]) for volume in cast(list[dict[str, object]], pod_spec.get("volumes", []))}
+    assert ("postgres-init" in volume_names) is (profile == "ory")
+    containers = cast(list[dict[str, object]], pod_spec["containers"])
+    assert len(containers) == 1
+    first_container = containers[0]
+    volume_mounts = {str(mount["name"]) for mount in cast(list[dict[str, object]], first_container["volumeMounts"])}
+    assert ("postgres-init" in volume_mounts) is (profile == "ory")
+
+
+def _assert_profile_summary(result: subprocess.CompletedProcess[str], profile: str) -> None:
+    """Check the rendered profile summary and next steps."""
+    summary = result.stdout + result.stderr
+    summary_section = summary.split("Configuration Summary:", 1)[1].split("Next Steps:", 1)[0]
+    assert "Profile: " + profile in summary_section
+    assert "Development port: 8000" in summary_section
+    assert "Metrics: Enabled at /metrics by default" in summary_section
+    for detail in SUMMARY_DETAILS[profile]:
+        assert detail in summary_section
+    for other_profile, details in SUMMARY_DETAILS.items():
+        if other_profile != profile:
+            assert all(detail not in summary_section for detail in details)
+    assert "http://localhost:8000/docs" in summary
+    assert ("uv run alembic upgrade head before starting the server" in summary) is (profile != "minimal")
+
+
+def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
+    """Keep the public selector, its text, and generated-output matrix aligned."""
+    config = read_yaml(template_path / "copier.yaml")
+    questions = {key: value for key, value in config.items() if not str(key).startswith("_")}
+    assert set(questions) == {"project_name", "project_slug", "description", "profile"}
+
+    profile_question = cast(dict[str, object], questions["profile"])
+    assert profile_question["choices"] == list(PROFILES)
+    assert textwrap.dedent(str(profile_question["help"])).strip() == PROFILE_HELP
+
+    workflow = read_yaml(Path(__file__).resolve().parents[1] / ".github/workflows/validate-template.yml")
+    jobs = cast(dict[str, object], workflow["jobs"])
+    validate_job = cast(dict[str, object], jobs["validate"])
+    strategy = cast(dict[str, object], validate_job["strategy"])
+    matrix = cast(dict[str, object], strategy["matrix"])
+    rows = cast(list[dict[str, object]], matrix["include"])
+    row_profiles = {str(row["name"]): str(row["data_args"]).partition("profile=")[2] or "standalone" for row in rows}
+    assert row_profiles == {
+        "default": "standalone",
+        "minimal": "minimal",
+        "auth-auth0": "external",
+        "auth-ory": "ory",
+    }
+    assert all(row["full_gates"] is True for row in rows)
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
+    profile: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Check rendered files and parsed deployment references for each answer."""
+    destination = tmp_path / f"project-{profile}"
+    result = copy_project(
+        template_path,
+        destination,
+        profile=None if profile == "standalone" else profile,
+    )
+    assert_copy_succeeded(result, profile)
+
+    package = destination / "test_project"
+    _assert_profile_package_files(package, profile)
+    _assert_profile_support_files(destination, profile)
+    _assert_profile_dependencies(destination, profile)
+    _assert_profile_runtime_source(package, profile)
+    _assert_profile_postgres_references(destination, profile)
+    _assert_profile_summary(result, profile)
+
+
+def test_description_and_sphinx_title_follow_name_and_slug(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Keep free-text metadata valid while a fixed slug remains stable."""
+    description = 'Billing API # notes with trailing "quotes"'
+    project_name = "Billing 'Service' \"Display\""
+    destination = tmp_path / "named-project"
+    result = copy_project(
+        template_path,
+        destination,
+        profile="minimal",
+        answers={
+            "project_name": project_name,
+            "project_slug": "fixed_package",
+            "description": description,
+        },
+    )
+    assert_copy_succeeded(result, "minimal")
+
+    project = tomllib.loads((destination / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["name"] == "fixed_package"
+    assert project["description"] == description
+    assert (destination / "fixed_package/main.py").is_file()
+    assert "from fixed_package" in (destination / "fixed_package/main.py").read_text(encoding="utf-8")
+    docs_config = (destination / "docs/conf.py").read_text(encoding="utf-8")
+    project_line = next(line for line in docs_config.splitlines() if line.startswith("project ="))
+    assert ast.literal_eval(project_line.partition("=")[2].strip()) == project_name
+    hatch = tomllib.loads((destination / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["hatch"]
+    assert hatch["build"]["targets"]["wheel"]["packages"] == ["fixed_package"]
+    devspace = read_yaml(destination / "devspace.yaml")
+    assert devspace["name"] == "fixed-package"
+
+
+def git(repository: Path, *arguments: str) -> str:
+    """Run git in one disposable repository and return its output."""
+    executable = shutil.which("git")
+    assert executable is not None
+    command = [executable, "-C", str(repository), *arguments]
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+
+def commit_project(destination: Path) -> None:
+    """Track the generated project; Copier only updates git-tracked ones."""
+    for arguments in (("init", "--quiet"), ("add", "--all"), ("commit", "--quiet", "--message", "project")):
+        git(destination, *arguments)
+
+
+def legacy_project(template_path: Path, destination: Path, answers: Mapping[str, bool]) -> Path:
+    """Generate from a pre-profile revision whose successor is the current template.
+
+    The legacy revision asks the retired questions, so ``copier update`` runs
+    against the same history shape as a real pre-profile project.
+    """
+    source = destination.with_name(f"{destination.name}-source")
+    source.mkdir()
+    questions = {name: {"type": "bool", "default": value} for name, value in answers.items()}
+    metadata = {name: {"type": "str", "default": value} for name, value in LEGACY_METADATA.items()}
+    config = {**metadata, **questions}
+    (source / "copier.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    (source / "{{_copier_conf.answers_file}}.jinja").write_text(
+        "{{ _copier_answers|to_nice_yaml -}}\n", encoding="utf-8"
+    )
+    commit_project(source)
+    git(source, "tag", "v1.0.0")
+
+    for child in source.iterdir():
+        if child.name != ".git":
+            child.unlink()
+    shutil.copytree(template_path, source, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
+    git(source, "add", "--all")
+    git(source, "commit", "--quiet", "--message", "profiles")
+    git(source, "tag", "v2.0.0")
+
+    copier = shutil.which("copier")
+    assert copier is not None
+    subprocess.run(
+        [copier, "copy", str(source), str(destination), "--vcs-ref", "v1.0.0", "--defaults", "--trust"],
+        check=True,
+        capture_output=True,
+    )
+    commit_project(destination)
+    return destination
+
+
+def test_fresh_render_rejects_obsolete_auth_inputs(template_path: Path, tmp_path: Path) -> None:
+    """A retired auth answer must never fall back to the public default."""
+    result = copy_project(template_path, tmp_path / "obsolete", extra_answers=("--data", "auth_enabled=true"))
+    assert result.returncode != 0
+    assert not (tmp_path / "obsolete" / "test_project").exists()
+
+
+def test_invalid_profile_is_rejected(template_path: Path, tmp_path: Path) -> None:
+    """Only the four profile names render."""
+    result = copy_project(template_path, tmp_path / "invalid", profile="public")
+    assert result.returncode != 0
+    assert not (tmp_path / "invalid" / "test_project").exists()
+
+
+def test_same_profile_update_matches_fresh_output(template_path: Path, tmp_path: Path) -> None:
+    """Updating without changing the profile keeps the project unchanged."""
+    destination = tmp_path / "same-profile"
+    assert_copy_succeeded(copy_project(template_path, destination, profile="external"), "external")
+    commit_project(destination)
+    copier = shutil.which("copier")
+    assert copier is not None
+    update = subprocess.run(
+        [copier, "update", "--vcs-ref", "HEAD", "--defaults", "--trust", "--skip-tasks"],
+        cwd=destination,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert update.returncode == 0, update.stdout + update.stderr
+    assert git(destination, "status", "--porcelain") == ""
+
+
+def test_profile_change_is_rejected_during_update(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """In-place updates keep the selected profile and preserve custom env."""
+    destination = tmp_path / "stable-profile"
+    result = copy_project(template_path, destination, profile="standalone")
+    assert_copy_succeeded(result, "standalone")
+    env_file = destination / ".env"
+    env_file.write_text("DATABASE_URL=custom-value\n", encoding="utf-8")
+    commit_project(destination)
+
+    copier = shutil.which("copier")
+    assert copier is not None
+    update = subprocess.run(
+        [copier, "update", "--vcs-ref", "HEAD", "--defaults", "--trust", "--skip-tasks", "--data", "profile=external"],
+        cwd=destination,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert update.returncode != 0
+    assert "Profile changes are not supported" in update.stdout + update.stderr
+    assert env_file.read_text(encoding="utf-8") == "DATABASE_URL=custom-value\n"
+
+
+@pytest.mark.parametrize(
+    "legacy_config",
+    [
+        LegacyProfileConfig(True, False, ("external", "ory"), "standalone"),
+        LegacyProfileConfig(False, True, ("external", "ory"), "standalone"),
+        LegacyProfileConfig(False, False, ("standalone",), "minimal"),
+    ],
+)
+def test_legacy_profile_mapping_requires_compatible_explicit_selection(
+    legacy_config: LegacyProfileConfig,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Make the legacy answer mapping visible to the actual update validator."""
+    copier = shutil.which("copier")
+    assert copier is not None
+
+    def make_legacy_project(label: str) -> Path:
+        answers = {"auth_enabled": legacy_config.auth_enabled, "multi_tenant": legacy_config.multi_tenant}
+        return legacy_project(template_path, tmp_path / label, answers)
+
+    for index, target_profile in enumerate(legacy_config.accepted_profiles):
+        destination = make_legacy_project(f"legacy-accepted-{index}")
+        update = subprocess.run(
+            [copier, "update", "--defaults", "--trust", "--skip-tasks", "--data", f"profile={target_profile}"],
+            cwd=destination,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert update.returncode == 0, update.stdout + update.stderr
+
+    rejected_destination = make_legacy_project("legacy-rejected")
+    rejected = subprocess.run(
+        [
+            copier,
+            "update",
+            "--defaults",
+            "--trust",
+            "--skip-tasks",
+            "--data",
+            f"profile={legacy_config.rejected_profile}",
+        ],
+        cwd=rejected_destination,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rejected.returncode != 0
+    assert "this legacy" in (rejected.stdout + rejected.stderr).lower()
+
+    missing_destination = legacy_project(template_path, tmp_path / "legacy-missing-selection", {})
+    missing = subprocess.run(
+        [copier, "update", "--defaults", "--trust", "--skip-tasks"],
+        cwd=missing_destination,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode != 0
+    assert "existing projects must select a compatible profile explicitly" in (missing.stdout + missing.stderr).lower()

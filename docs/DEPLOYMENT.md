@@ -2,6 +2,27 @@
 
 Step-by-step guide for deploying fastapi_template to production environments.
 
+## Access control by profile
+
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+This project has no authentication or tenant isolation. Place exposed
+endpoints behind an access-controlled network edge. It ships no application
+migrations until you add models.
+<!-- COPIER:PROFILE-MINIMAL-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+This project has no sign-in and shares one MEMBER identity. Callers can read
+shared data and upload documents. Restrict access at the network edge.
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+Tenant isolation is enabled with no anonymous fallback. Configure the
+authentication middleware, provider settings and trusted gateway boundary
+before deployment; generation does not secure a deployment.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+Block public access to `/_admin` and keep the Ory and Oathkeeper endpoints on
+private networks.
+<!-- COPIER:PROFILE-ORY-END -->
+
 ## Prerequisites
 
 Before deploying, ensure you have:
@@ -51,12 +72,16 @@ services:
       - DATABASE_URL=${DATABASE_URL}
       - ENVIRONMENT=production
       - LOG_LEVEL=info
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
       - AUTH_PROVIDER_TYPE=${AUTH_PROVIDER_TYPE}
       - AUTH_PROVIDER_URL=${AUTH_PROVIDER_URL}
       - AUTH_PROVIDER_ISSUER=${AUTH_PROVIDER_ISSUER}
+<!-- COPIER:PROFILE-INTEGRATION-END -->
       - JWT_PUBLIC_KEY=${JWT_PUBLIC_KEY}
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS}
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
       - STORAGE_PROVIDER=${STORAGE_PROVIDER}
+<!-- COPIER:PROFILE-DEMO-END -->
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/healthz"]
       interval: 30s
@@ -563,6 +588,7 @@ print(f'Connecting to: {settings.database_url.split(\"@\")[-1]}')
 curl http://localhost:8000/metrics | grep db_
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Authentication Errors
 
 ```bash
@@ -576,6 +602,7 @@ curl -H "Authorization: Bearer <token>" http://localhost:8000/api/v1/users/me
 
 ---
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Next Steps
 
 After deployment:

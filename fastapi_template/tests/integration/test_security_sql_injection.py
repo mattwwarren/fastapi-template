@@ -28,6 +28,7 @@ SQL_INJECTION_PAYLOADS = [
 ]
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 class TestSQLInjectionUsers:
     """SQL injection attempts via user endpoints."""
 
@@ -154,6 +155,9 @@ class TestSQLInjectionUsers:
                     HTTPStatus.BAD_REQUEST,
                     HTTPStatus.UNPROCESSABLE_ENTITY,
                 )
+
+
+# COPIER:PROFILE-INTEGRATION-END
 
 
 class TestSQLInjectionOrganizations:
@@ -299,6 +303,7 @@ class TestSQLInjectionMemberships:
             assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 class TestSQLInjectionAdvanced:
     """Advanced SQL injection techniques."""
 
@@ -410,3 +415,6 @@ class TestSQLInjectionAdvanced:
             data = list_response.json()
             assert "items" in data
             assert isinstance(data["items"], list)
+
+
+# COPIER:PROFILE-INTEGRATION-END

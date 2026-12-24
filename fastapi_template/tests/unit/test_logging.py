@@ -39,11 +39,6 @@ def reset_db() -> None:
     """No-op override for unit tests that don't need database."""
 
 
-@pytest.fixture
-def default_auth_user_in_org() -> None:
-    """No-op override for unit tests that don't need database."""
-
-
 @pytest.fixture(autouse=True)
 def reset_context_vars() -> Generator[None]:
     """Reset context vars before each test."""
@@ -65,7 +60,7 @@ def reset_context_vars() -> Generator[None]:
         pytest.param("no-such-level", None, id="unknown-level"),
     ],
 )
-@pytest.mark.usefixtures("reset_db", "default_auth_user_in_org")
+@pytest.mark.usefixtures("reset_db")
 def test_uvicorn_log_levels_follow_settings(
     tmp_path: Path,
     log_level: str | None,

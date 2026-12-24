@@ -8,32 +8,91 @@ prevent data conflicts between parallel test runs.
 import asyncio
 import contextlib
 import hashlib
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 import json
+
+# COPIER:PROFILE-INTEGRATION-END
 import os
 import socket
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    # COPIER:PROFILE-DEMO-BEGIN
+    Awaitable,
+    # COPIER:PROFILE-DEMO-END
+    Callable,
+    Generator,
+    Sequence,
+)
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from http import HTTPStatus
-from pathlib import Path
-from typing import Annotated, Any
-from unittest.mock import AsyncMock, MagicMock
-from uuid import UUID, uuid4
 
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
+from http import HTTPStatus
+
+# COPIER:PROFILE-DEMO-END
+from pathlib import Path
+
+# COPIER:PROFILE-DEMO-BEGIN
+from typing import (
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    Annotated,
+    # COPIER:PROFILE-INTEGRATION-END
+    Any,
+)
+
+# COPIER:PROFILE-DEMO-END
+# COPIER:PROFILE-INTEGRATION-BEGIN
+from unittest.mock import AsyncMock, MagicMock
+
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
+from uuid import (
+    UUID,
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    uuid4,
+    # COPIER:PROFILE-INTEGRATION-END
+)
+
+# COPIER:PROFILE-DEMO-END
 import filelock
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 import jwt
 import jwt.algorithms
+
+# COPIER:PROFILE-INTEGRATION-END
 import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi import Depends, FastAPI, Request
+
+# COPIER:PROFILE-INTEGRATION-END
+from fastapi import (
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    Depends,
+    # COPIER:PROFILE-INTEGRATION-END
+    FastAPI,
+    # COPIER:PROFILE-DEMO-BEGIN
+    Request,
+    # COPIER:PROFILE-DEMO-END
+)
 from httpx import ASGITransport, AsyncClient
 from psycopg import sql
 from pytest_docker.plugin import DockerComposeExecutor, Services
-from sqlalchemy import create_engine, select
+from sqlalchemy import (
+    create_engine,
+    # COPIER:PROFILE-DEMO-BEGIN
+    select,
+    # COPIER:PROFILE-DEMO-END
+)
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -42,50 +101,97 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool
-from sqlmodel import SQLModel, col
+from sqlmodel import (
+    SQLModel,
+    # COPIER:PROFILE-DEMO-BEGIN
+    col,
+    # COPIER:PROFILE-DEMO-END
+)
+
+# COPIER:PROFILE-DEMO-BEGIN
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
+# COPIER:PROFILE-DEMO-END
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.core.auth import (
     AuthMiddleware,
-    CurrentUser,
     _parse_user_headers,
     clear_jwks_cache,
     get_user_from_headers,
 )
+
+# COPIER:PROFILE-INTEGRATION-END
 from fastapi_template.core.config import Settings
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.core.config import settings as app_settings
+
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
 from fastapi_template.core.tenants import TenantContext
+
+# COPIER:PROFILE-DEMO-END
 from fastapi_template.main import create_app
+
+# COPIER:PROFILE-DEMO-BEGIN
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
-from fastapi_template.models.user import User
+from fastapi_template.models.shared import CurrentUser
+from fastapi_template.models.user import User, UserCreate, UserRead
+from fastapi_template.services.user_service import create_user
 
+# COPIER:PROFILE-DEMO-END
 # Import settings fixtures for test isolation and pytest-xdist compatibility.
 from fastapi_template.tests.fixtures.settings import (
     test_settings,
     test_settings_factory,
+    # COPIER:PROFILE-DEMO-BEGIN
     test_settings_with_activity_logging_disabled,
+    # COPIER:PROFILE-DEMO-END
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     test_settings_with_auth,
+    # COPIER:PROFILE-INTEGRATION-END
+    # COPIER:PROFILE-DEMO-BEGIN
     test_settings_with_storage,
+    # COPIER:PROFILE-DEMO-END
 )
 
 _SETTINGS_FIXTURES = (
     test_settings,
     test_settings_factory,
+    # COPIER:PROFILE-DEMO-BEGIN
     test_settings_with_activity_logging_disabled,
+    # COPIER:PROFILE-DEMO-END
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     test_settings_with_auth,
+    # COPIER:PROFILE-INTEGRATION-END
+    # COPIER:PROFILE-DEMO-BEGIN
     test_settings_with_storage,
+    # COPIER:PROFILE-DEMO-END
 )
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 MockHTTPClientFactory = Callable[..., MagicMock]
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
+SeedUser = Callable[[str, str], Awaitable[dict[str, Any]]]
+# COPIER:PROFILE-DEMO-END
 
 # Port constants
+# COPIER:PROFILE-DEMO-BEGIN
+# The empty-scaffold contract belongs to the minimal profile, which ships no
+# revisions; this project has them.
+collect_ignore = ["integration/test_migration_scaffold.py"]
+
+# COPIER:PROFILE-DEMO-END
+
 POSTGRES_PORT = 5432
 REDIS_PORT = 6379
 SOCKET_TIMEOUT_SECONDS = 1
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 @dataclass
 class GatewayTokenSigner:
     """Ephemeral local signer and public JWKS for gateway authentication tests."""
@@ -175,6 +281,8 @@ def gateway_signer_unconfigured() -> Generator[GatewayTokenSigner]:
     clear_jwks_cache()
 
 
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
 @pytest.fixture
 def tenant_factory(
     session: AsyncSession,
@@ -218,6 +326,7 @@ async def org_b_with_user_b(
     return await tenant_factory("Organization B", "User B", "user_b@example.com")
 
 
+# COPIER:PROFILE-DEMO-END
 def _coordination_dir(tmp_path_factory: pytest.TempPathFactory, project_name: str) -> Path:
     """Return this pytest run's shared Compose coordination directory.
 
@@ -618,6 +727,7 @@ def app(
     return application
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 @pytest.fixture
 def authenticated_app(
     engine: AsyncEngine,
@@ -644,6 +754,8 @@ def authenticated_app(
     return application
 
 
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
 class TestAuthMiddleware(BaseHTTPMiddleware):
     """Test middleware that injects a test user and tenant context into all requests.
 
@@ -728,14 +840,19 @@ class TestAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+# COPIER:PROFILE-DEMO-END
+# COPIER:PROFILE-INTEGRATION-BEGIN
 def remove_auth_middleware(application: FastAPI) -> None:
     """Drop any AuthMiddleware that ``create_app()`` opted into."""
     auth_middleware_cls: object = AuthMiddleware
     application.user_middleware = [m for m in application.user_middleware if m.cls != auth_middleware_cls]
 
 
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
 def _install_test_auth(application: FastAPI) -> None:
     """Install test identity injection on one factory-created application."""
+    # COPIER:PROFILE-INTEGRATION-BEGIN
 
     async def get_user_from_headers_test_override(
         parsed_headers: Annotated[tuple[UUID, str, UUID | None], Depends(_parse_user_headers)],
@@ -746,9 +863,12 @@ def _install_test_auth(application: FastAPI) -> None:
     application.dependency_overrides[get_user_from_headers] = get_user_from_headers_test_override
     # The real middleware would reset request.state.user after the test identity is set.
     remove_auth_middleware(application)
+    # COPIER:PROFILE-INTEGRATION-END
     application.add_middleware(TestAuthMiddleware)
 
 
+# COPIER:PROFILE-DEMO-END
+# COPIER:PROFILE-DEMO-BEGIN
 @pytest.fixture
 async def client_bypass_auth(
     app: FastAPI,
@@ -767,6 +887,7 @@ async def client_bypass_auth(
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # COPIER:PROFILE-INTEGRATION-BEGIN
         # Inject default Oathkeeper headers for all requests
         # Phase 4: Added X-Selected-Org header for organization context
         client.headers.update(
@@ -776,11 +897,14 @@ async def client_bypass_auth(
                 "X-Selected-Org": "00000000-0000-0000-0000-000000000000",
             }
         )
+        # COPIER:PROFILE-INTEGRATION-END
         yield client
 
     app.dependency_overrides.clear()
 
 
+# COPIER:PROFILE-DEMO-END
+# COPIER:PROFILE-INTEGRATION-BEGIN
 @pytest.fixture
 async def authenticated_client(
     authenticated_app: FastAPI,
@@ -806,68 +930,31 @@ async def authenticated_client(
     authenticated_app.dependency_overrides.clear()
 
 
+# COPIER:PROFILE-INTEGRATION-END
+
+
+# COPIER:PROFILE-DEMO-BEGIN
 @pytest.fixture
-async def client(
-    app: FastAPI,
-) -> AsyncGenerator[AsyncClient]:
-    """HTTP client that injects Oathkeeper-style auth headers.
+def seed_user(session_maker: async_sessionmaker[AsyncSession]) -> SeedUser:
+    """Create and commit one user through the service, shaped like the API response."""
 
-    Simulates Oathkeeper API gateway by injecting X-User-ID and X-Email headers
-    that the backend expects from the header-based authentication.
+    async def seed(name: str, email: str) -> dict[str, Any]:
+        async with session_maker() as session:
+            user = await create_user(session, UserCreate(name=name, email=email))
+            response = UserRead.model_validate(user).model_dump(mode="json")
+            await session.commit()
+        return response
 
-    Default test user:
-    - X-User-ID: 00000000-0000-0000-0000-000000000001
-    - X-Email: testuser@example.com
-
-    To test with different user:
-        response = await client.get(
-            "/users/123",
-            headers={
-                "X-User-ID": "different-user-id",
-                "X-Email": "other@example.com"
-            }
-        )
-
-    Note: These headers are automatically injected into all requests made
-    through this client. Override by passing custom headers as shown above.
-    """
-
-    _install_test_auth(app)
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # Inject default Oathkeeper headers for all requests
-        # Phase 4: Added X-Selected-Org header for organization context
-        client.headers.update(
-            {
-                "X-User-ID": "00000000-0000-0000-0000-000000000001",
-                "X-Email": "testuser@example.com",
-                "X-Selected-Org": "00000000-0000-0000-0000-000000000000",
-            }
-        )
-        yield client
-
-    app.dependency_overrides.clear()
+    return seed
 
 
 @pytest.fixture
-async def test_user(client: AsyncClient) -> dict[str, Any]:
+async def test_user(seed_user: SeedUser) -> dict[str, Any]:
     """Create a test user and return user data.
 
-    Note: Uses a unique email to avoid conflict with the default test user
-    created by default_auth_user_in_org fixture (testuser@example.com).
+    Uses an email distinct from the default test user's.
     """
-    response = await client.post(
-        "/users",
-        json={
-            "name": "Test User",
-            "email": "fixture-test-user@example.com",
-        },
-    )
-    assert response.status_code == HTTPStatus.CREATED
-    user_data = response.json()
-    assert isinstance(user_data, dict)
-    return user_data
+    return await seed_user("Test User", "fixture-test-user@example.com")
 
 
 @pytest.fixture
@@ -888,22 +975,9 @@ async def test_organization(client: AsyncClient) -> dict[str, Any]:
 
 
 @pytest.fixture
-async def multiple_users(client: AsyncClient) -> list[dict[str, Any]]:
+async def multiple_users(seed_user: SeedUser) -> list[dict[str, Any]]:
     """Create multiple test users with varying data."""
-    users: list[dict[str, Any]] = []
-    for i in range(3):
-        response = await client.post(
-            "/users",
-            json={
-                "name": f"User {i}",
-                "email": f"user{i}@example.com",
-            },
-        )
-        assert response.status_code == HTTPStatus.CREATED
-        user_data = response.json()
-        assert isinstance(user_data, dict)
-        users.append(user_data)
-    return users
+    return [await seed_user(f"User {i}", f"user{i}@example.com") for i in range(3)]
 
 
 @pytest.fixture
@@ -960,6 +1034,8 @@ async def default_auth_user_in_org(
         await session.commit()
 
 
+# COPIER:PROFILE-DEMO-END
+# COPIER:PROFILE-INTEGRATION-BEGIN
 # =============================================================================
 # HTTP Client Mock Fixtures for Auth Tests
 # =============================================================================
@@ -1031,3 +1107,33 @@ def mock_http_client_factory() -> MockHTTPClientFactory:
         return mock_client
 
     return _create_mock
+
+
+# COPIER:PROFILE-INTEGRATION-END
+
+
+@pytest.fixture
+async def client(
+    app: FastAPI,
+) -> AsyncGenerator[AsyncClient]:
+    """HTTP client for one isolated application."""
+
+    # COPIER:PROFILE-DEMO-BEGIN
+    _install_test_auth(app)
+    # COPIER:PROFILE-DEMO-END
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # COPIER:PROFILE-INTEGRATION-BEGIN
+        # Oathkeeper-style identity headers; a request may override them.
+        client.headers.update(
+            {
+                "X-User-ID": "00000000-0000-0000-0000-000000000001",
+                "X-Email": "testuser@example.com",
+                "X-Selected-Org": "00000000-0000-0000-0000-000000000000",
+            }
+        )
+        # COPIER:PROFILE-INTEGRATION-END
+        yield client
+
+    app.dependency_overrides.clear()

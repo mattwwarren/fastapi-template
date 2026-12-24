@@ -29,11 +29,6 @@ def reset_db() -> None:
     """No-op override for unit tests that don't need database."""
 
 
-@pytest.fixture
-def default_auth_user_in_org() -> None:
-    """No-op override for unit tests that don't need database."""
-
-
 class TestCounterMetrics:
     """Tests for counter metrics."""
 

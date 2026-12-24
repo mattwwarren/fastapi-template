@@ -5,13 +5,34 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from types import SimpleNamespace
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock, patch
+
+# COPIER:PROFILE-INTEGRATION-END
+from unittest.mock import (
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    AsyncMock,
+    MagicMock,
+    # COPIER:PROFILE-INTEGRATION-END
+    patch,
+)
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from uuid import uuid4
 
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-INTEGRATION-BEGIN
 import jwt
+
+# COPIER:PROFILE-INTEGRATION-END
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import (
+    # COPIER:PROFILE-DEMO-BEGIN
+    FastAPI,
+    # COPIER:PROFILE-DEMO-END
+    Request,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi_pagination import Page
 from httpx import ASGITransport, AsyncClient
@@ -20,10 +41,17 @@ from slowapi.errors import RateLimitExceeded
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.core.auth import AuthMiddleware
+
+# COPIER:PROFILE-INTEGRATION-END
 from fastapi_template.core.config import Settings, settings
 from fastapi_template.core.logging import LoggingMiddleware
+
+# COPIER:PROFILE-DEMO-BEGIN
 from fastapi_template.core.tenants import TenantIsolationMiddleware
+
+# COPIER:PROFILE-DEMO-END
 from fastapi_template.main import (
     _rate_limit_exception_handler,
     create_app,
@@ -36,15 +64,20 @@ from fastapi_template.main import (
 from fastapi_template.main import (
     app as uvicorn_app,
 )
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.tests import conftest as shared_fixtures
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric import rsa
 
     from fastapi_template.tests.conftest import GatewayTokenSigner, MockHTTPClientFactory
+# COPIER:PROFILE-INTEGRATION-END
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 GLOBAL_ISSUER = "https://global.test/"
 INJECTED_ISSUER = "https://injected.test/"
+# COPIER:PROFILE-INTEGRATION-END
 
 
 class FirstPage[T](Page[T]):
@@ -79,10 +112,15 @@ def test_factory_keeps_the_export_and_instances_independent(
     assert any(getattr(route, "path", None) == "/metrics" for route in second.routes)
 
     first_paths = first.openapi()["paths"]
+    assert "/health" in first_paths
+    # COPIER:PROFILE-ORY-BEGIN
     assert any(path.startswith("/_admin/internal") for path in first_paths)
     assert "/_admin/webhooks/kratos/registration" in first_paths
+    # COPIER:PROFILE-ORY-END
+    # COPIER:PROFILE-DEMO-BEGIN
     organization_parameters = first_paths["/organizations"]["get"]["parameters"]
     assert {parameter["name"] for parameter in organization_parameters} >= {"page", "size"}
+    # COPIER:PROFILE-DEMO-END
     expected_handlers = {
         RateLimitExceeded: _rate_limit_exception_handler,
         Exception: generic_exception_handler,
@@ -248,6 +286,7 @@ async def test_factory_cors_preflight_uses_selected_origins(
     assert response.headers["access-control-allow-origin"] == "https://ui.example"
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 @pytest.mark.asyncio
 async def test_lifespan_passes_the_app_settings_to_socketio(
     test_settings_factory: Callable[..., Settings],
@@ -270,10 +309,14 @@ async def test_lifespan_passes_the_app_settings_to_socketio(
     init_sio.assert_called_once_with(create_maker.return_value, configuration)
 
 
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-INTEGRATION-BEGIN
 def _identity_claims(issuer: str) -> dict[str, str]:
     return {"sub": str(uuid4()), "email": "probe@example.com", "iss": issuer}
 
 
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
 async def _probe_statuses(application: FastAPI, *tokens: str) -> list[int]:
     """Call a protected probe route once per bearer token."""
 
@@ -289,6 +332,8 @@ async def _probe_statuses(application: FastAPI, *tokens: str) -> list[int]:
         ]
 
 
+# COPIER:PROFILE-DEMO-END
+# COPIER:PROFILE-INTEGRATION-BEGIN
 def _authenticated_app(configuration: Settings) -> FastAPI:
     application = create_app(configuration)
     application.add_middleware(AuthMiddleware, configuration=configuration)
@@ -467,6 +512,8 @@ async def test_auth_middleware_added_without_configuration_uses_app_settings(
     assert statuses == [401, 200]
 
 
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
 @pytest.mark.asyncio
 async def test_tenant_middleware_added_without_configuration_uses_app_settings(
     test_settings_factory: Callable[..., Settings],
@@ -479,6 +526,7 @@ async def test_tenant_middleware_added_without_configuration_uses_app_settings(
     assert await _probe_statuses(application, "unused") == [401]
 
 
+# COPIER:PROFILE-DEMO-END
 @pytest.mark.asyncio
 async def test_logging_middleware_added_without_configuration_uses_app_settings(
     test_settings_factory: Callable[..., Settings],
@@ -505,6 +553,7 @@ async def test_logging_middleware_around_a_bare_asgi_app_keeps_module_defaults()
     assert response.headers[settings.request_id_header] == "bare"
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 def test_install_test_auth_removes_the_real_auth_middleware(
     test_settings_factory: Callable[..., Settings],
 ) -> None:
@@ -516,3 +565,6 @@ def test_install_test_auth_removes_the_real_auth_middleware(
     stack: list[object] = [middleware.cls for middleware in application.user_middleware]
     assert AuthMiddleware not in stack
     assert shared_fixtures.TestAuthMiddleware in stack
+
+
+# COPIER:PROFILE-INTEGRATION-END

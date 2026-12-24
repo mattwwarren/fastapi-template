@@ -120,12 +120,16 @@ def _public_configuration(
     }
     if os.getenv("GENERATED_TEMPLATE_EXPECTED") == "1":
         assert settings.public_single_tenant is True
+        # COPIER:PROFILE-INTEGRATION-BEGIN
         assert settings.auth_provider_type == "none"
+        # COPIER:PROFILE-INTEGRATION-END
         assert settings.enforce_tenant_isolation is False
     else:
         values.update(
             public_single_tenant=True,
+            # COPIER:PROFILE-INTEGRATION-BEGIN
             auth_provider_type="none",
+            # COPIER:PROFILE-INTEGRATION-END
             enforce_tenant_isolation=False,
         )
     values.update(overrides)
@@ -430,7 +434,12 @@ async def _seed_incompatible_records(
         )
 
 
-@pytest.mark.usefixtures("gateway_signer_unconfigured")
+@pytest.mark.usefixtures(
+    "reset_db",
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    "gateway_signer_unconfigured",
+    # COPIER:PROFILE-INTEGRATION-END
+)
 async def test_configured_gateway_disables_public_provisioning(
     public_test_context: PublicTestContext,
     caplog: pytest.LogCaptureFixture,
@@ -525,7 +534,13 @@ async def test_invalid_gateway_trust_fails_before_provisioning(
 
 @pytest.mark.parametrize(
     "settings_values",
-    [(False, False, "none"), (True, True, "none"), (True, False, "ory")],
+    [
+        (False, False, "none"),
+        (True, True, "none"),
+        # COPIER:PROFILE-INTEGRATION-BEGIN
+        (True, False, "ory"),
+        # COPIER:PROFILE-INTEGRATION-END
+    ],
 )
 async def test_ineligible_settings_do_not_provision_shared_identity(
     settings_values: tuple[bool, bool, str],
@@ -533,15 +548,22 @@ async def test_ineligible_settings_do_not_provision_shared_identity(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Opt-out, explicit isolation and authentication keep public mode off."""
-    public_enabled, enforce_isolation, auth_provider = settings_values
+    public_enabled, enforce_isolation = settings_values[:2]
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    auth_provider = settings_values[2]
+    # COPIER:PROFILE-INTEGRATION-END
     overrides: dict[str, bool | str | None] = {
         "public_single_tenant": public_enabled,
         "enforce_tenant_isolation": enforce_isolation,
+        # COPIER:PROFILE-INTEGRATION-BEGIN
         "auth_provider_type": auth_provider,
+        # COPIER:PROFILE-INTEGRATION-END
     }
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     if auth_provider != "none":
         overrides["auth_provider_url"] = "https://test-ory.example.com"
         overrides["auth_provider_issuer"] = "https://test-ory.example.com"
+    # COPIER:PROFILE-INTEGRATION-END
     app = _build_public_app(_configure_context(public_test_context, **overrides), public_test_context.storage_path)
     caplog.set_level(logging.INFO)
     assert not _has_tenant_middleware(app)

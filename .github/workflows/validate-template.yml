@@ -21,7 +21,9 @@ on:
       - '.github/workflows/validate-template.yml'
       - '_tasks.py'
       - 'tests/test_tasks.py'
+      - 'tests/test_profiles.py'
       - 'scripts/templatize.sh'
+      - 'scripts/template_profiles.py'
       - 'scripts/start.sh'
       - 'fastapi_template/**'
       - 'pyproject.toml'
@@ -43,18 +45,15 @@ jobs:
           - name: default
             data_args: ""
             full_gates: true
-          - name: auth-single-tenant
-            data_args: "--data auth_enabled=true --data auth_provider=ory --data multi_tenant=false"
-            full_gates: false
-          - name: auth-disabled-isolated
-            data_args: "--data auth_enabled=false --data multi_tenant=true"
-            full_gates: false
-          - name: auth-ory
-            data_args: "--data auth_enabled=true --data auth_provider=ory"
+          - name: minimal
+            data_args: "--data profile=minimal"
             full_gates: true
           - name: auth-auth0
-            data_args: "--data auth_enabled=true --data auth_provider=auth0"
-            full_gates: false
+            data_args: "--data profile=external"
+            full_gates: true
+          - name: auth-ory
+            data_args: "--data profile=ory"
+            full_gates: true
 
     name: Validate (${{ matrix.name }})
 
@@ -175,6 +174,9 @@ jobs:
 
       - name: Install Copier
         run: pipx install copier
+
+      - name: Verify all generated profile contracts
+        run: uv run --with pyyaml pytest tests/test_profiles.py -v -o "addopts="
 
       - name: Verify nested generation reports root workflow filters
         if: matrix.name == 'default'
@@ -315,7 +317,9 @@ jobs:
             copier.yaml
             _tasks.py
             scripts/templatize.sh
+            scripts/template_profiles.py
             tests/test_tasks.py
+            tests/test_profiles.py
             INSTANCES.md
             docs/type-checker-comparison.md
             .cw
@@ -350,9 +354,7 @@ jobs:
             GETTING-STARTED.md
             TESTING_GUIDE.md
             ARCHITECTURE.md
-            docs/copier_auth_configuration.md
             docs/DEPLOYMENT.md
-            docs/TENANT_ISOLATION.md
             docs/troubleshooting.rst
             test_project/tests/conftest.py
             test_project/tests/unit/test_config.py
@@ -366,6 +368,12 @@ jobs:
           # QUICKSTART.md; the update step checks that copier update adds it.
           if [[ "${{ matrix.name }}" != "default" ]]; then
             required_files+=(QUICKSTART.md)
+          fi
+          if [[ "${{ matrix.name }}" != "minimal" ]]; then
+            required_files+=(docs/TENANT_ISOLATION.md)
+          fi
+          if [[ "${{ matrix.name }}" == auth-* ]]; then
+            required_files+=(docs/copier_auth_configuration.md)
           fi
           for path in "${required_files[@]}"; do
             if [[ ! -s "$root/$path" ]]; then
@@ -509,11 +517,10 @@ jobs:
           set -euo pipefail
           unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
           case "${{ matrix.name }}" in
-            default) expected_auth=false; expected_provider=; expected_multi=false ;;
-            auth-single-tenant) expected_auth=true; expected_provider=ory; expected_multi=false ;;
-            auth-disabled-isolated) expected_auth=false; expected_provider=; expected_multi=true ;;
-            auth-ory) expected_auth=true; expected_provider=ory; expected_multi=true ;;
-            auth-auth0) expected_auth=true; expected_provider=auth0; expected_multi=true ;;
+            default) expected_profile=standalone ;;
+            minimal) expected_profile=minimal ;;
+            auth-auth0) expected_profile=external ;;
+            auth-ory) expected_profile=ory ;;
           esac
           vcs_ref=HEAD
           if [[ "${{ matrix.name }}" == "default" ]]; then
@@ -523,8 +530,7 @@ jobs:
 
           cd "$GENERATED_PROJECT_DIR"
           TEMPLATE_PATH="$TEMPLATE_PATH" EXPECTED_COMMIT="$expected_commit" \
-            EXPECTED_AUTH_ENABLED="$expected_auth" EXPECTED_AUTH_PROVIDER="$expected_provider" \
-            EXPECTED_MULTI_TENANT="$expected_multi" \
+            EXPECTED_PROFILE="$expected_profile" \
             uv run --no-project --with pyyaml python - <<'PY'
           import os
           from pathlib import Path
@@ -547,20 +553,14 @@ jobs:
               "project_name": "Test Project",
               "project_slug": "test_project",
               "description": "A FastAPI microservice",
-              "port": 8000,
-              "auth_enabled": os.environ["EXPECTED_AUTH_ENABLED"] == "true",
-              "multi_tenant": os.environ["EXPECTED_MULTI_TENANT"] == "true",
-              "storage_provider": "local",
-              "cors_origins": "http://localhost:3000",
-              "enable_metrics": True,
-              "enable_activity_logging": True,
+              "profile": os.environ["EXPECTED_PROFILE"],
           }
           for key, value in expected.items():
               if key not in answers or type(answers[key]) is not type(value) or answers[key] != value:
                   raise SystemExit(f"Unexpected or missing Copier answer {key!r}: {answers.get(key)!r}")
-          provider = os.environ["EXPECTED_AUTH_PROVIDER"]
-          if provider and (type(answers.get("auth_provider")) is not str or answers["auth_provider"] != provider):
-              raise SystemExit(f"Unexpected or missing Copier answer 'auth_provider': {answers.get('auth_provider')!r}")
+          obsolete = {"port", "auth_enabled", "auth_provider", "multi_tenant", "storage_provider", "cors_origins", "enable_metrics", "enable_activity_logging"}
+          if obsolete & answers.keys():
+              raise SystemExit(f"Obsolete Copier answers remain: {sorted(obsolete & answers.keys())}")
           PY
 
       - name: Check deployment defaults and shell inputs (${{ matrix.name }})
@@ -1106,64 +1106,6 @@ jobs:
                   raise SystemExit(f"Generated api {probe_name} must target {path}:8000")
           PY
 
-      - name: Validate generated single-tenant selection
-        run: |
-          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
-          cd "$GENERATED_PROJECT_DIR"
-          package_dir="test_project"
-          if [ "${{ matrix.name }}" = "default" ]; then
-            grep -qx 'PUBLIC_SINGLE_TENANT=true' dotenv.example
-            grep -qx 'ENFORCE_TENANT_ISOLATION=false' dotenv.example
-            test -f "${package_dir}/services/single_tenant.py"
-            test -f "${package_dir}/tests/integration/test_public_single_tenant.py"
-            GENERATED_TEMPLATE_EXPECTED=1 uv run pytest \
-              "${package_dir}/tests/integration/test_public_single_tenant.py" \
-              -o addopts= -v
-          else
-            test ! -e "${package_dir}/services/single_tenant.py"
-            test ! -e "${package_dir}/tests/integration/test_public_single_tenant.py"
-            # Fail closed: only grep's "no match" status passes.
-            leak_status=0
-            grep -rEnI --exclude-dir=__pycache__ \
-              'PUBLIC_SINGLE_TENANT|public_single_tenant|SharedTenantContext|single_tenant_identity|revalidate_shared_tenant|provision_single_tenant_identity' \
-              "${package_dir}" dotenv.example || leak_status=$?
-            case "${leak_status}" in
-              0)
-                echo "Shared-actor implementation leaked into ${{ matrix.name }} output"
-                exit 1
-                ;;
-              1) ;;
-              *)
-                echo "Leak check could not run (grep exit ${leak_status})"
-                exit 1
-                ;;
-            esac
-          fi
-
-      - name: Import non-default application and check its middleware stack
-        if: matrix.name != 'default'
-        run: |
-          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
-          cd "$GENERATED_PROJECT_DIR"
-          uv run python -c '
-          from test_project.core.tenants import TenantIsolationMiddleware
-          from test_project.main import app
-
-          stack = [middleware.cls for middleware in app.user_middleware]
-          assert TenantIsolationMiddleware not in stack, stack
-          '
-
-      # Fresh process: in the full suite, middleware left on the shared app by
-      # earlier tests can mask a public-mode .env leaking into the auth tests.
-      - name: Default project passes its auth tests alone with its rendered .env
-        if: matrix.name == 'default'
-        run: |
-          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
-          cd "$GENERATED_PROJECT_DIR"
-          grep -qx 'PUBLIC_SINGLE_TENANT=true' .env
-          grep -qx 'ENFORCE_TENANT_ISOLATION=false' .env
-          uv run pytest test_project/tests/integration/test_auth_security.py -o addopts= -v
-
       # Mirror generated ci.yml; the structural gate above checks its package,
       # coverage, and integration-extra targets.
       - name: Generated project passes unit tests with fresh install
@@ -1205,6 +1147,14 @@ jobs:
           cd "$GENERATED_PROJECT_DIR"
           uv sync --locked --dev --extra otel
 
+      # Reported, not gated: mypy is the type gate.
+      - name: Report ty findings
+        continue-on-error: true
+        run: |
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          uv run --locked --extra otel --with ty==0.0.84 ty check test_project
+
       - name: Verify generated project full test tree is discoverable
         if: matrix.full_gates
         run: |
@@ -1216,6 +1166,8 @@ jobs:
 
       - name: Generated project passes integration tests with fresh install
         if: matrix.full_gates
+        env:
+          GENERATED_TEMPLATE_EXPECTED: "1"
         run: |
           set -euo pipefail
           unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
@@ -1224,6 +1176,31 @@ jobs:
             -v --tb=short -n auto -o "addopts=" \
             --cov=test_project --cov-report=term-missing
           mv .coverage .coverage.integration
+
+      # The public and provider suites each run alone: middleware left on a
+      # shared app by earlier tests can mask a rendered .env leaking into them.
+      - name: Default project passes its public and isolation suites alone
+        if: matrix.name == 'default'
+        env:
+          GENERATED_TEMPLATE_EXPECTED: "1"
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          uv run --locked --extra otel pytest \
+            test_project/tests/integration/test_public_single_tenant.py -v -o "addopts="
+
+      - name: Provider suite passes alone, including Auth0
+        if: matrix.name == 'auth-auth0'
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          uv run --locked --extra otel pytest \
+            test_project/tests/integration/test_auth_security.py -v -o "addopts="
+          uv run --locked --extra otel pytest \
+            test_project/tests/integration/test_auth_security.py \
+            test_project/tests/unit/test_auth_unit.py -k 'auth0 or Auth0' -v -o "addopts="
 
       - name: Combine generated unit and integration coverage
         if: matrix.full_gates
@@ -1341,8 +1318,13 @@ jobs:
               '
           fi
 
+          # Boot with the rendered non-secret settings. Docker env files keep
+          # inline comments as part of the value, so strip them first.
+          env_file="$RUNNER_TEMP/boot-${{ matrix.name }}.env"
+          sed -e '/^[[:space:]]*#/d' -e 's/[[:space:]][[:space:]]*#.*$//' dotenv.example > "$env_file"
           app_id=$(docker run -d --read-only --tmpfs /tmp --network "${project}_default" \
-            -p 127.0.0.1::8000 -e "DATABASE_URL=$database_url" test:latest)
+            -p 127.0.0.1::8000 --env-file "$env_file" -e "DATABASE_URL=$database_url" \
+            -e STORAGE_LOCAL_PATH=/tmp/uploads test:latest)
           host_port=$(docker port "$app_id" 8000/tcp | cut -d: -f2)
           if [[ ! "$host_port" =~ ^[0-9]+$ ]]; then
             echo "Could not resolve loopback port from docker port output: $host_port"
@@ -1407,6 +1389,63 @@ jobs:
           [[ "$readiness_status" == "200" ]] || { echo "Generated app did not return HTTP 200 from /health within 60 seconds (last status: $readiness_status)"; exit 1; }
           [[ "$liveness_status" == "200" ]] || { echo "Generated app did not return HTTP 200 from /healthz within 60 seconds (last status: $liveness_status)"; exit 1; }
           [[ "$has_healthcheck" != "true" || "$health_status" == "healthy" ]] || { echo "Generated app Docker healthcheck did not become healthy within 60 seconds (last status: $health_status)"; exit 1; }
+
+          case "${{ matrix.name }}" in
+            default) profile=standalone ;;
+            minimal) profile=minimal ;;
+            auth-auth0) profile=external ;;
+            auth-ory) profile=ory ;;
+          esac
+          python3 - "http://127.0.0.1:${host_port}" "$profile" <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          base, profile = sys.argv[1:]
+
+          def call(method, path, body=None, headers=None):
+              request = urllib.request.Request(base + path, data=body, headers=headers or {}, method=method)
+              try:
+                  with urllib.request.urlopen(request, timeout=10) as response:
+                      return response.status, response.read()
+              except urllib.error.HTTPError as error:
+                  return error.code, error.read()
+
+          status, body = call("GET", "/ping")
+          assert status == 200 and b"pong" in body, (status, body)
+          assert call("GET", "/metrics/")[0] == 200
+          status, body = call("GET", "/openapi.json")
+          assert status == 200, status
+          paths = set(json.loads(body)["paths"])
+
+          def has(prefix):
+              return any(path == prefix or path.startswith(prefix + "/") for path in paths)
+
+          demo = profile != "minimal"
+          for prefix in ("/organizations", "/memberships", "/documents"):
+              assert has(prefix) is demo, (prefix, sorted(paths))
+          assert has("/users") is (profile in {"external", "ory"}), sorted(paths)
+          assert has("/_admin") is (profile == "ory"), sorted(paths)
+
+          if profile == "standalone":
+              boundary = "profile-check"
+              upload = (
+                  f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\n"
+                  f"Content-Type: text/plain\r\n\r\nshared notes\r\n--{boundary}--\r\n"
+              ).encode()
+              status, body = call("POST", "/documents", upload, {"Content-Type": f"multipart/form-data; boundary={boundary}"})
+              assert status == 201, (status, body)
+              document = f"/documents/{json.loads(body)['id']}"
+              assert call("GET", document) == (200, b"shared notes")
+              assert call("GET", "/organizations")[0] == 200
+              organization = json.dumps({"name": "Denied"}).encode()
+              assert call("POST", "/organizations", organization, {"Content-Type": "application/json"})[0] == 403
+              assert call("DELETE", document)[0] == 403
+          elif demo:
+              # No anonymous fallback; authentication middleware stays opt-in.
+              assert call("GET", "/organizations")[0] == 401
+          PY
 
       - name: Summary
         if: always()

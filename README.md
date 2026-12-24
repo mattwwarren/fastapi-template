@@ -42,8 +42,7 @@ copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-project
 # Generate with custom options
 copier copy gh:mattwwarren/fastapi-template --vcs-ref copier --trust my-project \
   --data project_name="My API Service" \
-  --data auth_enabled=true \
-  --data auth_provider=ory
+  --data profile=ory
 ```
 
 Each push to `main` runs application CI and template validation. The `copier`
@@ -59,14 +58,18 @@ checks still apply.
 | `project_name` | string | required | Project name (e.g., "User Auth Service") |
 | `project_slug` | string | auto | Python package name (lowercase with underscores) |
 | `description` | string | "A FastAPI microservice" | Brief project description |
-| `port` | int | 8000 | Development server port |
-| `auth_enabled` | bool | false | Enable authentication middleware |
-| `auth_provider` | choice | none | Auth provider: none, ory, auth0, keycloak, cognito |
-| `multi_tenant` | bool | follows `auth_enabled` | Enable multi-tenant isolation |
-| `storage_provider` | choice | local | Storage: local, s3, azure, gcs |
-| `cors_origins` | string | "http://localhost:3000" | CORS allowed origins |
-| `enable_metrics` | bool | true | Enable Prometheus /metrics endpoint |
-| `enable_activity_logging` | bool | true | Enable audit trail logging |
+| `profile` | choice | standalone | `minimal`, `standalone`, `external` or `ory` |
+
+Profiles:
+
+- `minimal`: FastAPI and PostgreSQL essentials; no demo data or authentication.
+- `standalone`: demo APIs with one shared workspace and no sign-in.
+- `external`: demo APIs and realtime with an external identity provider.
+- `ory`: `external` plus bundled Ory infrastructure and admin endpoints.
+
+A profile cannot be changed by `copier update`. A project generated before
+profiles existed must pass one explicitly: `external` or `ory` if it used
+authentication or tenant isolation, otherwise `standalone`.
 
 ### Troubleshooting Template Generation
 
@@ -95,6 +98,7 @@ OpenAPI docs:
 - Swagger UI: `http://localhost:8000/docs`
 - ReDoc: `http://localhost:8000/redoc`
 
+<!-- COPIER:PROFILE-ORY-BEGIN -->
 ## Local Kratos registration
 
 The optional Compose stack runs native Kratos password registration against this
@@ -166,6 +170,7 @@ startup, and removes only its own Compose project, image, and temporary config:
 ./scripts/test-kratos.sh
 ```
 
+<!-- COPIER:PROFILE-ORY-END -->
 ## Quickstart (k3d + DevSpace)
 
 This is the default workflow for local Kubernetes:
@@ -214,53 +219,55 @@ Key values:
 - `ENABLE_METRICS`, `SQLALCHEMY_ECHO`
 - Pagination defaults: `PAGINATION_PAGE_SIZE`, `PAGINATION_PAGE_SIZE_MAX`
 
-### Auth-disabled single-tenant generation
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+### Standalone shared workspace
 
-When `auth_enabled=false` and `multi_tenant=false`, fresh generated projects
-are configured for public single-tenant mode. Every caller shares one workspace and acts
-as its default MEMBER. This mode suits local or standalone use; it is not
-suitable for multi-user deployments.
+Every caller of the standalone profile acts as the same MEMBER in one shared
+workspace (`PUBLIC_SINGLE_TENANT=true`, `ENFORCE_TENANT_ISOLATION=false`). Use
+it for local or standalone deployments only, behind an access-controlled
+network edge; it is not suitable for multi-user deployments. Startup creates
+the reserved shared user, workspace and membership after migrations and reuses
+their stable database IDs on restart.
 
 Public mode is active wherever the rendered `.env` file is loaded, such as a
 local `uv run` or pytest from the project root. Container, DevSpace and
-Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true`,
-`ENFORCE_TENANT_ISOLATION=false` and `AUTH_PROVIDER_TYPE=none` as environment
-variables there.
+Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true` and
+`ENFORCE_TENANT_ISOLATION=false` as environment variables there.
 
-After migrations run, startup creates the shared actor, workspace and MEMBER
-relationship. The reserved email `shared-actor@example.com` identifies the
-actor. Database-generated IDs stay stable across restarts. Concurrent workers
-coordinate through the unique email constraint. Startup logs the active mode;
-conflicting or partially provisioned records fail startup without being
-rewritten. Run `alembic upgrade head` before starting the app; startup fails on
-an unmigrated database.
-
-Callers can read the shared workspace and upload documents. They cannot create
-organizations or delete documents. For example:
+Callers can read the workspace and upload documents. Organization creation and
+document deletion are denied. Example without credentials:
 
 ```bash
 curl -F 'file=@notes.txt' http://localhost:8000/documents
 curl http://localhost:8000/documents/DOCUMENT_ID
 ```
 
-Set `PUBLIC_SINGLE_TENANT=false` to opt out in an eligible generated project.
-Choosing `multi_tenant=true` explicitly keeps tenant isolation enabled and
-omits the shared-actor implementation. Configured Oathkeeper gateway trust also
-disables public mode, even when `AUTH_PROVIDER_TYPE=none`. The shared actor
-provides tenant context only; dependencies requiring an authenticated principal
-still require authentication middleware and a real authenticated user.
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Complete Oathkeeper gateway trust
+also disables public mode. The shared actor does not satisfy dependencies that
+require an authenticated principal. The shared user and workspace rows remain
+in the database after opting out.
 
-An existing project cannot opt in by adding the key alone: builds generated with
-authentication or `multi_tenant=true` do not define `PUBLIC_SINGLE_TENANT`, and
-startup rejects unknown `.env` keys (`extra_forbidden`). First run
-`copier update --data auth_enabled=false --data multi_tenant=false` (this needs a
-`.copier-answers.yml`; otherwise regenerate the project), then add
-`PUBLIC_SINGLE_TENANT=true` and set `ENFORCE_TENANT_ISOLATION=false` and
-`AUTH_PROVIDER_TYPE=none`. Before switching to an authenticated or isolated
-build, or rolling back, remove `PUBLIC_SINGLE_TENANT` from `.env` and restore
-`ENFORCE_TENANT_ISOLATION=true`. The shared user and workspace rows remain in the
-database after opting out.
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+This project has no authentication or tenant isolation. Protect exposed
+endpoints at the network edge.
 
+<!-- COPIER:PROFILE-MINIMAL-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+### Authentication and tenant isolation
+
+The external and ory profiles keep `ENFORCE_TENANT_ISOLATION=true` and have no
+anonymous fallback. Enable the authentication and tenant middleware before
+deployment.
+
+**Tenant isolation**:
+
+- Prevents User A from accessing Organization B's data
+- Enforces tenant context from JWT claims
+- Applies WHERE clauses to all database queries
+- Protects documents, users, memberships, and custom data
+
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Logging
 
 Logging is configured **only** via `fastapi_template/core/logging.yaml` and is ECS JSON.

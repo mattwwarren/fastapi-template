@@ -24,8 +24,10 @@ PAGINATION_PAGE_SIZE_MAX=200
 # Observability
 # =============================================================================
 ENABLE_METRICS=true
+# COPIER:PROFILE-DEMO-BEGIN
 ACTIVITY_LOGGING_ENABLED=true
 ACTIVITY_LOG_RETENTION_DAYS=90
+# COPIER:PROFILE-DEMO-END
 
 # =============================================================================
 # OpenTelemetry Tracing
@@ -40,6 +42,7 @@ ACTIVITY_LOG_RETENTION_DAYS=90
 # =============================================================================
 # File Uploads
 # =============================================================================
+# COPIER:PROFILE-DEMO-BEGIN
 MAX_FILE_SIZE_BYTES=52428800  # 50MB in bytes
 
 # =============================================================================
@@ -75,19 +78,31 @@ STORAGE_LOCAL_PATH=./uploads
 # STORAGE_GCS_BUCKET=my-document-bucket
 # STORAGE_GCS_PROJECT_ID=my-project-id
 # GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account-key.json
+# COPIER:PROFILE-DEMO-END
 
 # =============================================================================
 # Tenant Isolation (Multi-tenant Security)
 # =============================================================================
+# COPIER:PROFILE-DEMO-BEGIN
 # WARNING: Disabling this in multi-tenant environments creates severe data leak vulnerabilities
 # Only disable for single-tenant deployments or public APIs
 ENFORCE_TENANT_ISOLATION=true
+# COPIER:PROFILE-DEMO-END
+
+# COPIER:PROFILE-DEMO-BEGIN
+# --- Oathkeeper gateway JWT trust (configure all three together) ---
+# This also disables the standalone shared-actor path when configured.
+# OATHKEEPER_JWKS_URL=https://oathkeeper.example.com/.well-known/jwks.json
+# OATHKEEPER_ISSUER=https://oathkeeper.example.com/
+# OATHKEEPER_AUDIENCE=fastapi-template
+# COPIER:PROFILE-DEMO-END
 
 # =============================================================================
 # Authentication (JWT)
 # Choose one provider and configure its settings below
 # Options: none, ory, auth0, keycloak, cognito
 # =============================================================================
+# COPIER:PROFILE-INTEGRATION-BEGIN
 AUTH_PROVIDER_TYPE=none
 
 # --- Common Auth Settings (required when AUTH_PROVIDER_TYPE != none) ---
@@ -96,13 +111,6 @@ AUTH_PROVIDER_TYPE=none
 # JWT_ALGORITHM=RS256
 # JWT_PUBLIC_KEY=-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA...\n-----END PUBLIC KEY-----
 
-# --- Oathkeeper gateway JWT trust (configure all three together) ---
-# Browser clients send their Ory session cookie to Oathkeeper. The gateway's
-# id_token mutator forwards a signed bearer JWT to FastAPI for HTTP middleware
-# or Socket.IO verification. These settings are independent of AUTH_PROVIDER_TYPE.
-# OATHKEEPER_JWKS_URL=https://oathkeeper.example.com/.well-known/jwks.json
-# OATHKEEPER_ISSUER=https://oathkeeper.example.com/
-# OATHKEEPER_AUDIENCE=fastapi-template
 # Socket.IO also requires auth: { org_id }; membership is checked in Postgres.
 # Direct non-browser clients can continue using auth.token.
 
@@ -133,6 +141,7 @@ AUTH_PROVIDER_TYPE=none
 # AUTH_PROVIDER_ISSUER=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX
 # JWT_ALGORITHM=RS256
 # JWT_PUBLIC_KEY=<fetch from /.well-known/jwks.json>
+# COPIER:PROFILE-INTEGRATION-END
 
 # =============================================================================
 # CORS Configuration

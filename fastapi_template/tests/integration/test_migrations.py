@@ -2,10 +2,23 @@ from collections.abc import Sequence
 
 from alembic.runtime.migration import MigrationContext as AlembicMigrationContext
 from pytest_alembic.runner import MigrationContext
+from sqlalchemy import Engine, inspect
+from sqlmodel import SQLModel
+
+from fastapi_template.db import base  # noqa: F401
 
 # Constants for migration testing
 FIRST_DIRECTIVE_INDEX = 0
 BASE_MIGRATION = "base"
+DEMO_TABLE_COUNT = 6
+
+
+def test_single_head_creates_the_demo_tables(alembic_runner: MigrationContext, alembic_engine: Engine) -> None:
+    (head,) = alembic_runner.heads
+    alembic_runner.migrate_up_to(head)
+
+    assert len(SQLModel.metadata.tables) == DEMO_TABLE_COUNT
+    assert set(inspect(alembic_engine).get_table_names()) - {"alembic_version"} == set(SQLModel.metadata.tables)
 
 
 def test_upgrade(alembic_runner: MigrationContext) -> None:
