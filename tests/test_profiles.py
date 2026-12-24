@@ -879,6 +879,31 @@ def test_ory_preparation_requires_runtime_inputs(name: str, template_path: Path,
 
 
 @pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("SECRETS_CIPHER", "c" * 31),
+        ("SECRETS_CIPHER", "c" * 33),
+        ("SECRETS_COOKIE", "c" * 31),
+        ("POSTGRES_PASSWORD", "synthetic@password"),
+        ("OATHKEEPER_JWKS", "not json"),
+        ("OATHKEEPER_JWKS", '{"keys":[{"kty":"RSA","n":"public-only","e":"AQAB"}]}'),
+    ],
+)
+def test_ory_preparation_rejects_invalid_runtime_inputs(
+    name: str,
+    value: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Reject malformed secrets and signing keys before extraction."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    failed = _run_ory_prepare(destination, env | {name: value})
+    assert failed.returncode != 0
+    assert name in failed.stderr
+    assert not (config_dir / "kratos.json").exists()
+
+
+@pytest.mark.parametrize(
     "origins",
     [
         "*",
