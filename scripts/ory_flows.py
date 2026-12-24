@@ -411,6 +411,21 @@ def flow_field_names(flow: Mapping[str, object], label: str) -> set[str]:
     return names
 
 
+def hidden_traits(flow: Mapping[str, object]) -> dict[str, str]:
+    ui = object_value(flow.get("ui"), "Kratos flow UI")
+    nodes = ui.get("nodes")
+    if not isinstance(nodes, list):
+        fail("Kratos flow omitted UI nodes")
+    fields: dict[str, str] = {}
+    for item in nodes:
+        node = object_value(item, "Kratos UI node")
+        attributes = object_value(node.get("attributes"), "Kratos UI node attributes")
+        name, value = attributes.get("name"), attributes.get("value")
+        if isinstance(name, str) and name.startswith("traits.") and isinstance(value, str) and value:
+            fields[name] = value
+    return fields
+
+
 def require_flow_fields(flow: Mapping[str, object], required: set[str], label: str) -> None:
     names = flow_field_names(flow, label)
     missing = required - names
@@ -503,7 +518,8 @@ def registration_step(
     password_response = submit_flow(
         client,
         profile_flow,
-        {"method": "password", "password": password},
+        # The password step resubmits the traits the flow carries as hidden fields.
+        hidden_traits(profile_flow) | {"method": "password", "password": password},
     )
     password_payload = json_response(password_response, "Kratos registration password step")
     if password_response.status_code not in {HTTP_OK, HTTP_CREATED}:
