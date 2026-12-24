@@ -340,6 +340,23 @@ def flow_messages(payload: object) -> list[str]:
     return ids
 
 
+def error_message_ids(flow: Mapping[str, object]) -> list[str]:
+    ui = object_value(flow.get("ui"), "Kratos flow UI")
+    groups = [ui.get("messages")]
+    nodes = ui.get("nodes")
+    if isinstance(nodes, list):
+        groups.extend(node.get("messages") for node in nodes if isinstance(node, Mapping))
+    return message_ids(
+        [
+            message
+            for group in groups
+            if isinstance(group, list)
+            for message in group
+            if isinstance(message, Mapping) and message.get("type") == "error"
+        ]
+    )
+
+
 def flow_id_from_location(location: str) -> str:
     query = parse_qs(urlparse(location).query)
     flow_ids = query.get("flow")
@@ -447,10 +464,17 @@ def registration_profile_step(
         profile_fields["traits.name.first"] = name.get("first", "")
         profile_fields["traits.name.last"] = name.get("last", "")
     profile_response = submit_flow(client, flow, profile_fields)
-    if profile_response.status_code not in {HTTP_OK, HTTP_CREATED}:
+    # Kratos answers a successful profile step with HTTP 400 and the next flow.
+    if profile_response.status_code != HTTP_BAD_REQUEST:
         return flow_failure(profile_response, "Kratos registration profile step")
     profile_payload = json_response(profile_response, "Kratos registration profile step")
     profile_flow = object_value(profile_payload, "Kratos registration profile flow")
+    if (
+        "ui" not in profile_flow
+        or error_message_ids(profile_flow)
+        or "password" not in flow_field_names(profile_flow, "Kratos registration password step")
+    ):
+        return flow_failure(profile_response, "Kratos registration profile step")
     if "session_token" in profile_flow or "session" in profile_flow:
         fail("Kratos created a session before the password registration step")
     if managed_snapshot(context.admin, context.prefix) != context.previous:
