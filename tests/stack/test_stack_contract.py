@@ -501,6 +501,8 @@ def _assert_vite_runtime_defaults(react_project: Path) -> None:
     )
     try:
         shutil.copy2(react_project / "vite.config.ts", isolated / "vite.config.ts")
+        shutil.copy2(react_project / "package.json", isolated / "package.json")
+        assert {path.name for path in isolated.iterdir()} == {"vite.config.ts", "package.json"}
         result = _run(["node", "--input-type=module", "-e", script], cwd=react_project, env=env)
     finally:
         shutil.rmtree(isolated)
