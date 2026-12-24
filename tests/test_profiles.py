@@ -232,6 +232,14 @@ def _assert_profile_support_files(destination: Path, profile: str) -> None:
         assert (destination / manifest).is_file() is (profile == "ory"), manifest
 
 
+def _assert_profile_dotenv_sections(destination: Path, profile: str) -> None:
+    """Check that no section header outlives the settings under it."""
+    dotenv = (destination / "dotenv.example").read_text(encoding="utf-8")
+    assert ("# Authentication (JWT)" in dotenv) is (profile in INTEGRATION_PROFILES)
+    assert ("# File Uploads" in dotenv) is (profile in DEMO_PROFILES)
+    assert ("# Tenant Isolation" in dotenv) is (profile in DEMO_PROFILES)
+
+
 def _assert_profile_dependencies(destination: Path, profile: str) -> None:
     """Check generated package metadata and optional dependencies."""
     pyproject = tomllib.loads((destination / "pyproject.toml").read_text(encoding="utf-8"))
@@ -348,6 +356,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_package_files(package, profile)
     _assert_profile_support_files(destination, profile)
     _assert_profile_dependencies(destination, profile)
+    _assert_profile_dotenv_sections(destination, profile)
     _assert_profile_runtime_source(package, profile)
     _assert_profile_postgres_references(destination, profile)
     _assert_profile_summary(result, profile)

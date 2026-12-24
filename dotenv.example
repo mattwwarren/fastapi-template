@@ -39,10 +39,10 @@ ACTIVITY_LOG_RETENTION_DAYS=90
 # OTEL_ENABLED=false
 # OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
 
+# COPIER:PROFILE-DEMO-BEGIN
 # =============================================================================
 # File Uploads
 # =============================================================================
-# COPIER:PROFILE-DEMO-BEGIN
 MAX_FILE_SIZE_BYTES=52428800  # 50MB in bytes
 
 # =============================================================================
@@ -80,10 +80,10 @@ STORAGE_LOCAL_PATH=./uploads
 # GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account-key.json
 # COPIER:PROFILE-DEMO-END
 
+# COPIER:PROFILE-DEMO-BEGIN
 # =============================================================================
 # Tenant Isolation (Multi-tenant Security)
 # =============================================================================
-# COPIER:PROFILE-DEMO-BEGIN
 # WARNING: Disabling this in multi-tenant environments creates severe data leak vulnerabilities
 # Only disable for single-tenant deployments or public APIs
 ENFORCE_TENANT_ISOLATION=true
@@ -97,12 +97,12 @@ ENFORCE_TENANT_ISOLATION=true
 # OATHKEEPER_AUDIENCE=fastapi-template
 # COPIER:PROFILE-DEMO-END
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 # =============================================================================
 # Authentication (JWT)
 # Choose one provider and configure its settings below
 # Options: none, ory, auth0, keycloak, cognito
 # =============================================================================
-# COPIER:PROFILE-INTEGRATION-BEGIN
 AUTH_PROVIDER_TYPE=none
 
 # --- Common Auth Settings (required when AUTH_PROVIDER_TYPE != none) ---
