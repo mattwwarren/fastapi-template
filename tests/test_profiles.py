@@ -244,6 +244,20 @@ def _assert_profile_dotenv_sections(destination: Path, profile: str) -> None:
     assert ("# Tenant Isolation" in dotenv) is (profile in DEMO_PROFILES)
 
 
+def _assert_profile_toctrees(destination: Path, profile: str) -> None:
+    """Check that the rendered index lists this profile's guides and no others."""
+    index = (destination / "docs/index.rst").read_text(encoding="utf-8")
+    listed = [line.strip() for line in index.splitlines() if line.startswith("   ") and not line.startswith("   :")]
+    expected = list(TOCTREE_ENTRIES)
+    if profile in DEMO_PROFILES:
+        expected += DEMO_TOCTREE_ENTRIES
+    if profile in INTEGRATION_PROFILES:
+        expected += INTEGRATION_TOCTREE_ENTRIES
+    assert sorted(listed) == sorted(expected)
+    for entry in listed:
+        assert list((destination / "docs").glob(f"{entry}.*")), entry
+
+
 def _assert_profile_dependencies(destination: Path, profile: str) -> None:
     """Check generated package metadata and optional dependencies."""
     pyproject = tomllib.loads((destination / "pyproject.toml").read_text(encoding="utf-8"))
@@ -341,6 +355,59 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
     assert all(row["full_gates"] is True for row in rows)
 
 
+TOCTREE_ENTRIES = (
+    "../QUICKSTART",
+    "../CONFIGURATION-GUIDE",
+    "conventions",
+    "architecture",
+    "howto_add_feature",
+    "decision_log",
+    "configuration",
+    "DATABASE_POOLING",
+    "DEPLOYMENT",
+    "PRODUCTION_CHECKLIST",
+    "alerting_rules",
+    "metrics",
+    "resilience_patterns",
+    "service_integration_patterns",
+    "api",
+    "troubleshooting",
+)
+DEMO_TOCTREE_ENTRIES = ("TENANT_ISOLATION", "activity_logging", "caching", "testing_external_services")
+INTEGRATION_TOCTREE_ENTRIES = (
+    "background_jobs",
+    "implementing_email_service",
+    "implementing_log_archival",
+    "implementing_reports",
+)
+
+
+def test_source_toctrees_list_every_entry(tmp_path: Path) -> None:
+    """Profile markers must not end a toctree early in the runnable source build."""
+    index = (Path(__file__).resolve().parents[1] / "docs/index.rst").read_text(encoding="utf-8")
+    documents = [
+        entry
+        for entry in (*TOCTREE_ENTRIES, *DEMO_TOCTREE_ENTRIES, *INTEGRATION_TOCTREE_ENTRIES)
+        if not entry.startswith("../")
+    ]
+    srcdir = tmp_path / "docs"
+    srcdir.mkdir()
+    (srcdir / "conf.py").write_text("", encoding="utf-8")
+    (srcdir / "index.rst").write_text(index, encoding="utf-8")
+    for document in documents:
+        (srcdir / f"{document}.rst").write_text(f"{document}\n{'=' * len(document)}\n", encoding="utf-8")
+
+    build = subprocess.run(
+        [sys.executable, "-m", "sphinx", "-b", "dummy", str(srcdir), str(tmp_path / "out")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert build.returncode == 0, build.stderr
+    assert "isn't included in any toctree" not in build.stderr, build.stderr
+
+
 @pytest.mark.parametrize("profile", PROFILES)
 def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     profile: str,
@@ -363,6 +430,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_dotenv_sections(destination, profile)
     _assert_profile_runtime_source(package, profile)
     _assert_profile_postgres_references(destination, profile)
+    _assert_profile_toctrees(destination, profile)
     _assert_profile_summary(result, profile)
 
 
