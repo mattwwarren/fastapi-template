@@ -23,6 +23,7 @@ Workflow automation for backend development:
 
 - **implement** - Implement features following backend patterns (`/implement`)
 - **[devspace](skills/devspace/SKILL.md)** - Look up DevSpace commands and troubleshoot the local cluster (`/devspace`)
+- **[service-layer](skills/service-layer/SKILL.md)** - Place HTTP, business logic, and data responsibilities in the right layer
 - **follow-logs** - Follow service logs via DevSpace (`/follow-logs`)
 
 ### Shared Documentation (`shared/`)
