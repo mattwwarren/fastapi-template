@@ -37,10 +37,10 @@ Each middleware below is commented with configuration requirements.
 Uncomment sections as needed for your deployment.
 """
 
+import inspect
 import logging
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from inspect import iscoroutinefunction
 from typing import Protocol, cast
 
 from fastapi import FastAPI, Request, status
@@ -50,6 +50,7 @@ from fastapi.responses import JSONResponse
 from fastapi_pagination import add_pagination
 from pydantic import ValidationError
 from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi import extension as slowapi_extension
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import _check_limits, _find_route_handler, _should_exempt
 from slowapi.util import get_remote_address
@@ -91,6 +92,12 @@ from fastapi_template.services.single_tenant import provision_single_tenant_iden
 # COPIER:PUBLIC-IMPORT-END
 
 logger = logging.getLogger(__name__)
+
+# SlowAPI 0.1.10, the latest release, calls asyncio.iscoroutinefunction, which is
+# deprecated in Python 3.14 and removed in 3.16. Its only use of the name
+# `asyncio` is that call, so bind the name to `inspect`, which has the
+# replacement. Remove once SlowAPI calls inspect.iscoroutinefunction itself.
+vars(slowapi_extension)["asyncio"] = inspect
 
 
 class _SlowAPILimiter(Protocol):
@@ -316,7 +323,7 @@ class AsyncRateLimitMiddleware(BaseHTTPMiddleware):
             _check_limits, limiter, request, handler, app
         )
         if exception_handler is not None and exc is not None:
-            if iscoroutinefunction(exception_handler):
+            if inspect.iscoroutinefunction(exception_handler):
                 async_response: Response = await exception_handler(request, exc)
                 return async_response
             sync_response: Response = exception_handler(request, exc)

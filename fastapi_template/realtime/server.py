@@ -113,7 +113,7 @@ def _authorization_from_environ(environ: dict[str, Any]) -> tuple[bool, str | No
         if raw_values:
             try:
                 return True, raw_values[0].decode("latin-1"), False
-            except (AttributeError, UnicodeDecodeError):
+            except AttributeError, UnicodeDecodeError:
                 return True, None, False
     if "HTTP_AUTHORIZATION" not in environ:
         return False, None, False

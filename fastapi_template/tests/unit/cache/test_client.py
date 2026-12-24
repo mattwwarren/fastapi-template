@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 import typing
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -72,12 +73,13 @@ class _TypingUnionWrapper(BaseModel):
 
 
 # Exercise the resolved annotation shape produced by typing.Union without
-# triggering Ruff's UP007 rule on a source-level annotation.
+# triggering Ruff's UP007 rule on a source-level annotation. Python 3.14 merged
+# typing.Union with types.UnionType, so subscribe it through operator.getitem.
 _ANNOTATION_ATTRIBUTE = "annotation"
 setattr(
     _TypingUnionWrapper.model_fields["user"],
     _ANNOTATION_ATTRIBUTE,
-    typing.Union.__getitem__((_Sample, _PiiSample)),
+    operator.getitem(typing.Union, (_Sample, _PiiSample)),
 )
 
 

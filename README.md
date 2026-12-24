@@ -16,7 +16,7 @@ A production-ready FastAPI microservice with async database access, multi-tenant
 
 ## Requirements
 
-- Python 3.13
+- Python 3.14.x
 - [uv](https://docs.astral.sh/uv/)
 - Docker
 - k3d, kubectl, and DevSpace (for the default local dev flow)

@@ -4,7 +4,7 @@ Run and develop your FastAPI microservice with PostgreSQL, migrations, and the l
 
 ## Prerequisites
 
-- Python 3.11+
+- Python 3.14.x
 - Docker (for PostgreSQL)
 - `uv` package manager (https://docs.astral.sh/uv/)
 

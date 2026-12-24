@@ -642,7 +642,7 @@ def _find_public_key_in_jwks(
             try:
                 # JWKS keys from auth providers are always public keys
                 return cast(RSAPublicKey, jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(key)))
-            except (ValueError, KeyError, TypeError, jwt.PyJWTError):
+            except ValueError, KeyError, TypeError, jwt.PyJWTError:
                 if log_provider_errors:
                     context = get_logging_context()
                     LOGGER.warning(
@@ -1024,7 +1024,7 @@ def _extract_user_from_claims(
     if org_id_str:
         try:
             org_id = UUID(org_id_str)
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             context = get_logging_context()
             LOGGER.warning(
                 "invalid_organization_id_format",

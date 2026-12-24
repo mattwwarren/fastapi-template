@@ -276,7 +276,7 @@ For debugging or non-containerized deployments.
 ### 1. Install Dependencies
 
 ```bash
-# Install Python 3.13+
+# Install Python 3.14.x
 # Install uv package manager
 
 # Clone and setup
