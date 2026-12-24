@@ -304,6 +304,66 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
 <!-- COPIER:PROFILE-DEMO-END -->
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+### Stack contract
+
+This machine-readable block defines the default contract checked against
+generated FastAPI, React, and worker projects in CI:
+
+```json
+{
+  "ports": {"api": 8000, "react_vite": 5173, "worker_health": 8080},
+  "http": {
+    "default_origin": "http://localhost:5173",
+    "cors_variable": "CORS_ALLOWED_ORIGINS",
+    "cors_format": "comma-separated origins",
+    "react_api_url": "http://localhost:8000",
+    "react_api_url_override": "Copier api_url or VITE_API_URL"
+  },
+  "openapi": {
+    "path_relative_to_each_project": "../specs/openapi.json",
+    "export_command": "scripts/export-openapi.sh",
+    "generation_order": [
+      "export FastAPI OpenAPI spec",
+      "run React OPENAPI_FILE=../specs/openapi.json npm run generate:types",
+      "run React npm run build"
+    ]
+  },
+  "socketio": {
+    "path": "/ws/socket.io/",
+    "cors_origins": "inherits CORS_ALLOWED_ORIGINS unless SOCKETIO_CORS_ORIGINS is set",
+    "room": "org:<org_id>",
+    "organization_selector": "auth.org_id"
+  },
+  "events": {
+    "catalog": "fastapi_template/api/realtime_schemas.py",
+    "discriminators": {
+      "task_status_changed": "task_status_changed",
+      "task_progress": "task_progress",
+      "task_completed": "task_completed",
+      "task_failed": "task_failed"
+    }
+  },
+  "authentication": {
+    "browser_session": "Ory Kratos session cookie",
+    "gateway_rule": "Oathkeeper authenticated:api with cookie_session",
+    "upstream_credential": "id_token mutator forwards Authorization: Bearer JWT",
+    "http_identity": "trusted X-User-ID and X-Email; X-Selected-Org is checked for membership",
+    "socket_identity": "gateway JWT plus auth.org_id checked for membership",
+    "http_middleware": "AuthMiddleware remains opt-in",
+    "react_provider": "SocketProvider remains cookie-based; React does not handle gateway JWTs"
+  }
+}
+```
+
+Set `cors_origins` during Copier generation or edit `CORS_ALLOWED_ORIGINS` in
+the generated `.env`; the value is a comma-separated origin list. Socket.IO
+inherits that list unless `SOCKETIO_CORS_ORIGINS` is set. React can override
+its API URL with `VITE_API_URL`, and the worker publishes event payloads to
+`org:<org_id>`. Export the API spec before generating React types. The
+cross-template check generates the current `main` revisions of React and worker
+alongside the candidate API and rejects drift in ports, auth, schemas, and
+delivery.
+
 ### Oathkeeper identity and realtime tenant selection
 
 Browsers send the Ory session cookie to Oathkeeper. Its `id_token` mutator
@@ -319,6 +379,19 @@ identity to the application `User.id` (401 if unmapped) and check database
 membership; the principal's `id` is then `User.id`. Without a selection there is
 no lookup and `id` stays the `X-User-ID` value. This dependency remains distinct
 from `AuthMiddleware`, which is opt-in and does not activate globally.
+
+Ory is the first-party authentication path for the self-hosted stack. The
+browser keeps its Kratos session cookie; Oathkeeper's `authenticated:api` rule
+validates it with the `cookie_session` authenticator, then its `id_token`
+mutator forwards a signed bearer JWT upstream for both HTTP requests and
+Socket.IO upgrades. FastAPI verifies gateway JWT trust independently of the
+trusted HTTP identity headers and checks selected-organization membership.
+
+The cross-template suite uses ephemeral gateway-shaped RS256 credentials to
+check FastAPI verification, the trusted HTTP identity dependency, and socket
+membership. It tests the backend contract without starting Kratos or
+Oathkeeper, so deployed cookie login and proxy upgrade forwarding remain
+deployment checks.
 
 For Socket.IO, the browser sends `auth: { org_id }` when connecting to
 `/ws/socket.io/`. FastAPI takes identity from the gateway `Authorization:

@@ -207,7 +207,7 @@ class Settings(
     )
     # COPIER:PROFILE-INTEGRATION-END
     cors_allowed_origins_raw: str | list[str] = Field(
-        default="http://localhost:3000",
+        default="http://localhost:5173",
         alias="CORS_ALLOWED_ORIGINS",
         description="List of allowed CORS origins (comma-separated string or list)",
     )
@@ -372,18 +372,18 @@ class Settings(
         Results are cached to avoid re-parsing on every access.
 
         Returns:
-            List of allowed CORS origins (e.g., ["http://localhost:3000"])
+            List of allowed CORS origins (e.g., ["http://localhost:5173"])
 
         Examples:
             # From comma-separated string
-            Settings(CORS_ALLOWED_ORIGINS="http://localhost:3000,http://localhost:3001")
+            Settings(CORS_ALLOWED_ORIGINS="http://localhost:5173,http://localhost:5174")
             .cors_allowed_origins
-            # ["http://localhost:3000", "http://localhost:3001"]
+            # ["http://localhost:5173", "http://localhost:5174"]
 
             # From list
-            Settings(CORS_ALLOWED_ORIGINS=["http://localhost:3000"])
+            Settings(CORS_ALLOWED_ORIGINS=["http://localhost:5173"])
             .cors_allowed_origins
-            # ["http://localhost:3000"]
+            # ["http://localhost:5173"]
         """
         # Return cached value if available
         if self._cors_allowed_origins_cache is not None:
