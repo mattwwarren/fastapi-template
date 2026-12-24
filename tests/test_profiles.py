@@ -152,6 +152,7 @@ class LegacyProfileConfig(NamedTuple):
 
     auth_enabled: bool
     multi_tenant: bool
+    auth_provider: str
     accepted_profiles: tuple[str, ...]
     rejected_profile: str
 
@@ -541,9 +542,10 @@ def offline_setup_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     "legacy_config",
     [
-        LegacyProfileConfig(True, False, ("external", "ory"), "standalone"),
-        LegacyProfileConfig(False, True, ("external", "ory"), "standalone"),
-        LegacyProfileConfig(False, False, ("standalone",), "minimal"),
+        LegacyProfileConfig(True, False, "auth0", ("external", "ory"), "standalone"),
+        LegacyProfileConfig(False, True, "none", ("external", "ory"), "standalone"),
+        LegacyProfileConfig(True, True, "ory", ("ory",), "external"),
+        LegacyProfileConfig(False, False, "none", ("standalone",), "minimal"),
     ],
 )
 @pytest.mark.usefixtures("offline_setup_tasks")
@@ -556,6 +558,7 @@ def test_legacy_profile_mapping_requires_compatible_explicit_selection(
     answers: dict[str, bool | str] = {
         "auth_enabled": legacy_config.auth_enabled,
         "multi_tenant": legacy_config.multi_tenant,
+        "auth_provider": legacy_config.auth_provider,
     }
     custom_env = b"DATABASE_URL=postgresql+psycopg://custom:custom@db:5432/custom\n"
 

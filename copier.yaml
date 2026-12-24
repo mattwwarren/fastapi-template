@@ -87,7 +87,9 @@ profile:
       {%- set old_auth = previous.get('auth_enabled') in [true, 'true', 'True', 1] -%}
       {%- set old_isolated = previous.get('multi_tenant') in [true, 'true', 'True', 1] -%}
       {%- if old_auth or old_isolated -%}
-        {%- if profile not in ['external', 'ory'] -%}
+        {%- if previous.get('auth_provider') == 'ory' and profile != 'ory' -%}
+    This legacy project used Ory; choose ory to keep its deployment files and admin webhooks.
+        {%- elif profile not in ['external', 'ory'] -%}
     This legacy project used authentication or tenant isolation; choose external or ory.
         {%- endif -%}
       {%- elif 'auth_enabled' in previous or 'multi_tenant' in previous -%}
@@ -105,7 +107,8 @@ _external_data:
 _message_before_update: >-
   Profiles cannot be changed by an update. A project generated before profiles existed:
   existing projects must select a compatible profile explicitly with --data profile=NAME
-  (external or ory if it used authentication or tenant isolation, otherwise standalone).
+  (ory if its provider was Ory, external or ory if it otherwise used authentication or
+  tenant isolation, otherwise standalone).
 
 _tasks:
   - [python3, "{{ _copier_conf.src_path }}/_tasks.py"]
