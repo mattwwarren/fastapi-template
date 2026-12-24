@@ -68,13 +68,10 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
-# COPIER:PUBLIC-IMPORT-END
 # COPIER:PROFILE-INTEGRATION-BEGIN
-# Opt-in middleware: uncomment an import with its matching call in create_app().
-# from fastapi_template.core import tenants as tenant_isolation
-# from fastapi_template.core.auth import AuthMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+# COPIER:PROFILE-INTEGRATION-END
 # COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.api.admin import router as admin_internal_router
 from fastapi_template.api.admin import webhooks_router as admin_webhooks_router
@@ -106,6 +103,12 @@ from fastapi_template.realtime.server import init_sio
 # COPIER:PUBLIC-IMPORT-BEGIN
 from fastapi_template.services.single_tenant import provision_single_tenant_identity
 
+# COPIER:PUBLIC-IMPORT-END
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
+# Opt-in middleware: uncomment an import with its matching call in create_app().
+# from fastapi_template.core import tenants as tenant_isolation
+# from fastapi_template.core.auth import AuthMiddleware
 # COPIER:PROFILE-INTEGRATION-END
 
 logger = logging.getLogger(__name__)
