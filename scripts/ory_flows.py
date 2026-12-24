@@ -38,6 +38,7 @@ KRATOS_PUBLIC = "http://kratos:4433"
 KRATOS_ADMIN = "http://kratos:4434"
 OATHKEEPER_API = "http://oathkeeper:4456"
 APP_API = "http://127.0.0.1:8000"
+# Synthetic addresses use example.com: the app's EmailStr rejects the .invalid TLD.
 MAILPIT_API = "http://mailpit:8025"
 MAIL_DELIVERY_SECONDS = 30
 
@@ -665,7 +666,7 @@ def shared_run(prefix: str) -> None:
             ("no-name", None),
             ("inactive", {"first": "Synthetic", "last": "Inactive"}),
         ):
-            email = f"{prefix}-{suffix}@example.invalid"
+            email = f"{prefix}-{suffix}@example.com"
             created[suffix] = create_identity(
                 admin,
                 email,
@@ -675,20 +676,20 @@ def shared_run(prefix: str) -> None:
             )
         snapshot = managed_snapshot(admin, prefix)
         if {str(item["email"]) for item in snapshot} != {
-            f"{prefix}-named@example.invalid",
-            f"{prefix}-no-name@example.invalid",
-            f"{prefix}-inactive@example.invalid",
+            f"{prefix}-named@example.com",
+            f"{prefix}-no-name@example.com",
+            f"{prefix}-inactive@example.com",
         }:
             fail("Kratos shared project identity seed did not match the expected synthetic set")
         if next(item for item in snapshot if item["id"] == created["inactive"])["state"] != "inactive":
             fail("Kratos inactive synthetic identity did not retain inactive state")
         for suffix in ("named", "no-name"):
-            email = f"{prefix}-{suffix}@example.invalid"
+            email = f"{prefix}-{suffix}@example.com"
             with api_client(KRATOS_PUBLIC) as login_client:
                 if login(login_client, email, run_password) != created[suffix]:
                     fail("Kratos login returned a different active identity")
-        contact_results = initialize_contact_flows(public, f"{prefix}-named@example.invalid")
-        delivered = verify_mail_delivery(f"{prefix}-named@example.invalid", len(contact_results))
+        contact_results = initialize_contact_flows(public, f"{prefix}-named@example.com")
+        delivered = verify_mail_delivery(f"{prefix}-named@example.com", len(contact_results))
         with api_client(KRATOS_PUBLIC) as inactive_client:
             inactive_response, inactive_flow = browser_flow(inactive_client, "login")
             if inactive_response.status_code != HTTP_OK:
@@ -703,7 +704,7 @@ def shared_run(prefix: str) -> None:
                 inactive_flow,
                 {
                     "method": "password",
-                    "identifier": f"{prefix}-inactive@example.invalid",
+                    "identifier": f"{prefix}-inactive@example.com",
                     "password": run_password,
                 },
             )
@@ -736,7 +737,7 @@ def shared_restart(prefix: str) -> None:
         actual = managed_snapshot(admin, prefix)
         if actual != expected:
             fail("Kratos identities changed after shared-stack restart")
-        named = next((item for item in actual if str(item["email"]).endswith("-named@example.invalid")), None)
+        named = next((item for item in actual if str(item["email"]).endswith("-named@example.com")), None)
         if named is None or login(public, str(named["email"]), password()) != named["id"]:
             fail("Kratos active identity failed login after shared-stack restart")
         print(json.dumps({"identities": actual, "restart": "persisted"}))
@@ -747,7 +748,7 @@ def registration_duplicate(prefix: str) -> None:
     with api_client(KRATOS_ADMIN) as admin:
         if identities(admin):
             fail("Registration-enabled project did not start with a fresh identity database")
-        inactive_email = f"{prefix}-inactive@example.invalid"
+        inactive_email = f"{prefix}-inactive@example.com"
         inactive_id = create_identity(
             admin,
             inactive_email,
@@ -797,13 +798,13 @@ def registration_run(prefix: str) -> None:
     run_password = password()
     with api_client(KRATOS_ADMIN) as admin:
         before = managed_snapshot(admin, prefix)
-        inactive_email = f"{prefix}-inactive@example.invalid"
+        inactive_email = f"{prefix}-inactive@example.com"
         if len(before) != 1 or before[0]["email"] != inactive_email or before[0]["state"] != "inactive":
             fail("Registration-enabled project is missing its isolated inactive identity baseline")
         baseline = before
         created: list[JsonObject] = []
         for suffix, name in (("named", {"first": "Synthetic", "last": "Named"}), ("no-name", None)):
-            email = f"{prefix}-{suffix}@example.invalid"
+            email = f"{prefix}-{suffix}@example.com"
             with api_client(KRATOS_PUBLIC) as registration_client:
                 identity_id, messages, _status = registration_step(
                     registration_client,
@@ -819,16 +820,16 @@ def registration_run(prefix: str) -> None:
         actual = managed_snapshot(admin, prefix)
         expected_traits: dict[str, JsonObject] = {
             inactive_email: dict(object_value(baseline[0].get("traits"), "inactive identity traits")),
-            f"{prefix}-named@example.invalid": {
-                "email": f"{prefix}-named@example.invalid",
+            f"{prefix}-named@example.com": {
+                "email": f"{prefix}-named@example.com",
                 "name": {"first": "Synthetic", "last": "Named"},
             },
-            f"{prefix}-no-name@example.invalid": {"email": f"{prefix}-no-name@example.invalid"},
+            f"{prefix}-no-name@example.com": {"email": f"{prefix}-no-name@example.com"},
         }
         expected_states = {
             inactive_email: "inactive",
-            f"{prefix}-named@example.invalid": "active",
-            f"{prefix}-no-name@example.invalid": "active",
+            f"{prefix}-named@example.com": "active",
+            f"{prefix}-no-name@example.com": "active",
         }
         actual_by_email = {str(item["email"]): item for item in actual}
         created_ids = {str(item["id"]) for item in created}
@@ -851,7 +852,7 @@ def registration_restart(prefix: str) -> None:
         actual = managed_snapshot(admin, prefix)
         if actual != expected:
             fail("Kratos registration identities changed after isolated restart")
-        named = next((item for item in actual if str(item["email"]).endswith("-named@example.invalid")), None)
+        named = next((item for item in actual if str(item["email"]).endswith("-named@example.com")), None)
         if named is None or login(public, str(named["email"]), password()) != named["id"]:
             fail("Kratos registered identity failed login after isolated restart")
         print(json.dumps({"identities": actual, "restart": "persisted"}))

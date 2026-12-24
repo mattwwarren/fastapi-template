@@ -259,7 +259,7 @@ assert_registration_rows() {
   local identities="$1"
   local wanted_suffix identity_id expected_name record
   for wanted_suffix in named no-name; do
-    identity_id="$(jq -er --arg suffix "-$wanted_suffix@example.invalid" \
+    identity_id="$(jq -er --arg suffix "-$wanted_suffix@example.com" \
       '.[] | select(.email | endswith($suffix)) | .id' <<< "$identities")" || {
       echo "Missing successful $wanted_suffix identity from generated registration result" >&2
       return 1
@@ -292,7 +292,7 @@ database_snapshot() {
       return 1
     fi
     combined="$(jq -c --argjson record "$record" '. + [$record]' <<< "$combined")"
-  done < <(jq -r '.[] | select(.email | endswith("-named@example.invalid") or endswith("-no-name@example.invalid")) | .id' <<< "$identities")
+  done < <(jq -r '.[] | select(.email | endswith("-named@example.com") or endswith("-no-name@example.com")) | .id' <<< "$identities")
   if ! jq -e 'length == 2' <<< "$combined" >/dev/null; then
     echo "Expected database records for both registered identities" >&2
     return 1
