@@ -573,7 +573,7 @@ def login(client: httpx.Client, email: str, password: str) -> str:
     return identity_id
 
 
-def disabled_registration(client: httpx.Client, before: int) -> list[JsonObject]:
+def disabled_registration(client: httpx.Client, admin: httpx.Client, before: int) -> list[JsonObject]:
     results: list[JsonObject] = []
     for endpoint in ("/self-service/registration/api", "/self-service/registration/browser"):
         response = client.get(endpoint, headers={"accept": "application/json"})
@@ -582,7 +582,7 @@ def disabled_registration(client: httpx.Client, before: int) -> list[JsonObject]
         if response.status_code != HTTP_BAD_REQUEST or error_id != "self_service_flow_disabled":
             fail(f"Disabled Kratos registration returned unexpected structured response at {endpoint}")
         results.append({"endpoint": endpoint, "http": response.status_code, "error_id": error_id})
-    if len(identities(client)) != before:
+    if len(identities(admin)) != before:
         fail("Disabled registration created an identity")
     return results
 
@@ -661,7 +661,7 @@ def shared_run(prefix: str) -> None:
     run_password = password()
     with api_client(KRATOS_ADMIN) as admin, api_client(KRATOS_PUBLIC) as public:
         check_before = len(identities(admin))
-        disabled_results = disabled_registration(public, check_before)
+        disabled_results = disabled_registration(public, admin, check_before)
         created: dict[str, str] = {}
         for suffix, name in (
             ("named", {"first": "Synthetic", "last": "Named"}),
