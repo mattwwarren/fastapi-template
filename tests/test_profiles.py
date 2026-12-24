@@ -30,6 +30,7 @@ PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
 LEGACY_METADATA = {"project_name": "Test Project", "project_slug": "test_project"}
+MISSING_SELECTION_ERROR = "Invalid choice for 'profile': ''"
 PROFILE_HELP = (
     """Which application profile should Copier generate?
   - minimal: FastAPI and PostgreSQL essentials without demo data, authentication or tenant isolation. """
@@ -393,7 +394,7 @@ def commit_project(destination: Path) -> None:
         git(destination, *arguments)
 
 
-def legacy_project(template_path: Path, destination: Path, answers: Mapping[str, bool]) -> Path:
+def legacy_project(template_path: Path, destination: Path, answers: Mapping[str, bool | str]) -> Path:
     """Generate from a pre-profile revision whose successor is the current template.
 
     The legacy revision asks the retired questions, so ``copier update`` runs
@@ -401,7 +402,10 @@ def legacy_project(template_path: Path, destination: Path, answers: Mapping[str,
     """
     source = destination.with_name(f"{destination.name}-source")
     source.mkdir()
-    questions = {name: {"type": "bool", "default": value} for name, value in answers.items()}
+    questions = {
+        name: {"type": "bool" if isinstance(value, bool) else "str", "default": value}
+        for name, value in answers.items()
+    }
     metadata = {name: {"type": "str", "default": value} for name, value in LEGACY_METADATA.items()}
     config = {**metadata, **questions}
     (source / "copier.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
@@ -488,6 +492,48 @@ def test_profile_change_is_rejected_during_update(
     assert env_file.read_text(encoding="utf-8") == "DATABASE_URL=custom-value\n"
 
 
+def update_project(
+    destination: Path,
+    *arguments: str,
+    skip_tasks: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``copier update`` with setup tasks unless a test opts out."""
+    copier = shutil.which("copier")
+    assert copier is not None
+    command = [copier, "update", "--defaults", "--trust", *arguments]
+    if skip_tasks:
+        command.append("--skip-tasks")
+    return subprocess.run(command, cwd=destination, capture_output=True, text=True, check=False)
+
+
+def keep_env(destination: Path, content: bytes) -> Path:
+    """Write an untracked ``.env`` the way a developer's project holds one."""
+    (destination / ".git/info").mkdir(exist_ok=True)
+    (destination / ".git/info/exclude").write_text(".env\n", encoding="utf-8")
+    env_file = destination / ".env"
+    env_file.write_bytes(content)
+    return env_file
+
+
+def rendered_files(destination: Path) -> dict[str, bytes]:
+    """Read the template-owned files, ignoring git and setup-task artifacts."""
+    # Updates keep _tasks.py for legacy revisions; see copier.yaml _exclude.
+    skipped = {".git", ".venv", "__pycache__", ".env", "uv.lock", ".copier-answers.yml", "_tasks.py"}
+    return {
+        str(path.relative_to(destination)): path.read_bytes()
+        for path in destination.rglob("*")
+        if path.is_file() and not skipped.intersection(path.relative_to(destination).parts)
+    }
+
+
+@pytest.fixture
+def offline_setup_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let update tasks run without touching the network or this environment."""
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.delenv("UV_PROJECT_ENVIRONMENT", raising=False)
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+
+
 @pytest.mark.parametrize(
     "legacy_config",
     [
@@ -496,56 +542,45 @@ def test_profile_change_is_rejected_during_update(
         LegacyProfileConfig(False, False, ("standalone",), "minimal"),
     ],
 )
+@pytest.mark.usefixtures("offline_setup_tasks")
 def test_legacy_profile_mapping_requires_compatible_explicit_selection(
     legacy_config: LegacyProfileConfig,
     template_path: Path,
     tmp_path: Path,
 ) -> None:
     """Make the legacy answer mapping visible to the actual update validator."""
-    copier = shutil.which("copier")
-    assert copier is not None
+    answers: dict[str, bool | str] = {
+        "auth_enabled": legacy_config.auth_enabled,
+        "multi_tenant": legacy_config.multi_tenant,
+    }
+    custom_env = b"DATABASE_URL=postgresql+psycopg://custom:custom@db:5432/custom\n"
 
-    def make_legacy_project(label: str) -> Path:
-        answers = {"auth_enabled": legacy_config.auth_enabled, "multi_tenant": legacy_config.multi_tenant}
-        return legacy_project(template_path, tmp_path / label, answers)
-
-    for index, target_profile in enumerate(legacy_config.accepted_profiles):
-        destination = make_legacy_project(f"legacy-accepted-{index}")
-        update = subprocess.run(
-            [copier, "update", "--defaults", "--trust", "--skip-tasks", "--data", f"profile={target_profile}"],
-            cwd=destination,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    for target_profile in legacy_config.accepted_profiles:
+        destination = legacy_project(template_path, tmp_path / f"legacy-{target_profile}", answers)
+        env_file = keep_env(destination, custom_env)
+        update = update_project(destination, "--data", f"profile={target_profile}")
         assert update.returncode == 0, update.stdout + update.stderr
+        assert env_file.read_bytes() == custom_env
 
-    rejected_destination = make_legacy_project("legacy-rejected")
-    rejected = subprocess.run(
-        [
-            copier,
-            "update",
-            "--defaults",
-            "--trust",
-            "--skip-tasks",
-            "--data",
-            f"profile={legacy_config.rejected_profile}",
-        ],
-        cwd=rejected_destination,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+        recorded = read_yaml(destination / ".copier-answers.yml")
+        assert recorded["profile"] == target_profile
+        assert recorded["project_slug"] == LEGACY_METADATA["project_slug"]
+        assert recorded["_commit"] == "v2.0.0"
+
+        fresh = tmp_path / f"fresh-{target_profile}"
+        assert_copy_succeeded(copy_project(template_path, fresh, profile=target_profile), target_profile)
+        updated_files, fresh_files = rendered_files(destination), rendered_files(fresh)
+        assert sorted(updated_files.keys() ^ fresh_files.keys()) == []
+        assert [name for name, content in fresh_files.items() if updated_files[name] != content] == []
+
+    rejected_destination = legacy_project(template_path, tmp_path / "legacy-rejected", answers)
+    rejected = update_project(rejected_destination, "--data", f"profile={legacy_config.rejected_profile}")
     assert rejected.returncode != 0
     assert "this legacy" in (rejected.stdout + rejected.stderr).lower()
+    assert git(rejected_destination, "status", "--porcelain") == ""
 
-    missing_destination = legacy_project(template_path, tmp_path / "legacy-missing-selection", {})
-    missing = subprocess.run(
-        [copier, "update", "--defaults", "--trust", "--skip-tasks"],
-        cwd=missing_destination,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    missing_destination = legacy_project(template_path, tmp_path / "legacy-missing-selection", answers)
+    missing = update_project(missing_destination)
     assert missing.returncode != 0
-    assert "existing projects must select a compatible profile explicitly" in (missing.stdout + missing.stderr).lower()
+    assert MISSING_SELECTION_ERROR in missing.stdout + missing.stderr
+    assert git(missing_destination, "status", "--porcelain") == ""
