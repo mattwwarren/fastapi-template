@@ -324,7 +324,7 @@ generated FastAPI, React, and worker projects in CI:
     "export_command": "scripts/export-openapi.sh",
     "generation_order": [
       "export FastAPI OpenAPI spec",
-      "run React npm run generate:types",
+      "run React OPENAPI_FILE=../specs/openapi.json npm run generate:types",
       "run React npm run build"
     ]
   },

@@ -64,7 +64,7 @@ EXPECTED_CONTRACT: dict[str, object] = {
         "export_command": "scripts/export-openapi.sh",
         "generation_order": [
             "export FastAPI OpenAPI spec",
-            "run React npm run generate:types",
+            "run React OPENAPI_FILE=../specs/openapi.json npm run generate:types",
             "run React npm run build",
         ],
     },
@@ -548,7 +548,7 @@ def _prepare_openapi_and_types(projects: StackProjects) -> None:
     assert not projects.spec.exists(), f"Shared OpenAPI spec unexpectedly exists before export: {projects.spec}"
     generated_types = projects.react / "src" / "api" / "generated" / "types.ts"
     generated_types.unlink(missing_ok=True)
-    react_env = _project_env({"OPENAPI_FILE": str(projects.spec)})
+    react_env = _project_env({"OPENAPI_FILE": "../specs/openapi.json"})
     missing_spec = _run(["npm", "run", "generate:types"], cwd=projects.react, env=react_env, check=False)
     assert missing_spec.returncode != 0, "React type generation succeeded before shared OpenAPI export existed"
     missing_spec_output = f"{missing_spec.stdout}\n{missing_spec.stderr}"
