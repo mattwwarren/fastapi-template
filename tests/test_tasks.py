@@ -10,6 +10,7 @@ from types import ModuleType
 from typing import NamedTuple
 
 import pytest
+import yaml
 
 TASKS_PATH = Path(__file__).resolve().parent.parent / "_tasks.py"
 GIT = shutil.which("git")
@@ -171,6 +172,74 @@ def test_install_precommit_installs_hooks_in_real_repo(
     assert (tmp_path / ".git" / "hooks" / "pre-commit").exists()
     assert "Pre-commit hooks installed" in captured.out
     assert captured.err == ""
+
+
+def test_skill_collision_precommit_hook_passes_then_fails_on_collision(tmp_path: Path) -> None:
+    source = Path(__file__).resolve().parent.parent
+    precommit_path = shutil.which("pre-commit")
+    assert precommit_path is not None, "pre-commit executable is required for this integration test"
+    config = yaml.safe_load((source / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+    hooks = [
+        hook
+        for repository in config["repos"]
+        if repository["repo"] == "local"
+        for hook in repository["hooks"]
+        if hook["id"] == "check-skill-collisions"
+    ]
+    assert len(hooks) == 1, "repository config must define exactly one collision hook"
+
+    _init_repo(tmp_path)
+    (tmp_path / ".pre-commit-config.yaml").write_text(
+        yaml.safe_dump({"repos": [{"repo": "local", "hooks": hooks}]}, sort_keys=False),
+        encoding="utf-8",
+    )
+    script_target = tmp_path / "scripts" / "check_skill_collisions.py"
+    script_target.parent.mkdir()
+    shutil.copyfile(source / "scripts" / "check_skill_collisions.py", script_target)
+
+    skills_root = tmp_path / ".claude" / "skills"
+    skills_root.mkdir(parents=True)
+    (skills_root / "hand-authored.txt").write_text("local-skill\n", encoding="utf-8")
+    (skills_root / "README.md").write_text(
+        "# Vendored package skills\n\n"
+        "- `package-skill/` from Test Package 1.0\n\n"
+        "Keep upstream skills directly under `.claude/skills/<name>/`.\n",
+        encoding="utf-8",
+    )
+    for name in ("local-skill", "package-skill"):
+        entry = skills_root / name / "SKILL.md"
+        entry.parent.mkdir()
+        entry.write_text(f"---\nname: {name}\ndescription: Test skill.\n---\n", encoding="utf-8")
+    _git(tmp_path, "add", "-A")
+
+    def run_hook() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [precommit_path, "run", "check-skill-collisions", "--all-files"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    clean = run_hook()
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    assert "check-skill-collisions" in clean.stdout
+
+    (skills_root / "README.md").write_text(
+        "# Vendored package skills\n\n"
+        "- `package-skill/` from Test Package 1.0\n"
+        "- `local-skill/` from Future Test Package 1.0\n\n"
+        "Keep upstream skills directly under `.claude/skills/<name>/`.\n",
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", ".claude/skills/README.md")
+
+    collision = run_hook()
+    output = collision.stdout + collision.stderr
+    assert collision.returncode != 0
+    assert "check-skill-collisions" in output
+    assert "local-skill" in output
+    assert "Skip each conflicting upstream skill before copying" in output
 
 
 def test_install_precommit_skips_when_pre_commit_binary_missing(
