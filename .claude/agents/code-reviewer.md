@@ -17,32 +17,14 @@ Review Python FastAPI backend code for quality, patterns, and adherence to proje
 - FastAPI dependency injection patterns
 - Async/await usage throughout
 - Type annotations on all functions
-- Error handling with HTTPException
+- HTTPException translation at HTTP boundaries; domain errors stay in services
 
 ### Common Patterns
 
-**Service Layer:**
-```python
-# ✅ Business logic in service
-class UserService:
-    def __init__(self, db: AsyncSession):
-        self.db = db
-
-    async def create(self, data: UserCreate) -> User:
-        # Business logic here
-        ...
-```
-
-**API Routes:**
-```python
-# ✅ Thin route handlers
-@router.post("/", response_model=UserRead, status_code=201)
-async def create_user(
-    user: UserCreate,
-    service: UserService = Depends(get_user_service),
-):
-    return await service.create(user)
-```
+- Read the [service-layer skill](../skills/service-layer/SKILL.md) before reviewing layer boundaries.
+- Routes handle HTTP input/output and pass their injected session to reusable async service functions.
+- Services accept `AsyncSession` explicitly, flush changes, and leave commit ownership to request code.
+- Model validators handle local field checks; database lookups belong in services.
 
 ### Code Quality Checks
 

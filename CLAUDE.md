@@ -24,6 +24,7 @@ Backend-specific review and implementation agents:
 
 - **implement** - Implement a feature from requirements (`/implement`)
 - **[devspace](.claude/skills/devspace/SKILL.md)** - Look up DevSpace commands and troubleshoot the local cluster (`/devspace`)
+- **[service-layer](.claude/skills/service-layer/SKILL.md)** - Place HTTP, business logic, and data responsibilities in the right layer
 - **[db-migrations](.claude/skills/db-migrations/SKILL.md)** - Follow the ORM-only schema and Alembic migration workflow (`/db-migrations`)
 - **follow-logs** - Follow service logs via DevSpace (`/follow-logs`)
 

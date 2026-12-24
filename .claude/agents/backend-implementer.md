@@ -17,9 +17,9 @@ Implement features for Python FastAPI microservices following established patter
 - Add field validation
 
 ### 2. Service Layer
-- Implement business logic in service classes
-- Handle errors appropriately
-- Use async/await throughout
+- Read the [service-layer skill](../skills/service-layer/SKILL.md) before placing business logic or data access.
+- Write reusable service logic as async functions with an explicit `AsyncSession` first argument; flush there and leave request transaction ownership to the API layer.
+- Keep HTTP translation in route handlers and database-dependent decisions out of model validators.
 
 ### 3. API Endpoints
 - Add FastAPI route handlers
