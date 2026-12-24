@@ -277,6 +277,21 @@ def _assert_profile_architecture(destination: Path, profile: str) -> None:
     assert ("RBAC" in guide) is (profile in DEMO_PROFILES)
 
 
+def _assert_profile_guide_imports(destination: Path, profile: str) -> None:
+    """Check that no guide tells a profile to import a module it omits."""
+    if profile in INTEGRATION_PROFILES:
+        return
+    guides = [path for path in (destination / "docs").rglob("*") if path.is_file()]
+    if profile in DEMO_PROFILES:
+        guides.append(destination / "test_project/core/tenants.py")
+    for guide in guides:
+        text = guide.read_text(encoding="utf-8")
+        for module in ("core.auth", "core.http_client"):
+            assert module not in text, f"{guide.relative_to(destination)}: {module}"
+    for guide in ("QUICKSTART.md", "CONFIGURATION-GUIDE.md", "ARCHITECTURE.md"):
+        assert "service_integration_patterns" not in (destination / guide).read_text(encoding="utf-8"), guide
+
+
 def _assert_profile_dependencies(destination: Path, profile: str) -> None:
     """Check generated package metadata and optional dependencies."""
     pyproject = tomllib.loads((destination / "pyproject.toml").read_text(encoding="utf-8"))
@@ -388,13 +403,13 @@ TOCTREE_ENTRIES = (
     "alerting_rules",
     "metrics",
     "resilience_patterns",
-    "service_integration_patterns",
     "api",
     "troubleshooting",
 )
 DEMO_TOCTREE_ENTRIES = ("TENANT_ISOLATION", "activity_logging", "caching", "testing_external_services")
 INTEGRATION_TOCTREE_ENTRIES = (
     "background_jobs",
+    "service_integration_patterns",
     "implementing_email_service",
     "implementing_log_archival",
     "implementing_reports",
@@ -451,6 +466,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_postgres_references(destination, profile)
     _assert_profile_toctrees(destination, profile)
     _assert_profile_architecture(destination, profile)
+    _assert_profile_guide_imports(destination, profile)
     _assert_profile_summary(result, profile)
 
 

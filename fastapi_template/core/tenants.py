@@ -414,6 +414,7 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
     - Skips validation only for routes exempt from the tenant layer's shared policy
     - Stores tenant in request.state for downstream access
 
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     Usage in main.py, inside create_app():
         from fastapi_template.core.tenants import TenantIsolationMiddleware
         from fastapi_template.core.auth import AuthMiddleware
@@ -423,6 +424,7 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
         # reverse add order, so Auth runs before Tenant.
         application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
         application.add_middleware(AuthMiddleware, configuration=configuration)
+    # COPIER:PROFILE-INTEGRATION-END
     """
 
     def __init__(self, app: ASGIApp, configuration: Settings | None = None) -> None:

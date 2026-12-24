@@ -34,6 +34,8 @@ Checklist for adding a new resource:
 7. Update docs
    - Add endpoints to ``README.md`` and docs if needed.
 
+.. COPIER:PROFILE-INTEGRATION-BEGIN
+
 Optional Oathkeeper identity for a public endpoint
 --------------------------------------------------
 
@@ -57,6 +59,12 @@ not provide tenant authority; use ``TenantDep`` for tenant data. Configure the
 deployment proxy to remove caller-supplied identity headers and inject only
 values verified by Oathkeeper.
 
+.. COPIER:PROFILE-INTEGRATION-END
+.. COPIER:PROFILE-DEMO-BEGIN
+
+Middleware exemptions
+---------------------
+
 Middleware exemptions are defined once in
 ``fastapi_template/core/exemptions.py``. Add one narrow, case-sensitive full-path
 pattern there, allow a trailing slash only when intended, and explicitly assign
@@ -65,3 +73,5 @@ the ``auth`` layer, the ``tenant`` layer, or both. For example,
 from both layers. ``/redoc`` remains tenant-exempt but token-protected when
 authentication is enabled. Keep the metrics mount protected at the network
 edge.
+
+.. COPIER:PROFILE-DEMO-END

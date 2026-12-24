@@ -55,7 +55,6 @@ using the template as the foundation for new services.
    :caption: Features
 
    resilience_patterns
-   service_integration_patterns
 
 .. COPIER:PROFILE-DEMO-BEGIN
 .. toctree::
@@ -69,6 +68,7 @@ using the template as the foundation for new services.
    :maxdepth: 2
 
    background_jobs
+   service_integration_patterns
 
 .. toctree::
    :maxdepth: 2

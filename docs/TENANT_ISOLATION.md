@@ -67,6 +67,7 @@ AuthMiddleware still requires a valid token for ReDoc. The metrics endpoint
 bypasses application middleware, so restrict its scrape path at the network
 edge.
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Optional Oathkeeper identity for personalization
 
 Use `OptionalUserFromHeaders` for a public endpoint that personalizes its
@@ -90,6 +91,7 @@ continue to require `TenantDep` for tenant data. The deployment proxy must
 remove client-supplied identity headers and inject only values verified by
 Oathkeeper before these dependencies are used.
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ### 3. TenantDep (Dependency)
 
 ```python
@@ -229,6 +231,7 @@ ENFORCE_TENANT_ISOLATION=true
 # Your auth provider should populate this field in the token
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Main Application Setup
 
 Both middleware ship commented out. Uncomment the imports at the top of
@@ -253,6 +256,7 @@ application.add_middleware(AuthMiddleware, configuration=configuration)
 
 **CRITICAL:** Add TenantIsolationMiddleware BEFORE AuthMiddleware. It executes after AuthMiddleware because Starlette runs middleware in reverse add order.
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Usage Patterns
 
 ### Example 1: List Endpoint with Tenant Filtering

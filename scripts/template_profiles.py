@@ -180,6 +180,7 @@ def _conditionalize_paths(root: Path) -> None:
         "docs/implementing_email_service.md",
         "docs/implementing_log_archival.md",
         "docs/implementing_reports.md",
+        "docs/service_integration_patterns.md",
     ]
     _conditionalize_files(
         root,
