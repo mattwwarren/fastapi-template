@@ -331,11 +331,24 @@ def _render_markers(path: Path, suffix: str) -> None:
     path.write_text("".join(output + pending), encoding="utf-8")
 
 
+def _quoted(answer: str) -> str:
+    """Return Jinja rendering one answer as a double-quoted string literal.
+
+    ``tojson`` writes characters beyond U+FFFF as surrogate pair escapes, which
+    TOML rejects, so those are emitted literally.
+    """
+    return (
+        f'"{{% for character in {answer} %}}'
+        "{% if character > '\\uffff' %}{{ character }}"
+        '{% else %}{{ (character | tojson)[1:-1] }}{% endif %}{% endfor %}"'
+    )
+
+
 def _escape_metadata(root: Path) -> None:
     """Render free-text answers as quoted literals that Python and TOML accept."""
     replacements = {
-        "docs/conf.py": ('project = "FastAPI Template"', "project = {{ project_name | tojson }}"),
-        "pyproject.toml": ('description = "{{ description }}"', "description = {{ description | tojson }}"),
+        "docs/conf.py": ('project = "FastAPI Template"', f"project = {_quoted('project_name')}"),
+        "pyproject.toml": ('description = "{{ description }}"', f"description = {_quoted('description')}"),
     }
     for relative_path, (old, new) in replacements.items():
         path = root / relative_path

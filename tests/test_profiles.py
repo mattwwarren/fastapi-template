@@ -356,8 +356,8 @@ def test_description_and_sphinx_title_follow_name_and_slug(
     tmp_path: Path,
 ) -> None:
     """Keep free-text metadata valid while a fixed slug remains stable."""
-    description = 'Billing API # notes with trailing "quotes"'
-    project_name = "Billing 'Service' \"Display\""
+    description = 'Billing API \U0001f680 # notes with trailing "quotes" \\ <tag>'
+    project_name = "Billing 'Service' \"Display\" \U0001f4b8"
     destination = tmp_path / "named-project"
     result = copy_project(
         template_path,
