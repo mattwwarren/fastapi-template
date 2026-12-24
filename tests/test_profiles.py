@@ -683,6 +683,28 @@ def test_ory_rendered_origins_images_schema_and_gateway_contract(
     assert default_cors["allowed_origins"] == ["http://localhost:5173"]
 
 
+def _ory_runtime_env(config_dir: Path) -> dict[str, str]:
+    return os.environ | {
+        "KRATOS_CONFIG_DIR": str(config_dir),
+        "KRATOS_PORT": "14433",
+        "POSTGRES_USER": "ory_reference",
+        "POSTGRES_PASSWORD": "synthetic-postgres-canary-1234567890",
+        "SECRETS_CIPHER": "0123456789abcdef0123456789abcdef",
+        "SECRETS_COOKIE": "synthetic-cookie-canary-0000000000000000",
+        "OATHKEEPER_JWKS": '{"keys":[{"kty":"RSA","d":"synthetic-private-jwk-canary"}]}',
+    }
+
+
+def test_ory_source_tree_prepares_with_runnable_defaults(tmp_path: Path) -> None:
+    """The template repository's own stack prepares without any Copier rendering."""
+    source_root = Path(__file__).parents[1]
+    config_dir = tmp_path / "source-ory"
+    prepared = _run_ory_prepare(source_root, _ory_runtime_env(config_dir))
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    kratos = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
+    assert kratos["serve"]["public"]["cors"]["allowed_origins"] == ["http://localhost:5173"]
+
+
 def _ory_prepare_project(template_path: Path, tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     destination = tmp_path / "ory-prepare"
     result = copy_project(template_path, destination, profile="ory")
@@ -693,19 +715,7 @@ def _ory_prepare_project(template_path: Path, tmp_path: Path) -> tuple[Path, Pat
     legacy_app_env = config_dir / "app.env"
     legacy_kratos_env.write_text("existing kratos value stays untouched\n", encoding="utf-8")
     legacy_app_env.write_text("existing app value stays untouched\n", encoding="utf-8")
-    env = os.environ.copy()
-    env.update(
-        {
-            "KRATOS_CONFIG_DIR": str(config_dir),
-            "KRATOS_PORT": "14433",
-            "POSTGRES_USER": "ory_reference",
-            "POSTGRES_PASSWORD": "synthetic-postgres-canary-1234567890",
-            "SECRETS_CIPHER": "0123456789abcdef0123456789abcdef",
-            "SECRETS_COOKIE": "synthetic-cookie-canary-0000000000000000",
-            "OATHKEEPER_JWKS": '{"keys":[{"kty":"RSA","d":"synthetic-private-jwk-canary"}]}',
-        }
-    )
-    return destination, config_dir, env
+    return destination, config_dir, _ory_runtime_env(config_dir)
 
 
 def _run_ory_prepare(destination: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:

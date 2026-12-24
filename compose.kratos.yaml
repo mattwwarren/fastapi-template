@@ -34,7 +34,7 @@ services:
       target: runtime
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/app
-      PROJECT_SLUG: "{{ project_slug }}"
+      PROJECT_SLUG: fastapi_template
     volumes:
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.json:/etc/ory-config/kratos.json:ro"
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.yaml:/etc/ory-config/kratos.yaml:ro"

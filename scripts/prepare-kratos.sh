@@ -384,6 +384,12 @@ packages = [
 ]
 if len(packages) != 1 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", packages[0].name):
     raise SystemExit("Expected exactly one importable application package at project root")
+compose_source = yaml.safe_load((root / "compose.kratos.yaml").read_text(encoding="utf-8"))
+compose_services = mapping(mapping(compose_source, "Compose file").get("services"), "Compose services")
+app_service = mapping(compose_services.get("fastapi-template"), "Compose application service")
+app_environment = mapping(app_service.get("environment"), "Compose application environment")
+if app_environment.get("PROJECT_SLUG") != packages[0].name:
+    raise SystemExit("Compose PROJECT_SLUG must name the application package")
 
 write_output(config_dir / "kratos.yaml", yaml.safe_dump(kratos_config, sort_keys=False))
 write_output(config_dir / "kratos.json", json.dumps(kratos_config, indent=2) + "\n")

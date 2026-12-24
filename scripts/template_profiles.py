@@ -370,7 +370,7 @@ def _escape_metadata(root: Path) -> None:
 
 
 def _render_ory_defaults(root: Path) -> None:
-    """Stage Copier expressions for the generated Ory browser origins."""
+    """Stage Copier expressions for the runnable Ory defaults."""
     path = root / "k8s" / "kratos-config.yaml"
     source = path.read_text(encoding="utf-8")
     raw_open = "{% raw %}"
@@ -381,22 +381,30 @@ def _render_ory_defaults(root: Path) -> None:
         msg = f"Expected balanced Kubernetes raw wrapper in staged Kratos ConfigMap: {path}"
         raise ValueError(msg)
     replacements = {
-        "@@ORY_ORIGINS@@": (
+        '["http://localhost:5173"]': (
             2,
             "{{ cors_origins.split(',') | map('trim') | list | tojson }}",
         ),
-        "@@ORY_PRIMARY_ORIGIN@@": (8, "{{ cors_origins.split(',')[0] | trim }}"),
+        "http://localhost:5173/": (8, "{{ cors_origins.split(',')[0] | trim }}/"),
     }
     for anchor, (expected_count, replacement) in replacements.items():
         count = source.count(anchor)
         if count != expected_count:
-            msg = f"Expected {expected_count} {anchor} anchors in {path}, found {count}"
+            msg = f"Expected {expected_count} {anchor} defaults in {path}, found {count}"
             raise ValueError(msg)
         source = source.replace(anchor, replacement)
-    if "@@ORY_" in source:
-        msg = f"Unrendered Ory origin anchor remains in {path}"
+    if "localhost:5173" in source:
+        msg = f"Unrendered Ory origin default remains in {path}"
         raise ValueError(msg)
     path.write_text(source, encoding="utf-8")
+
+    compose = root / "compose.kratos.yaml"
+    content = compose.read_text(encoding="utf-8")
+    old = "PROJECT_SLUG: fastapi_template"
+    if content.count(old) != 1:
+        msg = f"Expected one application package name in {compose}, found {content.count(old)}"
+        raise ValueError(msg)
+    compose.write_text(content.replace(old, 'PROJECT_SLUG: "{{ project_slug }}"'), encoding="utf-8")
 
     dotenv = root / "dotenv.example"
     content = dotenv.read_text(encoding="utf-8")

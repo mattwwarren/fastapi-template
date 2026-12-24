@@ -12,7 +12,7 @@ data:
         base_url: http://localhost:4433/
         cors:
           enabled: true
-          allowed_origins: @@ORY_ORIGINS@@
+          allowed_origins: ["http://localhost:5173"]
           allowed_methods:
             - GET
             - POST
@@ -31,8 +31,8 @@ data:
         base_url: http://kratos-admin:4434
 
     selfservice:
-      default_browser_return_url: "@@ORY_PRIMARY_ORIGIN@@/"
-      allowed_return_urls: @@ORY_ORIGINS@@
+      default_browser_return_url: "http://localhost:5173/"
+      allowed_return_urls: ["http://localhost:5173"]
 
       methods:
         password:
@@ -40,27 +40,27 @@ data:
 
       flows:
         error:
-          ui_url: "@@ORY_PRIMARY_ORIGIN@@/error"
+          ui_url: "http://localhost:5173/error"
         settings:
-          ui_url: "@@ORY_PRIMARY_ORIGIN@@/settings"
+          ui_url: "http://localhost:5173/settings"
           privileged_session_max_age: 15m
         recovery:
           enabled: true
-          ui_url: "@@ORY_PRIMARY_ORIGIN@@/recovery"
+          ui_url: "http://localhost:5173/recovery"
         verification:
           enabled: true
-          ui_url: "@@ORY_PRIMARY_ORIGIN@@/verification"
+          ui_url: "http://localhost:5173/verification"
         logout:
           after:
-            default_browser_return_url: "@@ORY_PRIMARY_ORIGIN@@/login"
+            default_browser_return_url: "http://localhost:5173/login"
         login:
-          ui_url: "@@ORY_PRIMARY_ORIGIN@@/login"
+          ui_url: "http://localhost:5173/login"
           lifespan: 10m
         registration:
           enabled: false
           style: profile_first
           lifespan: 10m
-          ui_url: "@@ORY_PRIMARY_ORIGIN@@/registration"
+          ui_url: "http://localhost:5173/registration"
           after:
             password:
               hooks:
