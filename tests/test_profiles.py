@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import importlib.util
 import json
 import os
 import shutil
@@ -703,6 +704,30 @@ def test_ory_source_tree_prepares_with_runnable_defaults(tmp_path: Path) -> None
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     kratos = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
     assert kratos["serve"]["public"]["cors"]["allowed_origins"] == ["http://localhost:5173"]
+
+
+# Captured from GET /rules on oryd/oathkeeper:v26.2.0: unset lists are null, unset upstream URL is "".
+OATHKEEPER_LOADED_RULES = r"""[
+{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":"http://\u003c**\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow","config":null},"mutators":[{"handler":"noop","config":null}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH","DELETE"],"url":"http://\u003c**\u003e/_admin/\u003c**\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}}
+]"""
+
+
+def test_ory_rule_comparison_matches_the_served_rule_shape() -> None:
+    """The loaded-rule signature equals the signature of the shipped YAML rules."""
+    source_root = Path(__file__).parents[1]
+    spec = importlib.util.spec_from_file_location("ory_flows", source_root / "scripts/ory_flows.py")
+    assert spec is not None
+    assert spec.loader is not None
+    ory_flows = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = ory_flows
+    spec.loader.exec_module(ory_flows)
+    manifest = read_yaml(source_root / "k8s/oathkeeper-rules.yaml")
+    shipped = yaml.safe_load(str(cast(dict[str, object], manifest["data"])["access-rules.yaml"]))
+    loaded = json.loads(OATHKEEPER_LOADED_RULES)
+    wanted = {rule["id"] for rule in loaded}
+    extracted = [rule for rule in shipped if rule["id"] in wanted]
+    assert ory_flows.rule_signature(loaded, "loaded") == ory_flows.rule_signature(extracted, "extracted")
 
 
 def _ory_prepare_project(template_path: Path, tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
