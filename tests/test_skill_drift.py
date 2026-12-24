@@ -912,8 +912,8 @@ def test_lost_remote_lease_stops_before_pr_lookup_or_mutation(
     repo = tmp_path / "repo"
     remote, source_sha = publishing_repo(repo)
     old_tip = seed_bot_branch(remote, tmp_path, "0.2.0", "previous content")
-    race_sha = seed_unrelated_commit(remote, tmp_path)
-    move_ref_around_push(monkeypatch, remote, f"refs/heads/{drift.BOT_BRANCH}", race_sha, after=False)
+    # The parent of the drift commit: a plain push would fast-forward it, so only the lease refuses.
+    move_ref_around_push(monkeypatch, remote, f"refs/heads/{drift.BOT_BRANCH}", source_sha, after=False)
     update_skill(repo, "0.3.0", "new content")
     set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
     recording_gh.respond("auth setup-git")
@@ -922,7 +922,7 @@ def test_lost_remote_lease_stops_before_pr_lookup_or_mutation(
     with pytest.raises(drift.DriftError, match=r"command failed \(1\): git push"):
         drift.publish(repo)
 
-    assert git(remote, "rev-parse", f"refs/heads/{drift.BOT_BRANCH}") == race_sha
+    assert git(remote, "rev-parse", f"refs/heads/{drift.BOT_BRANCH}") == source_sha
     assert [" ".join(cast_args(entry["args"])[:2]) for entry in recording_gh.log] == [
         "auth setup-git",
         "pr list",
