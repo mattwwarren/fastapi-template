@@ -570,11 +570,12 @@ jobs:
               "project_slug": "test_project",
               "description": "A FastAPI microservice",
               "profile": os.environ["EXPECTED_PROFILE"],
+              "cors_origins": "http://localhost:5173",
           }
           for key, value in expected.items():
               if key not in answers or type(answers[key]) is not type(value) or answers[key] != value:
                   raise SystemExit(f"Unexpected or missing Copier answer {key!r}: {answers.get(key)!r}")
-          obsolete = {"port", "auth_enabled", "auth_provider", "multi_tenant", "storage_provider", "cors_origins", "enable_metrics", "enable_activity_logging"}
+          obsolete = {"port", "auth_enabled", "auth_provider", "multi_tenant", "storage_provider", "enable_metrics", "enable_activity_logging"}
           if obsolete & answers.keys():
               raise SystemExit(f"Obsolete Copier answers remain: {sorted(obsolete & answers.keys())}")
           PY
