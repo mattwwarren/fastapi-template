@@ -497,6 +497,19 @@ def _assert_vite_runtime_defaults(react_project: Path) -> None:
     )
 
 
+def _assert_react_socket_provider(react_project: Path) -> None:
+    """The browser harness copies the handshake, so pin the shipped provider to it."""
+    contents = (react_project / "src" / "realtime" / "SocketContext.tsx").read_text(encoding="utf-8")
+    required = (
+        "path: '/ws/socket.io/'",
+        "auth: { org_id: orgId }",
+        "withCredentials: true",
+        f"|| 'http://localhost:{API_PORT}'",
+    )
+    missing = [value for value in required if value not in contents]
+    assert not missing, f"React SocketProvider drifted from the stack contract: {missing}"
+
+
 def _assert_worker_project_defaults(worker_project: Path) -> None:
     worker_answers = _load_yaml_mapping(worker_project / ".copier-answers.yml")
     assert worker_answers.get("port") == WORKER_HEALTH_PORT, (
@@ -515,6 +528,7 @@ def _assert_project_contracts(projects: StackProjects, react_source: Path, worke
     _assert_sibling_architecture(worker_source, "worker")
     _assert_api_project_defaults(projects.api, projects.custom_api)
     _assert_react_project_defaults(projects.react)
+    _assert_react_socket_provider(projects.react)
     _assert_worker_project_defaults(projects.worker)
 
 
