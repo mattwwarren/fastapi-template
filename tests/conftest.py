@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import ModuleType
 from typing import Protocol
 
 import pytest
@@ -35,6 +38,17 @@ class ProjectFactory(Protocol):
 
 class LowercaseImplementFactory(Protocol):
     def __call__(self, root: Path) -> tuple[Path, Path]: ...
+
+
+class FakeUpstreamFactory(Protocol):
+    def __call__(
+        self,
+        drift: ModuleType,
+        *,
+        incoming: Path,
+        lock: str,
+        versions: Mapping[str, str],
+    ) -> list[tuple[list[str], Path]]: ...
 
 
 class RecordingGH:
@@ -191,3 +205,61 @@ def recording_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RecordingGH
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", f"{binary_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     return recorder
+
+
+@pytest.fixture
+def fake_upstream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeUpstreamFactory:
+    """Fake only discovery's network commands; git and the collision checker run for real.
+
+    Scan entries follow the redacted capture of the pinned scanner in test_skill_drift.py.
+    """
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "github-output"))
+    monkeypatch.delenv("SKILL_DRIFT_TOKEN", raising=False)
+
+    def install(
+        drift: ModuleType,
+        *,
+        incoming: Path,
+        lock: str,
+        versions: Mapping[str, str],
+    ) -> list[tuple[list[str], Path]]:
+        commands: list[tuple[list[str], Path]] = []
+        real_run = drift.run_command
+        scan = {
+            "skills": [
+                {"name": name, "package": name, "version": version, "path": "/redacted/skill-path"}
+                for name, version in versions.items()
+            ],
+            "warnings": [],
+        }
+
+        def run(
+            command: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = None
+        ) -> subprocess.CompletedProcess[str]:
+            args = list(command)
+            commands.append((args, cwd))
+            stdout = ""
+            if args[0] == "git":
+                return real_run(args, cwd=cwd, env=env)
+            if args[:2] == ["uv", "lock"]:
+                (cwd / "uv.lock").write_text(lock, encoding="utf-8")
+            elif args[:2] == ["uv", "run"]:
+                script = args.index("scripts/check_skill_collisions.py")
+                return subprocess.run(
+                    [sys.executable, *args[script:]], cwd=cwd, capture_output=True, text=True, check=False
+                )
+            elif args[0] == "uvx" and args[2] == "install":
+                shutil.copytree(incoming, cwd / ".claude" / "skills")
+            elif args[0] == "uvx" and args[2] == "scan":
+                stdout = json.dumps(scan)
+            elif args[:2] != ["uv", "sync"]:
+                pytest.fail(f"unexpected discovery command: {args}")
+            return subprocess.CompletedProcess(args, 0, stdout, "")
+
+        monkeypatch.setattr(drift, "run_command", run)
+        return commands
+
+    return install

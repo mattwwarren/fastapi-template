@@ -444,11 +444,12 @@ def discover(root: Path, patch_output: Path) -> bool:
         set_github_output("drift", "false")
         print("No upstream skill drift detected.")
         return False
-    patch = run_checked(["git", "diff", "--binary", "--full-index", "--", f"{SKILLS_PATH}/", LOCK_PATH], cwd=root)
-    if not patch.stdout:
-        fail("scoped diff reported drift but produced an empty patch")
     patch_output.parent.mkdir(parents=True, exist_ok=True)
-    patch_output.write_text(patch.stdout, encoding="utf-8")
+    # git writes the patch itself: decoding it here would corrupt non-UTF-8 reference files.
+    command = ["git", "diff", "--binary", "--full-index", f"--output={patch_output.resolve()}"]
+    run_checked([*command, "--", f"{SKILLS_PATH}/", LOCK_PATH], cwd=root)
+    if not patch_output.stat().st_size:
+        fail("scoped diff reported drift but produced an empty patch")
     set_github_output("drift", "true")
     print(f"Upstream skill drift detected; patch written to {patch_output}.")
     return True

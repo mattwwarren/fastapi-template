@@ -8,11 +8,12 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 
 import pytest
-from conftest import ProjectFactory, RecordingGH, SkillFactory
+from conftest import FakeUpstreamFactory, ProjectFactory, RecordingGH, SkillFactory
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIFT_PATH = ROOT / "scripts" / "skill_drift.py"
@@ -71,21 +72,6 @@ def git_path() -> str:
     if executable is None:
         pytest.fail("git executable is required for these tests")
     return executable
-
-
-def make_discovery_repo(root: Path) -> None:
-    root.mkdir(parents=True)
-    shutil.copy2(ROOT / "pyproject.toml", root / "pyproject.toml")
-    shutil.copy2(ROOT / "uv.lock", root / "uv.lock")
-    shutil.copytree(ROOT / ".claude" / "skills", root / ".claude" / "skills")
-    scripts = root / "scripts"
-    scripts.mkdir()
-    shutil.copy2(ROOT / "scripts" / "check_skill_collisions.py", scripts / "check_skill_collisions.py")
-    git(root, "init", "-q", "--initial-branch=main")
-    git(root, "config", "user.name", "Test")
-    git(root, "config", "user.email", "test@example.invalid")
-    git(root, "add", "-A")
-    git(root, "commit", "-q", "-m", "base")
 
 
 def init_repo(root: Path, project: ProjectFactory, skill: SkillFactory) -> tuple[Path, str]:
@@ -259,59 +245,133 @@ def test_scan_rejects_duplicate_skill_names() -> None:
         drift.parse_scan(json.dumps(duplicate))
 
 
+def package_lock(versions: Mapping[str, str]) -> str:
+    records = "".join(f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n' for name, version in versions.items())
+    return f"version = 1\n{records}"
+
+
+@dataclass
+class Upstream:
+    """A hermetic checkout and the isolated tree the fake installer will produce."""
+
+    repo: Path
+    incoming: Path
+    versions: dict[str, str]
+    locked: dict[str, str]
+
+
+@pytest.fixture
+def upstream(project: ProjectFactory, skill: SkillFactory, tmp_path: Path) -> Upstream:
+    repo = tmp_path / "repo"
+    init_repo(repo, project, skill)
+    (repo / "pyproject.toml").write_text(
+        '[dependency-groups]\nskill-tools = ["library-skills==0.0.5"]\n', encoding="utf-8"
+    )
+    reference = repo / ".claude" / "skills" / "fastapi" / "references" / "old.md"
+    reference.parent.mkdir()
+    reference.write_text("old reference\n", encoding="utf-8")
+    commit_all(repo)
+    incoming = tmp_path / "upstream-skills"
+    shutil.copytree(repo / ".claude" / "skills" / "fastapi", incoming / "fastapi")
+    return Upstream(repo, incoming, {"fastapi": "0.1.0"}, {"fastapi": "0.1.0"})
+
+
+def lock_only(state: Upstream, _skill: SkillFactory) -> set[str]:
+    state.locked["starlette"] = "1.0.0"
+    return {"uv.lock"}
+
+
+def content_only(state: Upstream, _skill: SkillFactory) -> set[str]:
+    entry = state.incoming / "fastapi" / "SKILL.md"
+    entry.write_text(entry.read_text(encoding="utf-8") + "more guidance\n", encoding="utf-8")
+    return {".claude/skills/fastapi/SKILL.md"}
+
+
+def new_skill(state: Upstream, skill: SkillFactory) -> set[str]:
+    skill(state.incoming, "sqlmodel")
+    state.versions["sqlmodel"] = state.locked["sqlmodel"] = "0.3.0"
+    return {".claude/skills/sqlmodel/SKILL.md", ".claude/skills/README.md", "uv.lock"}
+
+
+def added_reference(state: Upstream, _skill: SkillFactory) -> set[str]:
+    (state.incoming / "fastapi" / "references" / "new.md").write_text("new reference\n", encoding="utf-8")
+    return {".claude/skills/fastapi/references/new.md"}
+
+
+def removed_reference(state: Upstream, _skill: SkillFactory) -> set[str]:
+    (state.incoming / "fastapi" / "references" / "old.md").unlink()
+    return {".claude/skills/fastapi/references/old.md"}
+
+
+def discover_into(
+    state: Upstream, fake_upstream: FakeUpstreamFactory, patch_path: Path
+) -> tuple[bool, list[tuple[list[str], Path]]]:
+    commands = fake_upstream(drift, incoming=state.incoming, lock=package_lock(state.locked), versions=state.versions)
+    return drift.discover(state.repo, patch_path), commands
+
+
+def publication_clone(repo: Path, tmp_path: Path) -> Path:
+    checkout = tmp_path / "publication"
+    subprocess.run([git_path(), "clone", "-q", str(repo), str(checkout)], check=True)
+    return checkout
+
+
 def test_discover_clean_week_skips_gh_and_publication(
-    monkeypatch: pytest.MonkeyPatch,
+    upstream: Upstream,
+    fake_upstream: FakeUpstreamFactory,
     tmp_path: Path,
 ) -> None:
-    root = tmp_path / "repo"
-    make_discovery_repo(root)
-    runner_temp = tmp_path / "runner-temp"
-    runner_temp.mkdir()
-    output_path = tmp_path / "github-output"
     patch_path = tmp_path / "drift.patch"
-    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
-    monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
-    monkeypatch.delenv("SKILL_DRIFT_TOKEN", raising=False)
 
-    commands: list[tuple[list[str], Path]] = []
-    guards: list[Path | None] = []
+    drifted, commands = discover_into(upstream, fake_upstream, patch_path)
 
-    def fake_run(
-        command: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        args = list(command)
-        commands.append((args, cwd))
-        if command[0] == "git":
-            return subprocess.run(
-                [git_path(), *command[1:]], cwd=cwd, env=env, capture_output=True, text=True, check=False
-            )
-        if command[0] == "uvx" and command[2] == "install":
-            incoming = cwd / ".claude" / "skills"
-            incoming.mkdir(parents=True)
-            for name in ("fastapi", "sqlmodel"):
-                shutil.copytree(root / ".claude" / "skills" / name, incoming / name)
-            return subprocess.CompletedProcess(args, 0, "", "")
-        if command[0] == "uvx" and command[2] == "scan":
-            return subprocess.CompletedProcess(args, 0, json.dumps(SCAN_CAPTURE), "")
-        return subprocess.CompletedProcess(args, 0, "", "")
-
-    def pass_guard(_checkout: Path, incoming: Path | None) -> None:
-        guards.append(incoming)
-
-    monkeypatch.setattr(drift, "run_command", fake_run)
-    monkeypatch.setattr(drift, "run_collision_check", pass_guard)
-
-    assert drift.discover(root, patch_path) is False
-
-    assert output_path.read_text(encoding="utf-8") == "drift=false\n"
+    assert drifted is False
+    assert (tmp_path / "github-output").read_text(encoding="utf-8") == "drift=false\n"
     assert not patch_path.exists()
+    guards = [command for command, _ in commands if command[:2] == ["uv", "run"]]
     assert len(guards) == EXPECTED_GUARD_RUNS
-    assert guards[0] is not None
-    assert guards[1] is None
+    assert "--incoming" in guards[0]
+    assert "--incoming" not in guards[1]
     assert all("gh" not in command for command, _ in commands)
     temp_cwds = [cwd for command, cwd in commands if command[0] == "uvx" or command[:2] == ["uv", "sync"]]
     assert temp_cwds
-    assert all(cwd.parent.parent == runner_temp for cwd in temp_cwds)
+    assert all(cwd.parent.parent == tmp_path / "runner-temp" for cwd in temp_cwds)
+
+
+@pytest.mark.parametrize("change", [lock_only, content_only, new_skill, added_reference, removed_reference])
+def test_discover_drift_writes_a_patch_that_publication_accepts(
+    change: Callable[[Upstream, SkillFactory], set[str]],
+    upstream: Upstream,
+    skill: SkillFactory,
+    fake_upstream: FakeUpstreamFactory,
+    tmp_path: Path,
+) -> None:
+    expected = change(upstream, skill)
+    patch_path = tmp_path / "drift.patch"
+
+    drifted, _ = discover_into(upstream, fake_upstream, patch_path)
+
+    assert drifted is True
+    assert (tmp_path / "github-output").read_text(encoding="utf-8") == "drift=true\n"
+    checkout = publication_clone(upstream.repo, tmp_path)
+    assert set(drift.prepare_publication(checkout, patch_path)) == expected
+
+
+def test_discover_patch_preserves_non_utf8_reference_bytes(
+    upstream: Upstream,
+    fake_upstream: FakeUpstreamFactory,
+    tmp_path: Path,
+) -> None:
+    source = upstream.incoming / "fastapi" / "references" / "latin1.md"
+    source.write_bytes("café\n".encode("latin-1"))
+    patch_path = tmp_path / "drift.patch"
+
+    discover_into(upstream, fake_upstream, patch_path)
+    checkout = publication_clone(upstream.repo, tmp_path)
+    drift.prepare_publication(checkout, patch_path)
+
+    staged = git(checkout, "rev-parse", ":.claude/skills/fastapi/references/latin1.md")
+    assert staged == git(checkout, "hash-object", str(source))
 
 
 def test_missing_collision_guard_blocks_discovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
