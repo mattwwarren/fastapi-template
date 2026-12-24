@@ -17,6 +17,7 @@ import ast
 import os
 import shutil
 import subprocess
+import sys
 import textwrap
 import tomllib
 from collections.abc import Mapping
@@ -30,6 +31,8 @@ PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
 LEGACY_METADATA = {"project_name": "Test Project", "project_slug": "test_project"}
+# dotenv.example exactly as the pre-profile template (9649bfa) rendered it.
+PRE_PROFILE_DOTENV = Path(__file__).parent / "fixtures/pre_profile_dotenv.txt"
 MISSING_SELECTION_ERROR = "Invalid choice for 'profile': ''"
 PROFILE_HELP = (
     """Which application profile should Copier generate?
@@ -245,7 +248,8 @@ def _assert_profile_runtime_source(package: Path, profile: str) -> None:
     """Check profile-specific settings and lifecycle messages in source."""
     config_source = (package / "core/config.py").read_text(encoding="utf-8")
     assert ("storage_provider:" in config_source) is (profile in DEMO_PROFILES)
-    assert ("auth_provider_type:" in config_source) is (profile in INTEGRATION_PROFILES)
+    assert ("auth_provider_type:" in config_source) is (profile in DEMO_PROFILES)
+    assert ("jwt_algorithm:" in config_source) is (profile in INTEGRATION_PROFILES)
     assert ("oathkeeper_jwks_url:" in config_source) is (profile in DEMO_PROFILES)
     assert ("public_single_tenant:" in config_source) is (profile == "standalone")
 
@@ -584,3 +588,31 @@ def test_legacy_profile_mapping_requires_compatible_explicit_selection(
     assert missing.returncode != 0
     assert MISSING_SELECTION_ERROR in missing.stdout + missing.stderr
     assert git(missing_destination, "status", "--porcelain") == ""
+
+
+def test_pre_profile_env_still_configures_standalone(
+    template_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The retained ``.env`` of a public project must not stop the updated app."""
+    answers: dict[str, bool | str] = {"auth_enabled": False, "multi_tenant": False}
+    destination = legacy_project(template_path, tmp_path / "pre-profile-env", answers)
+    env_file = keep_env(destination, PRE_PROFILE_DOTENV.read_bytes())
+    update = update_project(destination, "--data", "profile=standalone", skip_tasks=True)
+    assert update.returncode == 0, update.stdout + update.stderr
+    for name in [line.partition("=")[0] for line in env_file.read_text(encoding="utf-8").splitlines()]:
+        monkeypatch.delenv(name, raising=False)
+
+    command = [
+        sys.executable,
+        "-c",
+        "from test_project.core.config import Settings; Settings().validate_config()",
+    ]
+    configured = subprocess.run(command, cwd=destination, capture_output=True, text=True, check=False)
+    assert configured.returncode == 0, configured.stderr
+
+    monkeypatch.setenv("AUTH_PROVIDER_TYPE", "ory")
+    refused = subprocess.run(command, cwd=destination, capture_output=True, text=True, check=False)
+    assert refused.returncode != 0
+    assert "AUTH_PROVIDER_TYPE" in refused.stderr

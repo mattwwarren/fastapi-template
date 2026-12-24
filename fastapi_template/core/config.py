@@ -40,7 +40,21 @@ class ConfigurationError(ValueError):
     """
 
 
-class Settings(BaseSettings):
+# COPIER:PROFILE-STANDALONE-BEGIN
+class _SharedWorkspaceSettings(BaseSettings):
+    """Accept the provider key that every pre-profile ``.env`` carries."""
+
+    # This profile ships no provider code, so any other value fails startup.
+    auth_provider_type: str = Field(default="none", alias="AUTH_PROVIDER_TYPE", pattern=r"^none$")
+
+
+# COPIER:PROFILE-STANDALONE-END
+class Settings(
+    # COPIER:PROFILE-STANDALONE-BEGIN
+    _SharedWorkspaceSettings,
+    # COPIER:PROFILE-STANDALONE-END
+    BaseSettings,
+):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
     app_name: str = "fastapi_template"

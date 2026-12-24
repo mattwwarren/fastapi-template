@@ -94,6 +94,8 @@ EXCLUDE_PATTERNS=(
     ".github/workflows/publish-template.yml"
     ".github/workflows/validate-template.yml"
     "scripts/templatize.sh"
+    # Input to the maintainer-only profile tests.
+    "tests/fixtures/pre_profile_dotenv.txt"
 )
 
 # Build rsync exclude arguments
