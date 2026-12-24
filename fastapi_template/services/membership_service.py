@@ -15,6 +15,7 @@ from fastapi_template.core.metrics import (
 from fastapi_template.models.membership import (
     Membership,
     MembershipCreate,
+    MembershipRole,
     MembershipUpdate,
 )
 
@@ -70,8 +71,12 @@ async def update_membership(session: AsyncSession, membership: Membership, paylo
     return membership
 
 
-async def is_user_member(session: AsyncSession, user_id: UUID, organization_id: UUID) -> bool:
-    """Check if user is a member of the specified organization.
+async def get_membership_role(
+    session: AsyncSession,
+    user_id: UUID,
+    organization_id: UUID,
+) -> MembershipRole | None:
+    """Return a user's role in an organization, or None when they are not a member.
 
     Args:
         session: Database session
@@ -79,14 +84,14 @@ async def is_user_member(session: AsyncSession, user_id: UUID, organization_id: 
         organization_id: Organization UUID to check
 
     Returns:
-        True if user is a member of the organization, False otherwise
+        The membership role, or None when no membership exists
     """
     result = await session.execute(
-        select(Membership).where(
+        select(col(Membership.role)).where(
             col(Membership.user_id) == user_id, col(Membership.organization_id) == organization_id
         )
     )
-    return result.scalar_one_or_none() is not None
+    return result.scalar_one_or_none()
 
 
 async def delete_membership(session: AsyncSession, membership: Membership) -> int:

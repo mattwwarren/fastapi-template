@@ -65,6 +65,10 @@ from fastapi_template.main import (
     app as uvicorn_app,
 )
 
+# COPIER:PROFILE-DEMO-BEGIN
+from fastapi_template.services.identity_service import IdentityResolver
+
+# COPIER:PROFILE-DEMO-END
 # COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.tests import conftest as shared_fixtures
 
@@ -318,18 +322,35 @@ def _identity_claims(issuer: str) -> dict[str, str]:
 # COPIER:PROFILE-INTEGRATION-END
 # COPIER:PROFILE-DEMO-BEGIN
 async def _probe_statuses(application: FastAPI, *tokens: str) -> list[int]:
-    """Call a protected probe route once per bearer token."""
+    """Probe token settings with mocked mappings; integration tests cover DB resolution."""
 
     @application.get("/auth-probe")
     async def auth_probe() -> dict[str, str]:
         return {"status": "ok"}
 
+    # No lifespan runs here; the lookups below are patched, so the session is never used.
+    application.state.async_session_maker = MagicMock()
+
     transport = ASGITransport(app=application)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        return [
-            (await client.get("/auth-probe", headers={"Authorization": f"Bearer {token}"})).status_code
-            for token in tokens
-        ]
+    with (
+        patch.object(
+            IdentityResolver,
+            "resolve_kratos",
+            new_callable=AsyncMock,
+            return_value=uuid4(),
+        ),
+        patch.object(
+            IdentityResolver,
+            "resolve_provider",
+            new_callable=AsyncMock,
+            return_value=uuid4(),
+        ),
+    ):
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            return [
+                (await client.get("/auth-probe", headers={"Authorization": f"Bearer {token}"})).status_code
+                for token in tokens
+            ]
 
 
 # COPIER:PROFILE-DEMO-END
@@ -414,7 +435,11 @@ async def test_auth_middleware_calls_only_the_injected_provider(
     provider_client.get = AsyncMock(side_effect=get)
     _trust_globally(monkeypatch, auth_provider_type=provider, auth_provider_url=global_url)
     application = _authenticated_app(
-        test_settings_factory(auth_provider_type=provider, auth_provider_url=injected_url)
+        test_settings_factory(
+            auth_provider_type=provider,
+            auth_provider_url=injected_url,
+            auth_provider_issuer=INJECTED_ISSUER,
+        )
     )
 
     with patch("fastapi_template.core.auth.http_client", return_value=provider_client):

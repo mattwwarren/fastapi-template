@@ -11,7 +11,9 @@ from sqlmodel import SQLModel
 class CurrentUser(BaseModel):
     """Authenticated user context extracted from a trusted request identity."""
 
-    id: UUID = Field(..., description="User ID from token 'sub' claim")
+    id: UUID = Field(..., description="Application user ID")
+    subject: str = Field(..., description="External identity subject")
+    issuer: str | None = Field(default=None, description="External identity issuer")
     email: str = Field(..., description="User email from token claims")
     organization_id: UUID | None = Field(default=None, description="Organization/tenant ID from token claims")
 

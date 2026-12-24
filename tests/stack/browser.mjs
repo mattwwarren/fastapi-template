@@ -28,8 +28,11 @@ const workerRoot = environment.STACK_WORKER_ROOT
 const openapiPath = environment.STACK_OPENAPI_PATH
 const redisUrl = environment.STACK_REDIS_URL
 const eventDriver = environment.STACK_EVENT_DRIVER
+const gatewayIssuer = 'https://stack-gateway.test/'
 const organizationA = '1472a612-3626-4a42-ae0d-0b9b25bcb97f'
 const organizationB = 'f11800bf-4482-43c5-b365-122f54d47fd8'
+const applicationUserA = 'df3dd703-59a7-4b44-9e59-53f22a9e39f3'
+const applicationUserB = 'b0ca8732-87d7-4253-bf06-128b920572e4'
 const eventNames = [
   'task_status_changed',
   'task_progress',
@@ -84,10 +87,12 @@ async function snapshot(page) {
   return page.evaluate(() => window.__stackContract)
 }
 
-function assertPrincipal(result, expectedStatus, expectedSubject, expectedEmail) {
+function assertPrincipal(result, expectedStatus, expectedId, expectedSubject, expectedEmail) {
   assert.equal(result.api.principal.status, expectedStatus, 'gateway principal HTTP status')
-  if (expectedSubject) {
+  if (expectedId) {
+    assert.equal(result.api.principal.body.id, expectedId)
     assert.equal(result.api.principal.body.subject, expectedSubject)
+    assert.equal(result.api.principal.body.issuer, gatewayIssuer)
     assert.equal(result.api.principal.body.email, expectedEmail)
     assert.equal(result.api.principal.body.organization_id, null)
   }
@@ -126,8 +131,8 @@ try {
   assert.equal(validBState.listenersReady, true)
   assert.equal(validAState.api.users.status, 200)
   assert.equal(validBState.api.users.status, 200)
-  assertPrincipal(validAState, 200, 'e212f2da-2d8c-49c5-a856-0e008fed94c1', 'stack-user-a@example.com')
-  assertPrincipal(validBState, 200, '801a623b-9ea8-42df-8062-dd5f850d7941', 'stack-user-b@example.com')
+  assertPrincipal(validAState, 200, applicationUserA, 'e212f2da-2d8c-49c5-a856-0e008fed94c1', 'stack-user-a@example.com')
+  assertPrincipal(validBState, 200, applicationUserB, '801a623b-9ea8-42df-8062-dd5f850d7941', 'stack-user-b@example.com')
 
   const rejectedCases = [
     { name: 'missing gateway identity', session: null, organization: organizationA, users: 401, principal: 401 },

@@ -8,6 +8,7 @@ from uuid import UUID
 
 import sqlalchemy as sa
 from pydantic import ConfigDict, EmailStr, ValidationInfo, field_validator
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlmodel import Field, SQLModel
 
 from fastapi_template.models.base import TimestampedTable
@@ -39,6 +40,30 @@ class User(TimestampedTable, UserBase, table=True):
     )
 
     # Contains PII (email) -- see ARCHITECTURE.md Invariant 10; enforced in cache_set
+    pii: ClassVar[bool] = True
+
+
+class ProviderIdentity(TimestampedTable, table=True):
+    """Private link from an exact provider identity to an application user."""
+
+    __tablename__ = "provider_identity"
+
+    issuer: str = Field(sa_column=sa.Column(sa.Text(), nullable=False))
+    subject: str = Field(sa_column=sa.Column(sa.Text(), nullable=False))
+    user_id: UUID = Field(
+        sa_column=sa.Column(
+            PGUUID(as_uuid=True),
+            sa.ForeignKey("app_user.id", ondelete="CASCADE"),
+            nullable=False,
+        )
+    )
+
+    __table_args__ = (
+        sa.UniqueConstraint("issuer", "subject", name="uq_provider_identity_issuer_subject"),
+        sa.Index("ix_provider_identity_user_id", "user_id"),
+    )
+
+    # Provider subjects are sensitive identity data, like the linked account email.
     pii: ClassVar[bool] = True
 
 

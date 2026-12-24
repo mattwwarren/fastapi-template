@@ -16,11 +16,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
+from fastapi_template.core.config import settings
 from fastapi_template.db.session import get_session
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
-from fastapi_template.services.membership_service import is_user_member
+from fastapi_template.services.identity_service import IdentityResolver
 
 # Internal endpoints (called by Ory Oathkeeper authorizer)
 router = APIRouter(prefix="/_admin/internal", tags=["admin-internal"])
@@ -53,7 +54,7 @@ async def check_org_membership(
 
     Raises:
         HTTPException: 400 if UUIDs are invalid format
-        HTTPException: 403 if user is not a member of organization
+        HTTPException: 401 if the Kratos identity is unmapped; 403 if user is not a member
     """
     try:
         user_id = UUID(x_user_id)
@@ -65,11 +66,14 @@ async def check_org_membership(
             detail=error_msg,
         ) from err
 
-    # Check if user is a member of the organization
-    is_member = await is_user_member(session, user_id, org_id)
+    resolver = IdentityResolver()
+    application_user_id = await resolver.resolve_kratos(session, str(user_id), settings.oathkeeper_issuer)
+    if application_user_id is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unknown user identity")
 
-    if not is_member:
-        error_msg = f"User {user_id} is not a member of organization {org_id}"
+    role = await resolver.membership_role(session, application_user_id, org_id)
+    if role is None:
+        error_msg = f"User {application_user_id} is not a member of organization {org_id}"
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=error_msg,

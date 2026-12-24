@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
@@ -21,7 +22,10 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI, HTTPException, Request
 from httpx import ASGITransport, AsyncClient, RequestError, Response
+from sqlalchemy import delete
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlmodel import col
 
 from fastapi_template.core import auth as auth_module
 from fastapi_template.core import config as config_module
@@ -33,16 +37,18 @@ from fastapi_template.core.auth import (
     OptionalUserFromHeaders,
     TokenValidationError,
     _extract_bearer_token,
-    _extract_user_from_claims,
+    _extract_verified_identity,
     get_user_from_headers,
 )
 from fastapi_template.core.config import Settings
 from fastapi_template.core.config import settings as app_settings
 from fastapi_template.core.tenants import TenantIsolationMiddleware
 from fastapi_template.db.session import get_session
+from fastapi_template.models.membership import Membership
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.shared import CurrentUser
-from fastapi_template.models.user import User
+from fastapi_template.models.user import ProviderIdentity, User
+from fastapi_template.services.identity_service import IdentityResolver
 from fastapi_template.tests.conftest import remove_auth_middleware
 
 if TYPE_CHECKING:
@@ -98,6 +104,8 @@ async def auth_client(
     app: FastAPI,
     auth_settings: Settings,
     mock_http_client_factory: MockHTTPClientFactory,
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    provider_identity_factory: Callable[[UUID, str, str], Awaitable[ProviderIdentity]],
 ) -> AsyncGenerator[AsyncClient]:
     """Client with real AuthMiddleware for testing authentication security.
 
@@ -108,6 +116,26 @@ async def auth_client(
     can only come from the middleware and skipped verification yields a 200.
     The provider rejects every token unless a test patches its own client.
     """
+
+    organization, user = await tenant_factory(
+        "Provider Authorization Tenant",
+        "Provider Authorization User",
+        # The autouse default user already owns VALID_USER_EMAIL; identity
+        # resolution never matches on email, so the linked user needs its own.
+        "provider-authorization@example.com",
+        kratos_identity_id=UUID(VALID_USER_ID),
+    )
+    assert organization.id is not None
+    assert user.id is not None
+    for issuer in (
+        TEST_ISSUER,
+        "https://test-ory.example.com/",
+        "https://test.auth0.com/",
+        "https://keycloak.example.com/realms/test-realm",
+        "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX",
+        "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_ABCDEF123",
+    ):
+        await provider_identity_factory(user.id, issuer, VALID_USER_ID)
 
     # This per-test app has not built its stack yet, so the opt-in middleware
     # can be added without mutating any other test's application. One that
@@ -871,11 +899,10 @@ class TestAuthBypass:
         assert verify_spy.await_count == len(sql_injection_payloads)
 
     @pytest.mark.asyncio
-    async def test_path_traversal_in_sub_claim(
+    async def test_unmapped_opaque_subject_is_rejected_after_verification(
         self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
     ) -> None:
-        """Verify path traversal attempts in 'sub' claim are rejected."""
-        # Create token with path traversal in sub claim
+        """Provider subject remains opaque and requires an explicit identity link."""
         path_traversal_claims = {
             "sub": "../../etc/passwd",
             "email": VALID_USER_EMAIL,
@@ -894,9 +921,8 @@ class TestAuthBypass:
             PROTECTED_ENDPOINT,
             headers={"Authorization": f"Bearer {traversal_token}"},
         )
-        # Should fail because sub claim is not a valid UUID
         assert response.status_code == HTTPStatus.UNAUTHORIZED
-        assert response.json() == {"detail": "Invalid user ID format in 'sub' claim"}
+        assert response.json() == {"detail": "Unknown user identity"}
         verify_spy.assert_awaited_once()
 
 
@@ -926,42 +952,48 @@ class TestAuthHelperFunctions:
         token = _extract_bearer_token(None)
         assert token is None
 
-    def test_extract_user_from_claims_success(self) -> None:
-        """Verify _extract_user_from_claims creates CurrentUser correctly."""
+    def test_extract_verified_identity_keeps_external_subject_separate(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        """Verified provider subjects remain external until identity mapping."""
+        configuration = test_settings_factory(auth_provider_type="ory", auth_provider_issuer=TEST_ISSUER)
         claims: dict[str, Any] = {
-            "sub": VALID_USER_ID,
+            "sub": "opaque-provider-subject",
             "email": VALID_USER_EMAIL,
             "org_id": VALID_ORG_ID,
+            "iss": TEST_ISSUER,
         }
-        user = _extract_user_from_claims(claims)
-        assert str(user.id) == VALID_USER_ID
-        assert user.email == VALID_USER_EMAIL
-        assert str(user.organization_id) == VALID_ORG_ID
+        identity = _extract_verified_identity(claims, configuration=configuration, gateway_mode=False)
+        assert identity.subject == "opaque-provider-subject"
+        assert identity.issuer == TEST_ISSUER
+        assert identity.namespace == "provider"
+        assert identity.email == VALID_USER_EMAIL
+        assert identity.organization_id == UUID(VALID_ORG_ID)
 
-    def test_extract_user_from_claims_missing_sub(self) -> None:
-        """Verify _extract_user_from_claims raises error for missing sub."""
+    def test_extract_verified_identity_rejects_missing_sub(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
         claims: dict[str, Any] = {
             "email": VALID_USER_EMAIL,
         }
-        with pytest.raises(TokenValidationError, match="Missing 'sub' claim"):
-            _extract_user_from_claims(claims)
+        configuration = test_settings_factory(auth_provider_type="ory", auth_provider_issuer=TEST_ISSUER)
+        with pytest.raises(TokenValidationError, match="sub"):
+            _extract_verified_identity(claims, configuration=configuration, gateway_mode=False)
 
-    def test_extract_user_from_claims_missing_email(self) -> None:
-        """Verify _extract_user_from_claims raises error for missing email."""
+    def test_extract_verified_identity_rejects_wrong_issuer(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
         claims: dict[str, Any] = {
             "sub": VALID_USER_ID,
-        }
-        with pytest.raises(TokenValidationError, match="Missing email claim"):
-            _extract_user_from_claims(claims)
-
-    def test_extract_user_from_claims_invalid_uuid(self) -> None:
-        """Verify _extract_user_from_claims raises error for invalid UUID."""
-        claims: dict[str, Any] = {
-            "sub": "not-a-valid-uuid",
             "email": VALID_USER_EMAIL,
+            "iss": "https://wrong.example/",
         }
-        with pytest.raises(TokenValidationError, match="Invalid user ID format"):
-            _extract_user_from_claims(claims)
+        configuration = test_settings_factory(auth_provider_type="ory", auth_provider_issuer=TEST_ISSUER)
+        with pytest.raises(TokenValidationError, match="issuer"):
+            _extract_verified_identity(claims, configuration=configuration, gateway_mode=False)
 
 
 @pytest.mark.integration
@@ -971,10 +1003,22 @@ class TestGatewayJWTValidation:
         self,
         gateway_signer: GatewayTokenSigner,
         mock_http_client_factory: MockHTTPClientFactory,
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+        session_maker: async_sessionmaker[AsyncSession],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         caplog.set_level(logging.DEBUG)
+        organization, user = await tenant_factory(
+            "Gateway Middleware Organization",
+            "Gateway Middleware User",
+            "gateway-middleware@example.com",
+            kratos_identity_id=GATEWAY_SUBJECT,
+        )
+        assert organization.id is not None
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
         gateway_app = FastAPI()
+        gateway_app.state.async_session_maker = session_maker
         gateway_app.add_middleware(AuthMiddleware)
 
         @gateway_app.get("/protected")
@@ -984,6 +1028,8 @@ class TestGatewayJWTValidation:
                 "id": str(user.id),
                 "email": user.email,
                 "organization_id": str(user.organization_id) if user.organization_id else None,
+                "subject": user.subject,
+                "issuer": user.issuer,
             }
 
         transport = ASGITransport(app=gateway_app)
@@ -1003,9 +1049,11 @@ class TestGatewayJWTValidation:
                 response = await http.get("/protected", headers={"Authorization": f"Bearer {token}"})
                 assert response.status_code == HTTPStatus.OK
                 assert response.json() == {
-                    "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                    "id": str(user.id),
                     "email": VALID_USER_EMAIL,
                     "organization_id": None,
+                    "subject": str(GATEWAY_SUBJECT),
+                    "issuer": gateway_signer.issuer,
                 }
 
                 token_without_email = gateway_signer.sign(
@@ -1024,8 +1072,84 @@ class TestGatewayJWTValidation:
         ]
         assert gateway_auth_events
         assert all(getattr(record, "request_id", None) == "request-123" for record in gateway_auth_events)
-        assert all(not hasattr(record, "user_id") and not hasattr(record, "org_id") for record in gateway_auth_events)
+        assert all(not hasattr(record, "subject") and not hasattr(record, "issuer") for record in gateway_auth_events)
+        authenticated = next(record for record in gateway_auth_events if record.message == "user_authenticated")
+        assert getattr(authenticated, "user_id", None) == str(user.id)
+        assert not hasattr(authenticated, "org_id")
         assert app_settings.oathkeeper_jwks_url == gateway_signer.jwks_url
+
+    @pytest.mark.asyncio
+    async def test_direct_token_selection_audits_mapped_app_user_without_external_identity_fields(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+        provider_identity_factory: Callable[[UUID, str, str], Awaitable[ProviderIdentity]],
+        test_settings_factory: Callable[..., Settings],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="fastapi_template.core.auth")
+        organization, user = await tenant_factory(
+            "Direct Selection Organization",
+            "Direct Selection User",
+            "direct-selection@example.com",
+        )
+        assert organization.id is not None
+        assert user.id is not None
+        subject = "opaque-direct-selection-subject"
+        await provider_identity_factory(user.id, TEST_ISSUER, subject)
+        configuration = test_settings_factory(
+            auth_provider_type=AuthProviderType.ORY,
+            auth_provider_issuer=TEST_ISSUER,
+        )
+        app = FastAPI()
+        app.state.async_session_maker = session_maker
+        app.add_middleware(AuthMiddleware, configuration=configuration)
+
+        @app.get("/principal")
+        async def principal(request: Request) -> dict[str, str | None]:
+            current_user = request.state.user
+            return {
+                "id": str(current_user.id),
+                "subject": current_user.subject,
+                "issuer": current_user.issuer,
+                "organization_id": str(current_user.organization_id) if current_user.organization_id else None,
+            }
+
+        claims = {
+            "sub": subject,
+            "iss": TEST_ISSUER,
+            "email": user.email,
+            "org_id": str(organization.id),
+        }
+        with patch.object(auth_module, "verify_token", new=AsyncMock(return_value=claims)):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+                response = await http.get("/principal", headers={"Authorization": "Bearer direct-token"})
+
+        assert response.status_code == HTTPStatus.OK
+        assert response.json() == {
+            "id": str(user.id),
+            "subject": subject,
+            "issuer": TEST_ISSUER,
+            "organization_id": str(organization.id),
+        }
+        selections = _selection_events(caplog)
+        assert len(selections) == 1
+        assert getattr(selections[0], "user_id", None) == str(user.id)
+        assert getattr(selections[0], "organization_id", None) == str(organization.id)
+        assert getattr(selections[0], "source", None) == str(AuthProviderType.ORY)
+        authenticated = next(record for record in caplog.records if record.message == "user_authenticated")
+        assert getattr(authenticated, "user_id", None) == str(user.id)
+        assert getattr(authenticated, "auth_source", None) == str(AuthProviderType.ORY)
+        assert not hasattr(authenticated, "subject")
+        assert not hasattr(authenticated, "issuer")
+
+        caplog.clear()
+        nonmember_claims = {**claims, "org_id": str(uuid4())}
+        with patch.object(auth_module, "verify_token", new=AsyncMock(return_value=nonmember_claims)):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+                nonmember_response = await http.get("/principal", headers={"Authorization": "Bearer direct-token"})
+        assert nonmember_response.status_code == HTTPStatus.FORBIDDEN
+        assert _selection_events(caplog) == []
 
     @pytest.mark.asyncio
     async def test_header_dependency_resolves_kratos_identity_before_membership(
@@ -1044,12 +1168,29 @@ class TestGatewayJWTValidation:
         assert organization.id is not None
         assert user.id is not None
         assert user.kratos_identity_id is not None
+        header_request = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/principal",
+                "headers": [],
+                "query_string": b"",
+                "server": ("test", 80),
+                "client": ("test", 1),
+                "scheme": "http",
+                "http_version": "1.1",
+                "app": FastAPI(),
+                "state": {},
+            }
+        )
         principal = await get_user_from_headers(
+            header_request,
             (user.kratos_identity_id, user.email, organization.id),
             session,
         )
         assert principal.id == user.id
         assert principal.id != user.kratos_identity_id
+        assert principal.subject == str(user.kratos_identity_id)
         assert any(
             record.message == "organization_selected"
             and getattr(record, "user_id", None) == str(user.id)
@@ -1057,12 +1198,31 @@ class TestGatewayJWTValidation:
             for record in caplog.records
         )
 
+        another_request = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/principal",
+                "headers": [],
+                "query_string": b"",
+                "server": ("test", 80),
+                "client": ("test", 1),
+                "scheme": "http",
+                "http_version": "1.1",
+                "app": FastAPI(),
+                "state": {},
+            }
+        )
         with pytest.raises(HTTPException) as error:
-            await get_user_from_headers((user.id, user.email, organization.id), session)
+            await get_user_from_headers(
+                another_request,
+                (user.id, user.email, organization.id),
+                session,
+            )
         assert error.value.status_code == HTTPStatus.UNAUTHORIZED
 
     @pytest.mark.asyncio
-    async def test_unmapped_identity_is_rejected_only_when_selecting_an_organization(
+    async def test_unmapped_identity_is_rejected_without_or_with_organization_selection(
         self,
         session_maker: async_sessionmaker[AsyncSession],
     ) -> None:
@@ -1084,17 +1244,18 @@ class TestGatewayJWTValidation:
             unselected = await http.get("/principal", headers=headers)
             selected = await http.get("/principal", headers={**headers, "X-Selected-Org": str(uuid4())})
 
-        assert unselected.status_code == HTTPStatus.OK
-        assert unselected.json() == {"id": str(unmapped_identity)}
+        assert unselected.status_code == HTTPStatus.UNAUTHORIZED
         assert selected.status_code == HTTPStatus.UNAUTHORIZED
         assert selected.json() == {"detail": "Unknown user identity"}
 
 
 def _header_identity_middleware_app(
     session_maker: async_sessionmaker[AsyncSession],
+    configuration: Settings | None = None,
 ) -> tuple[FastAPI, list[str]]:
     handled: list[str] = []
     header_app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    header_app.state.async_session_maker = session_maker
 
     async def get_session_override() -> AsyncGenerator[AsyncSession]:
         async with session_maker() as session:
@@ -1103,7 +1264,7 @@ def _header_identity_middleware_app(
     header_app.dependency_overrides[get_session] = get_session_override
     # Starlette executes middleware in reverse add order: auth runs first.
     header_app.add_middleware(TenantIsolationMiddleware)
-    header_app.add_middleware(AuthMiddleware)
+    header_app.add_middleware(AuthMiddleware, configuration=configuration)
 
     def identity_payload(
         request: Request,
@@ -1142,6 +1303,16 @@ def _header_identity_middleware_app(
         handled.append("protected")
         return {"id": str(current_user.id) if current_user else None}
 
+    @header_app.get("/combined")
+    async def combined_principal(current_user: CurrentUserFromHeaders) -> dict[str, str | None]:
+        handled.append("combined")
+        return {
+            "id": str(current_user.id),
+            "subject": current_user.subject,
+            "issuer": current_user.issuer,
+            "organization_id": str(current_user.organization_id) if current_user.organization_id else None,
+        }
+
     @header_app.get("/redoc")
     async def redoc_probe() -> dict[str, str]:
         handled.append("redoc")
@@ -1158,25 +1329,32 @@ def _selection_events(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecor
 @pytest.mark.asyncio
 async def test_optional_header_dependency_preserves_strict_credentials(
     session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
     test_settings_with_auth: Settings,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for module in (config_module, auth_module, tenants_module):
         monkeypatch.setattr(module, "settings", test_settings_with_auth)
+    _organization, user = await tenant_factory(
+        "Optional Header Probe Organization",
+        "Optional Header Probe User",
+        "optional-header-probe@example.com",
+        kratos_identity_id=UUID(VALID_USER_ID),
+    )
+    assert user.id is not None
     header_app, handled = _header_identity_middleware_app(session_maker)
 
-    identity_id = uuid4()
-    valid_headers = {"X-User-ID": str(identity_id), "X-Email": VALID_USER_EMAIL}
+    valid_headers = {"X-User-ID": VALID_USER_ID, "X-Email": VALID_USER_EMAIL}
     async with AsyncClient(transport=ASGITransport(app=header_app), base_url="http://test") as http:
         anonymous = await http.get("/health")
         missing_required = await http.get("/ping")
-        partial_required = await http.get("/ping", headers={"X-User-ID": str(identity_id)})
+        partial_required = await http.get("/ping", headers={"X-User-ID": VALID_USER_ID})
         empty_required = await http.get(
             "/ping",
             headers={"X-User-ID": "", "X-Email": VALID_USER_EMAIL},
         )
         selector_only = await http.get("/ping", headers={"X-Selected-Org": str(uuid4())})
-        partial_optional = await http.get("/health", headers={"X-User-ID": str(identity_id)})
+        partial_optional = await http.get("/health", headers={"X-User-ID": VALID_USER_ID})
         selector_only_optional = await http.get("/health", headers={"X-Selected-Org": str(uuid4())})
         email_only_optional = await http.get("/health", headers={"X-Email": VALID_USER_EMAIL})
         empty_user_optional = await http.get("/health", headers={"X-User-ID": ""})
@@ -1220,7 +1398,7 @@ async def test_optional_header_dependency_preserves_strict_credentials(
     assert malformed_organization.status_code == HTTPStatus.BAD_REQUEST
     for response in (unselected_required, unselected_optional, empty_selector):
         assert response.status_code == HTTPStatus.OK
-        assert response.json()["id"] == str(identity_id)
+        assert response.json()["id"] == str(user.id)
         assert response.json()["email"] == VALID_USER_EMAIL
         assert response.json()["organization_id"] is None
         assert response.json()["middleware_user"] is None
@@ -1276,7 +1454,7 @@ async def test_optional_header_dependency_reuses_membership_and_audit_path(
         caplog.clear()
         unselected = await http.get("/health", headers=first_headers)
         assert unselected.status_code == HTTPStatus.OK
-        assert unselected.json()["id"] == str(first_identity)
+        assert unselected.json()["id"] == str(first_user.id)
         assert unselected.json()["organization_id"] is None
         assert _selection_events(caplog) == []
 
@@ -1317,14 +1495,220 @@ async def test_optional_header_dependency_reuses_membership_and_audit_path(
         assert _selection_events(caplog) == []
 
 
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_identity_query_counter_scopes_mapping_and_membership_reads(
+    session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    count_identity_queries: Callable[[], AbstractContextManager[dict[str, int]]],
+    test_settings_with_auth: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for module in (config_module, auth_module, tenants_module):
+        monkeypatch.setattr(module, "settings", test_settings_with_auth)
+    organization, user = await tenant_factory(
+        "Query Counter Organization",
+        "Query Counter User",
+        "query-counter@example.com",
+        kratos_identity_id=UUID(VALID_USER_ID),
+    )
+    assert organization.id is not None
+    assert user.id is not None
+    app, _handled = _header_identity_middleware_app(session_maker)
+    headers = {"X-User-ID": VALID_USER_ID, "X-Email": VALID_USER_EMAIL}
+    selected_headers = {**headers, "X-Selected-Org": str(organization.id)}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        with count_identity_queries() as unselected_counts:
+            unselected = await http.get("/health", headers=headers)
+        assert unselected.status_code == HTTPStatus.OK
+        assert unselected_counts == {"kratos": 1, "provider": 0, "membership": 0}
+
+        with count_identity_queries() as selected_counts:
+            selected = await http.get("/health", headers=selected_headers)
+        assert selected.status_code == HTTPStatus.OK
+        assert selected_counts == {"kratos": 1, "provider": 0, "membership": 1}
+
+        async with session_maker() as session:
+            await session.execute(
+                delete(Membership).where(
+                    col(Membership.user_id) == user.id,
+                    col(Membership.organization_id) == organization.id,
+                )
+            )
+            await session.commit()
+
+        measurement_exit_message = "measurement exit"
+
+        async def request_and_abort_measurement() -> None:
+            denied = await http.get("/health", headers=selected_headers)
+            assert denied.status_code == HTTPStatus.FORBIDDEN
+            raise RuntimeError(measurement_exit_message)
+
+        with pytest.raises(RuntimeError, match=measurement_exit_message), count_identity_queries() as denied_counts:
+            await request_and_abort_measurement()
+        denied_snapshot = dict(denied_counts)
+        assert denied_snapshot == {"kratos": 1, "provider": 0, "membership": 1}
+
+        denied_again = await http.get("/health", headers=selected_headers)
+        assert denied_again.status_code == HTTPStatus.FORBIDDEN
+        assert denied_counts == denied_snapshot
+        assert unselected_counts == {"kratos": 1, "provider": 0, "membership": 0}
+
+
+@pytest.fixture
+def combined_identity_audit_helpers(
+    count_identity_queries: Callable[[], AbstractContextManager[dict[str, int]]],
+    test_settings_factory: Callable[..., Settings],
+    caplog: pytest.LogCaptureFixture,
+) -> tuple[Callable[[], AbstractContextManager[dict[str, int]]], Callable[..., Settings], pytest.LogCaptureFixture]:
+    return count_identity_queries, test_settings_factory, caplog
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_combined_direct_and_kratos_paths_share_request_resolver_and_selection_audit(
+    session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    provider_identity_factory: Callable[[UUID, str, str], Awaitable[ProviderIdentity]],
+    combined_identity_audit_helpers: tuple[
+        Callable[[], AbstractContextManager[dict[str, int]]], Callable[..., Settings], pytest.LogCaptureFixture
+    ],
+) -> None:
+    count_identity_queries, test_settings_factory, caplog = combined_identity_audit_helpers
+    caplog.set_level(logging.DEBUG, logger="fastapi_template.core.auth")
+    organization, user = await tenant_factory(
+        "Combined Identity Organization",
+        "Combined Identity User",
+        "combined-identity@example.com",
+        kratos_identity_id=UUID("cccccccc-cccc-cccc-cccc-cccccccccccc"),
+    )
+    assert organization.id is not None
+    assert user.id is not None
+    assert user.kratos_identity_id is not None
+    direct_subject = "opaque-combined-provider-subject"
+    direct_issuer = "https://combined-provider.example/"
+    await provider_identity_factory(user.id, direct_issuer, direct_subject)
+    configuration = test_settings_factory(
+        auth_provider_type="ory",
+        auth_provider_issuer=direct_issuer,
+        oathkeeper_jwks_url=None,
+        oathkeeper_issuer=None,
+        oathkeeper_audience=None,
+    )
+    app, handled = _header_identity_middleware_app(session_maker, configuration)
+    headers = {
+        "Authorization": "Bearer direct-token",
+        "X-User-ID": str(user.kratos_identity_id),
+        "X-Email": user.email,
+        "X-Selected-Org": str(organization.id),
+    }
+    claims = {
+        "sub": direct_subject,
+        "iss": direct_issuer,
+        "email": user.email,
+        "org_id": str(organization.id),
+    }
+    with patch.object(auth_module, "verify_token", new=AsyncMock(return_value=claims)):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            with count_identity_queries() as counts:
+                response = await http.get("/combined", headers=headers)
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == {
+        "id": str(user.id),
+        "subject": direct_subject,
+        "issuer": direct_issuer,
+        "organization_id": str(organization.id),
+    }
+    assert counts == {"kratos": 1, "provider": 1, "membership": 1}
+    selections = _selection_events(caplog)
+    assert len(selections) == 1
+    assert getattr(selections[0], "source", None) == "ory"
+    assert getattr(selections[0], "user_id", None) == str(user.id)
+
+    caplog.clear()
+    conflicting_headers = {**headers, "X-Selected-Org": str(uuid4())}
+    with patch.object(auth_module, "verify_token", new=AsyncMock(return_value=claims)):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            conflict = await http.get("/combined", headers=conflicting_headers)
+    assert conflict.status_code == HTTPStatus.FORBIDDEN
+    assert handled == ["combined"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_provider_identity_pairs_are_exact_unique_and_cascade_with_user(
+    session_maker: async_sessionmaker[AsyncSession],
+    database_url: str,
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    provider_identity_factory: Callable[[UUID, str, str], Awaitable[ProviderIdentity]],
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    _first_org, first_user = await tenant_factory("Provider A", "Provider User A", "provider-a@example.com")
+    _second_org, second_user = await tenant_factory("Provider B", "Provider User B", "provider-b@example.com")
+    assert first_user.id is not None
+    assert second_user.id is not None
+    subject = "shared-opaque-subject"
+    await provider_identity_factory(first_user.id, "issuer-one", subject)
+    await provider_identity_factory(second_user.id, "issuer-two", subject)
+
+    resolver = IdentityResolver()
+    async with session_maker() as session:
+        assert await resolver.resolve_provider(session, "issuer-one", subject) == first_user.id
+        assert await resolver.resolve_provider(session, "issuer-two", subject) == second_user.id
+        assert await resolver.resolve_provider(session, "issuer-one", str(second_user.id)) is None
+
+    configuration = test_settings_factory(
+        database_url=database_url,
+        auth_provider_type="ory",
+        auth_provider_issuer="issuer-one",
+    )
+    probe = FastAPI()
+    probe.state.async_session_maker = session_maker
+    probe.add_middleware(AuthMiddleware, configuration=configuration)
+
+    @probe.get("/identity")
+    async def identity_probe(request: Request) -> dict[str, str]:
+        return {"id": str(request.state.user.id)}
+
+    claims = {"sub": str(second_user.id), "email": second_user.email}
+    with patch.object(auth_module, "verify_token", new=AsyncMock(return_value=claims)):
+        async with AsyncClient(transport=ASGITransport(app=probe), base_url="http://test") as http:
+            response = await http.get("/identity", headers={"Authorization": "Bearer verified-token"})
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+
+    async with session_maker() as session:
+        session.add(ProviderIdentity(user_id=first_user.id, issuer="issuer-one", subject=subject))
+        with pytest.raises(IntegrityError):
+            await session.flush()
+        await session.rollback()
+
+    async with session_maker() as session:
+        session.add(ProviderIdentity(user_id=uuid4(), issuer="issuer-three", subject="orphan-subject"))
+        with pytest.raises(IntegrityError):
+            await session.flush()
+        await session.rollback()
+
+    async with session_maker() as session:
+        await session.execute(delete(User).where(col(User.id) == first_user.id))
+        await session.commit()
+
+    async with session_maker() as session:
+        after_delete = IdentityResolver()
+        assert await after_delete.resolve_provider(session, "issuer-one", subject) is None
+        assert await after_delete.resolve_provider(session, "issuer-two", subject) == second_user.id
+
+
 GATEWAY_SUBJECT = UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 HOUR_AGO_CLAIM = int((datetime.now(UTC) - timedelta(hours=1)).timestamp())
 
 
-def _middleware_app() -> tuple[FastAPI, list[str]]:
+def _middleware_app(session_maker: async_sessionmaker[AsyncSession]) -> tuple[FastAPI, list[str]]:
     """Build an app behind the real AuthMiddleware that records handler hits."""
     handled: list[str] = []
     middleware_app = FastAPI()
+    middleware_app.state.async_session_maker = session_maker
     middleware_app.add_middleware(AuthMiddleware)
 
     @middleware_app.get("/protected")
@@ -1356,10 +1740,11 @@ class TestGatewayMiddlewareRejections:
         self,
         gateway_signer: GatewayTokenSigner,
         mock_http_client_factory: MockHTTPClientFactory,
+        session_maker: async_sessionmaker[AsyncSession],
         claims: dict[str, Any],
         headers: dict[str, Any] | None,
     ) -> None:
-        middleware_app, handled = _middleware_app()
+        middleware_app, handled = _middleware_app(session_maker)
         token = gateway_signer.sign(claims={"email": VALID_USER_EMAIL, **claims}, headers=headers)
         mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
 
@@ -1373,8 +1758,9 @@ class TestGatewayMiddlewareRejections:
         self,
         gateway_signer: GatewayTokenSigner,
         mock_http_client_factory: MockHTTPClientFactory,
+        session_maker: async_sessionmaker[AsyncSession],
     ) -> None:
-        middleware_app, handled = _middleware_app()
+        middleware_app, handled = _middleware_app(session_maker)
         forger = replace(gateway_signer, private_key=rsa.generate_private_key(public_exponent=65537, key_size=2048))
         token = forger.sign(claims={"email": VALID_USER_EMAIL})
         mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
@@ -1389,10 +1775,19 @@ class TestGatewayMiddlewareRejections:
         self,
         gateway_signer: GatewayTokenSigner,
         mock_http_client_factory: MockHTTPClientFactory,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setattr(app_settings, "auth_provider_type", AuthProviderType.NONE)
-        middleware_app, handled = _middleware_app()
+        _organization, user = await tenant_factory(
+            "Configured Gateway Organization",
+            "Configured Gateway User",
+            "configured-gateway@example.com",
+            kratos_identity_id=GATEWAY_SUBJECT,
+        )
+        assert user.id is not None
+        middleware_app, handled = _middleware_app(session_maker)
         valid = gateway_signer.sign(subject=GATEWAY_SUBJECT, claims={"email": VALID_USER_EMAIL})
         provider_style = jwt.encode(
             {"sub": str(GATEWAY_SUBJECT), "email": VALID_USER_EMAIL, "exp": FUTURE_TOKEN_CLAIM_EXP},
@@ -1407,26 +1802,35 @@ class TestGatewayMiddlewareRejections:
 
         assert accepted.status_code == HTTPStatus.OK
         assert rejected.status_code == HTTPStatus.UNAUTHORIZED
-        assert handled == [str(GATEWAY_SUBJECT)]
+        assert handled == [str(user.id)]
 
     async def test_provider_behavior_is_retained_without_gateway_settings(
         self,
         mock_http_client_factory: MockHTTPClientFactory,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+        provider_identity_factory: Callable[[UUID, str, str], Awaitable[ProviderIdentity]],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         for name in ("oathkeeper_jwks_url", "oathkeeper_issuer", "oathkeeper_audience", "jwt_public_key"):
             monkeypatch.setattr(app_settings, name, None)
         monkeypatch.setattr(app_settings, "auth_provider_type", AuthProviderType.ORY)
         monkeypatch.setattr(app_settings, "auth_provider_url", TEST_ISSUER)
-        middleware_app, handled = _middleware_app()
+        monkeypatch.setattr(app_settings, "auth_provider_issuer", TEST_ISSUER)
+        _organization, user = await tenant_factory(
+            "Direct Provider Org", "Direct Provider User", "direct-provider@example.com"
+        )
+        assert user.id is not None
+        await provider_identity_factory(user.id, TEST_ISSUER, "opaque-provider-subject")
+        middleware_app, handled = _middleware_app(session_maker)
         mock_client = mock_http_client_factory(
-            post_response={"active": True, "sub": str(GATEWAY_SUBJECT), "email": VALID_USER_EMAIL},
+            post_response={"active": True, "sub": "opaque-provider-subject", "email": VALID_USER_EMAIL},
         )
 
         with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
             response = await _get_protected(middleware_app, "provider-token")
 
         assert response.status_code == HTTPStatus.OK
-        assert handled == [str(GATEWAY_SUBJECT)]
+        assert handled == [str(user.id)]
         mock_client.post.assert_awaited_once()
         mock_client.get.assert_not_awaited()

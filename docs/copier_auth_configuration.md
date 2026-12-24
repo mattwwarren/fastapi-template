@@ -152,6 +152,36 @@ To enable/disable authentication:
 2. Configure the provider-specific settings
 3. Restart the application
 
+## Application identity mapping
+
+Authentication verifies an external identity; it does not make the external
+subject the application's user ID. `CurrentUser.id`, ownership checks,
+membership lookups, Socket.IO `user_id` session fields, and `user_id` audit
+fields use the primary key from `app_user`. `CurrentUser.subject` and
+`CurrentUser.issuer` retain the verified external values separately.
+
+Kratos identities resolve through `app_user.kratos_identity_id` on every
+credentialed request, even when no organization is selected. Direct provider
+tokens resolve through an exact `(issuer, subject)` row in the private
+`provider_identity` table. A UUID-shaped subject is still a provider subject;
+email equality and UUID equality never create a link. Unmapped identities
+receive HTTP 401 or a refused Socket.IO connection. A mapped user without the
+selected organization's membership receives HTTP 403 or a refused connection.
+The request-scoped resolver caches only application UUIDs and membership
+roles, never sessions, ORM rows, tokens, or credentials.
+
+Before rollout, apply database migrations, then reconcile identity links from
+authoritative account records. Verify existing Kratos registration links and
+provision missing ones without changing application user IDs. Insert exact
+issuer/subject pairs for direct providers in a trusted administrative
+transaction. Resolve duplicate or conflicting assignments before deploying;
+do not guess from matching email or UUID values. Confirm memberships, the
+reserved standalone actor, HTTP access, Socket.IO rooms, and session fields.
+Keep mapping rows during application rollback. A rollback build must preserve
+the deployed identity and membership checks; otherwise disable affected access,
+disconnect sockets, and verify authorization before restoring traffic. Schema
+downgrade drops provider links and loses that mapping data.
+
 ## Test Configuration
 
 Test mocks are available for each auth provider:

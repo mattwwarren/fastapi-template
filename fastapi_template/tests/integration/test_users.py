@@ -4,22 +4,40 @@ Tests cover CRUD operations, validation, relationships, and error handling.
 """
 
 import logging
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from http import HTTPStatus
 from unittest.mock import MagicMock, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
-from httpx import AsyncClient
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
+from fastapi_template.api.users import router as users_router
+from fastapi_template.db.session import get_session
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
+from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 
 # Test constants
 NUM_TEST_USERS = 3
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+
+
+def _real_identity_app(session_maker: async_sessionmaker[AsyncSession]) -> FastAPI:
+    application = FastAPI()
+    application.state.async_session_maker = session_maker
+    application.include_router(users_router)
+
+    async def get_test_session() -> AsyncGenerator[AsyncSession]:
+        async with session_maker() as session:
+            yield session
+
+    application.dependency_overrides[get_session] = get_test_session
+    return application
 
 
 class TestUserCRUD:
@@ -94,6 +112,95 @@ class TestUserCRUD:
         assert user["id"] == user_id
         assert user["name"] == "John Smith"
         assert user["email"] == "john@example.com"
+
+    @pytest.mark.asyncio
+    async def test_self_ownership_uses_mapped_application_id_with_and_without_selection(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        selected_org, current_user = await tenant_factory(
+            "Mapped Ownership Organization",
+            "Mapped Ownership User",
+            "mapped-owner@example.com",
+            kratos_identity_id=uuid4(),
+        )
+        assert selected_org.id is not None
+        _other_org, other_user = await tenant_factory(
+            "Other Ownership Organization",
+            "Other Ownership User",
+            "other-owner@example.com",
+            kratos_identity_id=uuid4(),
+            additional_organization_ids=[selected_org.id],
+        )
+        assert current_user.id is not None
+        assert current_user.kratos_identity_id is not None
+        assert other_user.id is not None
+        assert other_user.kratos_identity_id is not None
+        assert current_user.id != current_user.kratos_identity_id
+
+        app = _real_identity_app(session_maker)
+        headers = {
+            "X-User-ID": str(current_user.kratos_identity_id),
+            "X-Email": current_user.email,
+        }
+        selected_headers = {**headers, "X-Selected-Org": str(selected_org.id)}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            own_unselected = await http.patch(
+                f"/users/{current_user.id}", json={"name": "Updated without org"}, headers=headers
+            )
+            own_selected = await http.patch(
+                f"/users/{current_user.id}", json={"name": "Updated with org"}, headers=selected_headers
+            )
+            other_unselected = await http.patch(
+                f"/users/{other_user.id}", json={"name": "Must not change"}, headers=headers
+            )
+            other_selected = await http.patch(
+                f"/users/{other_user.id}", json={"name": "Must not change"}, headers=selected_headers
+            )
+            other_delete_unselected = await http.delete(f"/users/{other_user.id}", headers=headers)
+            other_delete_selected = await http.delete(f"/users/{other_user.id}", headers=selected_headers)
+
+        assert own_unselected.status_code == HTTPStatus.OK
+        assert own_selected.status_code == HTTPStatus.OK
+        assert other_unselected.status_code == HTTPStatus.FORBIDDEN
+        assert other_selected.status_code == HTTPStatus.FORBIDDEN
+        assert other_delete_unselected.status_code == HTTPStatus.FORBIDDEN
+        assert other_delete_selected.status_code == HTTPStatus.FORBIDDEN
+        async with session_maker() as verification_session:
+            stored_current = await verification_session.get(User, current_user.id)
+            stored_other = await verification_session.get(User, other_user.id)
+        assert stored_current is not None
+        assert stored_current.name == "Updated with org"
+        assert stored_other is not None
+        assert stored_other.name == other_user.name
+
+    @pytest.mark.parametrize("selected", [False, True], ids=["without-org", "with-org"])
+    @pytest.mark.asyncio
+    async def test_self_delete_uses_application_id(
+        self,
+        selected: bool,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        organization, user = await tenant_factory(
+            "Mapped Delete Organization",
+            "Mapped Delete User",
+            "mapped-delete@example.com",
+            kratos_identity_id=uuid4(),
+        )
+        assert organization.id is not None
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+        if selected:
+            headers["X-Selected-Org"] = str(organization.id)
+        app = _real_identity_app(session_maker)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            response = await http.delete(f"/users/{user.id}", headers=headers)
+        assert response.status_code == HTTPStatus.NO_CONTENT
+        async with session_maker() as verification_session:
+            assert await verification_session.get(User, user.id) is None
 
     @pytest.mark.asyncio
     async def test_update_user(

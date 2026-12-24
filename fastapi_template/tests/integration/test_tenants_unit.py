@@ -27,13 +27,13 @@ from fastapi_template.core.tenants import (
     _extract_org_id_from_path,
     _extract_org_id_from_query,
     _validate_tenant_context,
-    _validate_user_org_access,
     get_tenant_context,
     validate_tenant_ownership,
 )
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
+from fastapi_template.services.membership_service import get_membership_role
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -84,12 +84,12 @@ class TestTenantContext:
         assert context.is_isolated is True
 
 
-class TestValidateUserOrgAccess:
-    """Tests for _validate_user_org_access helper."""
+class TestMembershipRoleLookup:
+    """Tenant authorization and header selection share membership role lookup."""
 
     @pytest.mark.asyncio
     async def test_user_with_membership_returns_true_and_role(self, session: AsyncSession) -> None:
-        """Should return (True, role) when user is a member."""
+        """A member lookup returns the application user's role."""
         # Create test data
         org = Organization(name="Test Org")
         session.add(org)
@@ -109,13 +109,12 @@ class TestValidateUserOrgAccess:
         session.add(membership)
         await session.commit()
 
-        has_access, role = await _validate_user_org_access(session, user.id, org.id)
-        assert has_access is True
+        role = await get_membership_role(session, user.id, org.id)
         assert role == MembershipRole.ADMIN
 
     @pytest.mark.asyncio
     async def test_user_without_membership_returns_false_and_none(self, session: AsyncSession) -> None:
-        """Should return (False, None) when user is not a member."""
+        """An absent membership returns no role."""
         org = Organization(name="Test Org No Member")
         session.add(org)
         await session.flush()
@@ -126,20 +125,18 @@ class TestValidateUserOrgAccess:
 
         assert user.id is not None
         assert org.id is not None
-        has_access, role = await _validate_user_org_access(session, user.id, org.id)
-        assert has_access is False
+        role = await get_membership_role(session, user.id, org.id)
         assert role is None
 
     @pytest.mark.asyncio
     async def test_nonexistent_user_returns_false(self, session: AsyncSession) -> None:
-        """Should return (False, None) for nonexistent user."""
+        """A nonexistent application user has no role."""
         org = Organization(name="Test Org Nonexistent User")
         session.add(org)
         await session.commit()
 
         assert org.id is not None
-        has_access, role = await _validate_user_org_access(session, uuid4(), org.id)
-        assert has_access is False
+        role = await get_membership_role(session, uuid4(), org.id)
         assert role is None
 
 

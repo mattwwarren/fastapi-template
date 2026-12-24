@@ -9,7 +9,7 @@ from fastapi_template.models.activity_log import ActivityLog, ActivityLogArchive
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership
 from fastapi_template.models.organization import Organization
-from fastapi_template.models.user import User
+from fastapi_template.models.user import ProviderIdentity, User
 
 __all__ = [
     "ActivityLog",
@@ -17,6 +17,7 @@ __all__ = [
     "Document",
     "Membership",
     "Organization",
+    "ProviderIdentity",
     "User",
 ]
 # COPIER:PROFILE-DEMO-END

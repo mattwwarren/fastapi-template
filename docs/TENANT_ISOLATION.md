@@ -91,6 +91,14 @@ continue to require `TenantDep` for tenant data. The deployment proxy must
 remove client-supplied identity headers and inject only values verified by
 Oathkeeper before these dependencies are used.
 
+Both header identity and verified bearer credentials resolve to the application
+user before authorization. Kratos uses `app_user.kratos_identity_id`; direct
+providers use an exact `(issuer, subject)` mapping. `CurrentUser.id` and
+membership checks always use application `User.id`. Keep external `subject`
+and `issuer` as separate fields. Missing mappings return 401; missing
+membership returns 403. Never infer an identity link from an email match or
+from a subject that happens to equal a UUID.
+
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 ### 3. TenantDep (Dependency)
 
@@ -529,6 +537,30 @@ async def test_middleware_prevents_cross_tenant_access(client: AsyncClient):
 
 ## Migration Guide
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+### Identity mapping cutover
+
+1. Apply both provider-identity migrations before deploying code that requires
+   the new table. The second migration installs the `updated_at` trigger.
+2. Verify Kratos registration links. Provision missing links from authoritative
+   account records while preserving every existing application `User.id`.
+3. Insert direct-provider `(issuer, subject, user_id)` pairs through a trusted
+   administrative transaction. Reconcile duplicate subjects and conflicting
+   assignments first. Do not infer links from email or UUID equality.
+4. Verify each linked user's organization memberships, unmapped rejection,
+   HTTP self-ownership, direct-token issuer checks, Socket.IO saved session
+   fields, room admission, and reconnect behavior.
+5. Roll back application code first and retain provider identity rows. The
+   rollback build must preserve the deployed identity and membership checks.
+   If it cannot, disable affected HTTP and socket access, disconnect sockets,
+   and verify authorization before restoring traffic.
+
+Downgrading the provider identity table removes its rows and loses direct
+provider mappings. Do not downgrade while any deployed version relies on those
+links.
+
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+
 ### Existing Projects
 
 1. **Add organization_id to all tenant-scoped tables**
@@ -614,12 +646,13 @@ stmt = stmt.where(Document.organization_id == tenant.organization_id)
 
 ### Caching
 
-Consider caching membership validation results:
+Membership results are cached for one request or Socket.IO connection only, so
+a revoked membership is refused on the next request or reconnect. `user_id` is
+the application `User.id`:
 
 ```python
-# In production, cache this query for 5-10 minutes
-# Key: f"membership:{user_id}:{organization_id}"
-has_access = await _validate_user_org_access(session, user_id, org_id)
+resolver = IdentityResolver()
+role = await resolver.membership_role(session, user_id, org_id)
 ```
 
 ## References

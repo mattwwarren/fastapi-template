@@ -190,12 +190,17 @@ async def _seed_database(database_url: str) -> None:
 def _create_api_app(settings: Settings) -> FastAPI:
     api_app = create_app(settings)
     probe_app = FastAPI()
+    # AuthMiddleware on the mounted probe must use the parent lifespan's worker
+    # session maker rather than creating an independent database context.
+    probe_app.state = api_app.state
     probe_app.add_middleware(AuthMiddleware, configuration=settings)
 
     @probe_app.get("/principal", include_in_schema=False)
     async def principal(current_user: CurrentUserDep) -> dict[str, str | None]:
         return {
-            "subject": str(current_user.id),
+            "id": str(current_user.id),
+            "subject": current_user.subject,
+            "issuer": current_user.issuer,
             "email": current_user.email,
             "organization_id": (
                 str(current_user.organization_id) if current_user.organization_id is not None else None

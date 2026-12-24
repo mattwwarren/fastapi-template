@@ -3,14 +3,14 @@
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
-from fastapi_template.models.user import User
+from fastapi_template.models.user import ProviderIdentity, User
 
 SHARED_ACTOR_EMAIL = "shared-actor@example.com"
 SHARED_ACTOR_NAME = "Shared default actor"
@@ -40,7 +40,12 @@ async def verify_single_tenant_identity(
 ) -> SingleTenantIdentity:
     """Read and validate the complete reserved-user membership set."""
     statement = (
-        select(User, Membership, Organization)
+        select(
+            User,
+            Membership,
+            Organization,
+            exists().where(col(ProviderIdentity.user_id) == col(User.id)).label("has_provider_link"),
+        )
         .outerjoin(Membership, col(Membership.user_id) == col(User.id))
         .outerjoin(Organization, col(Organization.id) == col(Membership.organization_id))
         .where(col(User.email) == SHARED_ACTOR_EMAIL)
@@ -50,11 +55,13 @@ async def verify_single_tenant_identity(
         raise SingleTenantInvariantError(SHARED_ACTOR_MISSING)
 
     user = rows[0][0]
-    memberships = [(membership, organization) for _, membership, organization in rows if membership is not None]
+    has_provider_link = rows[0][3]
+    memberships = [(membership, organization) for _, membership, organization, _ in rows if membership is not None]
     if (
         user.id is None
         or user.name != SHARED_ACTOR_NAME
         or user.kratos_identity_id is not None
+        or has_provider_link
         or len(memberships) != 1
     ):
         raise SingleTenantInvariantError(SHARED_ACTOR_INCOMPATIBLE)

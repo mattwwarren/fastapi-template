@@ -109,9 +109,12 @@ for local development.
    ``auth: { org_id }`` in the Socket.IO handshake. The selected organization
    is checked against application-user membership before the socket joins its
    tenant room. Direct clients can still use ``auth.token`` through the
-   configured provider verifier. See ``ARCHITECTURE.md`` for credential
-   precedence and the distinction between the saved Kratos subject and the
-   application user ID used for membership.
+   configured provider verifier. Both paths resolve identity to application
+   ``User.id`` before authorization. Saved sessions use that UUID as
+   ``user_id`` and preserve external ``subject`` and ``issuer`` separately.
+   Direct provider subjects are resolved by exact issuer/subject pairs; they
+   are never inferred from email or UUID equality. See ``ARCHITECTURE.md`` and
+   ``docs/copier_auth_configuration.md`` for provisioning and cutover steps.
 
    .. COPIER:PROFILE-INTEGRATION-END
 
