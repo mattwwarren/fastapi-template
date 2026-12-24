@@ -13,19 +13,19 @@ devspace run alembic-upgrade
 devspace run alembic-revision -- "message"
 ```
 
-For a local PostgreSQL test database, configure the project to use that database, then run the local Alembic commands separately:
+For a local PostgreSQL test database, start it with `docker compose -f tests/docker-compose.yml up -d --wait` and get its mapped port with `docker compose -f tests/docker-compose.yml port postgres 5432`. Prefix every local Alembic command with the explicit `DATABASE_URL` shown below. Without it, Alembic uses the URL from the environment or `.env` (default `localhost:5432/app`), and `downgrade` can destroy data in a developer's database.
 
 ```bash
-uv run alembic upgrade head
-uv run alembic revision --autogenerate -m "message"
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic revision --autogenerate -m "message"
 ```
 
 Validate a generated revision on a disposable test database with this round trip:
 
 ```bash
-uv run alembic upgrade head
-uv run alembic downgrade -1
-uv run alembic upgrade head
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic downgrade -1
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head
 ```
 
 If autogenerate is empty or partial, check model registration, database revision state, and whether the model differs from the database. Record any missed operation and use the [escalation ladder](escalation-ladder.md); do not fill or repair the generated file by hand.

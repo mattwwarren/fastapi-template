@@ -25,6 +25,8 @@ Use a test PostgreSQL database, not production. Check for an available database 
 2. **Local docker-compose Postgres running?** — Run `docker compose -f tests/docker-compose.yml ps`. If a container is running, get its mapped port.
 3. **Neither running → start local Postgres** — Run `docker compose -f tests/docker-compose.yml up -d --wait`, then get the mapped port. Note to the user that you started the container (don't auto-stop — user may want to keep it).
 
+Get the local mapped port with `docker compose -f tests/docker-compose.yml port postgres 5432`; it prints `<host>:<port>`. Prefix **every** local Alembic command with `DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test`. Each Bash call is a fresh shell, so an earlier `export` does not persist. Without the prefix, Alembic uses the URL from the environment or `.env` (default `localhost:5432/app`), and `downgrade` can destroy data in a developer's database.
+
 ### Step 2: Verify model is registered
 
 Before generating, confirm the new/changed model will be discovered by Alembic:
@@ -42,11 +44,11 @@ devspace run alembic-revision -- "<message>"
 
 **Local path:**
 ```bash
-# Use the selected test database and bring its schema to head
-uv run alembic upgrade head
+# Use the local test database and bring its schema to head
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head
 
 # Then generate the new revision
-uv run alembic revision --autogenerate -m "<message>"
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic revision --autogenerate -m "<message>"
 ```
 
 Use descriptive messages: `"add user email column"`, `"create documents table"`.
@@ -66,13 +68,13 @@ Run these commands in order against the same selected test database:
 
 ```bash
 # Upgrade (DevSpace alternative: devspace run alembic-upgrade)
-uv run alembic upgrade head
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head
 
 # Downgrade
-uv run alembic downgrade -1
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic downgrade -1
 
 # Re-upgrade (confirms idempotency)
-uv run alembic upgrade head
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head
 ```
 
 All three must succeed. If any command fails, stop and report the failure; follow the skill's escalation ladder without suggesting hand edits.
