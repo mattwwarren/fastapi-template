@@ -281,7 +281,11 @@ def upstream(project: ProjectFactory, skill: SkillFactory, tmp_path: Path) -> Up
     reference = repo / ".claude" / "skills" / "fastapi" / "references" / "old.md"
     reference.parent.mkdir()
     reference.write_text("old reference\n", encoding="utf-8")
+    unrelated = repo / "notes.md"
+    unrelated.write_text("committed notes\n", encoding="utf-8")
     commit_all(repo)
+    # Dirt outside the scoped paths must neither count as drift nor enter the patch.
+    unrelated.write_text("uncommitted edit\n", encoding="utf-8")
     incoming = tmp_path / "upstream-skills"
     shutil.copytree(repo / ".claude" / "skills" / "fastapi", incoming / "fastapi")
     return Upstream(repo, incoming, {"fastapi": "0.1.0"}, {"fastapi": "0.1.0"})
