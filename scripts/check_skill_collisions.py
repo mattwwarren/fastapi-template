@@ -197,7 +197,10 @@ def ownership_problems(
     if not package_file.exists() and installed_names - local:
         problems.append(f"{display(package_file, project)} is missing for non-local installed skills")
     for name in sorted(claimed - installed_names):
-        problems.append(f"claim {name!r} has no direct skill entry")
+        source = ".claude/skills/hand-authored.txt" if name in local else packages[name]
+        problems.append(
+            f"claim {name!r} in {source} has no direct skill entry; remove that row or restore the skill's SKILL.md"
+        )
     for name in sorted(installed_names - claimed):
         problems.append(
             f"unclaimed skill path {display(installed[name], project)}; add {name!r} to "
