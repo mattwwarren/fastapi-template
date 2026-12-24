@@ -7,7 +7,7 @@ from fastapi import Depends
 from fastapi_pagination import Page, Params, set_page
 from pydantic import Field
 
-from fastapi_template.core.config import settings
+from fastapi_template.core.config import Settings, settings
 
 
 class DefaultParams(Params):
@@ -22,11 +22,12 @@ class DefaultParams(Params):
 ParamsDep = Annotated[DefaultParams, Depends()]
 
 
-def configure_pagination() -> None:
-    if not settings.pagination_page_class:
+def configure_pagination(configuration: Settings | None = None) -> None:
+    selected = configuration if configuration is not None else settings
+    if not selected.pagination_page_class:
         return
 
-    module_path, _, attr = settings.pagination_page_class.rpartition(".")
+    module_path, _, attr = selected.pagination_page_class.rpartition(".")
     if not module_path:
         msg = "pagination_page_class must be an importable path"
         raise ValueError(msg)

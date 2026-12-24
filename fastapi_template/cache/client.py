@@ -40,14 +40,14 @@ from uuid import UUID
 
 import typing_extensions
 from fastapi import Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 from pydantic.dataclasses import is_pydantic_dataclass
 from redis.asyncio import BlockingConnectionPool, Redis
 
 from fastapi_template.cache.exceptions import CachePiiViolationError, CacheSerializationError
 from fastapi_template.cache.keys import build_cache_key
 from fastapi_template.cache.serialization import deserialize, serialize
-from fastapi_template.core.config import settings
+from fastapi_template.core.config import Settings, settings
 from fastapi_template.core.metrics import (
     cache_errors_total,
     cache_hits_total,
@@ -72,7 +72,7 @@ def _log_cache_failure(operation: str, resource_type: str, identifier: str, exc:
     logger.warning("Cache %s failed for %s:%s - %s", operation, resource_type, identifier, exc)
 
 
-async def create_redis_client() -> Redis | None:
+async def create_redis_client(configuration: Settings | None = None) -> Redis | None:
     """Create a Redis client with a connection pool, or None if disabled.
 
     Follows the same enablement convention as ``realtime.server.init_sio``:
@@ -90,7 +90,8 @@ async def create_redis_client() -> Redis | None:
     """
     global redis_client  # noqa: PLW0603 - mirrors realtime/server.py's init_sio() convention
 
-    if not settings.redis_url:
+    selected = configuration if configuration is not None else settings
+    if not selected.redis_url:
         logger.warning("Redis caching disabled (REDIS_URL not set) - cache operations will be no-ops")
         redis_client = None
         return None
@@ -98,11 +99,11 @@ async def create_redis_client() -> Redis | None:
     client: Redis | None = None
     try:
         pool = BlockingConnectionPool.from_url(
-            settings.redis_url,
-            max_connections=settings.redis_pool_size,
-            timeout=settings.redis_pool_timeout,
-            socket_connect_timeout=settings.redis_socket_connect_timeout,
-            socket_timeout=settings.redis_socket_timeout,
+            selected.redis_url,
+            max_connections=selected.redis_pool_size,
+            timeout=selected.redis_pool_timeout,
+            socket_connect_timeout=selected.redis_socket_connect_timeout,
+            socket_timeout=selected.redis_socket_timeout,
         )
         client = Redis.from_pool(pool)
         await client.ping()
@@ -114,7 +115,7 @@ async def create_redis_client() -> Redis | None:
         return None
 
     # Redact credentials from URL before logging.
-    safe_url = settings.redis_url.split("@")[-1]
+    safe_url = selected.redis_url.split("@")[-1]
     logger.info("Redis connection successful: %s", safe_url)
     redis_client = client
     return client
@@ -293,7 +294,7 @@ async def cache_get[T: "BaseModel"](  # noqa: PLR0913 - explicit tenant threadin
     *,
     tenant: TenantContext | None = None,
     organization_id: UUID | str | None = None,
-) -> T | dict | list | None:
+) -> T | JsonValue | None:
     """Get a value from cache with graceful degradation.
 
     Returns ``None`` on cache miss, deserialization failure, Redis error, or a
@@ -311,7 +312,7 @@ async def cache_get[T: "BaseModel"](  # noqa: PLR0913 - explicit tenant threadin
         organization_id: Explicit organization id for key scoping.
 
     Returns:
-        The cached value (model, dict, or list) or ``None``.
+        The cached value (model or JSON-compatible value) or ``None``.
     """
     if not redis:
         return None

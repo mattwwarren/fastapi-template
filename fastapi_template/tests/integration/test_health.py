@@ -5,18 +5,19 @@ from http import HTTPStatus
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy.exc import DatabaseError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_template.db.session import get_session
-from fastapi_template.main import app
 
 
 @pytest.fixture
 def failing_health_execute(
     client: AsyncClient,
     session: AsyncSession,
+    app: FastAPI,
 ) -> Generator[AsyncMock]:
     """Route readiness through the test session and observe its awaited query."""
     assert not client.is_closed

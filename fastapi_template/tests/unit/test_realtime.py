@@ -7,14 +7,17 @@ Tests cover:
 - Schema catalog endpoint (OpenAPI integration)
 """
 
+from __future__ import annotations
+
 import logging
 from collections.abc import Callable, Coroutine, Generator
 from dataclasses import dataclass, field
 from http import HTTPStatus
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
+import jwt
 import pytest
 import socketio
 from httpx import ASGITransport, AsyncClient
@@ -23,8 +26,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import fastapi_template.realtime.server as server_mod
 from fastapi_template.api.realtime_schemas import get_realtime_event_catalog
+from fastapi_template.core.config import Settings
 from fastapi_template.core.config import settings as app_settings
-from fastapi_template.main import app
+from fastapi_template.main import create_app
 from fastapi_template.realtime.contracts import (
     TASK_COMPLETED,
     TASK_FAILED,
@@ -37,6 +41,11 @@ from fastapi_template.realtime.contracts import (
 )
 from fastapi_template.realtime.events import emit_to_org
 from fastapi_template.realtime.server import get_sio, init_sio
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from fastapi_template.tests.conftest import GatewayTokenSigner
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -247,6 +256,34 @@ class TestInitSio:
         mock_redis_manager.assert_called_once_with("redis://redis:6379/0")
         assert isinstance(sio, socketio.AsyncServer)
 
+    @patch("fastapi_template.realtime.server.socketio.AsyncRedisManager")
+    def test_init_sio_uses_injected_redis_url_for_manager_and_redacted_event(
+        self,
+        mock_redis_manager: MagicMock,
+        test_settings_factory: Callable[..., Settings],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        configuration = test_settings_factory(redis_url="redis://user:secret@redis.internal:6379/2")
+        mock_redis_manager.return_value = MagicMock()
+
+        with caplog.at_level(logging.INFO, logger="fastapi_template.realtime.server"):
+            init_sio(configuration=configuration)
+
+        mock_redis_manager.assert_called_once_with(configuration.redis_url)
+        record = next(record for record in caplog.records if record.getMessage() == "socketio_redis_manager_enabled")
+        assert record.__dict__["redis_url"] == "redis.internal:6379/2"
+        assert "user:secret" not in str(record.__dict__["redis_url"])
+
+    def test_init_sio_uses_injected_cors_origins(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        configuration = test_settings_factory(cors_allowed_origins_raw="https://injected.test")
+
+        sio, _sio_app = init_sio(configuration=configuration)
+
+        assert sio.eio.cors_allowed_origins == ["https://injected.test"]
+
 
 class TestGetSio:
     """Tests for get_sio() accessor."""
@@ -280,6 +317,123 @@ class TestConnectHandler:
         # The connect handler is registered on the sio instance's handlers
         connect_handler = sio.handlers["/"]["connect"]
         return sio, connect_handler
+
+    @pytest.mark.asyncio
+    async def test_injected_settings_reject_global_only_gateway_trust(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        """App auth dispatch follows injected trust even when singleton trusts the token."""
+        configuration = test_settings_factory(
+            auth_provider_type="none",
+            oathkeeper_jwks_url=None,
+            oathkeeper_issuer=None,
+            oathkeeper_audience=None,
+        )
+        sio, _ = init_sio(configuration=configuration)
+        handler = sio.handlers["/"]["connect"]
+        sio.enter_room = AsyncMock()
+        sio.save_session = AsyncMock()
+
+        with patch(
+            "fastapi_template.core.auth.verify_gateway_token",
+            new_callable=AsyncMock,
+        ) as verify_gateway_token:
+            result = await handler(
+                "injected-settings-sid",
+                {"HTTP_AUTHORIZATION": f"Bearer {gateway_signer.sign()}"},
+                {},
+            )
+
+        assert result is False
+        verify_gateway_token.assert_not_awaited()
+        sio.enter_room.assert_not_awaited()
+        sio.save_session.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_direct_token_is_verified_against_injected_trust(
+        self,
+        rsa_key_pair_factory: Callable[[], tuple[rsa.RSAPrivateKey, str]],
+        test_settings_factory: Callable[..., Settings],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A payload token trusted only by the singleton is rejected by the app's verifier."""
+        global_key, global_public_key = rsa_key_pair_factory()
+        injected_key, injected_public_key = rsa_key_pair_factory()
+        monkeypatch.setattr(app_settings, "auth_provider_type", "ory")
+        monkeypatch.setattr(app_settings, "auth_provider_url", None)
+        monkeypatch.setattr(app_settings, "auth_provider_issuer", "https://global.test/")
+        monkeypatch.setattr(app_settings, "jwt_public_key", global_public_key)
+        configuration = test_settings_factory(
+            auth_provider_type="ory",
+            auth_provider_issuer="https://injected.test/",
+            jwt_public_key=injected_public_key,
+        )
+        sio, _ = init_sio(configuration=configuration)
+        handler = sio.handlers["/"]["connect"]
+        sio.enter_room = AsyncMock()
+        sio.save_session = AsyncMock()
+
+        def token(key: rsa.RSAPrivateKey, issuer: str) -> str:
+            return jwt.encode({"sub": str(uuid4()), "org_id": str(uuid4()), "iss": issuer}, key, algorithm="RS256")
+
+        global_token = token(global_key, "https://global.test/")
+        assert await handler("global-sid", {}, {"token": global_token}) is False
+        sio.enter_room.assert_not_awaited()
+        sio.save_session.assert_not_awaited()
+
+        injected_token = token(injected_key, "https://injected.test/")
+        assert await handler("injected-sid", {}, {"token": injected_token}) is True
+        sio.save_session.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_gateway_token_is_verified_against_injected_issuer(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        """Both configurations trust a gateway, but only the injected issuer is accepted."""
+        injected_issuer = "https://injected-gateway.test/"
+        configuration = test_settings_factory(
+            oathkeeper_jwks_url=gateway_signer.jwks_url,
+            oathkeeper_issuer=injected_issuer,
+            oathkeeper_audience=gateway_signer.audience,
+        )
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=MagicMock())
+        context.__aexit__ = AsyncMock(return_value=None)
+        sio, _ = init_sio(cast(async_sessionmaker[AsyncSession], MagicMock(return_value=context)), configuration)
+        handler = sio.handlers["/"]["connect"]
+        sio.enter_room = AsyncMock()
+        sio.save_session = AsyncMock()
+        selection = {"org_id": str(uuid4())}
+
+        with (
+            patch(
+                "fastapi_template.core.auth.get_jwks_cached",
+                new_callable=AsyncMock,
+                return_value=gateway_signer.public_jwks,
+            ),
+            patch(
+                "fastapi_template.services.user_service.get_user_by_kratos_identity_id",
+                new_callable=AsyncMock,
+                return_value=MagicMock(id=uuid4()),
+            ),
+            patch(
+                "fastapi_template.core.auth.authorize_selected_organization",
+                new_callable=AsyncMock,
+                return_value=True,
+            ),
+        ):
+            global_token = gateway_signer.sign()
+            assert await handler("global-sid", {"HTTP_AUTHORIZATION": f"Bearer {global_token}"}, selection) is False
+            sio.enter_room.assert_not_awaited()
+            sio.save_session.assert_not_awaited()
+
+            injected_token = gateway_signer.sign(claims={"iss": injected_issuer})
+            assert await handler("injected-sid", {"HTTP_AUTHORIZATION": f"Bearer {injected_token}"}, selection) is True
+        sio.save_session.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_connect_without_auth_rejected(self) -> None:
@@ -946,8 +1100,9 @@ class TestRealtimeSchemaEndpoint:
             await get_realtime_event_catalog()
 
     @pytest.mark.asyncio
-    async def test_realtime_schema_in_openapi(self) -> None:
+    async def test_realtime_schema_in_openapi(self, test_settings_factory: Callable[..., Settings]) -> None:
         """OpenAPI spec includes TaskStatusEvent and related schemas."""
+        app = create_app(test_settings_factory())
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             response = await client.get("/openapi.json")

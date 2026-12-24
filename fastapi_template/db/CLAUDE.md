@@ -12,11 +12,14 @@ Session management and engine configuration.
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
 ```
 
-The `get_session` generator yields a session, rolls back on exception:
+The dependency works on HTTP and websocket routes. It takes an `HTTPConnection`
+and gets its session maker from the current app's lifespan.
+It yields a session and rolls back on exception:
 
 ```python
-async def get_session() -> AsyncGenerator[AsyncSession]:
-    async with async_session_maker() as session:
+async def get_session(connection: HTTPConnection) -> AsyncGenerator[AsyncSession]:
+    session_maker = connection.app.state.async_session_maker
+    async with session_maker() as session:
         try:
             yield session
         except Exception:
@@ -45,4 +48,7 @@ engine = create_async_engine(
 
 ## Test Compatibility
 
-Global `engine` and `async_session_maker` exist for test fixtures to swap in test databases. Test `conftest.py` replaces these with worker-specific instances.
+The module-level `engine` and `async_session_maker` remain for background work
+without an HTTP request. Build test apps with `create_app(test_settings)` and
+put the worker engine and session maker on that app's state; request handlers
+then use those app-owned resources without mutating module globals.

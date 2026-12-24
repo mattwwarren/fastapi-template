@@ -42,8 +42,9 @@ from typing import Any
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
+from starlette.types import ASGIApp
 
-from fastapi_template.core.config import settings
+from fastapi_template.core.config import Settings, injected_settings, settings
 
 LOGGER = logging.getLogger(__name__)
 
@@ -168,8 +169,12 @@ class LoggingMiddleware(BaseHTTPMiddleware):
 
     Usage in main.py:
         from fastapi_template.core.logging import LoggingMiddleware
-        app.add_middleware(LoggingMiddleware)  # Add before AuthMiddleware
+        app.add_middleware(LoggingMiddleware, configuration=app.state.settings)
     """
+
+    def __init__(self, app: ASGIApp, configuration: Settings | None = None) -> None:
+        super().__init__(app)
+        self.configuration = configuration
 
     async def dispatch(self, request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         """Process request and populate logging context.
@@ -181,12 +186,17 @@ class LoggingMiddleware(BaseHTTPMiddleware):
         Returns:
             Response from downstream middleware/endpoint
         """
+        # A standalone app keeps the module default; factory apps carry their own
+        # settings so correlation behavior cannot cross app configs.
+        injected = injected_settings(request, self.configuration)
+        configuration = injected if injected is not None else settings
+
         # Extract or generate request ID
-        request_id = request.headers.get(settings.request_id_header, str(uuid.uuid4()))
+        request_id = request.headers.get(configuration.request_id_header, str(uuid.uuid4()))
         set_request_id(request_id)
 
         # Log request start (user context not yet available)
-        if settings.include_request_context_in_logs:
+        if configuration.include_request_context_in_logs:
             LOGGER.info(
                 "request_started",
                 extra={
@@ -202,7 +212,7 @@ class LoggingMiddleware(BaseHTTPMiddleware):
 
         # Extract user context after authentication (if available)
         user = getattr(request.state, "user", None)
-        if user and settings.include_request_context_in_logs:
+        if user and configuration.include_request_context_in_logs:
             user_id = str(user.id)
             org_id = str(user.organization_id) if user.organization_id else None
             set_user_context(user_id, org_id)
@@ -219,7 +229,7 @@ class LoggingMiddleware(BaseHTTPMiddleware):
                     "path": request.url.path,
                 },
             )
-        elif settings.include_request_context_in_logs:
+        elif configuration.include_request_context_in_logs:
             # Log completion for unauthenticated requests
             LOGGER.info(
                 "request_completed",
@@ -232,7 +242,7 @@ class LoggingMiddleware(BaseHTTPMiddleware):
             )
 
         # Add request ID to response headers for client correlation
-        response.headers[settings.request_id_header] = request_id
+        response.headers[configuration.request_id_header] = request_id
 
         return response
 

@@ -23,8 +23,6 @@ from fastapi_template.core.activity_logging import (
     log_activity,
     log_activity_decorator,
 )
-from fastapi_template.db.session import get_session
-from fastapi_template.main import app
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.user import User
 
@@ -273,7 +271,8 @@ class TestLogActivityDecorator:
         resource_id = uuid4()
 
         @log_activity_decorator(ActivityAction.CREATE, "test_decorated")
-        async def mock_endpoint(session: AsyncSession) -> dict:  # noqa: ARG001
+        async def mock_endpoint(session: AsyncSession) -> dict[str, UUID]:
+            _ = session
             return {"id": resource_id}
 
         result = await mock_endpoint(session=session)
@@ -300,7 +299,8 @@ class TestLogActivityDecorator:
         resource_id = uuid4()
 
         @log_activity_decorator(ActivityAction.READ, "test_dict")
-        async def mock_endpoint(session: AsyncSession) -> dict:  # noqa: ARG001
+        async def mock_endpoint(session: AsyncSession) -> dict[str, UUID | str]:
+            _ = session
             return {"id": resource_id, "name": "test"}
 
         await mock_endpoint(session=session)
@@ -349,7 +349,7 @@ class TestLogActivityDecorator:
         resource_id = uuid4()
 
         @log_activity_decorator(ActivityAction.CREATE, "test_no_session")
-        async def endpoint_without_session() -> dict:
+        async def endpoint_without_session() -> dict[str, UUID]:
             return {"id": resource_id}
 
         await endpoint_without_session()
@@ -384,16 +384,14 @@ class TestLogActivityDecorator:
             raise ValueError(failure_message)
 
         caplog.set_level(logging.INFO, logger="fastapi_template.core.background_tasks")
-        with monkeypatch.context() as request_patch:
-            request_patch.delitem(app.dependency_overrides, get_session)
-            event.listen(ActivityLog, "after_insert", fail_after_activity_insert)
-            try:
-                response = await client.post(
-                    "/users",
-                    json={"name": "Rollback User", "email": email},
-                )
-            finally:
-                event.remove(ActivityLog, "after_insert", fail_after_activity_insert)
+        event.listen(ActivityLog, "after_insert", fail_after_activity_insert)
+        try:
+            response = await client.post(
+                "/users",
+                json={"name": "Rollback User", "email": email},
+            )
+        finally:
+            event.remove(ActivityLog, "after_insert", fail_after_activity_insert)
 
         assert len(activity_resource_ids) == 1
         resource_id = activity_resource_ids[0]

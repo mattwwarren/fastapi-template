@@ -6,40 +6,45 @@ app.user_middleware again.
 
 from __future__ import annotations
 
-import importlib
-
-# COPIER:PUBLIC-IMPORT-BEGIN
 from collections.abc import Callable
 
 import pytest
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-# COPIER:PUBLIC-IMPORT-END
 from fastapi_template import main as main_module
 
 # COPIER:PUBLIC-IMPORT-BEGIN
-from fastapi_template.core import auth as auth_module
-from fastapi_template.core import config as config_module
 from fastapi_template.core import tenants as tenants_module
-from fastapi_template.core.config import Settings
 
 # COPIER:PUBLIC-IMPORT-END
+from fastapi_template.core.config import Settings
 from fastapi_template.core.logging import LoggingMiddleware
 
 
-def test_active_middleware_executes_logging_then_ratelimit_then_cors() -> None:
+def _middleware_classes(application: FastAPI) -> list[object]:
+    classes: list[object] = []
+    for middleware in application.user_middleware:
+        if isinstance(middleware.cls, type):
+            classes.append(middleware.cls)
+    return classes
+
+
+@pytest.mark.parametrize("enable_metrics", [False, True], ids=["without-metrics", "with-metrics"])
+def test_active_middleware_executes_logging_then_ratelimit_then_cors(
+    enable_metrics: bool,
+    test_settings_factory: Callable[..., Settings],
+) -> None:
     """Starlette executes middleware in reverse of add order.
 
-    Reloads main.py for a fresh FastAPI instance rather than importing the
-    shared `app` singleton: other fixtures (e.g. conftest's
-    client_bypass_auth) mutate app.user_middleware in place with no
-    teardown, so under -n auto whichever test ran first leaks its
-    middleware stack into this assertion.
+    Factory instances own their middleware registration; no module reload or
+    global application surgery is needed.
     """
-    fresh_main = importlib.reload(main_module)
-    assert [m.cls for m in fresh_main.app.user_middleware] == [
+    application = main_module.create_app(test_settings_factory(enable_metrics=enable_metrics))
+    assert _middleware_classes(application) == [
         LoggingMiddleware,
-        fresh_main.AsyncRateLimitMiddleware,
-        main_module.CORSMiddleware,
+        main_module.AsyncRateLimitMiddleware,
+        CORSMiddleware,
     ]
 
 
@@ -57,12 +62,10 @@ def test_active_middleware_executes_logging_then_ratelimit_then_cors() -> None:
 def test_middleware_stack_for_tenant_mode(
     mode: tuple[bool, bool, bool],
     tenant_registered: bool,
-    monkeypatch: pytest.MonkeyPatch,
     test_settings_factory: Callable[..., Settings],
 ) -> None:
     """Only the eligible generated mode registers tenant middleware, in position."""
     public_single_tenant, enforce_isolation, gateway_configured = mode
-    original_app = main_module.app
     candidate = test_settings_factory(
         public_single_tenant=public_single_tenant,
         enforce_tenant_isolation=enforce_isolation,
@@ -71,21 +74,16 @@ def test_middleware_stack_for_tenant_mode(
         oathkeeper_issuer="https://gateway.test/" if gateway_configured else None,
         oathkeeper_audience="template-test" if gateway_configured else None,
     )
-    for module in (config_module, auth_module, tenants_module, main_module):
-        monkeypatch.setattr(module, "settings", candidate)
-
-    try:
-        fresh_main = importlib.reload(main_module)
-        tenant_stack = [tenants_module.TenantIsolationMiddleware] if tenant_registered else []
-        assert [m.cls for m in fresh_main.app.user_middleware] == [
-            LoggingMiddleware,
-            *tenant_stack,
-            fresh_main.AsyncRateLimitMiddleware,
-            main_module.CORSMiddleware,
-        ]
-        assert tenants_module.public_single_tenant_enabled() is tenant_registered
-    finally:
-        main_module.app = original_app
+    application = main_module.create_app(candidate)
+    tenant_stack = [tenants_module.TenantIsolationMiddleware] if tenant_registered else []
+    assert _middleware_classes(application) == [
+        LoggingMiddleware,
+        *tenant_stack,
+        main_module.AsyncRateLimitMiddleware,
+        CORSMiddleware,
+    ]
+    assert application.state.settings is candidate
+    assert tenants_module.public_single_tenant_enabled(candidate) is tenant_registered
 
 
 # COPIER:PUBLIC-END

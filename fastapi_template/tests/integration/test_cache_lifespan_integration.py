@@ -24,7 +24,8 @@ from httpx import ASGITransport, AsyncClient
 
 from fastapi_template.cache import client as cache_client
 from fastapi_template.cache.client import RedisDep, get_redis
-from fastapi_template.main import lifespan
+from fastapi_template.core.config import Settings
+from fastapi_template.main import create_app, lifespan
 
 pytestmark = pytest.mark.integration
 
@@ -51,9 +52,9 @@ def _reset_redis_client_global() -> Generator[None]:
     cache_client.redis_client = None
 
 
-def _build_probe_app() -> FastAPI:
-    """Build a throwaway app wired to the real lifespan with one RedisDep route."""
-    probe_app = FastAPI(lifespan=lifespan)
+def _build_probe_app(configuration: Settings) -> FastAPI:
+    """Build a fresh application and add one RedisDep probe route."""
+    probe_app = create_app(configuration)
 
     @probe_app.get(PROBE_PATH)
     async def redis_ping(redis: RedisDep) -> dict[str, bool]:
@@ -77,9 +78,7 @@ async def test_redis_dep_resolves_live_client_through_real_lifespan(
     redis_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("fastapi_template.main.settings.database_url", database_url)
-    monkeypatch.setattr("fastapi_template.main.settings.redis_url", redis_url)
-    app = _build_probe_app()
+    app = _build_probe_app(Settings(DATABASE_URL=database_url, ENFORCE_TENANT_ISOLATION=True, REDIS_URL=redis_url))
 
     disconnect: AsyncMock | None = None
     async with lifespan(app):
@@ -103,11 +102,8 @@ async def test_redis_dep_resolves_live_client_through_real_lifespan(
 
 async def test_redis_dep_yields_none_when_redis_unset(
     database_url: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("fastapi_template.main.settings.database_url", database_url)
-    monkeypatch.setattr("fastapi_template.main.settings.redis_url", None)
-    app = _build_probe_app()
+    app = _build_probe_app(Settings(DATABASE_URL=database_url, ENFORCE_TENANT_ISOLATION=True, REDIS_URL=None))
 
     async with lifespan(app):
         transport = ASGITransport(app=app)

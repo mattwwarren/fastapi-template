@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from pydantic import Field, PrivateAttr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from fastapi_template.core.storage import StorageProvider
+
+if TYPE_CHECKING:
+    from starlette.requests import Request
 
 
 class ConfigurationError(ValueError):
@@ -450,3 +455,21 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def injected_settings(request: Request, explicit: Settings | None) -> Settings | None:
+    """Return the configuration injected into a middleware or its application.
+
+    A middleware's own configuration wins over ``app.state.settings``. Returns
+    None when neither holds a ``Settings``, so a standalone application keeps
+    using its module default.
+    """
+    if explicit is not None:
+        return explicit
+    try:
+        application = request.app
+    except KeyError:  # Middleware composed around a bare ASGI app has none in scope.
+        return None
+    state = getattr(application, "state", None)
+    candidate = getattr(state, "settings", None)
+    return candidate if isinstance(candidate, Settings) else None

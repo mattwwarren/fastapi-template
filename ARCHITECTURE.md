@@ -93,12 +93,22 @@ weight:
 - `alembic/` — migrations (generated artifacts, never hand-edited)
 - `k8s/`, `devspace.yaml`, `Dockerfile` — deployment surface
 
-## Application lifecycle
+## Application configuration and lifecycle
+
+`fastapi_template.main:create_app(settings=None)` returns a new FastAPI app.
+When settings are omitted, the factory uses the existing module-level default;
+an explicit `Settings` object is kept on `app.state.settings`. Middleware,
+router setup, optional metrics, lifespan startup and request database sessions
+all use that same object. The module still exports `app = create_app()` for
+the existing Uvicorn and OpenAPI targets. Tests that need a different
+configuration should create an app with `create_app(test_settings)` and attach
+worker database resources to that app, rather than changing the exported app
+or module-level settings.
 
 `main.py` uses the lifespan context manager (not deprecated `on_event`):
 
-1. **Validate configuration** — `settings.validate_config()` fails fast on
-   misconfiguration, logs non-fatal warnings.
+1. **Validate configuration** — the selected app settings' `validate_config()`
+   fails fast on misconfiguration and logs non-fatal warnings.
 2. **Create DB engine + session maker into `app.state`** — pool settings come
    from `PoolConfig` (a frozen, validated Pydantic model). Connectivity is
    verified with `SELECT 1`; startup aborts if the database is unreachable.
@@ -108,9 +118,9 @@ weight:
 5. On shutdown: dispose the engine pool, close Redis.
 
 `db/session.py` also keeps module-level `engine` / `async_session_maker`
-globals. These exist for two consumers — fire-and-forget activity logging
-(no request context) and test fixtures that swap in per-worker databases for
-pytest-xdist. New code should reach for `app.state` / `SessionDep` instead.
+globals for background work without an HTTP request context. HTTP and websocket
+sessions come from the maker created by the current app lifespan at
+`connection.app.state.async_session_maker`.
 
 ## Request lifecycle
 
