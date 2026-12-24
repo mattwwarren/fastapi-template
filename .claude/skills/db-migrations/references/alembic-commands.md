@@ -20,7 +20,7 @@ DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alemb
 DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic revision --autogenerate -m "message"
 ```
 
-Validate a generated revision on a disposable test database with this round trip:
+Validate a generated revision on a disposable test database with this round trip. Run all three commands with the same explicit local test `DATABASE_URL`. This applies to DevSpace-generated revisions too: bring that local database to head first. `devspace run alembic-upgrade` targets the cluster database, so never mix it with a local downgrade in one round trip.
 
 ```bash
 DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head

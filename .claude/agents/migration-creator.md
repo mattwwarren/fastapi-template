@@ -64,10 +64,10 @@ Use descriptive messages: `"add user email column"`, `"create documents table"`.
 
 ### Step 5: Test migration (both directions)
 
-Run these commands in order against the same selected test database:
+Run all three commands in order with the same explicit local test `DATABASE_URL`. This applies to DevSpace-generated revisions too: start the local database (Step 1) and bring it to head first. `devspace run alembic-upgrade` targets the cluster database, so never mix it with a local downgrade in one round trip.
 
 ```bash
-# Upgrade (DevSpace alternative: devspace run alembic-upgrade)
+# Upgrade
 DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head
 
 # Downgrade
