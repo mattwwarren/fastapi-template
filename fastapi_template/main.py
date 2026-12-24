@@ -557,7 +557,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=configuration.cors_allowed_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "X-Selected-Org"],
     )
     application.state.limiter = _create_limiter(configuration)
     application.add_middleware(AsyncRateLimitMiddleware)

@@ -10,6 +10,7 @@ Tests cover:
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -101,6 +102,28 @@ class TestJwtAlgorithmValidator:
 
 class TestCorsAllowedOrigins:
     """Tests for CORS allowed origins property."""
+
+    def test_default_matches_vite_origin(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        """A clean settings environment defaults to the React Vite origin."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("CORS_ALLOWED_ORIGINS", raising=False)
+
+        settings = Settings()
+
+        assert settings.cors_allowed_origins == ["http://localhost:5173"]
+
+    def test_environment_override_preserves_comma_separated_origins(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """An explicit environment value can allow several frontend origins."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173,https://app.example.com")
+
+        settings = Settings()
+
+        assert settings.cors_allowed_origins == ["http://localhost:5173", "https://app.example.com"]
 
     def test_parses_comma_separated_string(
         self,

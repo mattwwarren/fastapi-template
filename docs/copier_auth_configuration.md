@@ -72,12 +72,19 @@ GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account-key.json
 ENFORCE_TENANT_ISOLATION=true  # or false for single-tenant mode
 
 # CORS Configuration
-CORS_ALLOWED_ORIGINS=http://localhost:3000
+CORS_ALLOWED_ORIGINS=http://localhost:5173
 
 # Observability
 ENABLE_METRICS=true
 ACTIVITY_LOGGING_ENABLED=true
 ```
+
+`CORS_ALLOWED_ORIGINS` accepts comma-separated origins. New projects can set
+the Copier `cors_origins` answer; for existing projects, edit `.env` or the
+deployment environment directly because Copier updates preserve `.env`.
+Socket.IO uses this allowlist unless `SOCKETIO_CORS_ORIGINS` is set. The
+[stack contract](../ARCHITECTURE.md#stack-contract) documents shared ports,
+OpenAPI export order, and realtime auth and event schemas.
 
 ## Core Configuration
 

@@ -89,6 +89,7 @@ EXCLUDE_PATTERNS=(
     "uploads"
     "docs/_build"
     ".templatized"
+    "tests/stack"
     "uv.lock"
     # Template infrastructure files (not for generated projects)
     ".github/workflows/publish-template.yml"
@@ -304,6 +305,17 @@ if [[ -f "${OUTPUT_DIR}/dotenv.example" ]]; then
 
     # Fresh eligible projects opt into the generated shared-actor path. An
     # existing .env remains untouched by _tasks.py during template updates.
+    cors_assignment_count="$(grep -cE '^CORS_ALLOWED_ORIGINS=' "${OUTPUT_DIR}/dotenv.example" || true)"
+    if [[ "${cors_assignment_count}" != "1" ]]; then
+        echo -e "${RED}ERROR: Expected exactly one staged CORS_ALLOWED_ORIGINS assignment, found ${cors_assignment_count}${NC}"
+        exit 1
+    fi
+    sed -i 's|^CORS_ALLOWED_ORIGINS=.*$|CORS_ALLOWED_ORIGINS={{ cors_origins }}|' "${OUTPUT_DIR}/dotenv.example"
+    if ! grep -Fxq 'CORS_ALLOWED_ORIGINS={{ cors_origins }}' "${OUTPUT_DIR}/dotenv.example"; then
+        echo -e "${RED}ERROR: Staged CORS_ALLOWED_ORIGINS Copier substitution failed${NC}"
+        exit 1
+    fi
+
     env_tmp="${OUTPUT_DIR}/dotenv.example.tmp"
     awk '
         /^ENFORCE_TENANT_ISOLATION=true$/ {
