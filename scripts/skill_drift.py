@@ -49,6 +49,16 @@ GIT_NO_MATCH = 2
 INVENTORY_SOURCE_PARTS = 2
 RAW_MODE_PARTS = 5
 SKILL_PATH_PARTS = 3
+REDISPATCH = "dispatch Upstream Skill Drift again from current main."
+NOTHING_PUBLISHED = f"Nothing was published. Fix the cause above, then {REDISPATCH}"
+RECOVERY = {
+    "discover": NOTHING_PUBLISHED,
+    "prepare-publication": NOTHING_PUBLISHED,
+    "publish": (
+        f"Publication did not finish, and a branch push or PR change may remain. Inspect the open PR "
+        f"and the {BOT_BRANCH} branch, then {REDISPATCH}"
+    ),
+}
 
 
 class DriftError(RuntimeError):
@@ -1027,6 +1037,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fail(f"unsupported command: {args.command}")
     except (DriftError, OSError, subprocess.SubprocessError) as error:
         print(f"skill drift failed: {error}", file=sys.stderr)
+        print(f"Recovery: {RECOVERY[args.command]}", file=sys.stderr)
         return 1
     return 0
 

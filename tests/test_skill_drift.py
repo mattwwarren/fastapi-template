@@ -1064,3 +1064,30 @@ def test_missing_publication_secret_fails_before_gh_or_git_push(
 
     assert recording_gh.log == []
     assert git(repo, "rev-parse", "HEAD") == source_sha
+
+
+@pytest.mark.parametrize(
+    ("arguments", "guidance"),
+    [
+        (["discover", "--patch-output", "drift.patch"], "Nothing was published."),
+        (["prepare-publication", "--patch", "drift.patch"], "Nothing was published."),
+        (["publish"], "Inspect the open PR and the bot/skill-drift branch"),
+    ],
+)
+def test_failures_print_recovery_guidance(
+    arguments: list[str],
+    guidance: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SKILL_DRIFT_TOKEN", raising=False)
+
+    assert drift.main(arguments) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "skill drift failed:" in captured.err
+    assert guidance in captured.err
+    assert "dispatch Upstream Skill Drift again from current main" in captured.err
