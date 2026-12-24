@@ -276,6 +276,8 @@ def _assert_profile_architecture(destination: Path, profile: str) -> None:
     assert ("Redis client" in guide) is (profile in DEMO_PROFILES)
     assert ("Tenant isolation" in guide) is (profile in DEMO_PROFILES)
     assert ("RBAC" in guide) is (profile in DEMO_PROFILES)
+    for term in ("CachePiiViolationError", "cache_set", "docs/caching.md", "tests/unit/cache/"):
+        assert (term in guide) is (profile in DEMO_PROFILES), term
 
 
 def _assert_profile_guide_imports(destination: Path, profile: str) -> None:

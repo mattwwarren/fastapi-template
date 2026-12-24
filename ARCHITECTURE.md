@@ -436,6 +436,7 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
    by the edge, and must be configured as such in any real deployment.
 9. Optional infrastructure (Redis, storage SDKs) degrades gracefully or is
    feature-gated — the template boots with nothing but Postgres.
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 10. Caching is not a data-classification boundary. `@cached`/`cache_set`
     serialize a model to plaintext JSON in Redis; adding caching to a model
     does not change what protections its sensitive fields need. Before
@@ -455,6 +456,7 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
     Redis is touched (see `docs/caching.md`; tests in
     `fastapi_template/tests/unit/cache/test_client.py`). The marker is opt-in;
     use a redacted projection whose field types contain no marked models.
+<!-- COPIER:PROFILE-DEMO-END -->
 
 ## 7. Principles
 
