@@ -13,6 +13,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+import yaml
 from conftest import FakeUpstreamFactory, ProjectFactory, RecordingGH, SkillFactory
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -710,6 +711,12 @@ def test_workflow_is_scheduled_manual_main_only_and_separates_secret_job() -> No
     assert "needs.discover.outputs.drift == 'true'" in publication
     assert "SKILL_DRIFT_TOKEN" in publication
     assert "actions/download-artifact@v8" in publication
+    parsed = yaml.safe_load(workflow)
+    assert parsed["permissions"] == {"contents": "read"}
+    assert {name: job["permissions"] for name, job in parsed["jobs"].items()} == {
+        "discover": {"contents": "read"},
+        "publish": {"contents": "read"},
+    }
 
 
 def test_recording_gh_uses_observed_empty_array_and_nested_pr_projection(
