@@ -39,6 +39,7 @@ KRATOS_PUBLIC = "http://kratos:4433"
 KRATOS_ADMIN = "http://kratos:4434"
 OATHKEEPER_API = "http://oathkeeper:4456"
 APP_API = "http://127.0.0.1:8000"
+RETURN_TO_FORBIDDEN = "self_service_flow_return_to_forbidden"
 # Synthetic addresses use example.com: the app's EmailStr rejects the .invalid TLD.
 MAILPIT_API = "http://mailpit:8025"
 MAIL_DELIVERY_SECONDS = 30
@@ -209,7 +210,7 @@ def verify_browser_returns(origins: list[str]) -> None:
             headers={"accept": "application/json"},
         )
         payload = json_response(rejected, "Kratos rejected return destination")
-        if rejected.status_code != HTTP_BAD_REQUEST or response_error_id(payload) != "self_service_flow_return_to_forbidden":
+        if rejected.status_code != HTTP_BAD_REQUEST or response_error_id(payload) != RETURN_TO_FORBIDDEN:
             fail(
                 "Kratos did not reject an unconfigured return destination: "
                 f"HTTP {rejected.status_code}, error {response_error_id(payload)}"
