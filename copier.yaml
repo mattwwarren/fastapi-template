@@ -119,17 +119,16 @@ _message_after_copy: &summary |
 
   Quick Start:
     1. Edit .env - Set DATABASE_URL to your PostgreSQL connection
+    2. cd {{ _copier_conf.dst_path }}
   {% if profile != 'minimal' %}
-    2. Run uv run alembic upgrade head before starting the server.
+    3. Run uv run alembic upgrade head before starting the server.
+    4. Start development server:
+       uv run fastapi dev {{ project_slug }}/main.py
+    5. View API docs: http://localhost:8000/docs
+  {% else %}
     3. Start development server:
-       cd {{ _copier_conf.dst_path }}
        uv run fastapi dev {{ project_slug }}/main.py
     4. View API docs: http://localhost:8000/docs
-  {% else %}
-    2. Start development server:
-       cd {{ _copier_conf.dst_path }}
-       uv run fastapi dev {{ project_slug }}/main.py
-    3. View API docs: http://localhost:8000/docs
   {% endif %}
 
   Configuration Summary:

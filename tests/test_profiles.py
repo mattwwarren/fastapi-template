@@ -298,6 +298,8 @@ def _assert_profile_summary(result: subprocess.CompletedProcess[str], profile: s
         if other_profile != profile:
             assert all(detail not in summary_section for detail in details)
     assert "http://localhost:8000/docs" in summary
+    if profile != "minimal":
+        assert summary.index("From the generated project directory") < summary.index("alembic upgrade head")
     assert ("uv run alembic upgrade head before starting the server" in summary) is (profile != "minimal")
 
 
