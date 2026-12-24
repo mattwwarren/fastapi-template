@@ -278,6 +278,33 @@ async def _exercise_second_anonymous_client(
         assert document.content == b"visible to every caller"
 
 
+async def test_forged_identity_headers_change_nothing(
+    public_test_context: PublicTestContext,
+    org_b_with_user_b: tuple[Organization, User],
+) -> None:
+    """Client-supplied identity never moves a request out of the shared workspace."""
+    other_organization, other_user = org_b_with_user_b
+    forged = {
+        "X-User-ID": str(other_user.id),
+        "X-Email": other_user.email,
+        "X-Selected-Org": str(other_organization.id),
+        "Authorization": "Bearer forged.identity.token",
+    }
+    app = _build_public_app(_configure_context(public_test_context), public_test_context.storage_path)
+    async with app.router.lifespan_context(app):
+        identity = app.state.single_tenant_identity
+        assert isinstance(identity, SingleTenantIdentity)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test", headers=forged) as client:
+            # Shared reads, foreign 404s, denied writes and shared uploads.
+            await _exercise_primary_requests(
+                client,
+                identity,
+                other_organization,
+                public_test_context.other_document_id,
+            )
+
+
 async def _read_shared_identity(session: AsyncSession) -> SingleTenantIdentity | None:
     user = await session.scalar(select(User).where(col(User.email) == SHARED_ACTOR_EMAIL))
     if user is None or user.id is None:
@@ -505,11 +532,13 @@ async def test_unmigrated_database_fails_startup_with_remedy(
         ("https://gateway.test/jwks.json", None, None),
         ("https://gateway.test/jwks.json", " ", "template-test"),
         ("https://gateway.test/jwks.json", "https://gateway.test/", " "),
+        (None, "https://gateway.test/", None),
+        (None, None, "template-test"),
     ],
-    ids=["partial", "blank_issuer", "blank_audience"],
+    ids=["partial", "blank_issuer", "blank_audience", "issuer_only", "audience_only"],
 )
 async def test_invalid_gateway_trust_fails_before_provisioning(
-    trust_values: tuple[str, str | None, str | None],
+    trust_values: tuple[str | None, str | None, str | None],
     public_test_context: PublicTestContext,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
