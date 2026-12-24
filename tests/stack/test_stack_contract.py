@@ -331,6 +331,8 @@ def _wait_for_url(url: str, process: subprocess.Popen[bytes], timeout: float = 4
 
 def _assert_port_available(port: int) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        # Match the servers: TIME_WAIT from a previous run is not a collision.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             listener.bind(("127.0.0.1", port))
         except OSError as error:
