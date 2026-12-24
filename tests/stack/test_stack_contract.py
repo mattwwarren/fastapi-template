@@ -634,11 +634,19 @@ def _run_browser_contract(projects: StackProjects, vite_process: subprocess.Pope
     _run([_executable("node"), str(STACK_ROOT / "browser.mjs")], cwd=projects.react, env=browser_env, timeout=600)
 
 
+def _server_log_tail(path: Path, lines: int = 60) -> str:
+    return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
+
+
 def _run_live_stack(projects: StackProjects, service_env: dict[str, str], redis_url: str) -> None:
     _run(["uv", "run", "alembic", "upgrade", "head"], cwd=projects.api, env=service_env, timeout=300)
     for port in (API_PORT, GATEWAY_PORT, VITE_PORT):
         _assert_port_available(port)
 
+    gateway_log = projects.api.parent / "gateway.log"
+    vite_log = projects.api.parent / "vite.log"
+    gateway_output = gateway_log.open("wb")
+    vite_output = vite_log.open("wb")
     gateway_process = subprocess.Popen(
         [
             _executable("uv"),
@@ -652,8 +660,8 @@ def _run_live_stack(projects: StackProjects, service_env: dict[str, str], redis_
         ],
         cwd=projects.api,
         env=service_env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=gateway_output,
+        stderr=subprocess.STDOUT,
     )
     vite_env = _project_env(
         {
@@ -681,13 +689,18 @@ def _run_live_stack(projects: StackProjects, service_env: dict[str, str], redis_
             ],
             cwd=projects.react,
             env=vite_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=vite_output,
+            stderr=subprocess.STDOUT,
         )
         _run_browser_contract(projects, vite_process, redis_url)
+    except Exception as error:
+        error.add_note(f"gateway log:\n{_server_log_tail(gateway_log)}\nvite log:\n{_server_log_tail(vite_log)}")
+        raise
     finally:
         _stop_process(vite_process)
         _stop_process(gateway_process)
+        gateway_output.close()
+        vite_output.close()
 
 
 def test_generated_stack_contract(
