@@ -14,6 +14,9 @@ configuration without auth header injection.
 from __future__ import annotations
 
 import ast
+import base64
+import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -30,6 +33,8 @@ import yaml
 PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
+EXPECTED_ORY_RULE_COUNT = 6
+ORY_CONFIG_DIR_MODE = 0o755
 LEGACY_METADATA = {"project_name": "Test Project", "project_slug": "test_project"}
 # dotenv.example exactly as the pre-profile template (9649bfa) rendered it.
 PRE_PROFILE_DOTENV = Path(__file__).parent / "fixtures/pre_profile_dotenv.txt"
@@ -224,6 +229,8 @@ def _assert_profile_support_files(destination: Path, profile: str) -> None:
         path = destination / f"docs/implementing_{guide}.md"
         assert path.is_file() is (profile in INTEGRATION_PROFILES), guide
     assert (destination / "compose.kratos.yaml").is_file() is (profile == "ory")
+    for relative_path in ("scripts/prepare-kratos.sh", "scripts/ory_flows.py", "scripts/test-kratos.sh"):
+        assert (destination / relative_path).is_file() is (profile == "ory"), relative_path
 
     manifests = (
         "k8s/kratos-config.yaml",
@@ -528,6 +535,430 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_guide_metrics(destination, profile)
     _assert_profile_guide_imports(destination, profile)
     _assert_profile_summary(result, profile)
+
+
+def _generated_kratos_config(destination: Path) -> dict[str, object]:
+    manifest = read_yaml(destination / "k8s/kratos-config.yaml")
+    data = cast(dict[str, object], manifest["data"])
+    config = yaml.safe_load(str(data["kratos.yaml"]))
+    assert isinstance(config, dict)
+    return cast(dict[str, object], config)
+
+
+def _assert_ory_browser_contract(destination: Path, origins: list[str]) -> None:
+    kratos = _generated_kratos_config(destination)
+    serve = cast(dict[str, object], kratos["serve"])
+    public = cast(dict[str, object], serve["public"])
+    cors = cast(dict[str, object], public["cors"])
+    assert kratos["version"] == "v26.2.0"
+    assert public["base_url"] == "http://localhost:4433/"
+    assert cors["allowed_origins"] == origins
+    assert cors["allow_credentials"] is True
+
+    selfservice = cast(dict[str, object], kratos["selfservice"])
+    assert selfservice["allowed_return_urls"] == origins
+    assert selfservice["default_browser_return_url"] == f"{origins[0]}/"
+    flows = cast(dict[str, object], selfservice["flows"])
+    for name in ("error", "settings", "recovery", "verification", "login", "registration"):
+        flow = cast(dict[str, object], flows[name])
+        assert flow["ui_url"] == f"{origins[0]}/{name}"
+    registration = cast(dict[str, object], flows["registration"])
+    assert registration["enabled"] is False
+    assert registration["style"] == "profile_first"
+    logout = cast(dict[str, object], flows["logout"])
+    logout_after = cast(dict[str, object], logout["after"])
+    assert logout_after["default_browser_return_url"] == f"{origins[0]}/login"
+    cookie = cast(dict[str, object], cast(dict[str, object], kratos["session"])["cookie"])
+    assert "domain" not in cookie
+    assert "secure" not in cookie
+    assert cookie["same_site"] == "Lax"
+
+
+def _assert_ory_compose_contract(destination: Path) -> None:
+    compose = read_yaml(destination / "compose.kratos.yaml")
+    services = cast(dict[str, object], compose["services"])
+    for service in ("kratos", "kratos-migrate"):
+        assert cast(dict[str, object], services[service])["image"] == "oryd/kratos:v26.2.0"
+    assert cast(dict[str, object], services["oathkeeper"])["image"] == "oryd/oathkeeper:v26.2.0"
+    secrets = cast(dict[str, object], compose["secrets"])
+    assert secrets["oathkeeper-jwks"] == {"environment": "OATHKEEPER_JWKS"}
+    assert cast(dict[str, object], services["kratos"])["ports"] == ["127.0.0.1:${KRATOS_PORT:-4433}:4433"]
+    app_service = cast(dict[str, object], services["fastapi-template"])
+    app_environment = cast(dict[str, object], app_service["environment"])
+    assert app_environment["PROJECT_SLUG"] == "ory_validation"
+
+
+def _assert_ory_schema_contract(destination: Path) -> None:
+    schema_manifest = read_yaml(destination / "k8s/kratos-identity-schema.yaml")
+    schema_data = cast(dict[str, object], schema_manifest["data"])
+    schema = json.loads(str(schema_data["identity.schema.json"]))
+    assert isinstance(schema, dict)
+    properties = cast(dict[str, object], schema["properties"])
+    traits = cast(dict[str, object], properties["traits"])
+    trait_properties = cast(dict[str, object], traits["properties"])
+    assert "email" in cast(list[object], traits["required"])
+    assert "name" not in cast(list[object], traits["required"])
+    assert "name" in trait_properties
+    email = cast(dict[str, object], trait_properties["email"])
+    extensions = cast(dict[str, object], email["ory.sh/kratos"])
+    assert extensions["recovery"] == {"via": "email"}
+    assert extensions["verification"] == {"via": "email"}
+    password = cast(dict[str, object], cast(dict[str, object], extensions["credentials"])["password"])
+    assert password["identifier"] is True
+
+
+def _assert_ory_oathkeeper_contract(destination: Path) -> None:
+    oathkeeper_manifest = read_yaml(destination / "k8s/oathkeeper-config.yaml")
+    oathkeeper_data = cast(dict[str, object], oathkeeper_manifest["data"])
+    oathkeeper_text = str(oathkeeper_data["config.yaml"])
+    assert "http://kratos:4433/sessions/whoami" in oathkeeper_text
+    assert "http://fastapi-template:8000/_admin/internal/check-org-membership" in oathkeeper_text
+    assert "file:///run/secrets/jwks.json" in oathkeeper_text
+    assert "{{ print .Subject }}" in oathkeeper_text
+    rules_manifest = read_yaml(destination / "k8s/oathkeeper-rules.yaml")
+    rules_data = cast(dict[str, object], rules_manifest["data"])
+    rules_text = str(rules_data["access-rules.yaml"])
+    assert rules_text.count('id: "') == EXPECTED_ORY_RULE_COUNT
+    assert "http://fastapi-template:8000" in rules_text
+    combined = "\n".join(
+        [
+            str(cast(dict[str, object], read_yaml(destination / "k8s/kratos-config.yaml")["data"])["kratos.yaml"]),
+            oathkeeper_text,
+            rules_text,
+            (destination / "compose.kratos.yaml").read_text(encoding="utf-8"),
+        ]
+    )
+    assert "mwarren.dev" not in combined
+    assert "env://" not in combined
+    assert "postgres://app:" not in combined
+
+
+def _assert_ory_webhook_contract(destination: Path) -> None:
+    kratos = _generated_kratos_config(destination)
+    selfservice = cast(dict[str, object], kratos["selfservice"])
+    flows = cast(dict[str, object], selfservice["flows"])
+    registration = cast(dict[str, object], flows["registration"])
+    registration_after = cast(dict[str, object], registration["after"])
+    password_after = cast(dict[str, object], registration_after["password"])
+    hooks = cast(list[dict[str, object]], password_after["hooks"])
+    assert [hook["hook"] for hook in hooks] == ["web_hook", "session"]
+    webhook = cast(dict[str, object], hooks[0]["config"])
+    body = str(webhook["body"])
+    assert body.startswith("base64://")
+    assert "ctx.identity.traits" in base64.b64decode(body.removeprefix("base64://")).decode()
+
+
+def test_ory_rendered_origins_images_schema_and_gateway_contract(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Render Ory origins and preserve pinned, extracted service contracts."""
+    origins = " http://localhost:5173 , https://login.example.org:8443 "
+    destination = tmp_path / "ory-origins"
+    result = copy_project(
+        template_path,
+        destination,
+        profile="ory",
+        answers={"project_slug": "ory_validation"},
+        extra_answers=("--data", f"cors_origins={origins}"),
+    )
+    assert_copy_succeeded(result, "ory")
+    assert (destination / "ory_validation/main.py").is_file()
+    trusted_origins = ["http://localhost:5173", "https://login.example.org:8443"]
+    assert "registration" in (destination / "scripts/ory_flows.py").read_text(encoding="utf-8")
+    _assert_ory_browser_contract(destination, trusted_origins)
+    _assert_ory_compose_contract(destination)
+    _assert_ory_schema_contract(destination)
+    _assert_ory_oathkeeper_contract(destination)
+    _assert_ory_webhook_contract(destination)
+
+    default_destination = tmp_path / "ory-default-origin"
+    default_result = copy_project(template_path, default_destination, profile="ory")
+    assert_copy_succeeded(default_result, "ory")
+    default_manifest = read_yaml(default_destination / "k8s/kratos-config.yaml")
+    default_data = cast(dict[str, object], default_manifest["data"])
+    default_kratos = yaml.safe_load(str(default_data["kratos.yaml"]))
+    assert isinstance(default_kratos, dict)
+    default_public = cast(dict[str, object], cast(dict[str, object], default_kratos["serve"])["public"])
+    default_cors = cast(dict[str, object], default_public["cors"])
+    assert default_cors["allowed_origins"] == ["http://localhost:5173"]
+
+
+def _ory_runtime_env(config_dir: Path) -> dict[str, str]:
+    return os.environ | {
+        "KRATOS_CONFIG_DIR": str(config_dir),
+        "KRATOS_PORT": "14433",
+        "POSTGRES_USER": "ory_reference",
+        "POSTGRES_PASSWORD": "synthetic-postgres-canary-1234567890",
+        "SECRETS_CIPHER": "0123456789abcdef0123456789abcdef",
+        "SECRETS_COOKIE": "synthetic-cookie-canary-0000000000000000",
+        "OATHKEEPER_JWKS": '{"keys":[{"kty":"RSA","d":"synthetic-private-jwk-canary"}]}',
+    }
+
+
+def test_ory_source_tree_prepares_with_runnable_defaults(tmp_path: Path) -> None:
+    """The template repository's own stack prepares without any Copier rendering."""
+    source_root = Path(__file__).parents[1]
+    config_dir = tmp_path / "source-ory"
+    prepared = _run_ory_prepare(source_root, _ory_runtime_env(config_dir))
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    kratos = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
+    assert kratos["serve"]["public"]["cors"]["allowed_origins"] == ["http://localhost:5173"]
+
+
+# Captured from GET /rules on oryd/oathkeeper:v26.2.0: unset lists are null, unset upstream URL is "".
+OATHKEEPER_LOADED_RULES = r"""[
+{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":"http://\u003c**\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow","config":null},"mutators":[{"handler":"noop","config":null}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH","DELETE"],"url":"http://\u003c**\u003e/_admin/\u003c**\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}}
+]"""
+
+
+def test_ory_rule_comparison_matches_the_served_rule_shape() -> None:
+    """The loaded-rule signature equals the signature of the shipped YAML rules."""
+    source_root = Path(__file__).parents[1]
+    spec = importlib.util.spec_from_file_location("ory_flows", source_root / "scripts/ory_flows.py")
+    assert spec is not None
+    assert spec.loader is not None
+    ory_flows = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = ory_flows
+    spec.loader.exec_module(ory_flows)
+    manifest = read_yaml(source_root / "k8s/oathkeeper-rules.yaml")
+    shipped = yaml.safe_load(str(cast(dict[str, object], manifest["data"])["access-rules.yaml"]))
+    loaded = json.loads(OATHKEEPER_LOADED_RULES)
+    wanted = {rule["id"] for rule in loaded}
+    extracted = [rule for rule in shipped if rule["id"] in wanted]
+    assert ory_flows.rule_signature(loaded, "loaded") == ory_flows.rule_signature(extracted, "extracted")
+
+
+def _ory_prepare_project(template_path: Path, tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    destination = tmp_path / "ory-prepare"
+    result = copy_project(template_path, destination, profile="ory")
+    assert_copy_succeeded(result, "ory")
+    config_dir = tmp_path / "prepared-ory"
+    config_dir.mkdir()
+    legacy_kratos_env = config_dir / "kratos.env"
+    legacy_app_env = config_dir / "app.env"
+    legacy_kratos_env.write_text("existing kratos value stays untouched\n", encoding="utf-8")
+    legacy_app_env.write_text("existing app value stays untouched\n", encoding="utf-8")
+    return destination, config_dir, _ory_runtime_env(config_dir)
+
+
+def _run_ory_prepare(destination: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(destination / "scripts/prepare-kratos.sh")],
+        cwd=destination,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+ORY_ARTIFACT_NAMES = (
+    "kratos.yaml",
+    "kratos.json",
+    "identity.schema.json",
+    "oathkeeper.yaml",
+    "access-rules.yaml",
+    "access-rules.json",
+    "init.sql",
+)
+
+
+def test_ory_preparation_is_deterministic_and_rejects_unsafe_paths(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Extract non-secret artifacts deterministically and preserve symlink targets."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    legacy_kratos_env = config_dir / "kratos.env"
+    legacy_app_env = config_dir / "app.env"
+    legacy_kratos_env.write_text("existing kratos value stays untouched\n", encoding="utf-8")
+    legacy_app_env.write_text("existing app value stays untouched\n", encoding="utf-8")
+    prepared = _run_ory_prepare(destination, env)
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    assert config_dir.stat().st_mode & 0o777 == ORY_CONFIG_DIR_MODE
+    first_artifacts = {name: (config_dir / name).read_bytes() for name in ORY_ARTIFACT_NAMES}
+    kratos_config = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
+    assert isinstance(kratos_config, dict)
+    serve = cast(dict[str, object], kratos_config["serve"])
+    public = cast(dict[str, object], serve["public"])
+    assert public["base_url"] == "http://localhost:14433/"
+    assert legacy_kratos_env.read_text(encoding="utf-8") == "existing kratos value stays untouched\n"
+    assert legacy_app_env.read_text(encoding="utf-8") == "existing app value stays untouched\n"
+    artifact_contents = b"".join(first_artifacts.values()).decode()
+    runtime_canaries = (
+        env["POSTGRES_PASSWORD"],
+        env["SECRETS_CIPHER"],
+        env["SECRETS_COOKIE"],
+        "synthetic-private-jwk-canary",
+    )
+    assert not any(canary in artifact_contents for canary in runtime_canaries)
+    assert _run_ory_prepare(destination, env).returncode == 0
+    assert first_artifacts == {name: (config_dir / name).read_bytes() for name in ORY_ARTIFACT_NAMES}
+
+    unsafe_dir = tmp_path / "unsafe-ory"
+    unsafe_dir.mkdir()
+    sentinel = tmp_path / "outside-sentinel"
+    sentinel.write_text("preserve this file\n", encoding="utf-8")
+    (unsafe_dir / "kratos.yaml").symlink_to(sentinel)
+    unsafe_env = env | {"KRATOS_CONFIG_DIR": str(unsafe_dir)}
+    unsafe = subprocess.run(
+        [str(destination / "scripts/prepare-kratos.sh")],
+        cwd=destination,
+        env=unsafe_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unsafe.returncode != 0
+    assert sentinel.read_text(encoding="utf-8") == "preserve this file\n"
+
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked-parent"
+    linked_parent.symlink_to(real_parent, target_is_directory=True)
+    through_link = _run_ory_prepare(destination, env | {"KRATOS_CONFIG_DIR": str(linked_parent / "ory")})
+    assert through_link.returncode == 0, through_link.stdout + through_link.stderr
+
+    linked_dir = tmp_path / "linked-config"
+    linked_dir.symlink_to(real_parent, target_is_directory=True)
+    assert _run_ory_prepare(destination, env | {"KRATOS_CONFIG_DIR": f"{linked_dir}/"}).returncode != 0
+
+
+def _mutate_kratos_config(destination: Path, case: str) -> None:
+    path = destination / "k8s/kratos-config.yaml"
+    manifest = read_yaml(path)
+    metadata = cast(dict[str, object], manifest["metadata"])
+    data = cast(dict[str, object], manifest["data"])
+    if case == "wrong-name":
+        metadata["name"] = "unexpected-config"
+    elif case == "missing-key":
+        data.pop("kratos.yaml")
+    else:
+        config = yaml.safe_load(str(data["kratos.yaml"]))
+        assert isinstance(config, dict)
+        if case == "old-version":
+            config["version"] = "v1.1.0"
+        else:
+            selfservice = cast(dict[str, object], config["selfservice"])
+            flows = cast(dict[str, object], selfservice["flows"])
+            registration = cast(dict[str, object], flows["registration"])
+            registration["enabled"] = True
+        data["kratos.yaml"] = yaml.safe_dump(config, sort_keys=False)
+    path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+
+
+def _mutate_preparation_input(destination: Path, case: str) -> None:
+    if case == "invalid-yaml":
+        (destination / "k8s/kratos-config.yaml").write_text("kind: ConfigMap\ndata: [", encoding="utf-8")
+    elif case == "invalid-json":
+        path = destination / "k8s/kratos-identity-schema.yaml"
+        manifest = read_yaml(path)
+        data = cast(dict[str, object], manifest["data"])
+        data["identity.schema.json"] = "not json"
+        path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    elif case == "invalid-rules":
+        path = destination / "k8s/oathkeeper-rules.yaml"
+        manifest = read_yaml(path)
+        data = cast(dict[str, object], manifest["data"])
+        data["access-rules.yaml"] = "- id: [invalid\n"
+        path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    else:
+        _mutate_kratos_config(destination, case)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong-name",
+        "missing-key",
+        "invalid-yaml",
+        "invalid-json",
+        "invalid-rules",
+        "old-version",
+        "registration-enabled",
+    ],
+)
+def test_ory_preparation_rejects_malformed_inputs(case: str, template_path: Path, tmp_path: Path) -> None:
+    """Reject changed ConfigMap names, missing data and malformed extracted content."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, case)
+    failed = _run_ory_prepare(destination, env)
+    assert failed.returncode != 0, case
+    assert not (config_dir / "kratos.json").exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["POSTGRES_USER", "POSTGRES_PASSWORD", "SECRETS_COOKIE", "SECRETS_CIPHER", "OATHKEEPER_JWKS"],
+)
+def test_ory_preparation_requires_runtime_inputs(name: str, template_path: Path, tmp_path: Path) -> None:
+    """Require runtime-only database and signing inputs before extraction."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    del env[name]
+    failed = _run_ory_prepare(destination, env)
+    assert failed.returncode != 0
+    assert name in failed.stderr
+    assert not (config_dir / "kratos.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("SECRETS_CIPHER", "c" * 31),
+        ("SECRETS_CIPHER", "c" * 33),
+        ("SECRETS_COOKIE", "c" * 31),
+        ("POSTGRES_PASSWORD", "synthetic@password"),
+        ("OATHKEEPER_JWKS", "not json"),
+        ("OATHKEEPER_JWKS", '{"keys":[{"kty":"RSA","n":"public-only","e":"AQAB"}]}'),
+    ],
+)
+def test_ory_preparation_rejects_invalid_runtime_inputs(
+    name: str,
+    value: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Reject malformed secrets and signing keys before extraction."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    failed = _run_ory_prepare(destination, env | {name: value})
+    assert failed.returncode != 0
+    assert name in failed.stderr
+    assert not (config_dir / "kratos.json").exists()
+
+
+@pytest.mark.parametrize(
+    "origins",
+    [
+        "*",
+        "",
+        "http://localhost:5173,",
+        "ftp://app.example.org",
+        "https://app.example.org/path",
+        "https://app.example.org?flow=1",
+        "https://app.example.org#section",
+        "https://user:pass@app.example.org",
+        "http://localhost:65536",
+        "https://bad_host.example.org",
+        "http://localhost:5173,\nhttps://app.example.org",
+    ],
+)
+def test_ory_rejects_untrusted_origin_values(
+    origins: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Reject Ory browser origins that are not explicit HTTP(S) origins."""
+    destination = tmp_path / "invalid-ory-origin"
+    result = copy_project(
+        template_path,
+        destination,
+        profile="ory",
+        extra_answers=("--data", f"cors_origins={origins}"),
+    )
+    assert result.returncode != 0
+    assert not (destination / "test_project").exists()
 
 
 def test_description_and_sphinx_title_follow_name_and_slug(

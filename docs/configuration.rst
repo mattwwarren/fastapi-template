@@ -14,13 +14,17 @@ Quick Start
 
 .. COPIER:PROFILE-ORY-BEGIN
 
-Local Kratos registration
--------------------------
+Generated Ory validation stack
+------------------------------
 
-For an optional native password-registration stack using the runtime API, see
-the `Local Kratos registration quickstart in README.md
-<../README.md#local-kratos-registration>`_. Run ``uv sync --dev`` before
-preparing the Compose config so Docker has a lock file to build from.
+The ``ory`` profile includes a Kratos and Oathkeeper v26.2.0 reference stack.
+Its shared profile keeps public registration disabled. Follow the `Generated
+Ory validation stack section in README.md
+<../README.md#generated-ory-validation-stack>`_ for runtime-only database and
+secret inputs, ConfigMap extraction, isolated registration tests, and restart
+checks. Run ``uv sync --dev`` before building the generated Compose project.
+For deployment inputs, migration rehearsal, backup, and restore guidance, see
+the Ory section in ``DEPLOYMENT.md``.
 
 .. COPIER:PROFILE-ORY-END
 

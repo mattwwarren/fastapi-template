@@ -4,7 +4,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 KRATOS_CONFIG_DIR="${KRATOS_CONFIG_DIR:-$PROJECT_ROOT/build/kratos}"
-# Compose reads a volume source without one of these prefixes as a named volume.
 case "$KRATOS_CONFIG_DIR" in
   /*) ;;
   ./* | ../*) KRATOS_CONFIG_DIR="$PROJECT_ROOT/$KRATOS_CONFIG_DIR" ;;
@@ -13,69 +12,150 @@ case "$KRATOS_CONFIG_DIR" in
     exit 2
     ;;
 esac
+# Symlinked ancestors (macOS /tmp) are fine; the directory and outputs are not.
+KRATOS_CONFIG_DIR="${KRATOS_CONFIG_DIR%/}"
+if [[ -L "$KRATOS_CONFIG_DIR" || ( -e "$KRATOS_CONFIG_DIR" && ! -d "$KRATOS_CONFIG_DIR" ) ]]; then
+  echo "KRATOS_CONFIG_DIR must be a real directory, not a symlink or file" >&2
+  exit 2
+fi
 mkdir -p "$KRATOS_CONFIG_DIR"
-chmod 700 "$KRATOS_CONFIG_DIR"
+chmod 755 "$KRATOS_CONFIG_DIR"
 export PROJECT_ROOT KRATOS_CONFIG_DIR
 
 uv run --no-project --with pyyaml python - <<'PY'
 import base64
-import copy
 import json
 import os
 import re
-import secrets
+from collections.abc import Mapping
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yaml
 
 root = Path(os.environ["PROJECT_ROOT"])
 config_dir = Path(os.environ["KRATOS_CONFIG_DIR"])
+
+
+def mapping(value: object, description: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping) or not all(isinstance(key, str) for key in value):
+        raise SystemExit(f"Expected {description} to be a mapping")
+    return value
+
+
+required_runtime_inputs = (
+    "POSTGRES_USER",
+    "POSTGRES_PASSWORD",
+    "SECRETS_COOKIE",
+    "SECRETS_CIPHER",
+    "OATHKEEPER_JWKS",
+)
+missing_runtime_inputs = [name for name in required_runtime_inputs if not os.environ.get(name)]
+if missing_runtime_inputs:
+    raise SystemExit(f"Missing required runtime input(s): {', '.join(missing_runtime_inputs)}")
+for name in ("POSTGRES_USER", "POSTGRES_PASSWORD"):
+    if not re.fullmatch(r"[A-Za-z0-9._~-]+", os.environ[name]):
+        raise SystemExit(f"{name} must use RFC 3986 unreserved characters for the generated DSN")
+if len(os.environ["SECRETS_COOKIE"]) < 32:
+    raise SystemExit("SECRETS_COOKIE must contain at least 32 characters")
+if len(os.environ["SECRETS_CIPHER"]) != 32:
+    raise SystemExit("SECRETS_CIPHER must contain exactly 32 characters")
+try:
+    jwks = json.loads(os.environ["OATHKEEPER_JWKS"])
+except json.JSONDecodeError as error:
+    raise SystemExit("OATHKEEPER_JWKS must contain a private JWKS JSON object") from error
+jwk_set = mapping(jwks, "OATHKEEPER_JWKS")
+keys = jwk_set.get("keys")
+if not isinstance(keys, list) or not keys or not any(
+    isinstance(key, Mapping) and isinstance(key.get("d"), str) for key in keys
+):
+    raise SystemExit("OATHKEEPER_JWKS must contain at least one private signing key")
+
 port = os.environ.get("KRATOS_PORT", "4433")
 if not port.isdecimal() or not 1 <= int(port) <= 65535:
     raise SystemExit("KRATOS_PORT must be an integer from 1 to 65535")
 
 
 def load_config_map(path: Path, expected_name: str) -> dict[str, str]:
-    document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if (
-        not isinstance(document, dict)
-        or document.get("kind") != "ConfigMap"
-        or document.get("metadata", {}).get("name") != expected_name
-        or not isinstance(document.get("data"), dict)
-    ):
-        raise SystemExit(f"Invalid ConfigMap: {path.relative_to(root)}")
-    return document["data"]
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as error:
+        raise SystemExit(f"Invalid ConfigMap YAML: {path.relative_to(root)}") from error
+    config_map = mapping(document, f"ConfigMap {path.name}")
+    metadata = mapping(config_map.get("metadata"), "ConfigMap metadata")
+    data = mapping(config_map.get("data"), "ConfigMap data")
+    if config_map.get("kind") != "ConfigMap" or metadata.get("name") != expected_name:
+        raise SystemExit(f"Invalid ConfigMap identity: {path.relative_to(root)}")
+    if not all(isinstance(key, str) and isinstance(value, str) for key, value in data.items()):
+        raise SystemExit(f"ConfigMap data must contain only string values: {path.relative_to(root)}")
+    return dict(data)
 
 
-def write_output(path: Path, contents: str, mode: int = 0o600) -> None:
+def parse_yaml(contents: str, description: str) -> Mapping[str, object]:
+    try:
+        parsed = yaml.safe_load(contents)
+    except yaml.YAMLError as error:
+        raise SystemExit(f"Invalid {description} YAML") from error
+    return mapping(parsed, description)
+
+
+def write_output(path: Path, contents: str, mode: int = 0o644) -> None:
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise SystemExit(f"Output must be a regular file: {path.name}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(path, flags, 0o600)
+    try:
+        descriptor = os.open(path, flags, mode)
+    except OSError as error:
+        raise SystemExit(f"Unable to create safe output file: {path.name}") from error
     with os.fdopen(descriptor, "w", encoding="utf-8") as output:
         output.write(contents)
     path.chmod(mode)
 
 
 kratos_data = load_config_map(root / "k8s/kratos-config.yaml", "kratos-config")
-kratos_config = yaml.safe_load(kratos_data.get("kratos.yaml", ""))
-if not isinstance(kratos_config, dict) or kratos_config.get("version") != "v1.1.0":
-    raise SystemExit("Kratos ConfigMap must contain a v1.1.0 kratos.yaml")
+kratos_source = kratos_data.get("kratos.yaml")
+if not isinstance(kratos_source, str):
+    raise SystemExit("Kratos ConfigMap is missing kratos.yaml")
+kratos_config = parse_yaml(kratos_source, "Kratos configuration")
+if kratos_config.get("version") != "v26.2.0":
+    raise SystemExit("Kratos ConfigMap must contain a v26.2.0 kratos.yaml")
+if "dsn" in kratos_config or "secrets" in kratos_config:
+    raise SystemExit("Kratos DSN and secrets must come from runtime environment settings")
+if "env://" in kratos_source:
+    raise SystemExit("Kratos ConfigMap must not contain literal environment-secret URIs")
 
-registration = kratos_config["selfservice"]["flows"]["registration"]
-hooks = registration["after"]["password"]["hooks"]
-original_hooks = copy.deepcopy(hooks)
+selfservice = mapping(kratos_config.get("selfservice"), "Kratos selfservice configuration")
+flows = mapping(selfservice.get("flows"), "Kratos selfservice flows")
+registration = mapping(flows.get("registration"), "Kratos registration flow")
+if registration.get("enabled") is not False or registration.get("style") != "profile_first":
+    raise SystemExit("Shared Kratos configuration must disable profile-first registration")
+methods = mapping(selfservice.get("methods"), "Kratos selfservice methods")
+password_method = mapping(methods.get("password"), "Kratos password method")
+if password_method.get("enabled") is not True:
+    raise SystemExit("Kratos password login must remain enabled")
+for flow_name in ("recovery", "verification"):
+    contact_flow = mapping(flows.get(flow_name), f"Kratos {flow_name} flow")
+    if contact_flow.get("enabled") is not True:
+        raise SystemExit(f"Kratos {flow_name} must remain enabled")
+registration_after = mapping(registration.get("after"), "Kratos registration after hooks")
+password_after = mapping(registration_after.get("password"), "Kratos password hooks")
+hooks = password_after.get("hooks")
+if not isinstance(hooks, list) or not all(isinstance(hook, Mapping) for hook in hooks):
+    raise SystemExit("Kratos password registration hooks must be a list of mappings")
 webhooks = [hook for hook in hooks if hook.get("hook") == "web_hook"]
-if len(webhooks) != 1:
-    raise SystemExit("Expected exactly one password registration web_hook")
-webhook = webhooks[0].get("config", {})
+session_hooks = [hook for hook in hooks if hook.get("hook") == "session"]
+if len(webhooks) != 1 or len(session_hooks) != 1:
+    raise SystemExit("Expected one password registration web_hook and one session hook")
+if hooks.index(webhooks[0]) >= hooks.index(session_hooks[0]):
+    raise SystemExit("Password registration web_hook must precede the session hook")
+webhook = mapping(webhooks[0].get("config"), "password registration web_hook config")
 if (
     webhook.get("method") != "POST"
     or webhook.get("url")
     != "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
 ):
     raise SystemExit("Password registration web_hook method or URL does not match the API")
-body = webhook.get("body", "")
+body = webhook.get("body")
 if not isinstance(body, str) or not body.startswith("base64://"):
     raise SystemExit("Password registration web_hook body must use base64://")
 try:
@@ -85,49 +165,201 @@ except (ValueError, UnicodeDecodeError) as error:
 if not jsonnet_source.strip():
     raise SystemExit("Password registration web_hook body is empty")
 
+serve = mapping(kratos_config.get("serve"), "Kratos serve configuration")
+public = mapping(serve.get("public"), "Kratos public serve configuration")
+if public.get("base_url") != "http://localhost:4433/":
+    raise SystemExit("Kratos must retain its loopback development public URL")
+cors = mapping(public.get("cors"), "Kratos CORS configuration")
+origins = cors.get("allowed_origins")
+if (
+    cors.get("enabled") is not True
+    or cors.get("allow_credentials") is not True
+    or not isinstance(origins, list)
+    or not origins
+    or not all(isinstance(origin, str) and origin != "*" for origin in origins)
+):
+    raise SystemExit("Kratos must use explicit credentialed browser origins")
+if selfservice.get("allowed_return_urls") != origins:
+    raise SystemExit("Kratos browser return allowlist must match its trusted origins")
+default_return = selfservice.get("default_browser_return_url")
+if default_return != f"{origins[0]}/":
+    raise SystemExit("Kratos default browser return must use the primary trusted origin")
+primary_origin = urlparse(str(origins[0]))
+if primary_origin.scheme not in {"http", "https"} or not primary_origin.netloc:
+    raise SystemExit("Kratos primary browser origin is malformed")
+ui_urls = {
+    "error": f"{origins[0]}/error",
+    "settings": f"{origins[0]}/settings",
+    "recovery": f"{origins[0]}/recovery",
+    "verification": f"{origins[0]}/verification",
+    "login": f"{origins[0]}/login",
+    "registration": f"{origins[0]}/registration",
+}
+for flow_name, expected_url in ui_urls.items():
+    flow = mapping(flows.get(flow_name), f"Kratos {flow_name} flow")
+    if flow.get("ui_url") != expected_url:
+        raise SystemExit(f"Kratos {flow_name} UI URL does not match its primary origin")
+logout = mapping(flows.get("logout"), "Kratos logout flow")
+logout_after = mapping(logout.get("after"), "Kratos logout after configuration")
+if logout_after.get("default_browser_return_url") != f"{origins[0]}/login":
+    raise SystemExit("Kratos logout must return to the primary login page")
+session = mapping(kratos_config.get("session"), "Kratos session configuration")
+cookie = mapping(session.get("cookie"), "Kratos cookie")
+# v26.2.0 has no boolean session.cookie.secure key; `serve --dev` drops the Secure flag.
+if "domain" in cookie or "secure" in cookie:
+    raise SystemExit("Local Kratos cookies must be host-only with no secure override")
+if cookie.get("same_site") != "Lax":
+    raise SystemExit("Local Kratos cookies must retain the Lax same-site policy")
+courier = mapping(kratos_config.get("courier"), "Kratos courier configuration")
+smtp = mapping(courier.get("smtp"), "Kratos SMTP configuration")
+if smtp.get("connection_uri") != "smtp://mailpit:1025/?disable_starttls=true":
+    raise SystemExit("Kratos courier must use the isolated private Mailpit service")
+
 identity_data = load_config_map(
     root / "k8s/kratos-identity-schema.yaml", "kratos-identity-schema"
 )
-identity_schema = identity_data.get("identity.schema.json")
-if not isinstance(identity_schema, str):
+identity_schema_source = identity_data.get("identity.schema.json")
+if not isinstance(identity_schema_source, str):
     raise SystemExit("Identity schema ConfigMap is missing identity.schema.json")
-json.loads(identity_schema)
+try:
+    identity_schema = json.loads(identity_schema_source)
+except json.JSONDecodeError as error:
+    raise SystemExit("Identity schema ConfigMap contains invalid JSON") from error
+schema = mapping(identity_schema, "identity schema")
+identity_config = mapping(kratos_config.get("identity"), "Kratos identity configuration")
+schemas = identity_config.get("schemas")
+if identity_config.get("default_schema_id") != "default" or not isinstance(schemas, list) or len(schemas) != 1:
+    raise SystemExit("Kratos must retain one default identity schema")
+schema_entry = mapping(schemas[0], "Kratos identity schema entry")
+if schema_entry.get("id") != "default" or schema_entry.get("url") != "file:///etc/config/identity.schema.json":
+    raise SystemExit("Kratos must load the default identity schema from its mounted file")
+traits_root = mapping(schema.get("properties"), "identity properties")
+traits = mapping(traits_root.get("traits"), "identity traits schema")
+trait_properties = mapping(traits.get("properties"), "identity trait properties")
+email = mapping(trait_properties.get("email"), "identity email trait")
+email_extensions = mapping(email.get("ory.sh/kratos"), "identity email extensions")
+credentials = mapping(email_extensions.get("credentials"), "identity email credentials")
+password_credential = mapping(credentials.get("password"), "identity password credential")
+if password_credential.get("identifier") is not True:
+    raise SystemExit("Identity email must remain the password identifier")
+if email_extensions.get("recovery") != {"via": "email"}:
+    raise SystemExit("Identity email must remain the recovery address")
+if email_extensions.get("verification") != {"via": "email"}:
+    raise SystemExit("Identity email must remain the verification address")
+required_traits = traits.get("required")
+if not isinstance(required_traits, list) or "email" not in required_traits:
+    raise SystemExit("Identity schema must require email")
+name = mapping(trait_properties.get("name"), "optional identity name trait")
+if "name" in required_traits or name.get("type") != "object":
+    raise SystemExit("Identity name must remain optional and structured")
+
+oathkeeper_data = load_config_map(root / "k8s/oathkeeper-config.yaml", "oathkeeper-config")
+oathkeeper_source = oathkeeper_data.get("config.yaml")
+if not isinstance(oathkeeper_source, str):
+    raise SystemExit("Oathkeeper ConfigMap is missing config.yaml")
+oathkeeper_config = parse_yaml(oathkeeper_source, "Oathkeeper configuration")
+serve_config = mapping(oathkeeper_config.get("serve"), "Oathkeeper serve configuration")
+proxy = mapping(serve_config.get("proxy"), "Oathkeeper proxy configuration")
+api = mapping(serve_config.get("api"), "Oathkeeper API configuration")
+if proxy.get("port") != 4455 or api.get("port") != 4456:
+    raise SystemExit("Oathkeeper must expose its private proxy and API ports")
+access_rules_config = mapping(oathkeeper_config.get("access_rules"), "Oathkeeper access rules configuration")
+if access_rules_config.get("repositories") != ["file:///etc/config/access-rules.yaml"]:
+    raise SystemExit("Oathkeeper must load the mounted access-rules.yaml")
+authenticators = mapping(oathkeeper_config.get("authenticators"), "Oathkeeper authenticators")
+cookie_session = mapping(authenticators.get("cookie_session"), "Oathkeeper cookie_session")
+cookie_session_config = mapping(cookie_session.get("config"), "Oathkeeper cookie_session config")
+if cookie_session_config.get("check_session_url") != "http://kratos:4433/sessions/whoami":
+    raise SystemExit("Oathkeeper must check sessions through the private Kratos service")
+authorizers = mapping(oathkeeper_config.get("authorizers"), "Oathkeeper authorizers")
+remote = mapping(authorizers.get("remote_json"), "Oathkeeper remote_json authorizer")
+remote_config = mapping(remote.get("config"), "Oathkeeper remote_json config")
+if remote_config.get("remote") != "http://fastapi-template:8000/_admin/internal/check-org-membership":
+    raise SystemExit("Oathkeeper membership endpoint must target the private API service")
+mutators = mapping(oathkeeper_config.get("mutators"), "Oathkeeper mutators")
+id_token = mapping(mutators.get("id_token"), "Oathkeeper id_token mutator")
+id_token_config = mapping(id_token.get("config"), "Oathkeeper id_token config")
+if id_token_config.get("jwks_url") != "file:///run/secrets/jwks.json":
+    raise SystemExit("Oathkeeper signing key must use the runtime secret mount")
+
+rules_data = load_config_map(root / "k8s/oathkeeper-rules.yaml", "oathkeeper-rules")
+rules_source = rules_data.get("access-rules.yaml")
+if not isinstance(rules_source, str):
+    raise SystemExit("Oathkeeper rules ConfigMap is missing access-rules.yaml")
+try:
+    parsed_rules = yaml.safe_load(rules_source)
+except yaml.YAMLError as error:
+    raise SystemExit("Oathkeeper access rules contain invalid YAML") from error
+if not isinstance(parsed_rules, list) or not parsed_rules:
+    raise SystemExit("Oathkeeper access rules must be a non-empty list")
+expected_rule_ids = {
+    "public:health",
+    "public:ping",
+    "public:docs",
+    "public:openapi",
+    "admin:block-external",
+    "authenticated:api",
+}
+rule_ids = [rule.get("id") for rule in parsed_rules if isinstance(rule, Mapping)]
+if (
+    len(rule_ids) != len(parsed_rules)
+    or not all(isinstance(rule_id, str) for rule_id in rule_ids)
+    or set(rule_ids) != expected_rule_ids
+    or len(set(rule_ids)) != len(rule_ids)
+):
+    raise SystemExit("Oathkeeper rules must contain the complete unique reference rule inventory")
+for rule in parsed_rules:
+    rule_map = mapping(rule, "Oathkeeper access rule")
+    upstream = rule_map.get("upstream")
+    if upstream is not None:
+        upstream_url = mapping(upstream, "Oathkeeper upstream").get("url")
+        if upstream_url != "http://fastapi-template:8000":
+            raise SystemExit("Oathkeeper upstream must use the private API service port")
+    for name, configured in (
+        ("authenticator", authenticators),
+        ("authorizer", authorizers),
+        ("mutator", mutators),
+    ):
+        if name == "authorizer":
+            authorizer = rule_map.get("authorizer")
+            handlers = [authorizer] if authorizer is not None else []
+        else:
+            handlers = rule_map.get(f"{name}s")
+        if not isinstance(handlers, list):
+            raise SystemExit(f"Oathkeeper rule {name} handlers must be a list")
+        for handler in handlers:
+            handler_map = mapping(handler, f"Oathkeeper {name} handler")
+            key = handler_map.get("handler")
+            if not isinstance(key, str) or key not in configured:
+                raise SystemExit(f"Oathkeeper rule refers to an unknown {name} handler")
+            if mapping(configured[key], f"Oathkeeper {name} definition").get("enabled") is not True:
+                raise SystemExit(f"Oathkeeper {name} handler is disabled")
+admin_rule = next(rule for rule in parsed_rules if rule["id"] == "admin:block-external")
+if mapping(admin_rule.get("authorizer"), "Oathkeeper admin authorizer").get("handler") != "deny":
+    raise SystemExit("Oathkeeper administrative deny rule must stay enabled")
 
 postgres_data = load_config_map(root / "k8s/postgres-init-configmap.yaml", "postgres-init")
 postgres_init = postgres_data.get("init.sql")
 if not isinstance(postgres_init, str) or "CREATE DATABASE kratos" not in postgres_init:
     raise SystemExit("Postgres init ConfigMap must create the Kratos database")
 
-app_origin = f"http://127.0.0.1:{port}"
-ui_origin = "http://127.0.0.1:3000"
-kratos_config["serve"]["public"]["base_url"] = f"{app_origin}/"
-kratos_config["serve"]["public"]["cors"]["allowed_origins"] = [ui_origin]
-kratos_config["serve"]["admin"]["base_url"] = "http://kratos:4434"
-kratos_config["selfservice"]["default_browser_return_url"] = f"{ui_origin}/"
-kratos_config["selfservice"]["allowed_return_urls"] = [ui_origin]
-flows = kratos_config["selfservice"]["flows"]
-for flow_name, page in (
-    ("error", "error"),
-    ("settings", "settings"),
-    ("login", "login"),
-    ("registration", "register"),
-    ("recovery", "recovery"),
-    ("verification", "verification"),
-):
-    if "ui_url" in flows.get(flow_name, {}):
-        flows[flow_name]["ui_url"] = f"{ui_origin}/{page}"
-for flow_name in ("recovery", "verification"):
-    flows[flow_name]["enabled"] = False
-flows["logout"]["after"]["default_browser_return_url"] = f"{ui_origin}/login"
-password_config = kratos_config["selfservice"]["methods"]["password"].setdefault(
-    "config", {}
-)
+kratos_config = dict(kratos_config)
+serve = dict(serve)
+public = dict(public)
+# localhost, not 127.0.0.1: browser cookies must be same-site with the UI origin.
+public["base_url"] = f"http://localhost:{port}/"
+serve["public"] = public
+admin = mapping(serve.get("admin"), "Kratos admin serve configuration")
+serve["admin"] = {**admin, "base_url": "http://kratos:4434"}
+kratos_config["serve"] = serve
+password_methods = mapping(selfservice.get("methods"), "Kratos methods")
+password_method = mapping(password_methods.get("password"), "Kratos password method")
+password_config = dict(mapping(password_method.get("config", {}), "Kratos password config"))
 password_config["haveibeenpwned_enabled"] = False
-kratos_config["session"]["cookie"]["domain"] = "127.0.0.1"
-# The courier block stays: Kratos v1.1.0 rejects a config without
-# courier.smtp.connection_uri. No courier runs here, so no mail is sent.
-if hooks != original_hooks:
-    raise SystemExit("Local Kratos preparation changed the password hook list")
+password_method = {**password_method, "config": password_config}
+selfservice = dict(selfservice)
+selfservice["methods"] = {**password_methods, "password": password_method}
+kratos_config["selfservice"] = selfservice
 
 packages = [
     path
@@ -138,51 +370,19 @@ packages = [
 ]
 if len(packages) != 1 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", packages[0].name):
     raise SystemExit("Expected exactly one importable application package at project root")
+compose_source = yaml.safe_load((root / "compose.kratos.yaml").read_text(encoding="utf-8"))
+compose_services = mapping(mapping(compose_source, "Compose file").get("services"), "Compose services")
+app_service = mapping(compose_services.get("fastapi-template"), "Compose application service")
+app_environment = mapping(app_service.get("environment"), "Compose application environment")
+if app_environment.get("PROJECT_SLUG") != packages[0].name:
+    raise SystemExit("Compose PROJECT_SLUG must name the application package")
 
-dsn = "postgres://app:app@postgres:5432/kratos?sslmode=disable"
-kratos_env = config_dir / "kratos.env"
-if kratos_env.exists() or kratos_env.is_symlink():
-    if kratos_env.is_symlink() or not kratos_env.is_file():
-        raise SystemExit("Kratos environment file must be a regular file")
-    values: dict[str, str] = {}
-    for line in kratos_env.read_text(encoding="utf-8").splitlines():
-        key, separator, value = line.partition("=")
-        if not separator or key in values:
-            raise SystemExit("Kratos environment file is malformed")
-        values[key] = value
-    if (
-        set(values) != {"DSN", "SECRETS_COOKIE", "SECRETS_CIPHER"}
-        or values["DSN"] != dsn
-        or not re.fullmatch(r"[A-Za-z0-9_-]{43}", values["SECRETS_COOKIE"])
-        or not re.fullmatch(r"[A-Za-z0-9_-]{32}", values["SECRETS_CIPHER"])
-    ):
-        raise SystemExit("Kratos environment file is incomplete or invalid")
-    kratos_env.chmod(0o600)
-else:
-    cookie_secret = secrets.token_urlsafe(32)
-    cipher_secret = secrets.token_urlsafe(24)
-    write_output(
-        kratos_env,
-        f"DSN={dsn}\nSECRETS_COOKIE={cookie_secret}\nSECRETS_CIPHER={cipher_secret}\n",
-    )
-
-write_output(
-    config_dir / "app.env",
-    "DATABASE_URL=postgresql+psycopg://app:app@postgres:5432/app\n"
-    f"PROJECT_SLUG={packages[0].name}\n",
-)
-# Bind-mounted files are read by non-root container users; the 0700 directory
-# still keeps other host users out.
-write_output(
-    config_dir / "kratos.yaml",
-    yaml.safe_dump(kratos_config, sort_keys=False),
-    mode=0o644,
-)
-write_output(
-    config_dir / "identity.schema.json",
-    identity_schema.rstrip() + "\n",
-    mode=0o644,
-)
+write_output(config_dir / "kratos.yaml", yaml.safe_dump(kratos_config, sort_keys=False))
+write_output(config_dir / "kratos.json", json.dumps(kratos_config, indent=2) + "\n")
+write_output(config_dir / "identity.schema.json", json.dumps(identity_schema, indent=2) + "\n")
+write_output(config_dir / "oathkeeper.yaml", oathkeeper_source, mode=0o644)
+write_output(config_dir / "access-rules.yaml", rules_source, mode=0o644)
+write_output(config_dir / "access-rules.json", json.dumps(parsed_rules, indent=2) + "\n")
 write_output(config_dir / "init.sql", postgres_init.rstrip() + "\n", mode=0o644)
-print(f"Prepared local Kratos config in {config_dir}")
+print(f"Prepared validated Ory configs in {config_dir}")
 PY

@@ -20,7 +20,7 @@ data:
       cookie_session:
         enabled: true
         config:
-          check_session_url: http://kratos-public/sessions/whoami
+          check_session_url: http://kratos:4433/sessions/whoami
           preserve_path: true
           extra_from: "@this"
           subject_from: "identity.id"
@@ -40,7 +40,7 @@ data:
       remote_json:
         enabled: true
         config:
-          remote: http://fastapi-template/_admin/internal/check-org-membership
+          remote: http://fastapi-template:8000/_admin/internal/check-org-membership
           forward_response_headers_to_upstream: []
           payload: |
             {
@@ -56,7 +56,7 @@ data:
         enabled: true
         config:
           issuer_url: http://oathkeeper:4456/
-          jwks_url: file:///etc/secrets/jwks.json
+          jwks_url: file:///run/secrets/jwks.json
           ttl: 300s
           claims: |
             {

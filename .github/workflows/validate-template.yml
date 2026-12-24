@@ -23,6 +23,7 @@ on:
       - 'CONFIGURATION-GUIDE.md'
       - 'GETTING-STARTED.md'
       - 'README.md'
+      - 'compose.kratos.yaml'
       - '{{_copier_conf.answers_file}}'
       - '.github/workflows/validate-template.yml'
       - '.github/workflows/skill-drift.yml'
@@ -30,6 +31,8 @@ on:
       - 'dotenv.example'
       - 'docs/architecture.rst'
       - 'docs/copier_auth_configuration.md'
+      - 'docs/configuration.rst'
+      - 'docs/DEPLOYMENT.md'
       - 'tests/test_tasks.py'
       - 'tests/test_skill_collisions.py'
       - 'tests/test_skill_drift.py'
@@ -42,6 +45,14 @@ on:
       - 'scripts/export-openapi.sh'
       - 'scripts/templatize.sh'
       - 'scripts/template_profiles.py'
+      - 'scripts/prepare-kratos.sh'
+      - 'scripts/ory_flows.py'
+      - 'scripts/test-kratos.sh'
+      - 'k8s/kratos-config.yaml'
+      - 'k8s/kratos-identity-schema.yaml'
+      - 'k8s/oathkeeper-config.yaml'
+      - 'k8s/oathkeeper-rules.yaml'
+      - 'k8s/postgres-init-configmap.yaml'
       - 'scripts/start.sh'
       - 'fastapi_template/**'
       - 'pyproject.toml'
@@ -1274,7 +1285,7 @@ jobs:
       - name: Build Docker image
         run: cd "$GENERATED_PROJECT_DIR" && docker build -t test:latest .
 
-      - name: Exercise local Kratos registration
+      - name: Validate generated Ory stack and registration flows
         if: matrix.name == 'auth-ory'
         run: |
           set -euo pipefail

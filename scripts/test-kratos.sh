@@ -6,201 +6,401 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$PROJECT_ROOT"
 
-project="kratos-test-$$"
-export KRATOS_PORT="${KRATOS_PORT:-4433}"
-export FASTAPI_IMAGE="kratos-test-$$:local"
-if [[ ! "$KRATOS_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( KRATOS_PORT > 65535 )); then
-  echo "KRATOS_PORT must be an integer from 1 to 65535" >&2
-  exit 2
-fi
-config_dir="$(mktemp -d "${TMPDIR:-/tmp}/kratos-config.XXXXXX")"
-export KRATOS_CONFIG_DIR="$config_dir"
-compose=(docker compose --project-name "$project" --file "$PROJECT_ROOT/compose.kratos.yaml")
+compose=()
 compose_started=false
+project=""
+config_dir=""
+image_name=""
+compose_override=""
+registration_prefix=""
 
 report_services() {
-  "${compose[@]}" ps --all >&2 || true
+  # Not the array-length form: its brace-hash opens a Jinja comment when rendering.
+  if [[ -n "${compose[*]-}" ]]; then
+    "${compose[@]}" ps --all >&2 || true
+  fi
 }
 
-cleanup() {
-  local status=$?
+cleanup_current() {
+  local exit_status=$?
   trap - EXIT INT TERM
-  if [[ "$compose_started" == true ]] && ! "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1; then
-    echo "Compose cleanup failed for project $project" >&2
-    [[ "$status" -ne 0 ]] || status=1
+  if [[ "$compose_started" == true ]]; then
+    "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || {
+      echo "Compose cleanup failed for project $project" >&2
+      ((exit_status != 0)) || exit_status=1
+    }
   fi
-  if docker image inspect "$FASTAPI_IMAGE" >/dev/null 2>&1 \
-    && ! docker image rm "$FASTAPI_IMAGE" >/dev/null 2>&1; then
-    echo "Image cleanup failed for $FASTAPI_IMAGE" >&2
-    [[ "$status" -ne 0 ]] || status=1
+  if [[ -n "$image_name" ]] && docker image inspect "$image_name" >/dev/null 2>&1; then
+    docker image rm "$image_name" >/dev/null 2>&1 || {
+      echo "Image cleanup failed for project $project" >&2
+      ((exit_status != 0)) || exit_status=1
+    }
   fi
-  rm -rf -- "$config_dir"
-  exit "$status"
+  if [[ -n "$config_dir" ]]; then
+    rm -rf -- "$config_dir"
+  fi
+  if [[ -n "$compose_override" ]]; then
+    rm -f -- "$compose_override"
+  fi
+  exit "$exit_status"
 }
-trap cleanup EXIT
+trap cleanup_current EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-"$PROJECT_ROOT/scripts/prepare-kratos.sh"
-"${compose[@]}" config --quiet
-compose_started=true
-if ! "${compose[@]}" up --build --detach; then
-  echo "Compose startup failed for project $project" >&2
-  report_services
-  exit 1
-fi
-
-request_status() {
-  local output_file="$1"
-  shift
-  local status
-  status="$(curl --connect-timeout 2 --max-time 15 --silent --output "$output_file" \
-    --write-out '%{http_code}' "$@" 2>/dev/null)" || status=000
-  printf '%s' "$status"
+generate_port() {
+  python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
 }
 
-wait_for_http() {
-  local service="$1"
-  local url="$2"
-  local body="$3"
-  local status=000
-  for ((attempt = 1; attempt <= 60; attempt++)); do
-    status="$(request_status "$body" --header 'Accept: application/json' "$url")"
-    [[ "$status" == 200 ]] && return 0
+new_project() {
+  local label="$1"
+  local suffix
+  suffix="${label}-$$-${RANDOM}"
+  project="ory-${suffix}"
+  image_name="ory-${suffix}:local"
+  export FASTAPI_IMAGE="$image_name"
+  export KRATOS_PORT="$(generate_port)"
+  export KRATOS_CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ory-config.XXXXXX")"
+  config_dir="$KRATOS_CONFIG_DIR"
+  chmod 700 "$config_dir"
+  export POSTGRES_USER="ory_reference"
+  export POSTGRES_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
+  export SECRETS_COOKIE="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
+  export SECRETS_CIPHER="$(python3 -c 'import secrets; print(secrets.token_hex(16), end="")')"
+  export TEST_LOGIN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
+  export ORY_TEST_PREFIX="$(python3 -c 'import secrets; print(secrets.token_hex(5), end="")')"
+  registration_prefix="$ORY_TEST_PREFIX"
+  export OATHKEEPER_JWKS="$(uv run --project "$PROJECT_ROOT" python "$PROJECT_ROOT/scripts/ory_flows.py" jwks)"
+  compose=(docker compose --project-name "$project" --file "$PROJECT_ROOT/compose.kratos.yaml")
+  compose_started=false
+  compose_override=""
+  "$PROJECT_ROOT/scripts/prepare-kratos.sh"
+}
+
+write_registration_override() {
+  compose_override="$config_dir/registration-test.override.yaml"
+  cat > "$compose_override" <<'YAML'
+services:
+  kratos:
+    environment:
+      SELFSERVICE_FLOWS_REGISTRATION_ENABLED: "true"
+YAML
+  compose+=(--file "$compose_override")
+}
+
+run_helper() {
+  local mode="$1"
+  local expected="${2:-}"
+  local helper_command=("${compose[@]}" exec -T -e "ORY_TEST_PREFIX=$registration_prefix")
+  if [[ -n "$expected" ]]; then
+    helper_command+=(-e "ORY_EXPECTED_IDENTITIES=$expected")
+  fi
+  if [[ "$mode" == ready || "$mode" == oathkeeper-alive ]]; then
+    "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_flows.py "$mode"
+  else
+    helper_command+=(--interactive)
+    "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_flows.py "$mode" \
+      <<< "$TEST_LOGIN_PASSWORD"
+  fi
+}
+
+wait_until_ready() {
+  local output=""
+  for ((attempt = 1; attempt <= 90; attempt++)); do
+    if output="$(run_helper ready 2>&1)"; then
+      printf '%s\n' "$output"
+      return 0
+    fi
     sleep 1
   done
-  echo "$service readiness failed (HTTP status $status)" >&2
+  echo "Generated Ory services did not pass bounded readiness checks" >&2
+  # Helper failures are fixed assertion messages, never runtime values.
+  tail -n 3 <<< "$output" >&2
   report_services
   return 1
 }
 
-kratos_url="http://127.0.0.1:${KRATOS_PORT}"
-api_status=000
-for ((attempt = 1; attempt <= 60; attempt++)); do
-  if api_status="$("${compose[@]}" exec -T fastapi-template /app/.venv/bin/python -c '
-from urllib.error import HTTPError
-from urllib.request import urlopen
-
-try:
-    with urlopen("http://127.0.0.1:8000/health", timeout=2) as response:
-        print(response.status)
-except HTTPError as error:
-    print(error.code)
-except OSError:
-    print("000")
-' 2>/dev/null)"; then
-    [[ "$api_status" == 200 ]] && break
-  else
-    api_status=000
-  fi
-  if (( attempt == 60 )); then
-    echo "FastAPI readiness failed (HTTP status $api_status)" >&2
+assert_migrations_succeeded() {
+  local records
+  records="$("${compose[@]}" ps --all --format json | jq -s -c '.')" || {
+    echo "Could not inspect generated migration service results" >&2
     report_services
-    exit 1
+    return 1
+  }
+  for service in app-migrate kratos-migrate; do
+    if ! jq -e --arg service "$service" \
+      'any(.[]; .Service == $service and ((.ExitCode // -1) == 0) and (.State == "exited"))' \
+      <<< "$records" >/dev/null; then
+      echo "Generated $service did not exit successfully" >&2
+      report_services
+      return 1
+    fi
+  done
+}
+
+# Oathkeeper v26.2.0 serves no HTTP version route, so ask the running binary.
+assert_oathkeeper_version() {
+  local output
+  output="$("${compose[@]}" exec -T oathkeeper oathkeeper version)" || return 1
+  if ! grep -Eq '(^|[[:space:]])v26\.2\.0([[:space:]]|$)' <<< "$output"; then
+    echo "Running Oathkeeper is not v26.2.0: $output" >&2
+    return 1
   fi
-  sleep 1
-done
+}
 
-wait_for_http "Kratos" "$kratos_url/self-service/registration/api" "$config_dir/kratos-health.json"
-
-register_identity() {
-  local email="$1"
-  local first_name="$2"
-  local last_name="$3"
-  local expected_name="$4"
-  local flow_file="$config_dir/registration-flow.json"
-  local request_file="$config_dir/registration-request.json"
-  local password_file="$config_dir/registration-password"
-  local response_file="$config_dir/registration-response.json"
-  local flow_id status identity_id database_result query
-
-  status="$(request_status "$flow_file" --header 'Accept: application/json' \
-    "$kratos_url/self-service/registration/api")"
-  if [[ "$status" != 200 ]]; then
-    echo "Kratos registration flow initialization failed (HTTP status $status)" >&2
+compose_up() {
+  compose_started=true
+  if ! "${compose[@]}" config --quiet; then
+    echo "Generated Ory Compose configuration is invalid" >&2
+    return 1
+  fi
+  if ! "${compose[@]}" up --build --detach; then
+    echo "Generated Ory stack failed to start for project $project" >&2
     report_services
     return 1
   fi
-  if ! flow_id="$(jq -er '.id | strings' "$flow_file" 2>/dev/null)"; then
-    echo "Kratos registration flow missing ID (HTTP status $status)" >&2
-    return 1
-  fi
-  [[ "$flow_id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || {
-    echo "Kratos returned an invalid registration flow ID (HTTP status $status)" >&2
-    return 1
-  }
+  assert_migrations_succeeded
+  wait_until_ready
+  assert_oathkeeper_version
+}
 
-  python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' > "$password_file"
-  python3 -c '
-import json
-import sys
-
-email, first_name, last_name = sys.argv[1:]
-password = sys.stdin.read()
-payload = {"method": "password", "password": password, "traits.email": email}
-if first_name and last_name:
-    payload["traits.name.first"] = first_name
-    payload["traits.name.last"] = last_name
-print(json.dumps(payload))
-' "$email" "$first_name" "$last_name" < "$password_file" > "$request_file"
-
-  status="$(request_status "$response_file" --header 'Accept: application/json' \
-    --header 'Content-Type: application/json' --request POST \
-    --data-binary "@$request_file" \
-    "$kratos_url/self-service/registration?flow=$flow_id")"
-  if [[ "$status" != 200 ]]; then
-    echo "Kratos registration failed (HTTP status $status)" >&2
+compose_restart() {
+  if ! "${compose[@]}" down --remove-orphans; then
+    echo "Could not stop generated services for project $project" >&2
     report_services
     return 1
   fi
-  jq -e '.session_token | strings | length > 0' "$response_file" >/dev/null || {
-    echo "Kratos registration response missing session token (HTTP status $status)" >&2
+  if ! "${compose[@]}" up --detach; then
+    echo "Could not recreate generated services for project $project" >&2
+    report_services
     return 1
-  }
-  identity_id="$(jq -er '(.identity.id // .session.identity.id) | strings' "$response_file")" || {
-    echo "Kratos registration response missing identity UUID (HTTP status $status)" >&2
-    return 1
-  }
-  [[ "$identity_id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || {
-    echo "Kratos registration returned an invalid identity UUID (HTTP status $status)" >&2
-    return 1
-  }
+  fi
+  assert_migrations_succeeded
+  wait_until_ready
+  assert_oathkeeper_version
+}
 
-  query="SELECT json_build_object(
+assert_empty_rules_fail_gate() {
+  local rules_file="$config_dir/access-rules.yaml"
+  local original_rules negative_output
+  original_rules="$(<"$rules_file")"
+  if ! "${compose[@]}" stop oathkeeper >/dev/null; then
+    echo "Could not stop the generated Oathkeeper service for its negative rule check" >&2
+    report_services
+    return 1
+  fi
+  printf '[]\n' > "$rules_file"
+  if ! "${compose[@]}" up --detach --no-deps oathkeeper; then
+    echo "Could not start Oathkeeper with the disposable empty rule set" >&2
+    report_services
+    printf '%s\n' "$original_rules" > "$rules_file"
+    return 1
+  fi
+  # The gate must fail because of the rules, not because nothing is listening yet.
+  local alive=false
+  for ((attempt = 1; attempt <= 30; attempt++)); do
+    if run_helper oathkeeper-alive >/dev/null 2>&1; then
+      alive=true
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$alive" != true ]]; then
+    printf '%s\n' "$original_rules" > "$rules_file"
+    echo "Oathkeeper did not start listening with the disposable empty rule set" >&2
+    report_services
+    return 1
+  fi
+  if negative_output="$(run_helper ready 2>&1)"; then
+    printf '%s\n' "$original_rules" > "$rules_file"
+    echo "Oathkeeper readiness accepted an empty access-rule set" >&2
+    return 1
+  fi
+  if [[ "$negative_output" != *"Oathkeeper loaded zero access rules"* ]]; then
+    printf '%s\n' "$original_rules" > "$rules_file"
+    echo "Empty access-rule check failed for another reason: $negative_output" >&2
+    return 1
+  fi
+  printf '%s\n' "$original_rules" > "$rules_file"
+  if ! "${compose[@]}" restart oathkeeper; then
+    echo "Oathkeeper did not recover after restoring the validated access rules" >&2
+    report_services
+    return 1
+  fi
+  wait_until_ready >/dev/null
+}
+
+app_user_count() {
+  "${compose[@]}" exec -T postgres psql -X -qAt -U "$POSTGRES_USER" -d app \
+    -c 'SELECT count(*) FROM app_user;'
+}
+
+assert_no_app_users() {
+  local count
+  count="$(app_user_count)" || return 1
+  if [[ "$count" != 0 ]]; then
+    echo "Ory flows unexpectedly wrote $count application users" >&2
+    return 1
+  fi
+}
+
+identity_database_record() {
+  local identity_id="$1"
+  local record_query
+  record_query="SELECT json_build_object(
     'user_count', count(DISTINCT u.id),
-    'emails', COALESCE(json_agg(DISTINCT u.email), '[]'::json),
-    'names', COALESCE(json_agg(DISTINCT u.name), '[]'::json),
     'owner_membership_count', count(DISTINCT m.id),
-    'organization_count', count(DISTINCT o.id)
+    'organization_count', count(DISTINCT o.id),
+    'user_name', min(u.name),
+    'mapping', COALESCE(json_agg(DISTINCT jsonb_build_object(
+      'user_id', u.id,
+      'membership_id', m.id,
+      'organization_id', o.id
+    )) FILTER (WHERE u.id IS NOT NULL), '[]'::json)
   )
   FROM app_user AS u
   LEFT JOIN membership AS m ON m.user_id = u.id AND m.role = 'owner'
   LEFT JOIN organization AS o ON o.id = m.organization_id
   WHERE u.kratos_identity_id = :'identity_id';"
-  if ! database_result="$("${compose[@]}" exec -T postgres psql -X -qAt \
-    --username app --dbname app --set ON_ERROR_STOP=1 --set "identity_id=$identity_id" <<< "$query")"; then
-    echo "Application database query failed for Kratos registration" >&2
-    report_services
-    return 1
-  fi
-  if ! jq -e --arg email "$email" --arg name "$expected_name" \
-    '.user_count == 1 and .emails == [$email] and .names == [$name]
-    and .owner_membership_count == 1 and .organization_count == 1' \
-    <<< "$database_result" >/dev/null; then
-    echo "Application database did not contain the expected owner registration" >&2
-    return 1
-  fi
+  # psql interpolates variables only in scripts read from stdin, not in -c.
+  "${compose[@]}" exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d app \
+    -v "identity_id=$identity_id" <<< "$record_query"
 }
 
-email_prefix="kratos-$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
-register_identity "$email_prefix-named@example.com" "Kratos" "Tester" "Kratos Tester"
-register_identity "$email_prefix-fallback@example.com" "" "" "$email_prefix-fallback"
+assert_registration_rows() {
+  local identities="$1"
+  local wanted_suffix identity_id expected_name record
+  for wanted_suffix in named no-name; do
+    identity_id="$(jq -er --arg suffix "-$wanted_suffix@example.com" \
+      '.[] | select(.email | endswith($suffix)) | .id' <<< "$identities")" || {
+      echo "Missing successful $wanted_suffix identity from generated registration result" >&2
+      return 1
+    }
+    if [[ "$wanted_suffix" == named ]]; then
+      expected_name="Synthetic Named"
+    else
+      expected_name="${registration_prefix}-no-name"
+    fi
+    record="$(identity_database_record "$identity_id")" || return 1
+    jq -e --arg name "$expected_name" \
+      '.user_count == 1 and .owner_membership_count == 1 and .organization_count == 1 and .user_name == $name and (.mapping | length == 1)' \
+      <<< "$record" >/dev/null || {
+      echo "Registration webhook data for a synthetic identity did not match expected owner mapping" >&2
+      return 1
+    }
+  done
+}
 
-"${compose[@]}" down --remove-orphans
-compose_started=true
-if ! "${compose[@]}" up --detach; then
-  echo "Compose second startup failed for project $project" >&2
-  report_services
+database_snapshot() {
+  local identities="$1"
+  local combined='[]'
+  local identity_id record
+  while IFS= read -r identity_id; do
+    [[ -n "$identity_id" ]] || continue
+    record="$(identity_database_record "$identity_id")" || return 1
+    if ! jq -e '.user_count == 1 and .owner_membership_count == 1 and .organization_count == 1 and (.mapping | length == 1)' \
+      <<< "$record" >/dev/null; then
+      echo "Generated app database lacks one user, owner membership, and organization for an identity" >&2
+      return 1
+    fi
+    combined="$(jq -c --argjson record "$record" '. + [$record]' <<< "$combined")"
+  done < <(jq -r '.[] | select(.email | endswith("-named@example.com") or endswith("-no-name@example.com")) | .id' <<< "$identities")
+  if ! jq -e 'length == 2' <<< "$combined" >/dev/null; then
+    echo "Expected database records for both registered identities" >&2
+    return 1
+  fi
+  printf '%s\n' "$combined"
+}
+
+assert_no_secret_artifacts() {
+  local helper_outputs
+  helper_outputs="${shared_result:-}${shared_restart:-}${duplicate_result:-}${registration_result:-}${registration_restart_result:-}"
+  CHECK_ORY_OUTPUTS="$helper_outputs" python3 - "$PROJECT_ROOT" "$config_dir" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+canaries = [
+    os.environ.get("POSTGRES_PASSWORD", ""),
+    os.environ.get("SECRETS_COOKIE", ""),
+    os.environ.get("SECRETS_CIPHER", ""),
+    os.environ.get("TEST_LOGIN_PASSWORD", ""),
+    os.environ.get("OATHKEEPER_JWKS", ""),
+]
+canaries = [value.encode() for value in canaries if value]
+outputs = os.environ.get("CHECK_ORY_OUTPUTS", "").encode()
+for root in (Path(sys.argv[1]), Path(sys.argv[2])):
+    for path in root.rglob("*"):
+        if not path.is_file() or path.is_symlink() or any(
+            part in {".git", ".venv", ".cw", "__pycache__"} for part in path.relative_to(root).parts
+        ):
+            continue
+        try:
+            content = path.read_bytes()
+        except OSError:
+            raise SystemExit("Could not inspect generated Ory output for secret canaries")
+        if any(secret in content for secret in canaries):
+            raise SystemExit("A runtime secret appeared in generated Ory files")
+if any(secret in outputs for secret in canaries):
+    raise SystemExit("A runtime secret appeared in generated Ory test output")
+PY
+}
+
+new_project shared
+compose_up
+assert_empty_rules_fail_gate
+shared_result="$(run_helper shared)"
+shared_identities="$(jq -ce '.identities' <<< "$shared_result")"
+assert_no_app_users
+shared_count="$(jq -er 'length' <<< "$shared_identities")"
+if [[ "$shared_count" != 3 ]]; then
+  echo "Shared Ory profile did not retain named, unnamed, and inactive identities" >&2
   exit 1
 fi
-wait_for_http "Kratos after restart" "$kratos_url/self-service/registration/api" "$config_dir/kratos-restart.json"
+shared_database_before="$(app_user_count)"
+compose_restart
+shared_restart="$(run_helper shared-restart "$shared_identities")"
+[[ "$(jq -ce '.identities' <<< "$shared_restart")" == "$shared_identities" ]] || {
+  echo "Shared Ory identity snapshot changed after restart" >&2
+  exit 1
+}
+[[ "$(app_user_count)" == "$shared_database_before" ]] || {
+  echo "Shared Ory application database changed after restart" >&2
+  exit 1
+}
+# Scan now: the next project replaces every secret and this config directory goes away.
+assert_no_secret_artifacts
+"${compose[@]}" down --volumes --remove-orphans
+compose_started=false
+docker image rm "$image_name" >/dev/null
+rm -rf -- "$config_dir"
+config_dir=""
+
+new_project registration
+write_registration_override
+compose_up
+duplicate_result="$(run_helper registration-duplicate)"
+duplicate_identities="$(jq -ce '.identities' <<< "$duplicate_result")"
+[[ "$(jq -er 'length' <<< "$duplicate_identities")" == 1 ]] || {
+  echo "Isolated registration project did not retain only its inactive baseline identity" >&2
+  exit 1
+}
+assert_no_app_users
+registration_result="$(run_helper registration)"
+registration_identities="$(jq -ce '.identities' <<< "$registration_result")"
+assert_registration_rows "$registration_identities"
+registration_database_before="$(database_snapshot "$registration_identities")"
+compose_restart
+registration_restart_result="$(run_helper registration-restart "$registration_identities")"
+[[ "$(jq -ce '.identities' <<< "$registration_restart_result")" == "$registration_identities" ]] || {
+  echo "Isolated registration identity snapshot changed after restart" >&2
+  exit 1
+}
+registration_database_after="$(database_snapshot "$registration_identities")"
+[[ "$registration_database_after" == "$registration_database_before" ]] || {
+  echo "Registration webhook mappings changed after restart" >&2
+  exit 1
+}
+assert_no_secret_artifacts
+
+echo "Generated Ory stack validation passed for default and isolated registration profiles"
