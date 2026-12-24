@@ -316,10 +316,10 @@ Pass the callable and arguments separately so `to_thread` can run the call in a 
 without blocking the event loop.
 
 Ask the user before switching to plain `def` when blocking work happens outside the handler or
-cannot safely run in a worker thread. The per-route SlowAPI wrapper in
-[`main.py`](fastapi_template/main.py#L265) blocks on Redis before the handler body, so offloading
-inside the handler cannot protect the event loop. Describe the constraint and ask before adding a
-similar exception.
+cannot safely run in a worker thread. The per-route SlowAPI wrapper blocks on Redis before the
+handler body, so offloading inside the handler cannot protect the event loop; see the comment above
+`_route_limit` in [`main.py`](fastapi_template/main.py). Describe the constraint and ask before
+adding a similar exception.
 
 ### DevSpace Abstraction Layer
 
