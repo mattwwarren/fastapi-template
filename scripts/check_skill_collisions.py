@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-import yaml
+# Loaded at run time: the hook supplies PyYAML, and generated projects have no stubs for mypy.
+yaml = importlib.import_module("yaml")
 
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 PACKAGE_ROW = re.compile(r"- `(?P<name>[a-z0-9]+(?:-[a-z0-9]+)*)/` from .+")
