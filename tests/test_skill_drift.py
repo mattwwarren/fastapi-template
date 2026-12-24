@@ -368,6 +368,27 @@ def test_discover_drift_writes_a_patch_that_publication_accepts(
     assert set(drift.prepare_publication(checkout, patch_path)) == expected
 
 
+def test_discover_includes_gitignored_skill_files_but_not_bytecode(
+    upstream: Upstream,
+    fake_upstream: FakeUpstreamFactory,
+    tmp_path: Path,
+) -> None:
+    (upstream.repo / ".gitignore").write_text(".env.*\n__pycache__/\n", encoding="utf-8")
+    commit_all(upstream.repo)
+    references = upstream.incoming / "fastapi" / "references"
+    (references / ".env.example").write_text("EXAMPLE=1\n", encoding="utf-8")
+    cache = references / "__pycache__"
+    cache.mkdir()
+    (cache / "example.cpython-314.pyc").write_bytes(b"bytecode")
+    patch_path = tmp_path / "drift.patch"
+
+    drifted, _ = discover_into(upstream, fake_upstream, patch_path)
+
+    assert drifted is True
+    checkout = publication_clone(upstream.repo, tmp_path)
+    assert drift.prepare_publication(checkout, patch_path) == [".claude/skills/fastapi/references/.env.example"]
+
+
 def test_discover_patch_preserves_non_utf8_reference_bytes(
     upstream: Upstream,
     fake_upstream: FakeUpstreamFactory,
@@ -449,7 +470,7 @@ def test_scoped_diff_error_is_not_treated_as_drift(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(drift, "run_command", failed_diff)
 
     with pytest.raises(drift.DriftError, match="scoped git diff failed"):
-        drift.git_diff_code(tmp_path)
+        drift.git_diff_code(tmp_path, ["fastapi"])
 
 
 def test_inventory_grammar_is_the_collision_checkers_and_needs_no_pyyaml() -> None:

@@ -404,14 +404,16 @@ def set_github_output(name: str, value: str) -> None:
             output.write(f"{name}={value}\n")
 
 
-def git_diff_code(root: Path) -> int:
+def git_diff_code(root: Path, skill_names: Sequence[str]) -> int:
+    # No --exclude-standard: the root .gitignore must not drop files a package ships inside its skill.
+    skill_dirs = [f"{SKILLS_PATH}/{name}" for name in skill_names]
     untracked = run_checked(
-        ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", SKILLS_PATH],
+        ["git", "ls-files", "--others", "--exclude=__pycache__/", "-z", "--", *skill_dirs],
         cwd=root,
     ).stdout
     new_paths = [path for path in untracked.split("\0") if path]
     if new_paths:
-        run_checked(["git", "add", "-N", "--", *new_paths], cwd=root)
+        run_checked(["git", "add", "--force", "-N", "--", *new_paths], cwd=root)
     result = run_command(["git", "diff", "--exit-code", "--", f"{SKILLS_PATH}/", LOCK_PATH], cwd=root)
     if result.returncode not in (0, 1):
         detail = result.stderr or result.stdout
@@ -449,7 +451,7 @@ def discover(root: Path, patch_output: Path) -> bool:
         replace_package_skills(root, incoming, skills)
         run_collision_check(root, None)
 
-    changed = git_diff_code(root)
+    changed = git_diff_code(root, [skill.name for skill in skills])
     if changed == 0:
         set_github_output("drift", "false")
         print("No upstream skill drift detected.")
