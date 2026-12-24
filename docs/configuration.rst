@@ -12,6 +12,14 @@ Quick Start
 2. Edit values as needed for your environment
 3. The application loads settings automatically on startup
 
+Local Kratos registration
+-------------------------
+
+For an optional native password-registration stack using the runtime API, see
+the `Local Kratos registration quickstart in README.md
+<../README.md#local-kratos-registration>`_. Run ``uv sync --dev`` before
+preparing the Compose config so Docker has a lock file to build from.
+
 Uvicorn Proxy Trust
 -------------------
 
