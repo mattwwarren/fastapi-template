@@ -22,6 +22,9 @@ SKILL_DRIFT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "skill_drif
 CHECK_COLLISIONS_PATH = Path(__file__).resolve().parents[1] / "scripts" / "check_skill_collisions.py"
 
 
+pytestmark = pytest.mark.usefixtures("isolated_git")
+
+
 class NestedProjectCase(NamedTuple):
     nested_parts: tuple[str, ...]
     expected_filter: str
@@ -89,19 +92,6 @@ def _which_without(*missing: str) -> Callable[[str], str | None]:
         return real_which(name)
 
     return fake_which
-
-
-@pytest.fixture(autouse=True)
-def isolated_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep git from reading the developer's config or discovering repos above tmp_path."""
-    assert GIT is not None, "git binary is required for these tests"
-    gitconfig = tmp_path.parent / f"{tmp_path.name}.gitconfig"
-    gitconfig.write_text(
-        "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n",
-    )
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
 
 
 @pytest.fixture

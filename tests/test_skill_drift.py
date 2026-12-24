@@ -45,6 +45,9 @@ SCAN_CAPTURE = {
 }
 
 
+pytestmark = pytest.mark.usefixtures("isolated_git")
+
+
 def load_drift() -> ModuleType:
     spec = importlib.util.spec_from_file_location("skill_drift", DRIFT_PATH)
     assert spec is not None

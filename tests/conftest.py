@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Protocol
@@ -67,6 +68,19 @@ class RecordingGH:
 
     def _write(self) -> None:
         self.state_path.write_text(json.dumps(self._state), encoding="utf-8")
+
+
+@pytest.fixture
+def isolated_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep git from reading the developer's config or discovering repos above tmp_path."""
+    assert shutil.which("git") is not None, "git binary is required for these tests"
+    gitconfig = tmp_path.parent / f"{tmp_path.name}.gitconfig"
+    gitconfig.write_text(
+        "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
 
 
 @pytest.fixture
