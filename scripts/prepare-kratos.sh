@@ -212,7 +212,7 @@ if cookie.get("same_site") != "Lax":
     raise SystemExit("Local Kratos cookies must retain the Lax same-site policy")
 courier = mapping(kratos_config.get("courier"), "Kratos courier configuration")
 smtp = mapping(courier.get("smtp"), "Kratos SMTP configuration")
-if smtp.get("connection_uri") != "smtp://mailpit:1025":
+if smtp.get("connection_uri") != "smtp://mailpit:1025/?disable_starttls=true":
     raise SystemExit("Kratos courier must use the isolated private Mailpit service")
 
 identity_data = load_config_map(

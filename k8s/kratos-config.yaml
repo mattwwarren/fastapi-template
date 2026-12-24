@@ -102,6 +102,7 @@ data:
 
     courier:
       smtp:
-        connection_uri: smtp://mailpit:1025
+        # Mailpit speaks plain SMTP; Kratos otherwise requires STARTTLS.
+        connection_uri: smtp://mailpit:1025/?disable_starttls=true
         from_address: no-reply@example.invalid
         from_name: Local Ory Stack
