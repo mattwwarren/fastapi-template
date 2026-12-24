@@ -25,6 +25,8 @@ _exclude:
   - "/tests/test_skill_collisions.py"
   - "/tests/test_skill_drift.py"
   - "tests/test_profiles.py"
+  - "tests/stack"
+  - "tests/stack/**"
   - "scripts/template_profiles.py"
   - "INSTANCES.md"
   - "docs/type-checker-comparison.md"
@@ -105,6 +107,11 @@ profile:
     Legacy profile compatibility cannot be determined from the saved answers; generate a new project or restore the original answers file.
       {%- endif -%}
     {%- endif -%}
+
+cors_origins:
+  type: str
+  help: "CORS allowed origins (comma-separated, e.g., 'http://localhost:5173')"
+  default: "http://localhost:5173"
 
 _external_data:
   previous: "{{ _copier_conf.answers_file }}"

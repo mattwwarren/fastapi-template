@@ -13,28 +13,43 @@ name: Validate Template
 on:
   workflow_call:  # Allow reuse from publish-template.yml
   workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1'
   push:
     branches: [main]
     paths:
       - 'copier.yaml'
+      - 'ARCHITECTURE.md'
+      - 'CONFIGURATION-GUIDE.md'
+      - 'GETTING-STARTED.md'
+      - 'README.md'
       - '{{_copier_conf.answers_file}}'
       - '.github/workflows/validate-template.yml'
       - '.github/workflows/skill-drift.yml'
       - '_tasks.py'
+      - 'dotenv.example'
+      - 'docs/architecture.rst'
+      - 'docs/copier_auth_configuration.md'
       - 'tests/test_tasks.py'
       - 'tests/test_skill_collisions.py'
       - 'tests/test_skill_drift.py'
       - 'tests/conftest.py'
       - 'tests/test_profiles.py'
+      - 'tests/stack/**'
+      - 'tests/docker-compose.yml'
       - 'scripts/check_skill_collisions.py'
       - 'scripts/skill_drift.py'
+      - 'scripts/export-openapi.sh'
       - 'scripts/templatize.sh'
       - 'scripts/template_profiles.py'
       - 'scripts/start.sh'
       - 'fastapi_template/**'
       - 'pyproject.toml'
+      - 'uv.lock'
       - 'Dockerfile'
+      - 'devspace.yaml'
       - 'alembic.ini'
+      - 'alembic/**'
   pull_request:
     # Validate every PR so branch and path filters cannot hide template defects.
 
@@ -574,11 +589,12 @@ jobs:
               "project_slug": "test_project",
               "description": "A FastAPI microservice",
               "profile": os.environ["EXPECTED_PROFILE"],
+              "cors_origins": "http://localhost:5173",
           }
           for key, value in expected.items():
               if key not in answers or type(answers[key]) is not type(value) or answers[key] != value:
                   raise SystemExit(f"Unexpected or missing Copier answer {key!r}: {answers.get(key)!r}")
-          obsolete = {"port", "auth_enabled", "auth_provider", "multi_tenant", "storage_provider", "cors_origins", "enable_metrics", "enable_activity_logging"}
+          obsolete = {"port", "auth_enabled", "auth_provider", "multi_tenant", "storage_provider", "enable_metrics", "enable_activity_logging"}
           if obsolete & answers.keys():
               raise SystemExit(f"Obsolete Copier answers remain: {sorted(obsolete & answers.keys())}")
           PY
@@ -1495,3 +1511,60 @@ jobs:
         if: always()
         run: |
           printf '## Validation: %s\n\nConfiguration: %s%s%s\n' "${{ matrix.name }}" '`' "${{ matrix.data_args || 'defaults' }}" '`' >> "$GITHUB_STEP_SUMMARY"
+
+  stack-contract:
+    name: Validate generated FastAPI, React, and worker stack
+    # Publication must not depend on the live main of the sibling templates. In a
+    # reused workflow github.workflow names the caller, so the publisher skips this.
+    if: github.workflow == 'Validate Template'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout FastAPI candidate
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout React template main
+        uses: actions/checkout@v7
+        with:
+          repository: mattwwarren/react-template
+          ref: main
+          path: .stack-sources/react-template
+          persist-credentials: false
+
+      - name: Checkout worker template main
+        uses: actions/checkout@v7
+        with:
+          repository: mattwwarren/worker-template
+          ref: main
+          path: .stack-sources/worker-template
+          persist-credentials: false
+
+      - name: Record stack input revisions
+        run: |
+          set -euo pipefail
+          printf 'FastAPI: %s\n' "$(git rev-parse HEAD)"
+          printf 'React: %s\n' "$(git -C .stack-sources/react-template rev-parse HEAD)"
+          printf 'Worker: %s\n' "$(git -C .stack-sources/worker-template rev-parse HEAD)"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.19"
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Python and Copier dependencies
+        run: |
+          set -euo pipefail
+          uv sync --dev
+          pipx install copier
+
+      - name: Generate and verify cross-template stack
+        env:
+          REACT_TEMPLATE_PATH: ${{ github.workspace }}/.stack-sources/react-template
+          WORKER_TEMPLATE_PATH: ${{ github.workspace }}/.stack-sources/worker-template
+        run: uv run pytest tests/stack -o addopts= -v -s --timeout=1800

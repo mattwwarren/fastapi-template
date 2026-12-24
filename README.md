@@ -85,6 +85,7 @@ branch before dispatching again from the current `main` commit.
 | `project_slug` | string | auto | Python package name (lowercase with underscores) |
 | `description` | string | "A FastAPI microservice" | Brief project description |
 | `profile` | choice | standalone | `minimal`, `standalone`, `external` or `ory` |
+| `cors_origins` | string | `http://localhost:5173` | Comma-separated browser origins allowed by FastAPI |
 
 Profiles:
 
@@ -124,6 +125,13 @@ uv run uvicorn fastapi_template.main:app --reload --log-config fastapi_template/
 OpenAPI docs:
 - Swagger UI: `http://localhost:8000/docs`
 - ReDoc: `http://localhost:8000/redoc`
+
+The local React template serves Vite on `http://localhost:5173`, which is the
+default FastAPI CORS origin. Set Copier's `cors_origins` answer when generating
+a project, or edit `CORS_ALLOWED_ORIGINS` in `.env` for an existing project;
+use comma-separated origins. Socket.IO inherits this list unless
+`SOCKETIO_CORS_ORIGINS` is set. See the [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract)
+for the API, React, worker, OpenAPI, and realtime defaults.
 
 <!-- COPIER:PROFILE-ORY-BEGIN -->
 ## Local Kratos registration

@@ -68,6 +68,10 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+# COPIER:PROFILE-INTEGRATION-END
 # COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.api.admin import router as admin_internal_router
 from fastapi_template.api.admin import webhooks_router as admin_webhooks_router
@@ -121,6 +125,28 @@ class _SlowAPILimiter(Protocol):
         """Return SlowAPI's route decorator for one limit string."""
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
+def _lowercase_header_names(app: ASGIApp) -> ASGIApp:
+    """Lowercase response header names, as ASGI requires.
+
+    Engine.IO capitalizes its CORS headers, so CORSMiddleware appends a second
+    Access-Control-Allow-Origin instead of replacing it, and browsers reject
+    the Socket.IO polling response.
+    """
+
+    async def wrapped(scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_lowercased(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = [(name.lower(), value) for name, value in message.get("headers", [])]
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await app(scope, receive, send_lowercased)
+
+    return wrapped
+
+
+# COPIER:PROFILE-INTEGRATION-END
 # COPIER:PUBLIC-BEGIN
 _UNDEFINED_TABLE_SQLSTATE = "42P01"
 # COPIER:PUBLIC-END
@@ -180,7 +206,7 @@ async def _initialize_optional_services(app: FastAPI) -> None:
     configuration: Settings = app.state.settings
     # COPIER:PROFILE-INTEGRATION-BEGIN
     _, sio_app = init_sio(app.state.async_session_maker, configuration)
-    app.mount("/ws", sio_app)
+    app.mount("/ws", _lowercase_header_names(sio_app))
     logger.info("socketio_mounted", extra={"path": "/ws/socket.io/"})
 
     # COPIER:PROFILE-INTEGRATION-END
@@ -557,7 +583,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=configuration.cors_allowed_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "X-Selected-Org"],
     )
     application.state.limiter = _create_limiter(configuration)
     application.add_middleware(AsyncRateLimitMiddleware)

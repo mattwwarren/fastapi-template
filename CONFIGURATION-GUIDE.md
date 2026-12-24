@@ -43,7 +43,7 @@ Rows for features outside the selected profile do not apply.
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `MAX_FILE_SIZE_BYTES` | int | 52428800 | ❌ | Maximum file upload size (50MB default) |
 <!-- COPIER:PROFILE-DEMO-END -->
-| `CORS_ORIGINS` | str | ["http://localhost:3000"] | ❌ | CORS allowed origins (JSON array) |
+| `CORS_ALLOWED_ORIGINS` | str | `http://localhost:5173` | ❌ | Comma-separated CORS origins; defaults to React Vite |
 | `REDIS_URL` | str | (none) | ❌ | Redis URL — shared rate limiting and any optional Redis-backed services |
 | `OTEL_ENABLED` | bool | false | ❌ | Enable OpenTelemetry distributed tracing (requires `pip install .[otel]`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | str | (none) | ❌ | OTLP gRPC collector endpoint; spans are exported only when set |
@@ -628,12 +628,19 @@ Control which domains can access your API.
 
 ```bash
 # .env
-CORS_ORIGINS=["http://localhost:3000", "https://app.example.com"]
+CORS_ALLOWED_ORIGINS=http://localhost:5173,https://app.example.com
 ```
 
-**Format**: JSON array of URLs
+**Format**: comma-separated origin URLs.
 
-**Default**: Allows `http://localhost:3000` (for local frontend development)
+**Default**: `http://localhost:5173`, React Vite's local development origin.
+
+For a new project, set the Copier answer `cors_origins`. For an existing
+project, update `CORS_ALLOWED_ORIGINS` in `.env` or the deployment environment;
+Copier preserves an existing `.env` during updates. Socket.IO inherits this
+allowlist unless `SOCKETIO_CORS_ORIGINS` overrides it. See the
+[stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract) for the shared port and auth
+contracts.
 
 ---
 
@@ -660,7 +667,7 @@ STORAGE_LOCAL_PATH=./uploads
 ACTIVITY_LOGGING_ENABLED=true
 METRICS_ENABLED=true
 LOG_LEVEL=debug
-CORS_ORIGINS=["http://localhost:3000", "http://localhost:8000"]
+CORS_ALLOWED_ORIGINS=http://localhost:5173
 ```
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
@@ -682,7 +689,7 @@ STORAGE_AWS_REGION=us-east-1
 ACTIVITY_LOGGING_ENABLED=true
 METRICS_ENABLED=true
 LOG_LEVEL=info
-CORS_ORIGINS=["https://app.example.com", "https://admin.example.com"]
+CORS_ALLOWED_ORIGINS=https://app.example.com,https://admin.example.com
 ```
 
 ### SaaS Setup (Ory + Multi-Tenant)
@@ -740,7 +747,7 @@ LOG_LEVEL=info
 - [ ] All tests pass: `uv run pytest tests/`
 - [ ] Linting passes: `uv run ruff check .`
 - [ ] Type checking passes: `uv run mypy .`
-- [ ] CORS_ORIGINS includes your frontend domains only
+- [ ] `CORS_ALLOWED_ORIGINS` includes your frontend domains only
 
 ---
 
@@ -794,10 +801,10 @@ Verify credentials and permissions:
 <!-- COPIER:PROFILE-DEMO-END -->
 ### "CORS errors from frontend"
 
-Update `CORS_ORIGINS` to include your frontend domain:
+Update `CORS_ALLOWED_ORIGINS` to include your frontend domain:
 
 ```bash
-CORS_ORIGINS=["https://your-frontend.com"]
+CORS_ALLOWED_ORIGINS=https://your-frontend.com
 ```
 
 ---

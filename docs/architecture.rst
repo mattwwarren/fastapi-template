@@ -19,3 +19,8 @@ Runtime components:
 - Postgres 18 for persistence
 - Prometheus metrics via ``/metrics``
 - ECS JSON logs for structured logging
+
+The `Stack contract <https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract>`_ records shared API,
+React, and worker ports, CORS defaults, OpenAPI generation order, gateway auth,
+and realtime event schemas. CI generates all three templates together and
+checks this contract against the current React and worker ``main`` branches.
