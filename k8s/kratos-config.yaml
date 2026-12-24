@@ -5,16 +5,14 @@ metadata:
   # namespace managed by DevSpace
 data:
   kratos.yaml: |
-    version: v1.1.0
-    dsn: env://DSN
+    version: v26.2.0
 
     serve:
       public:
-        base_url: https://kratos.mwarren.dev
+        base_url: http://localhost:4433/
         cors:
           enabled: true
-          allowed_origins:
-            - https://app.mwarren.dev
+          allowed_origins: @@ORY_ORIGINS@@
           allowed_methods:
             - GET
             - POST
@@ -33,9 +31,8 @@ data:
         base_url: http://kratos-admin:4434
 
     selfservice:
-      default_browser_return_url: https://app.mwarren.dev/
-      allowed_return_urls:
-        - https://app.mwarren.dev
+      default_browser_return_url: "@@ORY_PRIMARY_ORIGIN@@/"
+      allowed_return_urls: @@ORY_ORIGINS@@
 
       methods:
         password:
@@ -43,25 +40,27 @@ data:
 
       flows:
         error:
-          ui_url: https://app.mwarren.dev/error
+          ui_url: "@@ORY_PRIMARY_ORIGIN@@/error"
         settings:
-          ui_url: https://app.mwarren.dev/settings
+          ui_url: "@@ORY_PRIMARY_ORIGIN@@/settings"
           privileged_session_max_age: 15m
         recovery:
           enabled: true
-          ui_url: https://app.mwarren.dev/recovery
+          ui_url: "@@ORY_PRIMARY_ORIGIN@@/recovery"
         verification:
           enabled: true
-          ui_url: https://app.mwarren.dev/verification
+          ui_url: "@@ORY_PRIMARY_ORIGIN@@/verification"
         logout:
           after:
-            default_browser_return_url: https://app.mwarren.dev/login
+            default_browser_return_url: "@@ORY_PRIMARY_ORIGIN@@/login"
         login:
-          ui_url: https://app.mwarren.dev/login
+          ui_url: "@@ORY_PRIMARY_ORIGIN@@/login"
           lifespan: 10m
         registration:
+          enabled: false
+          style: profile_first
           lifespan: 10m
-          ui_url: https://app.mwarren.dev/register
+          ui_url: "@@ORY_PRIMARY_ORIGIN@@/registration"
           after:
             password:
               hooks:
@@ -81,12 +80,6 @@ data:
       level: info
       format: json
 
-    secrets:
-      cookie:
-        - env://SECRETS_COOKIE
-      cipher:
-        - env://SECRETS_CIPHER
-
     ciphers:
       algorithm: xchacha20-poly1305
 
@@ -104,12 +97,12 @@ data:
     session:
       lifespan: 24h
       cookie:
-        domain: .mwarren.dev
         path: /
         same_site: Lax
+        secure: false
 
     courier:
       smtp:
-        connection_uri: smtp://mailhog:1025  # Development only - no auth
-        from_address: noreply@mwarren.dev
-        from_name: Warren Enterprises
+        connection_uri: smtp://mailpit:1025
+        from_address: no-reply@example.invalid
+        from_name: Local Ory Stack

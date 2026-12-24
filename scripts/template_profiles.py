@@ -154,6 +154,7 @@ def _conditionalize_paths(root: Path) -> None:
 
     ory_files = [
         "compose.kratos.yaml",
+        "scripts/ory_flows.py",
         "scripts/prepare-kratos.sh",
         "scripts/test-kratos.sh",
         "k8s/kratos-config.yaml",
@@ -368,12 +369,55 @@ def _escape_metadata(root: Path) -> None:
         path.write_text(content.replace(old, new), encoding="utf-8")
 
 
+def _render_ory_defaults(root: Path) -> None:
+    """Stage Copier expressions for the generated Ory browser origins."""
+    path = root / "k8s" / "kratos-config.yaml"
+    source = path.read_text(encoding="utf-8")
+    raw_open = "{% raw %}"
+    raw_close = "{% endraw %}"
+    if source.startswith(raw_open) and source.endswith(raw_close):
+        source = source[len(raw_open) : -len(raw_close)]
+    elif raw_open in source or raw_close in source:
+        msg = f"Expected balanced Kubernetes raw wrapper in staged Kratos ConfigMap: {path}"
+        raise ValueError(msg)
+    replacements = {
+        "@@ORY_ORIGINS@@": (
+            2,
+            "{{ cors_origins.split(',') | map('trim') | list | tojson }}",
+        ),
+        "@@ORY_PRIMARY_ORIGIN@@": (8, "{{ cors_origins.split(',')[0] | trim }}"),
+    }
+    for anchor, (expected_count, replacement) in replacements.items():
+        count = source.count(anchor)
+        if count != expected_count:
+            msg = f"Expected {expected_count} {anchor} anchors in {path}, found {count}"
+            raise ValueError(msg)
+        source = source.replace(anchor, replacement)
+    if "@@ORY_" in source:
+        msg = f"Unrendered Ory origin anchor remains in {path}"
+        raise ValueError(msg)
+    path.write_text(source, encoding="utf-8")
+
+    dotenv = root / "dotenv.example"
+    content = dotenv.read_text(encoding="utf-8")
+    old = "CORS_ALLOWED_ORIGINS={{ cors_origins }}"
+    new = (
+        "CORS_ALLOWED_ORIGINS={{ (cors_origins.split(',') | map('trim') | join(',')) "
+        "if profile == 'ory' else cors_origins }}"
+    )
+    if content.count(old) != 1:
+        msg = f"Expected one CORS origin substitution in {dotenv}, found {content.count(old)}"
+        raise ValueError(msg)
+    dotenv.write_text(content.replace(old, new), encoding="utf-8")
+
+
 def apply_profiles(root: Path) -> None:
     """Prepare one staged output tree for the profile selector."""
     if not root.is_dir():
         msg = f"Templatized output directory does not exist: {root}"
         raise ValueError(msg)
     _escape_metadata(root)
+    _render_ory_defaults(root)
     _conditionalize_paths(root)
     text_suffixes = {".py", ".md", ".rst", ".yaml", ".yml", ".toml", ".example", ".sh"}
     for path in root.rglob("*"):

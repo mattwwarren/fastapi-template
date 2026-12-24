@@ -8,7 +8,7 @@ data:
     # Public endpoints (no auth required)
     - id: "public:health"
       upstream:
-        url: "http://fastapi-template"
+        url: "http://fastapi-template:8000"
       match:
         url: "http://<**>/health"
         methods:
@@ -22,7 +22,7 @@ data:
 
     - id: "public:ping"
       upstream:
-        url: "http://fastapi-template"
+        url: "http://fastapi-template:8000"
       match:
         url: "http://<**>/ping"
         methods:
@@ -36,7 +36,7 @@ data:
 
     - id: "public:docs"
       upstream:
-        url: "http://fastapi-template"
+        url: "http://fastapi-template:8000"
       match:
         url: "http://<**>/docs<**>"
         methods:
@@ -50,7 +50,7 @@ data:
 
     - id: "public:openapi"
       upstream:
-        url: "http://fastapi-template"
+        url: "http://fastapi-template:8000"
       match:
         url: "http://<**>/openapi.json"
         methods:
@@ -86,7 +86,7 @@ data:
     # Protected endpoints (require authentication + JWT with org validation)
     - id: "authenticated:api"
       upstream:
-        url: "http://fastapi-template"
+        url: "http://fastapi-template:8000"
       match:
         url: "http://<**>/<**>"
         methods:

@@ -134,76 +134,60 @@ use comma-separated origins. Socket.IO inherits this list unless
 for the API, React, worker, OpenAPI, and realtime defaults.
 
 <!-- COPIER:PROFILE-ORY-BEGIN -->
-## Local Kratos registration
+## Generated Ory validation stack
 
-The optional Compose stack runs native Kratos password registration against this
-project's runtime API and a disposable Postgres database. It needs Docker Compose
-v2, Python, `uv`, `curl`, and `jq`. From the project root:
+The `ory` profile bundles Kratos and Oathkeeper v26.2.0 as a reproducible local
+reference stack. Its shared configuration disables public registration. The
+stack publishes only Kratos on a loopback port; Postgres, the application,
+Kratos admin API, Oathkeeper, and Mailpit stay on the private Compose network.
+It does not configure a production deployment.
+
+Set runtime values before starting Compose. `POSTGRES_USER` and
+`POSTGRES_PASSWORD` must use RFC 3986 unreserved characters because Compose
+derives both database DSNs from them. `SECRETS_COOKIE` must contain at least
+32 characters and `SECRETS_CIPHER` exactly 32. Keep these values in your
+local environment or secret manager; preparation does not write them to files.
+`OATHKEEPER_JWKS` must contain the private signing JWK set expected by the
+Oathkeeper config.
 
 ```bash
 uv sync --dev
+export POSTGRES_USER=ory_reference
+export POSTGRES_PASSWORD='<URL-safe local password>'
+export SECRETS_COOKIE='<random local cookie key of at least 32 characters>'
+export SECRETS_CIPHER='<exactly 32 characters>'
+export OATHKEEPER_JWKS='<private JWK set supplied through a secret manager>'
 ./scripts/prepare-kratos.sh
-docker compose --project-name fastapi-kratos --file compose.kratos.yaml up --build --detach
+docker compose --project-name fastapi-ory --file compose.kratos.yaml up --build --detach
 ```
 
-The preparation step reads the Kubernetes ConfigMaps, writes local config under
-the ignored `build/kratos/` directory, and creates private Kratos secrets there.
-It reuses those secrets until reset. Keep that directory on this machine; do not
-commit or share its environment file. Only the Kratos public API is published,
-on `127.0.0.1:4433`; the API, Postgres, and Kratos admin API stay on the private
-Compose network. This stack supports native password registration only. It does
-not provide a browser UI, email delivery, or Oathkeeper.
+Preparation validates and extracts the Kratos and Oathkeeper ConfigMaps, the
+identity schema, access rules, and Postgres init SQL under `build/kratos/`.
+It does not create or overwrite `kratos.env`, `app.env`, or secret files. Keep
+any pre-existing local secret files protected and migrate their values into a
+secret manager or environment before starting this stack. Set `KRATOS_PORT`
+before preparation and startup to choose another loopback port.
 
-Register one synthetic local identity with the native API flow:
+The companion React template login interface (`mattwwarren/react-template#58`)
+uses `VITE_ORY_SDK_URL` for its public Kratos SDK URL and the
+`/login?flow=…` and `/registration?flow=…` routes. Browser cookies and every
+return destination must match the configured `cors_origins` answer. The shared
+profile has no public enrollment. The remaining React client and proxy
+authorization integration are separate acceptance work.
 
-```bash
-flow_id=$(curl --fail --silent --show-error \
-  -H 'Accept: application/json' \
-  http://127.0.0.1:4433/self-service/registration/api | jq -r '.id')
-curl --fail --silent --show-error \
-  -H 'Accept: application/json' -H 'Content-Type: application/json' \
-  --data '{"method":"password","password":"local-only-test-password-47","traits.email":"kratos-local@example.com"}' \
-  "http://127.0.0.1:4433/self-service/registration?flow=${flow_id}" \
-  | jq '{identity_id: .identity.id, session_created: (.session_token | type == "string")}'
-```
-
-Check that Kratos's identity UUID maps to one application user, owner
-membership, and organization:
-
-```bash
-docker compose --project-name fastapi-kratos --file compose.kratos.yaml \
-  exec -T postgres psql -U app -d app -c \
-  "SELECT u.email, u.name, m.role, o.name AS organization
-   FROM app_user AS u
-   JOIN membership AS m ON m.user_id = u.id
-   JOIN organization AS o ON o.id = m.organization_id
-   WHERE u.kratos_identity_id = '<identity-uuid-from-response>';"
-```
-
-Follow startup logs with:
-
-```bash
-docker compose --project-name fastapi-kratos --file compose.kratos.yaml \
-  logs -f fastapi-template kratos
-```
-
-Stop services with the same Compose project and `down`; Postgres data remains
-for another startup. Set `KRATOS_PORT` before preparation and startup to publish
-the public API on a different loopback port. To reset the disposable database
-and its local secrets, run:
-
-```bash
-docker compose --project-name fastapi-kratos --file compose.kratos.yaml down --volumes --remove-orphans
-rm -rf build/kratos
-```
-
-The CI/local integration harness runs both named and missing-name registration,
-checks the committed database rows, restarts the stack to confirm persisted
-startup, and removes only its own Compose project, image, and temporary config:
+Run the isolated validation harness to bootstrap clean databases, verify the
+pinned binaries and loaded configuration, exercise disabled and two-step
+registration, and restart both stacks with persistent data:
 
 ```bash
 ./scripts/test-kratos.sh
 ```
+
+The harness generates ephemeral runtime credentials in memory, routes courier
+traffic only to its private Mailpit service, and removes only its own Compose
+projects, volumes, custom app images, and temporary config. For a manually
+started local stack, `docker compose ... down` preserves its Postgres volume; use
+`down --volumes` only when deleting that reference database intentionally.
 
 <!-- COPIER:PROFILE-ORY-END -->
 ## Quickstart (k3d + DevSpace)

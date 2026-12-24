@@ -110,8 +110,19 @@ profile:
 
 cors_origins:
   type: str
-  help: "CORS allowed origins (comma-separated, e.g., 'http://localhost:5173')"
+  help: "Browser origins (comma-separated, e.g., 'http://localhost:5173'); the Ory profile uses these for credentialed CORS and allowed returns."
   default: "http://localhost:5173"
+  validator: >-
+    {%- if profile == 'ory' -%}
+    {%- set host = '(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:[.][A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)' -%}
+    {%- set port = '(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?' -%}
+    {%- for origin in cors_origins.split(',') -%}
+    {%- set value = origin | trim -%}
+    {%- if '\n' in origin or '\r' in origin or '\t' in origin or not value or not (value | regex_search('^https?://' ~ host ~ port ~ '$')) -%}
+    Each Ory trusted origin must be an HTTP(S) origin with a valid host and optional port from 1 to 65535. Wildcards, credentials, paths, queries, fragments, control characters, and empty entries are not allowed.
+    {%- endif -%}
+    {%- endfor -%}
+    {%- endif -%}
 
 _external_data:
   previous: "{{ _copier_conf.answers_file }}"

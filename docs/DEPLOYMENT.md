@@ -21,6 +21,63 @@ before deployment; generation does not secure a deployment.
 <!-- COPIER:PROFILE-ORY-BEGIN -->
 Block public access to `/_admin` and keep the Ory and Oathkeeper endpoints on
 private networks.
+
+### Ory deployment inputs and migration rehearsal
+
+The generated Compose project is a reference stack, not a production rollout.
+It pins Kratos and Oathkeeper to `v26.2.0` and Postgres to `18.1-alpine` for
+repeatable local checks. Before deploying Ory, record the actual versions and
+immutable digests of the Kratos and Oathkeeper images, the Postgres image, and
+the Kubernetes chart or operator version. Record the database engine version,
+enabled extensions, applied Kratos migrations, active identity schema IDs,
+application migration head, and current identity-to-application-user mappings.
+
+The `version` field in a Kratos config file describes that config format. It
+does not prove which image is running. Inspect deployed image metadata directly
+and compare each pod's requested image and runtime image ID, for example:
+
+```bash
+kubectl get pods -n "$NAMESPACE" -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{range .status.containerStatuses[*]}{.image}{"\t"}{.imageID}{"\n"}{end}{end}'
+```
+
+Keep an inventory of the public Kratos URL, private Kratos admin and Oathkeeper
+endpoints, browser UI origins and return destinations, TLS termination and
+forwarded-proxy boundary, cookie domain and `Secure`/`SameSite` settings,
+courier host and sender, Oathkeeper JWKS reference and rotation owner, Postgres
+DSN reference, and Kratos cookie and cipher secret references. Store secret
+values outside generated manifests and source control. Never expose database,
+Kratos admin, or Oathkeeper admin endpoints publicly. The browser SDK URL and
+the `/login?flow=…` and `/registration?flow=…` routes belong to the React
+client interface; the shared profile keeps public enrollment disabled. React
+client acceptance and end-to-end proxy authorization remain separate work.
+
+Before an existing deployment migration:
+
+1. Stop or quiesce writes and take a database backup. Protect the backup and
+   the matching secret set together, including the values used for cookie and
+   cipher keys. Record image digests, config, chart version, and schema and
+   migration state with that backup.
+2. Restore the backup into an isolated database copy and supply the matching
+   secrets and configuration. Rehearse the pinned Kratos migration there; do
+   not point the reference test stack at production data.
+3. Verify the default schema, identity IDs, credentials, traits, active state,
+   recovery and verification eligibility, and existing `app_user` mappings.
+   Authenticate representative synthetic accounts and confirm the app's owner
+   memberships and organizations remain linked to the same Kratos identities.
+4. Promote only after the rehearsal passes. If migration or compatibility
+   checks fail, stop writes and restore the prior database, matching secret
+   set, configuration, chart, and image versions together. Reverting the image
+   alone does not roll back the database schema.
+
+Restore verification checklist:
+
+- [ ] Database backup and matching secret set came from the same backup point.
+- [ ] Actual image IDs and chart versions match the recorded set.
+- [ ] Kratos and Oathkeeper readiness succeeds.
+- [ ] Default schema and loaded rules match the restored configuration.
+- [ ] Representative existing identities authenticate and keep their application mappings.
+- [ ] Public registration remains disabled and courier traffic targets the intended environment.
+- [ ] Verification evidence is redacted; it contains no credentials, tokens, cookies, private keys, or identity data.
 <!-- COPIER:PROFILE-ORY-END -->
 
 ## Prerequisites
