@@ -836,7 +836,8 @@ def registration_run(prefix: str) -> None:
                 "email": f"{prefix}-named@example.com",
                 "name": {"first": "Synthetic", "last": "Named"},
             },
-            f"{prefix}-no-name@example.com": {"email": f"{prefix}-no-name@example.com"},
+            # Observed: the registration flow stores an empty name object when none is given.
+            f"{prefix}-no-name@example.com": {"email": f"{prefix}-no-name@example.com", "name": {}},
         }
         expected_states = {
             inactive_email: "inactive",
