@@ -12,7 +12,13 @@ from typing import NamedTuple
 
 import pytest
 import yaml
-from conftest import LowercaseImplementFactory, ProjectFactory, RecordingGH, SkillFactory
+from conftest import (
+    FakeUpstreamFactory,
+    LowercaseImplementFactory,
+    ProjectFactory,
+    RecordingGH,
+    SkillFactory,
+)
 
 TASKS_PATH = Path(__file__).resolve().parent.parent / "_tasks.py"
 GIT = shutil.which("git")
@@ -616,25 +622,36 @@ def test_prepare_publication_rejects_paths_outside_scoped_drift(
 def test_lowercase_implement_collision_keeps_local_bytes_and_skips_publication(
     lowercase_implement: LowercaseImplementFactory,
     skill: SkillFactory,
+    fake_upstream: FakeUpstreamFactory,
     recording_gh: RecordingGH,
     tmp_path: Path,
 ) -> None:
-    checkout = tmp_path / "checkout"
+    checkout = _init_repo(tmp_path / "checkout")
     skills, local_entry = lowercase_implement(checkout)
-    local_bytes = local_entry.read_bytes()
-    incoming = tmp_path / "incoming"
-    incoming_entry = skill(incoming, "implement")
-    checker = subprocess.run(
-        [sys.executable, str(CHECK_COLLISIONS_PATH), "--incoming", str(incoming)],
-        cwd=checkout,
-        capture_output=True,
-        text=True,
-        check=False,
+    skill(skills, "fastapi")
+    readme = skills / "README.md"
+    readme.write_text("# Vendored package skills\n\n- `fastapi/` from fastapi 1.0\n", encoding="utf-8")
+    lock = "version = 1\n" + "".join(
+        f'\n[[package]]\nname = "{name}"\nversion = "1.0"\n' for name in ("fastapi", "implement")
     )
+    (checkout / "uv.lock").write_text(lock, encoding="utf-8")
+    (checkout / "pyproject.toml").write_text('[dependency-groups]\nskill-tools = ["library-skills==0.0.5"]\n')
+    (checkout / "scripts").mkdir()
+    shutil.copyfile(CHECK_COLLISIONS_PATH, checkout / "scripts" / "check_skill_collisions.py")
+    _git(checkout, "add", "-A")
+    _git(checkout, "commit", "-q", "-m", "base")
+    incoming = tmp_path / "incoming"
+    skill(incoming, "fastapi")
+    skill(incoming, "implement")
+    local_bytes, readme_bytes = local_entry.read_bytes(), readme.read_bytes()
+    drift = _load_skill_drift_module()
+    fake_upstream(drift, incoming=incoming, lock=lock, versions={"fastapi": "1.0", "implement": "1.0"})
+    patch_path = tmp_path / "drift.patch"
 
-    assert checker.returncode != 0
-    assert "implement" in checker.stderr
+    with pytest.raises(drift.DriftError, match=r"(?s)guard failed for incoming skills.*collision 'implement'"):
+        drift.discover(checkout, patch_path)
+
     assert local_entry.read_bytes() == local_bytes
-    assert (skills / "hand-authored.txt").read_text(encoding="utf-8") == "implement\n"
-    assert incoming_entry.is_file()
+    assert readme.read_bytes() == readme_bytes
+    assert not patch_path.exists()
     assert recording_gh.log == []

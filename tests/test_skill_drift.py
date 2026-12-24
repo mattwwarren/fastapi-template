@@ -22,6 +22,7 @@ REPOSITORY = "mattwwarren/fastapi-template"
 PR_NUMBER = 42
 SELECTED_NUMBER = 6
 EXPECTED_GUARD_RUNS = 2
+BOT_BRANCH_NAME = "bot/skill-drift"
 BASE_LOCK = 'version = 1\n\n[[package]]\nname = "fastapi"\nversion = "0.1.0"\n'
 SCAN_CAPTURE = {
     "node_modules": "",
@@ -157,13 +158,22 @@ def seed_unrelated_commit(remote: Path, tmp_path: Path) -> str:
     return race_sha
 
 
-def install_lease_race_hook(root: Path, remote: Path, race_sha: str) -> None:
-    hook = root / ".git" / "hooks" / "pre-push"
-    hook.write_text(
-        f'#!/bin/sh\ngit --git-dir="{remote}" update-ref refs/heads/{drift.BOT_BRANCH} "{race_sha}"\n',
-        encoding="utf-8",
-    )
-    hook.chmod(0o755)
+def move_ref_around_push(monkeypatch: pytest.MonkeyPatch, remote: Path, ref: str, sha: str, *, after: bool) -> None:
+    """Simulate a concurrent writer just before the push starts, or just after it lands."""
+    real_run = drift.run_checked
+
+    def run(
+        command: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        pushing = list(command[:2]) == ["git", "push"]
+        if pushing and not after:
+            git(remote, "update-ref", ref, sha)
+        result = real_run(command, cwd=cwd, env=env)
+        if pushing and after:
+            git(remote, "update-ref", ref, sha)
+        return result
+
+    monkeypatch.setattr(drift, "run_checked", run)
 
 
 def pr_record(number: int, head_sha: str, **changes: object) -> dict[str, object]:
@@ -792,6 +802,7 @@ def test_publish_creates_one_verified_pr_and_pushes_leased_branch(
     assert create_args[create_args.index("--base") + 1] == "main"
     assert create_args[create_args.index("--head") + 1] == drift.BOT_BRANCH
     assert create_args[create_args.index("--label") + 1] == "enhancement"
+    assert create_args[create_args.index("--title") + 1] == drift.TITLE_PREFIX + "FastAPI"
     assert "`fastapi`: 0.1.0 → 0.2.0" in str(log[3]["body"])
     assert "new reference content" not in str(log[3]["body"])
     assert "Verified PR: " + url in (tmp_path / "summary.md").read_text(encoding="utf-8")
@@ -861,16 +872,81 @@ def test_lost_remote_lease_stops_before_pr_lookup_or_mutation(
     remote, source_sha = publishing_repo(repo)
     old_tip = seed_bot_branch(remote, tmp_path, "0.2.0", "previous content")
     race_sha = seed_unrelated_commit(remote, tmp_path)
-    install_lease_race_hook(repo, remote, race_sha)
+    move_ref_around_push(monkeypatch, remote, f"refs/heads/{drift.BOT_BRANCH}", race_sha, after=False)
     update_skill(repo, "0.3.0", "new content")
     set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
     recording_gh.respond("auth setup-git")
     recording_gh.respond("pr list", json.dumps([pr_record(18, old_tip)]))
 
-    with pytest.raises(drift.DriftError, match=r"command failed \(1\)"):
+    with pytest.raises(drift.DriftError, match=r"command failed \(1\): git push"):
         drift.publish(repo)
 
     assert git(remote, "rev-parse", f"refs/heads/{drift.BOT_BRANCH}") == race_sha
+    assert [" ".join(cast_args(entry["args"])[:2]) for entry in recording_gh.log] == [
+        "auth setup-git",
+        "pr list",
+    ]
+    assert (tmp_path / "summary.md").read_text(encoding="utf-8") == ""
+
+
+def test_existing_pr_head_differing_from_bot_tip_stops_before_push(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    remote, source_sha = publishing_repo(repo)
+    old_tip = seed_bot_branch(remote, tmp_path, "0.2.0", "previous content")
+    update_skill(repo, "0.3.0", "new content")
+    set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
+    recording_gh.respond("auth setup-git")
+    recording_gh.respond("pr list", json.dumps([pr_record(18, "f" * 40)]))
+
+    with pytest.raises(drift.DriftError, match="does not match bot branch"):
+        drift.publish(repo)
+
+    assert git(remote, "rev-parse", f"refs/heads/{drift.BOT_BRANCH}") == old_tip
+    assert git(repo, "rev-parse", "HEAD") == source_sha
+    assert [" ".join(cast_args(entry["args"])[:2]) for entry in recording_gh.log] == [
+        "auth setup-git",
+        "pr list",
+    ]
+
+
+@pytest.mark.parametrize(
+    "race",
+    [
+        (existing_pr, branch, message)
+        for existing_pr in (False, True)
+        for branch, message in (
+            (BOT_BRANCH_NAME, "bot branch changed before PR mutation"),
+            ("main", "source main changed"),
+        )
+    ],
+)
+def test_ref_moving_after_push_stops_before_pr_mutation(
+    race: tuple[bool, str, str],
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    existing_pr, branch, message = race
+    repo = tmp_path / "repo"
+    remote, source_sha = publishing_repo(repo)
+    old_tip = seed_bot_branch(remote, tmp_path, "0.2.0", "previous content")
+    race_sha = seed_unrelated_commit(remote, tmp_path)
+    move_ref_around_push(monkeypatch, remote, f"refs/heads/{branch}", race_sha, after=True)
+    update_skill(repo, "0.3.0", "new content")
+    set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
+    recording_gh.respond("auth setup-git")
+    recording_gh.respond("pr list", json.dumps([pr_record(18, old_tip)] if existing_pr else []))
+
+    with pytest.raises(drift.DriftError, match=message):
+        drift.publish(repo)
+
+    assert git(remote, "rev-parse", f"refs/heads/{branch}") == race_sha
     assert [" ".join(cast_args(entry["args"])[:2]) for entry in recording_gh.log] == [
         "auth setup-git",
         "pr list",
@@ -934,6 +1010,7 @@ def test_publish_updates_same_pr_and_uses_new_head_sha(
     assert edit_args[2] == "18"
     assert edit_args[3:5] == ["--repo", REPOSITORY]
     assert edit_args[edit_args.index("--add-label") + 1] == "enhancement"
+    assert edit_args[edit_args.index("--title") + 1] == drift.TITLE_PREFIX + "FastAPI"
     assert "`fastapi`: 0.1.0 → 0.3.0" in str(recording_gh.log[3]["body"])
 
 
