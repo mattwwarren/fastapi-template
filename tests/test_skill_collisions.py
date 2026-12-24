@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -47,6 +50,35 @@ def run(root: Path, incoming: Path | None = None) -> subprocess.CompletedProcess
     if incoming is not None:
         command.extend(("--incoming", str(incoming)))
     return subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
+
+
+def load_checker() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("check_skill_collisions", CHECKER)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def ignoring_case(lookup: Callable[[Path], bool]) -> Callable[[Path], bool]:
+    def wrapper(path: Path) -> bool:
+        if path.parent.is_dir():
+            for sibling in path.parent.iterdir():
+                if sibling.name.casefold() == path.name.casefold():
+                    return lookup(sibling)
+        return lookup(path)
+
+    return wrapper
+
+
+def test_case_insensitive_lookup_accepts_lone_skill_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project(tmp_path, ("local-skill",))
+    checker = load_checker()
+    for method in ("exists", "is_file", "is_symlink"):
+        monkeypatch.setattr(Path, method, ignoring_case(getattr(Path, method)))
+
+    assert checker.check(tmp_path, None) == 0
 
 
 def test_disjoint_ownership_allows_package_refresh_and_new_candidate(tmp_path: Path) -> None:

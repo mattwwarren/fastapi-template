@@ -71,8 +71,13 @@ def package_claims(path: Path, root: Path) -> dict[str, str]:
 
 def entry_for(directory: Path, root: Path, incoming: bool) -> Path | None:
     upper, lower = directory / "SKILL.md", directory / "skill.md"
-    has_upper = upper.exists() or upper.is_symlink()
-    has_lower = lower.exists() or lower.is_symlink()
+    # Compare listed names: a case-insensitive filesystem answers both paths for one file.
+    try:
+        names = {path.name for path in directory.iterdir()}
+    except OSError as error:
+        message = f"cannot list skill directory {directory}: {error}"
+        raise CheckError(message) from error
+    has_upper, has_lower = upper.name in names, lower.name in names
     if (has_upper and not upper.is_file()) or (has_lower and not lower.is_file()):
         message = f"skill entry is not a regular file in {display(directory, root)}"
         raise CheckError(message)
