@@ -1,6 +1,6 @@
 ---
 name: follow-logs
-description: Follow service logs using DevSpace or MCP
+description: "Use when the user asks to follow, tail, or stream service logs in the DevSpace development cluster using DevSpace or MCP."
 argument-hint: "[service-name]"
 ---
 
@@ -42,31 +42,10 @@ Use the `devspace_logs` MCP tool:
 devspace run status
 ```
 
-## Debugging Production Issues
+## Topic Guides
 
-When investigating problems, use this workflow:
-
-1. **Check status**: `devspace run status` or MCP `devspace_status`
-2. **Follow logs**: `devspace logs -f` or MCP `devspace_logs`
-3. **Health check**: `devspace run health` or MCP `devspace_health_check`
-4. **Enter container**: `devspace enter --container api` or MCP `devspace_container_exec`
-5. **Full diagnostics**: `devspace run troubleshoot`
-
-## Structured Logs
-
-This backend uses structured JSON logging. Look for:
-
-```json
-{
-  "timestamp": "2024-01-04T19:30:00Z",
-  "level": "error",
-  "event": "database_connection_failed",
-  "error": "Connection timeout",
-  "retry_count": 3
-}
-```
-
-**Tip:** Use `jq` to filter JSON logs: `devspace logs | jq 'select(.level == "error")'`
+- For the production issue workflow, open [debugging.md](references/debugging.md).
+- For JSON fields and filtering, open [structured-logs.md](references/structured-logs.md).
 
 ## Important
 
