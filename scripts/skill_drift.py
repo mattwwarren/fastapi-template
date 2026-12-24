@@ -40,6 +40,7 @@ BOT_BRANCH = "bot/skill-drift"
 BASE_BRANCH = "main"
 SKILLS_PATH = ".claude/skills"
 README_PATH = f"{SKILLS_PATH}/README.md"
+OWNERSHIP_PATH = f"{SKILLS_PATH}/hand-authored.txt"
 LOCK_PATH = "uv.lock"
 PR_LABEL = "enhancement"
 SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -454,12 +455,12 @@ def discover(root: Path, patch_output: Path) -> bool:
 
 
 def staged_paths(root: Path) -> list[str]:
-    result = run_checked(["git", "diff", "--cached", "--name-only", "-z", "HEAD"], cwd=root)
+    result = run_checked(["git", "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD"], cwd=root)
     return [path for path in result.stdout.split("\0") if path]
 
 
 def staged_modes(root: Path) -> list[tuple[str, str]]:
-    result = run_checked(["git", "diff", "--cached", "--raw", "--no-abbrev", "HEAD"], cwd=root)
+    result = run_checked(["git", "diff", "--cached", "--no-renames", "--raw", "--no-abbrev", "HEAD"], cwd=root)
     modes: list[tuple[str, str]] = []
     for line in result.stdout.splitlines():
         metadata, path = line.split("\t", 1)
@@ -489,19 +490,30 @@ def inventory_without_rows(text: str) -> str:
     return "\n".join([*lines[:start], *lines[end:]])
 
 
+def validate_staged_ownership(root: Path, after_names: set[str]) -> None:
+    """Judge inventory claims by HEAD, never by what the patch says about itself."""
+    local = {line.strip() for line in head_blob(root, OWNERSHIP_PATH).splitlines() if line.strip()}
+    taken = sorted(local & after_names)
+    if taken:
+        fail(f"drift patch claims hand-authored skills as packages: {', '.join(taken)}")
+    before_rows, _, _ = parse_inventory(head_blob(root, README_PATH))
+    removed = sorted({row.name for row in before_rows} - after_names)
+    if removed:
+        fail(f"drift patch removes vendored packages: {', '.join(removed)}")
+
+
 def validate_staged_patch(root: Path) -> list[str]:
     paths = staged_paths(root)
     if not paths:
         fail("drift patch did not stage any changes")
-    allowed: set[str] = {LOCK_PATH, README_PATH}
-    before_rows = read_existing_inventory(root)
     after_text = staged_blob(root, README_PATH)
     after_rows, _, _ = parse_inventory(after_text)
-    allowed_skill_names = {row.name for row in (*before_rows, *after_rows)}
+    allowed_skill_names = {row.name for row in after_rows}
+    validate_staged_ownership(root, allowed_skill_names)
+    prefix = f"{SKILLS_PATH}/"
     for path in paths:
-        if path in allowed:
+        if path in {LOCK_PATH, README_PATH}:
             continue
-        prefix = f"{SKILLS_PATH}/"
         parts = path.split("/")
         if not path.startswith(prefix) or len(parts) < SKILL_PATH_PARTS or parts[2] not in allowed_skill_names:
             fail(f"drift patch contains unexpected path: {path}")
@@ -511,6 +523,13 @@ def validate_staged_patch(root: Path) -> list[str]:
         fail("drift patch changes README content outside the initial package inventory")
     staged_modes(root)
     return paths
+
+
+def check_staged_skills(root: Path) -> None:
+    """Run the collision guard on the index; `git apply --cached` leaves the working tree untouched."""
+    with tempfile.TemporaryDirectory(prefix="skill-drift-index-") as temporary:
+        run_checked(["git", "checkout-index", "--all", f"--prefix={temporary}/"], cwd=root)
+        run_collision_check(Path(temporary), None)
 
 
 def prepare_publication(root: Path, patch_path: Path) -> list[str]:
@@ -528,7 +547,7 @@ def prepare_publication(root: Path, patch_path: Path) -> list[str]:
         detail = apply.stderr or apply.stdout
         fail(f"cannot apply drift patch to index:\n{detail}")
     paths = validate_staged_patch(root)
-    run_collision_check(root, None)
+    check_staged_skills(root)
     return paths
 
 

@@ -501,6 +501,86 @@ def test_title_is_sorted_bounded_and_counts_omitted_names() -> None:
     assert len(overflow) == drift.TITLE_LIMIT
 
 
+def commit_all(repo: Path) -> None:
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "extend base")
+
+
+def staged_patch(repo: Path, patch_path: Path) -> Path:
+    """Capture the staged change with rename detection on, then restore the clean base."""
+    git(repo, "add", "-A")
+    subprocess.run(
+        [git_path(), "diff", "--cached", "--binary", "--full-index", "-M", f"--output={patch_path}", "HEAD"],
+        cwd=repo,
+        check=True,
+    )
+    git(repo, "reset", "-q", "--hard", "HEAD")
+    return patch_path
+
+
+def takeover_hand_authored_skill(repo: Path) -> None:
+    readme = repo / ".claude" / "skills" / "README.md"
+    text = readme.read_text(encoding="utf-8")
+    readme.write_text(
+        text.replace("FastAPI 0.1.0\n", "FastAPI 0.1.0\n- `implement/` from FastAPI 0.1.0\n"), encoding="utf-8"
+    )
+    (repo / ".claude" / "skills" / "implement" / "skill.md").write_text(
+        "---\nname: implement\ndescription: Upstream guide.\n---\nupstream bytes\n", encoding="utf-8"
+    )
+
+
+def rename_into_skill_scope(repo: Path) -> None:
+    references = repo / ".claude" / "skills" / "fastapi" / "references"
+    references.mkdir()
+    git(repo, "mv", "notes.md", str(references / "notes.md"))
+
+
+def remove_vendored_package(repo: Path) -> None:
+    shutil.rmtree(repo / ".claude" / "skills" / "sqlmodel")
+    readme = repo / ".claude" / "skills" / "README.md"
+    text = readme.read_text(encoding="utf-8")
+    readme.write_text(text.replace("- `sqlmodel/` from SQLModel 0.1.0\n", ""), encoding="utf-8")
+
+
+def break_skill_frontmatter(repo: Path) -> None:
+    (repo / ".claude" / "skills" / "fastapi" / "SKILL.md").write_text(
+        "---\nname: other\ndescription: Wrong name.\n---\n", encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    ("tamper", "message"),
+    [
+        (takeover_hand_authored_skill, "hand-authored"),
+        (rename_into_skill_scope, r"unexpected path: notes\.md"),
+        (remove_vendored_package, "removes vendored packages: sqlmodel"),
+        (break_skill_frontmatter, "collision guard failed"),
+    ],
+)
+def test_prepare_publication_rejects_patches_that_escape_ownership(
+    tamper: Callable[[Path], None],
+    message: str,
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    skill: SkillFactory,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    publishing_repo(repo)
+    (repo / "notes.md").write_text("notes outside the skill scope\n" * 5, encoding="utf-8")
+    skill(repo / ".claude" / "skills", "sqlmodel")
+    readme = repo / ".claude" / "skills" / "README.md"
+    text = readme.read_text(encoding="utf-8")
+    readme.write_text(
+        text.replace("FastAPI 0.1.0\n", "FastAPI 0.1.0\n- `sqlmodel/` from SQLModel 0.1.0\n"), encoding="utf-8"
+    )
+    commit_all(repo)
+    tamper(repo)
+    patch_path = staged_patch(repo, tmp_path / "tampered.patch")
+
+    with pytest.raises(drift.DriftError, match=message):
+        drift.prepare_publication(repo, patch_path)
+
+
 def test_summary_names_content_only_skill_changes(
     publishing_repo: Callable[[Path], tuple[Path, str]],
     tmp_path: Path,
