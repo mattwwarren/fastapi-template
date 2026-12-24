@@ -21,7 +21,9 @@ on:
       - '.github/workflows/validate-template.yml'
       - '_tasks.py'
       - 'tests/test_tasks.py'
+      - 'tests/test_skill_collisions.py'
       - 'tests/test_profiles.py'
+      - 'scripts/check_skill_collisions.py'
       - 'scripts/templatize.sh'
       - 'scripts/template_profiles.py'
       - 'scripts/start.sh'
@@ -78,8 +80,8 @@ jobs:
         with:
           version: "0.12.19"
 
-      - name: Run _tasks.py unit tests
-        run: uv run pytest tests/test_tasks.py -v --tb=short -o "addopts="
+      - name: Run maintainer tests
+        run: uv run --with pyyaml pytest tests/test_tasks.py tests/test_skill_collisions.py -v --tb=short -o "addopts="
 
       - name: Run templatize script
         run: |
@@ -319,6 +321,7 @@ jobs:
             scripts/templatize.sh
             scripts/template_profiles.py
             tests/test_tasks.py
+            tests/test_skill_collisions.py
             tests/test_profiles.py
             INSTANCES.md
             docs/type-checker-comparison.md

@@ -40,3 +40,12 @@ repos:
         language: system
         pass_filenames: false
         files: "^(docs/.*\\.(rst|md|py)|fastapi_template/.*\\.py)$"
+  - repo: local
+    hooks:
+      # Ownership and copy precedence are documented beside the skill conventions.
+      - id: check-skill-collisions
+        name: check-skill-collisions
+        entry: uv run --with pyyaml python scripts/check_skill_collisions.py
+        language: system
+        always_run: true
+        pass_filenames: false
