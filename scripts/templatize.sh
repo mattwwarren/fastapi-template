@@ -90,6 +90,8 @@ EXCLUDE_PATTERNS=(
     "docs/_build"
     ".templatized"
     "tests/stack"
+    # CI checks the sibling templates out here; Copier must not render them.
+    ".stack-sources"
     "uv.lock"
     # Template infrastructure files (not for generated projects)
     ".github/workflows/publish-template.yml"

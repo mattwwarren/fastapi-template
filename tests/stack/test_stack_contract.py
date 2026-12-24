@@ -260,7 +260,7 @@ def _assert_generated_output(source: Path, project: Path, role: str) -> None:
     assert not project.resolve().is_relative_to(source.resolve()), (
         f"Generated {role} output is inside its source tree: {project}"
     )
-    for forbidden in ("tests/stack", ".cw", ".templatized"):
+    for forbidden in ("tests/stack", ".stack-sources", ".cw", ".templatized"):
         assert not (project / forbidden).exists(), f"Generated {role} project contains template-only path {forbidden}"
 
 
