@@ -22,6 +22,7 @@ HTTP_OK = 200
 HTTP_CREATED = 201
 HTTP_NO_CONTENT = 204
 HTTP_BAD_REQUEST = 400
+HTTP_UNAUTHORIZED = 401
 HTTP_REDIRECTS = {302, 303, 307, 308}
 MIN_TEST_PASSWORD_LENGTH = 16
 EXPECTED_REGISTRATION_IDENTITIES = 3
@@ -708,8 +709,15 @@ def shared_run(prefix: str) -> None:
                 },
             )
             inactive_payload = json_response(inactive_result, "Kratos inactive-identity login")
-            inactive_ids = flow_messages(inactive_payload)
-            if inactive_result.status_code != HTTP_BAD_REQUEST or "4010011" not in inactive_ids:
+            inactive_error = object_value(
+                object_value(inactive_payload, "inactive login response").get("error"),
+                "inactive login error",
+            )
+            if (
+                inactive_result.status_code != HTTP_UNAUTHORIZED
+                or inactive_error.get("message") != "identity is disabled"
+                or inactive_error.get("reason") != "This account was disabled."
+            ):
                 fail("Kratos inactive identity did not return the pinned disabled-identity flow error")
             if inactive_client.get("/sessions/whoami").status_code == HTTP_OK:
                 fail("Kratos inactive identity login unexpectedly established a session")
@@ -723,8 +731,8 @@ def shared_run(prefix: str) -> None:
                     "disabled_registration": disabled_results,
                     "contact_flows": contact_results,
                     "delivered_messages": delivered,
-                    "inactive_login_http": HTTP_BAD_REQUEST,
-                    "inactive_ui_message_ids": inactive_ids,
+                    "inactive_login_http": HTTP_UNAUTHORIZED,
+                    "inactive_login_error": inactive_error.get("message"),
                 }
             )
         )
