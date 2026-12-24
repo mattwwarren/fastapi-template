@@ -598,6 +598,43 @@ def test_summary_names_content_only_skill_changes(
     assert "→" not in body
 
 
+def test_summary_dedupes_package_spellings_and_reports_the_version_bump(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _, source_sha = publishing_repo(repo)
+    update_skill(repo, "0.2.0", "new body")
+
+    title, body = drift.summary_content(repo, source_sha)
+
+    assert title == drift.TITLE_PREFIX + "FastAPI"
+    assert "`fastapi/` from FastAPI 0.1.0 → 0.2.0" in body
+    assert "version unchanged" not in body
+
+
+def test_summary_marks_a_newly_vendored_skill(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    skill: SkillFactory,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _, source_sha = publishing_repo(repo)
+    skill(repo / ".claude" / "skills", "sqlmodel")
+    readme = repo / ".claude" / "skills" / "README.md"
+    text = readme.read_text(encoding="utf-8")
+    readme.write_text(
+        text.replace("FastAPI 0.1.0\n", "FastAPI 0.1.0\n- `sqlmodel/` from SQLModel 0.3.0\n"), encoding="utf-8"
+    )
+    git(repo, "add", "-A")
+
+    title, body = drift.summary_content(repo, source_sha)
+
+    assert title == drift.TITLE_PREFIX + "SQLModel"
+    assert "`sqlmodel/` from SQLModel 0.3.0 (new)" in body
+    assert "version unchanged" not in body
+
+
 def test_workflow_is_scheduled_manual_main_only_and_separates_secret_job() -> None:
     workflow = (ROOT / ".github" / "workflows" / "skill-drift.yml").read_text(encoding="utf-8")
     discovery = workflow.split("  publish:\n", maxsplit=1)[0]

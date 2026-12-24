@@ -597,6 +597,14 @@ def read_inventory_text(root: Path, *, staged: bool) -> str:
     return head_blob(root, README_PATH)
 
 
+def skill_version_text(old: InventoryRow | None, row: InventoryRow) -> str:
+    if old is None:
+        return f"{row.version} (new)"
+    if old.version != row.version:
+        return f"{old.version} → {row.version}"
+    return f"{row.version} (version unchanged; skill content or references changed)"
+
+
 def changed_skill_rows(
     paths: Sequence[str],
     old_rows: Mapping[str, InventoryRow],
@@ -616,10 +624,7 @@ def changed_skill_rows(
         if row is None:
             fail(f"changed skill path {name!r} is missing from the package inventory")
         package_names.add(row.package_display)
-        skill_lines.append(
-            f"- `{name}/` from {row.package_display} {row.version} "
-            "(version unchanged; skill content or references changed)"
-        )
+        skill_lines.append(f"- `{name}/` from {row.package_display} {skill_version_text(old_rows.get(name), row)}")
     return package_names, skill_lines
 
 
@@ -650,7 +655,10 @@ def summary_content(root: Path, source_sha: str) -> tuple[str, str]:
     old_map = inventory_map(old_rows)
     new_map = inventory_map(new_rows)
     skill_packages, skill_lines = changed_skill_rows(staged_paths(root), old_map, new_map)
-    package_names = {change.name for change in changes} | skill_packages
+    # One spelling per package: the inventory's display name wins over the lock's.
+    spellings = {normalize_name(change.name): change.name for change in changes}
+    spellings.update({normalize_name(name): name for name in skill_packages})
+    package_names = set(spellings.values())
 
     if not package_names and global_metadata_changed:
         package_names.add(LOCK_PATH)
