@@ -278,7 +278,7 @@ def _pii_refusal_reason(model_class: type[BaseModel]) -> str | None:
                 return _PII_REFUSAL
         try:
             children = _child_annotations(annotation)
-        except (_UnresolvedAnnotationError, NameError, AttributeError):
+        except _UnresolvedAnnotationError, NameError, AttributeError:
             return _UNRESOLVED_REFUSAL
         child_module = _reference_module(annotation, module_name)
         pending.extend((child, child_module) for child in children)
