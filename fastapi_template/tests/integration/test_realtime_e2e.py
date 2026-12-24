@@ -1108,12 +1108,13 @@ class TestGatewayRealtime:
             await known_good.disconnect()
 
     @pytest.mark.asyncio
-    async def test_direct_token_maps_opaque_subject_and_refuses_payload_org_override(
+    async def test_direct_token_maps_opaque_subject_and_ignores_payload_org_override(
         self,
         direct_server_stack: tuple[int, socketio.AsyncServer],
         gateway_tenants: tuple[Organization, User, Organization, User],
     ) -> None:
         port, sio = direct_server_stack
+        # User A belongs to organization B too, so only the token decides the room.
         org_a, user_a, org_b, _user_b = gateway_tenants
         claims = {
             "sub": DIRECT_SUBJECT_A,
@@ -1122,12 +1123,19 @@ class TestGatewayRealtime:
             "org_id": str(org_a.id),
         }
         with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims) as verify:
-            await self._assert_namespace_rejected(
-                port,
-                sio,
-                auth={"token": "provider-token", "org_id": str(org_b.id)},
-            )
-        verify.assert_awaited_once_with("provider-token", ANY)
+            client = await self._connect(port, auth={"token": "provider-token", "org_id": str(org_b.id)})
+        try:
+            sid = client.get_sid()
+            assert await sio.get_session(sid) == {
+                "user_id": str(user_a.id),
+                "subject": DIRECT_SUBJECT_A,
+                "issuer": DIRECT_ISSUER,
+                "org_id": str(org_a.id),
+            }
+            assert _tenant_rooms(sio, sid) == [f"org:{org_a.id}"]
+            verify.assert_awaited_once_with("provider-token", ANY)
+        finally:
+            await client.disconnect()
 
     @pytest.mark.asyncio
     async def test_direct_token_without_org_claim_joins_no_tenant_room(
@@ -1136,10 +1144,10 @@ class TestGatewayRealtime:
         gateway_tenants: tuple[Organization, User, Organization, User],
     ) -> None:
         port, sio = direct_server_stack
-        _org_a, user_a, _org_b, _user_b = gateway_tenants
+        org_a, user_a, _org_b, _user_b = gateway_tenants
         claims = {"sub": DIRECT_SUBJECT_A, "iss": DIRECT_ISSUER}
         with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
-            client = await self._connect(port, auth={"token": "provider-token"})
+            client = await self._connect(port, auth={"token": "provider-token", "org_id": str(org_a.id)})
         try:
             sid = client.get_sid()
             assert await sio.get_session(sid) == {
@@ -1155,10 +1163,9 @@ class TestGatewayRealtime:
     @pytest.mark.parametrize(
         "rejection_case",
         [
-            pytest.param(({"iss": "https://wrong.example/"}, None, "invalid_identity"), id="wrong-issuer"),
-            pytest.param(({"org_id": "not-a-uuid"}, None, "invalid_org_id"), id="malformed-org"),
-            pytest.param(({"sub": "unmapped-subject"}, None, "unknown_identity"), id="unmapped-subject"),
-            pytest.param(({}, {"org_id": "not-a-uuid"}, "invalid_org_id"), id="malformed-payload-org"),
+            pytest.param(({"iss": "https://wrong.example/"}, "invalid_identity"), id="wrong-issuer"),
+            pytest.param(({"org_id": "not-a-uuid"}, "invalid_org_id"), id="malformed-org"),
+            pytest.param(({"sub": "unmapped-subject"}, "unknown_identity"), id="unmapped-subject"),
         ],
     )
     @pytest.mark.asyncio
@@ -1167,9 +1174,9 @@ class TestGatewayRealtime:
         direct_server_stack: tuple[int, socketio.AsyncServer],
         gateway_tenants: tuple[Organization, User, Organization, User],
         caplog: pytest.LogCaptureFixture,
-        rejection_case: tuple[dict[str, str], dict[str, str] | None, str],
+        rejection_case: tuple[dict[str, str], str],
     ) -> None:
-        claims_override, auth_override, reason = rejection_case
+        claims_override, reason = rejection_case
         port, sio = direct_server_stack
         org_a, user_a, _org_b, _user_b = gateway_tenants
         claims = {
@@ -1180,8 +1187,6 @@ class TestGatewayRealtime:
             **claims_override,
         }
         auth = {"token": "provider-token", "org_id": str(org_a.id)}
-        if auth_override is not None:
-            auth.update(auth_override)
         with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
             await self._assert_namespace_rejected(port, sio, auth=auth)
         assert _logged_reasons(caplog, "socketio_connect_rejected") == [reason]
@@ -1204,29 +1209,6 @@ class TestGatewayRealtime:
             with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
                 await self._assert_namespace_rejected(port, sio, auth={"token": "provider-token"})
             assert _logged_reasons(caplog, "socketio_connect_rejected") == [reason]
-
-    @pytest.mark.asyncio
-    async def test_direct_payload_org_cannot_replace_verified_org(
-        self,
-        direct_server_stack: tuple[int, socketio.AsyncServer],
-        gateway_tenants: tuple[Organization, User, Organization, User],
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        port, sio = direct_server_stack
-        org_a, user_a, org_b, _user_b = gateway_tenants
-        claims = {
-            "sub": DIRECT_SUBJECT_A,
-            "iss": DIRECT_ISSUER,
-            "email": user_a.email,
-            "org_id": str(org_a.id),
-        }
-        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
-            await self._assert_namespace_rejected(
-                port,
-                sio,
-                auth={"token": "provider-token", "org_id": str(org_b.id)},
-            )
-        assert _logged_reasons(caplog, "socketio_connect_rejected") == ["conflicting_org_id"]
 
     @pytest.mark.asyncio
     async def test_direct_identity_query_counts_are_fresh_after_membership_revocation(

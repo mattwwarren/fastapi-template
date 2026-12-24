@@ -262,7 +262,7 @@ async def _verify_direct_identity(
     sid: str,
     auth_payload: dict[str, Any] | None,
     context: _ConnectionContext,
-) -> tuple[auth_core._VerifiedIdentity, dict[str, Any]] | None:
+) -> auth_core._VerifiedIdentity | None:
     if not isinstance(auth_payload, dict):
         LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": "no_auth"})
         return None
@@ -290,28 +290,7 @@ async def _verify_direct_identity(
     except auth_core.TokenValidationError as err:
         LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": err.reason})
         return None
-    return identity, auth_payload
-
-
-def _valid_direct_organization_selector(
-    sid: str,
-    auth_payload: dict[str, Any],
-    token_org_id: UUID | None,
-) -> bool:
-    if "org_id" in auth_payload:
-        requested_org = auth_payload["org_id"]
-        if not isinstance(requested_org, str) or not requested_org.strip():
-            LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": "invalid_org_id"})
-            return False
-        try:
-            payload_org_id = UUID(requested_org)
-        except ValueError:
-            LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": "invalid_org_id"})
-            return False
-        if token_org_id != payload_org_id:
-            LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": "conflicting_org_id"})
-            return False
-    return True
+    return identity
 
 
 def _log_direct_database_error(sid: str, auth_source: str) -> None:
@@ -369,13 +348,11 @@ async def _connect_direct(
     auth_payload: dict[str, Any] | None,
     context: _ConnectionContext,
 ) -> bool:
-    verified = await _verify_direct_identity(sid, auth_payload, context)
-    if verified is None:
+    identity = await _verify_direct_identity(sid, auth_payload, context)
+    if identity is None:
         return False
-    identity, auth_payload = verified
+    # Only the verified token selects a direct room; a payload org_id is ignored.
     token_org_id = identity.organization_id
-    if not _valid_direct_organization_selector(sid, auth_payload, token_org_id):
-        return False
     user_id = await _resolve_direct_user(sid, identity, token_org_id, context)
     if user_id is None:
         return False

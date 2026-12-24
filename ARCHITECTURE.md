@@ -415,10 +415,10 @@ invalid gateway credentials never fall back to a payload token.
 Direct non-browser clients may continue using `auth.token` through the
 configured provider verifier. FastAPI maps the exact verified issuer and
 subject pair to an application user. Their room uses only the verified token's
-`org_id` or `organization_id`; a conflicting payload override is refused. A
-valid direct token without an organization is accepted without joining a
-tenant room. Both connection paths authorize before saving session data or
-joining a room.
+`org_id` or `organization_id`; a client payload override is ignored. A valid
+direct token without an organization is accepted without joining a tenant
+room. Both connection paths authorize before saving session data or joining a
+room.
 
 The Socket.IO saved session stores application UUID as `user_id`, and stores
 external `subject` and `issuer` in separate fields. It stores canonical

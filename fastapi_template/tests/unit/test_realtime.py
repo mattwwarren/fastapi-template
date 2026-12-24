@@ -859,7 +859,7 @@ class TestConnectHandler:
                 return_value=app_user_id,
             ),
         ):
-            result = await handler("direct-sid", {}, {"token": "direct-token"})
+            result = await handler("direct-sid", {}, {"token": "direct-token", "org_id": str(uuid4())})
 
         assert result is True
         sio.enter_room.assert_not_awaited()
