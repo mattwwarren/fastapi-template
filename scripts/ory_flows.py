@@ -301,9 +301,7 @@ def create_identity(client: httpx.Client, email: str, password: str, name: dict[
         "schema_id": "default",
         "state": state,
         "traits": traits,
-        "credentials": {
-            "password": {"config": {"password": password}, "identifiers": [email]},
-        },
+        "credentials": {"password": {"config": {"password": password}}},
     }
     response = client.post("/admin/identities", json=payload)
     if response.status_code != HTTP_CREATED:
