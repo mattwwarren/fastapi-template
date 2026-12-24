@@ -280,7 +280,7 @@ deployments:
               - name: ENABLE_METRICS
                 value: "true"
               - name: DATABASE_URL
-                value: postgresql+asyncpg://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@postgres.${NAMESPACE}.svc.cluster.local:5432/$(POSTGRES_DB)
+                value: postgresql+psycopg://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@postgres.${NAMESPACE}.svc.cluster.local:5432/$(POSTGRES_DB)
             readinessProbe:
               httpGet:
                 path: /health

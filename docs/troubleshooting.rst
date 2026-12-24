@@ -21,7 +21,7 @@ Alembic cannot import the project package in the image
   .. code-block:: bash
 
      docker run --rm --network test_default \
-       -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test \
+       -e DATABASE_URL=postgresql+psycopg://app:app@postgres:5432/app_test \
        test:latest /app/.venv/bin/alembic upgrade head
 
 "relation does not exist" in tests

@@ -119,7 +119,7 @@ kubectl create secret generic fastapi_template-secrets \
 # Or create secret manually
 kubectl create secret generic fastapi_template-secrets \
   --namespace fastapi_template \
-  --from-literal=DATABASE_URL='postgresql+asyncpg://user:pass@db:5432/app' \
+  --from-literal=DATABASE_URL='postgresql+psycopg://user:pass@db:5432/app' \
   --from-literal=JWT_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----...'
 ```
 

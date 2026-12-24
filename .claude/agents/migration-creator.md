@@ -43,10 +43,10 @@ devspace run alembic-revision "<message>"
 **Local path:**
 ```bash
 # First bring schema to head
-DATABASE_URL=postgresql+asyncpg://app:app@localhost:<port>/app_test uv run alembic upgrade head
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head
 
 # Then generate the new revision
-DATABASE_URL=postgresql+asyncpg://app:app@localhost:<port>/app_test uv run alembic revision --autogenerate -m "<message>"
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic revision --autogenerate -m "<message>"
 ```
 
 Use descriptive messages: `"add user email column"`, `"create documents table"`.

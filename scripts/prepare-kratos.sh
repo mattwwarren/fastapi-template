@@ -168,7 +168,7 @@ else:
 
 write_output(
     config_dir / "app.env",
-    "DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app\n"
+    "DATABASE_URL=postgresql+psycopg://app:app@postgres:5432/app\n"
     f"PROJECT_SLUG={packages[0].name}\n",
 )
 # Bind-mounted files are read by non-root container users; the 0700 directory

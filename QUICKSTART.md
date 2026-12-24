@@ -23,7 +23,7 @@ uv sync --dev
 cp dotenv.example .env
 
 # Edit .env and update database connection:
-DATABASE_URL=postgresql+asyncpg://app:app@localhost:5432/app
+DATABASE_URL=postgresql+psycopg://app:app@localhost:5432/app
 ```
 
 ### 3. Start Database
@@ -254,7 +254,7 @@ All three must pass before pushing to repository.
    ```
 4. Update `.env`:
    ```bash
-   DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/myapp
+   DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/myapp
    ```
 
 ### "Port 8000 already in use"

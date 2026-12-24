@@ -378,6 +378,10 @@ jobs:
             echo "ERROR: generated .env is missing or does not match dotenv.example"
             exit 1
           fi
+          if ! grep -Eq '^DATABASE_URL=postgresql\+psycopg://' "$root/.env"; then
+            echo "ERROR: generated .env does not use the psycopg SQLAlchemy dialect"
+            exit 1
+          fi
 
           if ! grep -Fq '## Conventions' "$root/AGENTS.md"; then
             echo "ERROR: generated AGENTS.md is missing project conventions"
@@ -1289,13 +1293,20 @@ jobs:
 
           trap cleanup EXIT
           docker compose -p "$project" -f "$GENERATED_PROJECT_DIR/tests/docker-compose.yml" up -d --wait --wait-timeout 60 postgres
+          database_url='postgresql+psycopg://app:app@postgres:5432/app_test'
           docker run --rm --network "${project}_default" \
-            -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test \
+            -e "DATABASE_URL=$database_url" \
+            test:latest /app/.venv/bin/alembic upgrade head
+          docker run --rm --network "${project}_default" \
+            -e "DATABASE_URL=$database_url" \
+            test:latest /app/.venv/bin/alembic downgrade base
+          docker run --rm --network "${project}_default" \
+            -e "DATABASE_URL=$database_url" \
             test:latest /app/.venv/bin/alembic upgrade head
 
           if [[ "${{ matrix.name }}" == "default" ]]; then
             docker run --rm --network "${project}_default" \
-              -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test \
+              -e "DATABASE_URL=$database_url" \
               -e UV_OFFLINE=1 \
               --entrypoint sh test:dev -lc '
                 set -eu
@@ -1331,7 +1342,7 @@ jobs:
           fi
 
           app_id=$(docker run -d --read-only --tmpfs /tmp --network "${project}_default" \
-            -p 127.0.0.1::8000 -e DATABASE_URL=postgresql+asyncpg://app:app@postgres:5432/app_test test:latest)
+            -p 127.0.0.1::8000 -e "DATABASE_URL=$database_url" test:latest)
           host_port=$(docker port "$app_id" 8000/tcp | cut -d: -f2)
           if [[ ! "$host_port" =~ ^[0-9]+$ ]]; then
             echo "Could not resolve loopback port from docker port output: $host_port"

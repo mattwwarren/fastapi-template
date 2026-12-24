@@ -45,7 +45,7 @@ def test_settings_factory() -> Callable[..., Settings]:
     def _factory(**overrides: object) -> Settings:
         # Build field dictionary with test defaults
         fields: dict[str, object] = {
-            "database_url": "postgresql+asyncpg://app:app@localhost:5432/app_test",
+            "database_url": "postgresql+psycopg://app:app@localhost:5432/app_test",
             "environment": "test",
             "log_level": "debug",
             "activity_logging_enabled": True,

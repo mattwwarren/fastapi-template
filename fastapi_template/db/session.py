@@ -73,11 +73,11 @@ def create_db_engine(
 
     Example:
         # With defaults
-        engine = create_db_engine("postgresql+asyncpg://...")
+        engine = create_db_engine("postgresql+psycopg://...")
 
         # With custom pool config
         pool_config = PoolConfig(size=10, max_overflow=20)
-        engine = create_db_engine("postgresql+asyncpg://...", pool=pool_config)
+        engine = create_db_engine("postgresql+psycopg://...", pool=pool_config)
     """
     pool_config = pool or DEFAULT_POOL_CONFIG
     return create_async_engine(

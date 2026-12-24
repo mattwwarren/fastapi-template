@@ -184,7 +184,7 @@ class TestLifespanEvents:
         """Should validate configuration on startup."""
         mock_app = MagicMock()
         mock_app.state = MagicMock()
-        mock_app.state.settings = test_settings_factory(database_url="postgresql://user:pass@host/db")
+        mock_app.state.settings = test_settings_factory(database_url="postgresql+psycopg://user:pass@host/db")
         # COPIER:PUBLIC-BEGIN
         mock_app.state.public_single_tenant_enabled = False
         # COPIER:PUBLIC-END
@@ -243,7 +243,7 @@ class TestLifespanEvents:
         """Should raise RuntimeError on database connection failure."""
         mock_app = MagicMock()
         mock_app.state = MagicMock()
-        mock_app.state.settings = test_settings_factory(database_url="postgresql://user:pass@host/db")
+        mock_app.state.settings = test_settings_factory(database_url="postgresql+psycopg://user:pass@host/db")
 
         mock_engine = AsyncMock()
         connection_error = ConnectionError("Connection refused")
