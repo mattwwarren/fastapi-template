@@ -247,3 +247,8 @@ dev = [
   "aiohttp>=3.14.3",
 # COPIER:PROFILE-INTEGRATION-END
 ]
+# COPIER:MAINTAINER-BEGIN
+
+# Why: Ticket #14 pins the unstable CLI until a reviewed refresh verifies discovery, copy, and status behavior.
+skill-tools = ["library-skills==0.0.5"]
+# COPIER:MAINTAINER-END
