@@ -11,38 +11,40 @@ Create Alembic migrations using `alembic revision --autogenerate`. This agent ne
 
 **For file operations, use Read/Write tools instead of Bash. Do NOT use cp, mv, or cat commands.**
 
-## ORM-Exclusive Policy
+## Load Migration Policy
 
-All schema changes MUST go through SQLModel/SQLAlchemy model definitions. Migrations are generated artifacts — never hand-written. This is enforced by `.claude/settings.json` deny rules on `alembic/versions/`.
+Before acting, Read `.claude/skills/db-migrations/SKILL.md` and the applicable references it links. Follow its ORM-only policy, escalation ladder, Alembic commands, and generated-file restrictions. This agent remains the migration executor.
 
 ## Workflow
 
 ### Step 1: Ensure database is available
 
-Check for a running database in this order:
+Use a test PostgreSQL database, not production. Check for an available database in this order:
 
-1. **DevSpace cluster running?** — Run `devspace list` and check for running pods. If available, use `devspace run alembic-revision "<message>"` for generation.
+1. **DevSpace cluster running?** — Run `devspace list` and check for running pods. If available, use `devspace run alembic-revision -- "<message>"` for generation.
 2. **Local docker-compose Postgres running?** — Run `docker compose -f tests/docker-compose.yml ps`. If a container is running, get its mapped port.
 3. **Neither running → start local Postgres** — Run `docker compose -f tests/docker-compose.yml up -d --wait`, then get the mapped port. Note to the user that you started the container (don't auto-stop — user may want to keep it).
+
+Get the local mapped port with `docker compose -f tests/docker-compose.yml port postgres 5432`; it prints `<host>:<port>`. Prefix **every** local Alembic command with `DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test`. Each Bash call is a fresh shell, so an earlier `export` does not persist. Without the prefix, Alembic uses the URL from the environment or `.env` (default `localhost:5432/app`), and `downgrade` can destroy data in a developer's database.
 
 ### Step 2: Verify model is registered
 
 Before generating, confirm the new/changed model will be discovered by Alembic:
 
-- Read `fastapi_template/models/__init__.py` or `fastapi_template/db/base.py`
-- Verify the model module is imported (side-effect import registers it with `SQLModel.metadata`)
+- Read `fastapi_template/db/base.py`
+- Verify the model module is imported there; importing it registers the table with `SQLModel.metadata`
 - If the model isn't imported, **stop and inform the user** — autogenerate won't detect unregistered models
 
 ### Step 3: Generate migration
 
 **DevSpace path:**
 ```bash
-devspace run alembic-revision "<message>"
+devspace run alembic-revision -- "<message>"
 ```
 
 **Local path:**
 ```bash
-# First bring schema to head
+# Use the local test database and bring its schema to head
 DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head
 
 # Then generate the new revision
@@ -55,35 +57,31 @@ Use descriptive messages: `"add user email column"`, `"create documents table"`.
 
 - Read the generated migration file to verify it captured the intended changes
 - **Empty migration (no ops)?** Diagnose:
-  - Model not imported in `base.py` / `__init__.py`
+  - Model not imported in `fastapi_template/db/base.py`
   - No actual schema diff between model and database
   - Type mismatch between SQLModel field and existing column
-- **Partial capture?** Note anything autogenerate missed and inform the user
+- **Partial capture?** Note anything autogenerate missed and inform the user. For either case, follow the applicable guide linked from the skill; do not hand-edit a revision.
 
 ### Step 5: Test migration (both directions)
 
+Run all three commands in order with the same explicit local test `DATABASE_URL`. This applies to DevSpace-generated revisions too: start the local database (Step 1) and bring it to head first. `devspace run alembic-upgrade` targets the cluster database, so never mix it with a local downgrade in one round trip.
+
 ```bash
 # Upgrade
-uv run alembic upgrade head    # or: devspace run alembic-upgrade
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head
 
 # Downgrade
-uv run alembic downgrade -1
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic downgrade -1
 
 # Re-upgrade (confirms idempotency)
-uv run alembic upgrade head
+DATABASE_URL=postgresql+psycopg://app:app@localhost:<port>/app_test uv run alembic upgrade head
 ```
 
-All three must succeed. If downgrade fails, the generated migration likely needs a manual fix — escalate to the user.
+All three must succeed. If any command fails, stop and report the failure; follow the skill's escalation ladder without suggesting hand edits.
 
-### Step 6: Escalation policy
+### Step 6: Escalate unsupported changes
 
-When autogenerate can't express a schema change:
-
-1. **Research extensions** — Check if `sqlalchemy-utils`, `alembic-utils`, or other extension packages handle the case (custom types, views, triggers, etc.)
-2. **Recommend installation** — If an extension solves it, recommend installing and configuring it, then re-run autogenerate
-3. **Last resort: raw SQL** — Only after exhausting ORM/extension approaches, message the user explaining the gap and request explicit approval before any `op.execute()` SQL
-
-Never add raw SQL without user approval.
+When autogenerate cannot express a schema change, follow the skill's escalation ladder. Never bypass generated-file restrictions.
 
 ## Important Notes
 

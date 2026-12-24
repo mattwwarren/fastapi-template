@@ -24,6 +24,7 @@ Backend-specific review and implementation agents:
 
 - **implement** - Implement a feature from requirements (`/implement`)
 - **[devspace](.claude/skills/devspace/SKILL.md)** - Look up DevSpace commands and troubleshoot the local cluster (`/devspace`)
+- **[db-migrations](.claude/skills/db-migrations/SKILL.md)** - Follow the ORM-only schema and Alembic migration workflow (`/db-migrations`)
 - **follow-logs** - Follow service logs via DevSpace (`/follow-logs`)
 
 ### Shared Documentation (`.claude/shared/`)
@@ -330,19 +331,10 @@ Use the [`devspace` skill](.claude/skills/devspace/SKILL.md) (`/devspace`) for c
 
 ### ORM-Exclusive Database Policy
 
-All database schema management goes through the ORM. No exceptions without explicit user approval.
+All database schema changes go through SQLModel/SQLAlchemy and Alembic autogenerate. Raw `op.execute()` SQL is a last resort after ORM and extension approaches and requires explicit user approval.
 
-- All schema changes **MUST** go through SQLModel/SQLAlchemy model definitions
-- Migrations **MUST** be generated via `alembic revision --autogenerate`, never hand-written
-- Migration files in `alembic/versions/` are **generated artifacts** — agents must never Edit or Write them (enforced by `.claude/settings.json` deny rules)
-- Use the **migration-creator** agent to generate migrations (handles DB availability, model registration, and validation)
-
-**Escalation ladder** when autogenerate can't express a change:
-1. Model change → autogenerate
-2. Research SQLAlchemy extension packages (`sqlalchemy-utils`, `alembic-utils`, etc.)
-3. Ask user for approval before any raw SQL
-
-Raw `op.execute()` SQL is a **last resort** — only after exhausting ORM/extension approaches AND getting explicit user approval.
+- Use the **migration-creator** agent to execute migrations.
+- Read the [`db-migrations` skill](.claude/skills/db-migrations/SKILL.md) for the full workflow and generated-file restrictions.
 
 ## Review Process
 
