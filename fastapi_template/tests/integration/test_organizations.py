@@ -8,6 +8,8 @@ from http import HTTPStatus
 import pytest
 from httpx import AsyncClient
 
+from fastapi_template.tests.conftest import SeedUser
+
 # Test constants
 NUM_TEST_ORGS = 3
 NUM_TEST_USERS_PER_ORG = 3
@@ -166,7 +168,7 @@ class TestOrganizationUserRelationship:
     """Test organization-user relationship expansion."""
 
     @pytest.mark.asyncio
-    async def test_organization_shows_users(self, client: AsyncClient) -> None:
+    async def test_organization_shows_users(self, client: AsyncClient, seed_user: SeedUser) -> None:
         """Organization should show users after membership is created.
 
         Note: POST /organizations auto-creates OWNER membership for the current
@@ -174,14 +176,7 @@ class TestOrganizationUserRelationship:
         membership, but GET will show all users.
         """
         # Create user
-        user_response = await client.post(
-            "/users",
-            json={
-                "name": "Test User",
-                "email": "user@example.com",
-            },
-        )
-        user_id = user_response.json()["id"]
+        user_id = (await seed_user("Test User", "user@example.com"))["id"]
 
         # Create organization (auto-creates OWNER membership for default test user)
         org_response = await client.post(
@@ -236,7 +231,7 @@ class TestOrganizationUserRelationship:
         assert len(org["users"]) >= 1
 
     @pytest.mark.asyncio
-    async def test_organization_shows_multiple_users(self, client: AsyncClient) -> None:
+    async def test_organization_shows_multiple_users(self, client: AsyncClient, seed_user: SeedUser) -> None:
         """Organization should show all member users.
 
         Note: POST /organizations auto-creates OWNER membership for the current
@@ -258,14 +253,7 @@ class TestOrganizationUserRelationship:
         # Create multiple users and add them to the org
         user_ids = []
         for i in range(NUM_TEST_USERS_PER_ORG):
-            user_response = await client.post(
-                "/users",
-                json={
-                    "name": f"User {i}",
-                    "email": f"user{i}@example.com",
-                },
-            )
-            user_id = user_response.json()["id"]
+            user_id = (await seed_user(f"User {i}", f"user{i}@example.com"))["id"]
             user_ids.append(user_id)
 
             # Create membership
@@ -288,17 +276,10 @@ class TestOrganizationUserRelationship:
             assert user_id in response_user_ids
 
     @pytest.mark.asyncio
-    async def test_delete_organization_cascades_memberships(self, client: AsyncClient) -> None:
+    async def test_delete_organization_cascades_memberships(self, client: AsyncClient, seed_user: SeedUser) -> None:
         """Deleting organization should cascade delete memberships."""
         # Create user
-        user_response = await client.post(
-            "/users",
-            json={
-                "name": "Test User",
-                "email": "cascade@example.com",
-            },
-        )
-        user_id = user_response.json()["id"]
+        user_id = (await seed_user("Test User", "cascade@example.com"))["id"]
 
         # Create organization
         org_response = await client.post(

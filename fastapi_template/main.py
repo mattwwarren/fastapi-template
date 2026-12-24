@@ -14,6 +14,7 @@ app.user_middleware):
 
 Response flow is the reverse (CORS first, Logging last).
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 AuthMiddleware and TenantIsolationMiddleware ship commented out in
 create_app() (public single-tenant mode registers tenant middleware itself).
 Their application.add_middleware() calls are deliberately placed in this
@@ -23,6 +24,7 @@ place yields this execution order:
 Auth runs before Tenant so request.state.user exists when tenant
 isolation checks it. See ARCHITECTURE.md's "Request lifecycle" section.
 
+# COPIER:PROFILE-INTEGRATION-END
 Performance Implications
 ------------------------
 - CORS: Minimal overhead, only affects preflight requests
@@ -30,8 +32,10 @@ Performance Implications
   bounded by Redis socket timeouts and falling back to in-process memory on
   outage; in-process memory otherwise (per-worker, not shared across replicas)
 - Structured Logging: ContextVar operations, negligible overhead (<0.1ms)
+# COPIER:PROFILE-INTEGRATION-BEGIN
 - Authentication: JWT validation (~5-10ms for RS256)
 - Tenant Isolation: Database lookup if not cached (~5-20ms)
+# COPIER:PROFILE-INTEGRATION-END
 
 Each middleware below is commented with configuration requirements.
 Uncomment sections as needed for your deployment.
@@ -64,15 +68,18 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
+# COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.api.admin import router as admin_internal_router
 from fastapi_template.api.admin import webhooks_router as admin_webhooks_router
+
+# COPIER:PROFILE-ORY-END
 from fastapi_template.api.routes import router as api_router
+
+# COPIER:PROFILE-DEMO-BEGIN
 from fastapi_template.cache import client as cache_client
 from fastapi_template.cache.client import create_redis_client
 
-# Opt-in middleware: uncomment an import with its matching call in create_app().
-# from fastapi_template.core import tenants as tenant_isolation
-# from fastapi_template.core.auth import AuthMiddleware
+# COPIER:PROFILE-DEMO-END
 from fastapi_template.core.config import ConfigurationError, Settings
 from fastapi_template.core.config import settings as default_settings
 from fastapi_template.core.logging import LoggingMiddleware
@@ -84,12 +91,21 @@ from fastapi_template.core.tenants import TenantIsolationMiddleware, public_sing
 
 # COPIER:PUBLIC-IMPORT-END
 from fastapi_template.db.session import PoolConfig, create_db_engine, create_session_maker
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.realtime.server import init_sio
 
+# COPIER:PROFILE-INTEGRATION-END
 # COPIER:PUBLIC-IMPORT-BEGIN
 from fastapi_template.services.single_tenant import provision_single_tenant_identity
 
 # COPIER:PUBLIC-IMPORT-END
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
+# Opt-in middleware: uncomment an import with its matching call in create_app().
+# from fastapi_template.core import tenants as tenant_isolation
+# from fastapi_template.core.auth import AuthMiddleware
+# COPIER:PROFILE-INTEGRATION-END
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +130,9 @@ async def _initialize_database(app: FastAPI) -> None:
     """Create app database resources and complete database startup work."""
     configuration: Settings = app.state.settings
     app.state.tracer_provider = None
+    # COPIER:PROFILE-DEMO-BEGIN
     app.state.redis_client = None
+    # COPIER:PROFILE-DEMO-END
 
     pool_config = PoolConfig(
         size=configuration.db_pool_size,
@@ -158,18 +176,22 @@ async def _initialize_database(app: FastAPI) -> None:
 
 
 async def _initialize_optional_services(app: FastAPI) -> None:
-    """Initialize Socket.IO, Redis and optional tracing for a ready app."""
+    """Initialize profile services and optional tracing for a ready app."""
     configuration: Settings = app.state.settings
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     _, sio_app = init_sio(app.state.async_session_maker, configuration)
     app.mount("/ws", sio_app)
     logger.info("socketio_mounted", extra={"path": "/ws/socket.io/"})
 
+    # COPIER:PROFILE-INTEGRATION-END
+    # COPIER:PROFILE-DEMO-BEGIN
     app.state.redis_client = await create_redis_client(configuration)
     if app.state.redis_client is not None:
         logger.info("Redis caching enabled")
     else:
         logger.warning("Redis caching disabled - cache operations will be no-ops")
 
+    # COPIER:PROFILE-DEMO-END
     if configuration.otel_enabled:
         from fastapi_template.core.tracing import setup_tracing  # noqa: PLC0415
 
@@ -192,11 +214,13 @@ async def _shutdown_resources(app: FastAPI) -> None:
     # COPIER:PUBLIC-BEGIN
     app.state.single_tenant_identity = None
     # COPIER:PUBLIC-END
+    # COPIER:PROFILE-DEMO-BEGIN
     if getattr(app.state, "redis_client", None) is not None:
         await app.state.redis_client.aclose()
         cache_client.redis_client = None
         app.state.redis_client = None
         logger.info("Redis cache connection closed")
+    # COPIER:PROFILE-DEMO-END
     logger.info("Shutdown complete: all database connections closed")
 
 
@@ -515,10 +539,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.settings = configuration
 
     application.include_router(api_router)
+    # COPIER:PROFILE-ORY-BEGIN
     # Internal/admin endpoints (/_admin namespace)
     # SECURITY: Must be blocked from external access via Traefik
     application.include_router(admin_internal_router)
     application.include_router(admin_webhooks_router)
+    # COPIER:PROFILE-ORY-END
     configure_pagination(configuration)
     add_pagination(application)
 
@@ -542,6 +568,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
     # COPIER:PUBLIC-END
 
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     # Tenant isolation and authentication remain opt-in, and tenant isolation
     # needs authentication. Add order is Tenant, then Auth, then Logging: the last
     # added executes first, so Auth sets request.state.user before Tenant reads it.
@@ -549,6 +576,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # application.add_middleware(tenant_isolation.TenantIsolationMiddleware, configuration=configuration)
     # application.add_middleware(AuthMiddleware, configuration=configuration)
 
+    # COPIER:PROFILE-INTEGRATION-END
     application.add_middleware(LoggingMiddleware, configuration=configuration)
 
     application.add_exception_handler(RateLimitExceeded, _rate_limit_exception_handler)

@@ -94,6 +94,8 @@ EXCLUDE_PATTERNS=(
     ".github/workflows/publish-template.yml"
     ".github/workflows/validate-template.yml"
     "scripts/templatize.sh"
+    # Input to the maintainer-only profile tests.
+    "tests/fixtures/pre_profile_dotenv.txt"
 )
 
 # Build rsync exclude arguments
@@ -146,18 +148,6 @@ echo -e "${GREEN}[3/6] Renaming package directory...${NC}"
 
 mv "${OUTPUT_DIR}/fastapi_template" "${OUTPUT_DIR}/${TEMPLATE_VAR}"
 echo "  Renamed: fastapi_template/ -> ${TEMPLATE_VAR}/"
-
-# Keep the single-tenant implementation and real-app acceptance test out of
-# authenticated and explicitly isolated generated projects.
-for conditional_file in \
-    "${TEMPLATE_VAR}/services/single_tenant.py" \
-    "${TEMPLATE_VAR}/tests/integration/test_public_single_tenant.py"; do
-    source_path="${OUTPUT_DIR}/${conditional_file}"
-    if [[ -f "${source_path}" ]]; then
-        target_path="${OUTPUT_DIR}/${conditional_file%/*}/{% if not auth_enabled and not multi_tenant %}${conditional_file##*/}{% endif %}"
-        mv "${source_path}" "${target_path}"
-    fi
-done
 
 # Step 4: Update configuration files at project root
 echo -e "${GREEN}[4/6] Updating configuration files...${NC}"
@@ -317,15 +307,11 @@ if [[ -f "${OUTPUT_DIR}/dotenv.example" ]]; then
     env_tmp="${OUTPUT_DIR}/dotenv.example.tmp"
     awk '
         /^ENFORCE_TENANT_ISOLATION=true$/ {
-            print "ENFORCE_TENANT_ISOLATION={{ \"false\" if not auth_enabled and not multi_tenant else \"true\" }}"
-            prefix = "{% if not auth_enabled and not multi_tenant %}PUBLIC_SINGLE_TENANT=true\n{% endif %}"
+            printf "{%% if profile == \"standalone\" %%}PUBLIC_SINGLE_TENANT=true\n{%% endif %%}"
+            print "ENFORCE_TENANT_ISOLATION={{ \"false\" if profile == \"standalone\" else \"true\" }}"
             next
         }
-        {
-            print prefix $0
-            prefix = ""
-        }
-        END { printf "%s", prefix }
+        { print }
     ' "${OUTPUT_DIR}/dotenv.example" > "${env_tmp}"
     mv "${env_tmp}" "${OUTPUT_DIR}/dotenv.example"
 fi
@@ -345,124 +331,6 @@ if [[ -d "${OUTPUT_DIR}/k8s" ]]; then
     done < <(find "${OUTPUT_DIR}/k8s" -type f \( -name "*.yaml" -o -name "*.yml" \) -print0 2>/dev/null)
     echo "  Wrapped ${K8S_COUNT} k8s files with Jinja2 raw blocks"
 fi
-
-# Convert source-safe markers to Copier blocks after package-name replacement.
-# The runnable source keeps ordinary Python comments; only the template copy
-# contains these Jinja conditionals.
-while IFS= read -r -d '' file; do
-    if grep -q '^[[:space:]]*# COPIER:PUBLIC-' "${file}" 2>/dev/null; then
-        if grep -q '^# COPIER:PUBLIC-IMPORT-' "${file}" 2>/dev/null; then
-            import_tmp="${file}.tmp"
-            # A block that imports pytest ends a third-party section, so it
-            # needs a blank line after it. When an unconditional third-party
-            # import follows, the section continues for projects that keep the
-            # block, and only the others need that blank line.
-            awk '
-                held_end && !/^$/ {
-                    held_end = 0
-                    if ($0 ~ /^(from|import) / && index($0, "project_slug") == 0) {
-                        print "# COPIER:PUBLIC-IMPORT-END-ELSE-BLANK"
-                    } else {
-                        print "# COPIER:PUBLIC-IMPORT-END"
-                        print ""
-                    }
-                }
-                /^# COPIER:PUBLIC-IMPORT-BEGIN$/ {
-                    pending_blank_lines = 0
-                    in_public_import_block = 1
-                    block_uses_pytest = 0
-                    print
-                    next
-                }
-                /^# COPIER:PUBLIC-IMPORT-END$/ {
-                    pending_blank_lines = 0
-                    in_public_import_block = 0
-                    if (block_uses_pytest) {
-                        held_end = 1
-                    } else {
-                        print
-                    }
-                    next
-                }
-                /^$/ {
-                    pending_blank_lines++
-                    next
-                }
-                {
-                    if (in_public_import_block && $0 == "import pytest") {
-                        block_uses_pytest = 1
-                    }
-                    while (pending_blank_lines > 0) {
-                        print ""
-                        pending_blank_lines--
-                    }
-                    print
-                }
-                END {
-                    if (held_end) {
-                        print "# COPIER:PUBLIC-IMPORT-END"
-                        print ""
-                    }
-                    while (pending_blank_lines > 0) {
-                        print ""
-                        pending_blank_lines--
-                    }
-                }
-            ' "${file}" > "${import_tmp}"
-            mv "${import_tmp}" "${file}"
-        fi
-        # Prefix each tag to the following line instead of giving it a line of
-        # its own, so neither branch of the conditional renders extra newlines.
-        # This avoids global Jinja whitespace options such as trim_blocks,
-        # which also eat the newlines after raw blocks in unrelated files.
-        # Separator blank lines around a block are placed so they render once:
-        #   - before END: dropped when blank lines or EOF follow the block
-        #   - before BEGIN: moved inside the block in the same cases
-        join_tmp="${file}.tmp"
-        awk '
-            function flush() {
-                while (blanks > 0) {
-                    print prefix
-                    prefix = ""
-                    blanks--
-                }
-            }
-            # True when blank lines or end of file follow the END marker.
-            function separated(end_line) {
-                return end_line == NR || line[end_line + 1] == ""
-            }
-            { line[NR] = $0 }
-            END {
-                begin = "^[[:space:]]*# COPIER:PUBLIC-(IMPORT-)?BEGIN$"
-                finish = "^[[:space:]]*# COPIER:PUBLIC-(IMPORT-)?END(-ELSE-BLANK)?$"
-                for (i = 1; i <= NR; i++) {
-                    if (line[i] == "") {
-                        blanks++
-                    } else if (line[i] ~ begin) {
-                        for (j = i + 1; j <= NR && line[j] !~ finish; j++) {}
-                        inside = separated(j)
-                        if (!inside) flush()
-                        prefix = prefix "{% if not auth_enabled and not multi_tenant %}"
-                        if (inside) flush()
-                    } else if (line[i] ~ finish) {
-                        if (separated(i)) blanks = 0
-                        flush()
-                        if (line[i] ~ /-ELSE-BLANK$/) prefix = prefix "{% else %}\n"
-                        prefix = prefix "{% endif %}"
-                    } else {
-                        flush()
-                        print prefix line[i]
-                        prefix = ""
-                    }
-                }
-                flush()
-                printf "%s", prefix
-            }
-        ' "${file}" > "${join_tmp}"
-        cat "${join_tmp}" > "${file}"
-        rm "${join_tmp}"
-    fi
-done < <(find "${OUTPUT_DIR}" -type f \( -name '*.py' -o -name '*.md' -o -name '*.rst' \) -print0)
 
 # Drop template-maintainer-only sections from staged project copies. These
 # files stay useful to contributors in the source tree while project output
@@ -525,6 +393,15 @@ for relative_path in "${MAINTAINER_MARKED_FILES[@]}"; do
     fi
     mv "${file_tmp}" "${file}"
 done
+
+# Convert source-safe markers and select profile files after package-name
+# replacement and maintainer stripping. The runnable source keeps ordinary
+# comments; the template copy contains the rendered Copier conditionals.
+python3 "${SCRIPT_DIR}/template_profiles.py" "${OUTPUT_DIR}"
+
+# Maintainer-only profile tooling never ships. Removing it (not only excluding
+# it) keeps updates from legacy configurations from rendering its Jinja.
+rm -f "${OUTPUT_DIR}/scripts/template_profiles.py" "${OUTPUT_DIR}/tests/test_profiles.py"
 
 # The source settings guard includes staging-only paths. Keep the project
 # migration and cluster protections while removing only those two rules.

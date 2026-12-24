@@ -27,8 +27,10 @@ spec:
           volumeMounts:
             - name: postgres-data
               mountPath: /var/lib/postgresql
+# COPIER:PROFILE-ORY-BEGIN
             - name: postgres-init
               mountPath: /docker-entrypoint-initdb.d
+# COPIER:PROFILE-ORY-END
           resources:
             requests:
               cpu: "100m"
@@ -50,10 +52,12 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 3
+# COPIER:PROFILE-ORY-BEGIN
       volumes:
         - name: postgres-init
           configMap:
             name: postgres-init
+# COPIER:PROFILE-ORY-END
   volumeClaimTemplates:
     - metadata:
         name: postgres-data

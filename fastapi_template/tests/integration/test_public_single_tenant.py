@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Protocol, cast
 from uuid import UUID, uuid4
 
@@ -24,7 +25,7 @@ from fastapi_template.api import documents, memberships, organizations
 from fastapi_template.core.config import ConfigurationError, Settings, settings
 from fastapi_template.core.storage import get_storage_service
 from fastapi_template.core.storage_providers import LocalStorageService
-from fastapi_template.core.tenants import TenantContext, TenantIsolationMiddleware
+from fastapi_template.core.tenants import TenantContext, TenantIsolationMiddleware, public_single_tenant_enabled
 from fastapi_template.main import create_app
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
@@ -120,12 +121,16 @@ def _public_configuration(
     }
     if os.getenv("GENERATED_TEMPLATE_EXPECTED") == "1":
         assert settings.public_single_tenant is True
+        # COPIER:PROFILE-INTEGRATION-BEGIN
         assert settings.auth_provider_type == "none"
+        # COPIER:PROFILE-INTEGRATION-END
         assert settings.enforce_tenant_isolation is False
     else:
         values.update(
             public_single_tenant=True,
+            # COPIER:PROFILE-INTEGRATION-BEGIN
             auth_provider_type="none",
+            # COPIER:PROFILE-INTEGRATION-END
             enforce_tenant_isolation=False,
         )
     values.update(overrides)
@@ -272,6 +277,33 @@ async def _exercise_second_anonymous_client(
         document = await client.get(f"/documents/{document_id}")
         assert document.status_code == HTTPStatus.OK
         assert document.content == b"visible to every caller"
+
+
+async def test_forged_identity_headers_change_nothing(
+    public_test_context: PublicTestContext,
+    org_b_with_user_b: tuple[Organization, User],
+) -> None:
+    """Client-supplied identity never moves a request out of the shared workspace."""
+    other_organization, other_user = org_b_with_user_b
+    forged = {
+        "X-User-ID": str(other_user.id),
+        "X-Email": other_user.email,
+        "X-Selected-Org": str(other_organization.id),
+        "Authorization": "Bearer forged.identity.token",
+    }
+    app = _build_public_app(_configure_context(public_test_context), public_test_context.storage_path)
+    async with app.router.lifespan_context(app):
+        identity = app.state.single_tenant_identity
+        assert isinstance(identity, SingleTenantIdentity)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test", headers=forged) as client:
+            # Shared reads, foreign 404s, denied writes and shared uploads.
+            await _exercise_primary_requests(
+                client,
+                identity,
+                other_organization,
+                public_test_context.other_document_id,
+            )
 
 
 async def _read_shared_identity(session: AsyncSession) -> SingleTenantIdentity | None:
@@ -430,7 +462,12 @@ async def _seed_incompatible_records(
         )
 
 
-@pytest.mark.usefixtures("gateway_signer_unconfigured")
+@pytest.mark.usefixtures(
+    "reset_db",
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    "gateway_signer_unconfigured",
+    # COPIER:PROFILE-INTEGRATION-END
+)
 async def test_configured_gateway_disables_public_provisioning(
     public_test_context: PublicTestContext,
     caplog: pytest.LogCaptureFixture,
@@ -496,11 +533,13 @@ async def test_unmigrated_database_fails_startup_with_remedy(
         ("https://gateway.test/jwks.json", None, None),
         ("https://gateway.test/jwks.json", " ", "template-test"),
         ("https://gateway.test/jwks.json", "https://gateway.test/", " "),
+        (None, "https://gateway.test/", None),
+        (None, None, "template-test"),
     ],
-    ids=["partial", "blank_issuer", "blank_audience"],
+    ids=["partial", "blank_issuer", "blank_audience", "issuer_only", "audience_only"],
 )
 async def test_invalid_gateway_trust_fails_before_provisioning(
-    trust_values: tuple[str, str | None, str | None],
+    trust_values: tuple[str | None, str | None, str | None],
     public_test_context: PublicTestContext,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -525,7 +564,13 @@ async def test_invalid_gateway_trust_fails_before_provisioning(
 
 @pytest.mark.parametrize(
     "settings_values",
-    [(False, False, "none"), (True, True, "none"), (True, False, "ory")],
+    [
+        (False, False, "none"),
+        (True, True, "none"),
+        # COPIER:PROFILE-INTEGRATION-BEGIN
+        (True, False, "ory"),
+        # COPIER:PROFILE-INTEGRATION-END
+    ],
 )
 async def test_ineligible_settings_do_not_provision_shared_identity(
     settings_values: tuple[bool, bool, str],
@@ -533,15 +578,22 @@ async def test_ineligible_settings_do_not_provision_shared_identity(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Opt-out, explicit isolation and authentication keep public mode off."""
-    public_enabled, enforce_isolation, auth_provider = settings_values
+    public_enabled, enforce_isolation = settings_values[:2]
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    auth_provider = settings_values[2]
+    # COPIER:PROFILE-INTEGRATION-END
     overrides: dict[str, bool | str | None] = {
         "public_single_tenant": public_enabled,
         "enforce_tenant_isolation": enforce_isolation,
+        # COPIER:PROFILE-INTEGRATION-BEGIN
         "auth_provider_type": auth_provider,
+        # COPIER:PROFILE-INTEGRATION-END
     }
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     if auth_provider != "none":
         overrides["auth_provider_url"] = "https://test-ory.example.com"
         overrides["auth_provider_issuer"] = "https://test-ory.example.com"
+    # COPIER:PROFILE-INTEGRATION-END
     app = _build_public_app(_configure_context(public_test_context, **overrides), public_test_context.storage_path)
     caplog.set_level(logging.INFO)
     assert not _has_tenant_middleware(app)
@@ -554,6 +606,14 @@ async def test_ineligible_settings_do_not_provision_shared_identity(
     async with public_test_context.session_maker() as session:
         assert await session.scalar(select(User).where(col(User.email) == SHARED_ACTOR_EMAIL)) is None
     assert not any("single-tenant mode with shared default actor" in record.getMessage() for record in caplog.records)
+
+
+def test_eligibility_requires_the_declared_provider_setting() -> None:
+    """A renamed provider setting must break loudly, never read as no provider."""
+    undeclared = SimpleNamespace(public_single_tenant=True, enforce_tenant_isolation=False)
+
+    with pytest.raises(AttributeError, match="auth_provider_type"):
+        public_single_tenant_enabled(cast(Settings, undeclared))
 
 
 async def test_missing_initialized_public_identity_fails_closed(

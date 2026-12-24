@@ -43,6 +43,8 @@ Example output:
 Available Metrics
 -----------------
 
+.. COPIER:PROFILE-DEMO-BEGIN
+
 Business Domain Metrics
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -107,6 +109,8 @@ Histograms
    - Buckets: [100KB, 1MB, 10MB, 50MB, 100MB, 500MB]
    - Location: ``api/documents.py``
    - Recorded: On document upload after size validation
+
+.. COPIER:PROFILE-DEMO-END
 
 HTTP Metrics (OpenTelemetry)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -297,6 +301,8 @@ Example Queries
 
    histogram_quantile(0.95, rate(http_server_request_duration_bucket[5m]))
 
+.. COPIER:PROFILE-DEMO-BEGIN
+
 **User creation rate**:
 
 .. code-block:: promql
@@ -322,6 +328,8 @@ Example Queries
 
    histogram_quantile(0.99, rate(document_upload_size_bytes_bucket[5m]))
 
+.. COPIER:PROFILE-DEMO-END
+
 Alerting Rules
 ~~~~~~~~~~~~~~
 
@@ -344,12 +352,6 @@ Example Prometheus alerting rules:
            for: 10m
            annotations:
              summary: "95th percentile database query duration > 1s"
-
-         - alert: LargeDocumentUploads
-           expr: histogram_quantile(0.95, rate(document_upload_size_bytes_bucket[5m])) > 100000000
-           for: 5m
-           annotations:
-             summary: "95th percentile document upload size > 100MB"
 
 Grafana Dashboards
 ------------------
@@ -386,6 +388,8 @@ HTTP Metrics Panel
    histogram_quantile(0.95,
      sum(rate(http_server_request_duration_bucket[5m])) by (le, http_route)
    )
+
+.. COPIER:PROFILE-DEMO-BEGIN
 
 Business Metrics Panel
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -430,6 +434,8 @@ Database Performance Panel
 
    sum(rate(database_query_duration_seconds_bucket{le="0.1"}[5m])) -
    sum(rate(database_query_duration_seconds_bucket{le="0.05"}[5m]))
+
+.. COPIER:PROFILE-DEMO-END
 
 Troubleshooting
 ---------------

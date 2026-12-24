@@ -26,6 +26,7 @@ XSS_PAYLOADS = [
 ]
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 class TestXSSUserFields:
     """XSS injection via user name/email fields."""
 
@@ -128,6 +129,9 @@ class TestXSSUserFields:
                 HTTPStatus.BAD_REQUEST,
                 HTTPStatus.UNPROCESSABLE_ENTITY,
             )
+
+
+# COPIER:PROFILE-INTEGRATION-END
 
 
 class TestXSSOrganizationFields:
@@ -261,6 +265,7 @@ class TestXSSDocumentFields:
 class TestXSSAdvanced:
     """Advanced XSS attack vectors."""
 
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     @pytest.mark.asyncio
     async def test_xss_unicode_bypass_attempt(self, client: AsyncClient) -> None:
         """Verify unicode-based XSS bypass attempts are prevented."""
@@ -291,6 +296,9 @@ class TestXSSAdvanced:
                     HTTPStatus.UNPROCESSABLE_ENTITY,
                 )
 
+    # COPIER:PROFILE-INTEGRATION-END
+
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     @pytest.mark.asyncio
     async def test_xss_double_encoding(self, client: AsyncClient) -> None:
         """Verify double-encoded XSS is prevented."""
@@ -316,6 +324,8 @@ class TestXSSAdvanced:
                 HTTPStatus.BAD_REQUEST,
                 HTTPStatus.UNPROCESSABLE_ENTITY,
             )
+
+    # COPIER:PROFILE-INTEGRATION-END
 
     @pytest.mark.asyncio
     async def test_xss_svg_onload_bypass(self, client: AsyncClient) -> None:

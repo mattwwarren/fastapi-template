@@ -497,5 +497,9 @@ async def get_user_avatar(user_id: UUID) -> str:
 
 ## See Also
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - [Testing External Services](testing_external_services.md) - Mocking external calls
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - [Activity Logging](activity_logging.md) - Log resilience events
+<!-- COPIER:PROFILE-DEMO-END -->

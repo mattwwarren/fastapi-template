@@ -1,9 +1,14 @@
 """Membership endpoint tests for CRUD, constraints, cascade delete, and errors."""
 
 from http import HTTPStatus
+from uuid import UUID
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from fastapi_template.models.user import User
+from fastapi_template.tests.conftest import SeedUser
 
 # Test constants
 EXPECTED_USER_COUNT = 3
@@ -13,7 +18,7 @@ class TestMembershipCRUD:
     """Test basic membership CRUD operations."""
 
     @pytest.mark.asyncio
-    async def test_create_membership_success(self, client: AsyncClient) -> None:
+    async def test_create_membership_success(self, client: AsyncClient, seed_user: SeedUser) -> None:
         """Create a membership with valid user and organization."""
         # Create organization
         org_response = await client.post("/organizations", json={"name": "Acme"})
@@ -21,12 +26,7 @@ class TestMembershipCRUD:
         organization_id = org_response.json()["id"]
 
         # Create user
-        user_response = await client.post(
-            "/users",
-            json={"name": "Jane Doe", "email": "jane@example.com"},
-        )
-        assert user_response.status_code == HTTPStatus.CREATED
-        user_id = user_response.json()["id"]
+        user_id = (await seed_user("Jane Doe", "jane@example.com"))["id"]
 
         # Create membership
         create_response = await client.post(
@@ -42,56 +42,34 @@ class TestMembershipCRUD:
         assert "updated_at" in membership
 
     @pytest.mark.asyncio
-    async def test_delete_membership(self, client: AsyncClient) -> None:
-        """Delete a membership.
-
-        Note: Creating a user auto-creates a membership to the current tenant's org.
-        Creating an org auto-creates OWNER membership for the current user.
-        This test verifies that we can delete an *additional* membership.
-        """
+    async def test_delete_membership(self, client: AsyncClient, seed_user: SeedUser, session: AsyncSession) -> None:
+        """Delete a membership without deleting its user or organization."""
         # Create organization - auto-creates OWNER membership for current test user
         org_response = await client.post("/organizations", json={"name": "Acme"})
         organization_id = org_response.json()["id"]
-
-        # Create user - auto-creates membership to default test org
-        user_response = await client.post(
-            "/users",
-            json={"name": "Jane Doe", "email": "jane@example.com"},
-        )
-        user_id = user_response.json()["id"]
-        initial_org_count = len(user_response.json()["organizations"])
-
-        # Create additional membership for Jane to Acme
+        user_id = (await seed_user("Jane Doe", "jane@example.com"))["id"]
         create_response = await client.post(
             "/memberships",
             json={"user_id": user_id, "organization_id": organization_id},
         )
+        assert create_response.status_code == HTTPStatus.CREATED
         membership_id = create_response.json()["id"]
-
-        # Verify user now has one more organization
-        user_before = await client.get(f"/users/{user_id}")
-        assert len(user_before.json()["organizations"]) == initial_org_count + 1
-
-        # Get Acme's initial user count (should have test user + Jane)
         org_before = await client.get(f"/organizations/{organization_id}")
         initial_user_count = len(org_before.json()["users"])
 
-        # Delete Jane's membership to Acme
         delete_response = await client.delete(f"/memberships/{membership_id}")
         assert delete_response.status_code == HTTPStatus.NO_CONTENT
 
-        # Verify user is back to only the auto-created membership
-        user_get = await client.get(f"/users/{user_id}")
-        assert user_get.status_code == HTTPStatus.OK
-        assert len(user_get.json()["organizations"]) == initial_org_count
-
-        # Verify Acme has one fewer user (Jane removed, test user remains as OWNER)
-        org_get = await client.get(f"/organizations/{organization_id}")
-        assert org_get.status_code == HTTPStatus.OK
-        assert len(org_get.json()["users"]) == initial_user_count - 1
+        list_response = await client.get("/memberships")
+        assert membership_id not in [item["id"] for item in list_response.json()["items"]]
+        # Jane leaves Acme; the test user remains as OWNER.
+        org_after = await client.get(f"/organizations/{organization_id}")
+        assert org_after.status_code == HTTPStatus.OK
+        assert len(org_after.json()["users"]) == initial_user_count - 1
+        assert await session.get(User, UUID(user_id)) is not None
 
     @pytest.mark.asyncio
-    async def test_list_memberships(self, client: AsyncClient) -> None:
+    async def test_list_memberships(self, client: AsyncClient, seed_user: SeedUser) -> None:
         """List all memberships with pagination.
 
         Note: POST /organizations auto-creates OWNER membership for the current
@@ -105,11 +83,7 @@ class TestMembershipCRUD:
         # Create multiple users and memberships
         created_user_ids = []
         for i in range(EXPECTED_USER_COUNT):
-            user_response = await client.post(
-                "/users",
-                json={"name": f"User {i}", "email": f"user{i}@example.com"},
-            )
-            user_id = user_response.json()["id"]
+            user_id = (await seed_user(f"User {i}", f"user{i}@example.com"))["id"]
             created_user_ids.append(user_id)
 
             await client.post(
@@ -141,17 +115,13 @@ class TestMembershipConstraints:
     """Test membership database constraints."""
 
     @pytest.mark.asyncio
-    async def test_duplicate_membership_fails(self, client: AsyncClient) -> None:
+    async def test_duplicate_membership_fails(self, client: AsyncClient, seed_user: SeedUser) -> None:
         """Creating duplicate membership (same user+org) should fail."""
         # Create organization and user
         org_response = await client.post("/organizations", json={"name": "Acme"})
         organization_id = org_response.json()["id"]
 
-        user_response = await client.post(
-            "/users",
-            json={"name": "Jane Doe", "email": "jane@example.com"},
-        )
-        user_id = user_response.json()["id"]
+        user_id = (await seed_user("Jane Doe", "jane@example.com"))["id"]
 
         # Create first membership
         create_response1 = await client.post(
@@ -189,14 +159,10 @@ class TestMembershipConstraints:
         assert create_response.status_code == HTTPStatus.BAD_REQUEST
 
     @pytest.mark.asyncio
-    async def test_create_membership_nonexistent_organization(self, client: AsyncClient) -> None:
+    async def test_create_membership_nonexistent_organization(self, client: AsyncClient, seed_user: SeedUser) -> None:
         """Creating membership with nonexistent organization should fail."""
         # Create user
-        user_response = await client.post(
-            "/users",
-            json={"name": "Jane Doe", "email": "jane@example.com"},
-        )
-        user_id = user_response.json()["id"]
+        user_id = (await seed_user("Jane Doe", "jane@example.com"))["id"]
 
         # Try to create membership with fake organization
         create_response = await client.post(
@@ -213,17 +179,15 @@ class TestMembershipCascadeDelete:
     """Test cascade delete behavior for memberships."""
 
     @pytest.mark.asyncio
-    async def test_cascade_delete_organization(self, client: AsyncClient) -> None:
+    async def test_cascade_delete_organization(
+        self, client: AsyncClient, seed_user: SeedUser, session: AsyncSession
+    ) -> None:
         """Deleting organization should cascade delete memberships."""
         # Create organization and user
         org_response = await client.post("/organizations", json={"name": "Acme"})
         organization_id = org_response.json()["id"]
 
-        user_response = await client.post(
-            "/users",
-            json={"name": "Jane Doe", "email": "jane@example.com"},
-        )
-        user_id = user_response.json()["id"]
+        user_id = (await seed_user("Jane Doe", "jane@example.com"))["id"]
 
         # Create membership
         await client.post(
@@ -245,11 +209,11 @@ class TestMembershipCascadeDelete:
         assert org_items == []
 
         # Verify user still exists
-        user_get = await client.get(f"/users/{user_id}")
-        assert user_get.status_code == HTTPStatus.OK
+        assert await session.get(User, UUID(user_id)) is not None
 
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     @pytest.mark.asyncio
-    async def test_cascade_delete_user(self, client: AsyncClient) -> None:
+    async def test_cascade_delete_user(self, client: AsyncClient, seed_user: SeedUser) -> None:
         """Deleting user should cascade delete memberships.
 
         Note: POST /organizations auto-creates OWNER membership for the current
@@ -263,11 +227,7 @@ class TestMembershipCascadeDelete:
         org_response = await client.post("/organizations", json={"name": "Acme"})
         organization_id = org_response.json()["id"]
 
-        user_response = await client.post(
-            "/users",
-            json={"name": "Jane Doe", "email": "jane@example.com"},
-        )
-        user_id = user_response.json()["id"]
+        user_id = (await seed_user("Jane Doe", "jane@example.com"))["id"]
 
         # Create membership for Jane
         await client.post(
@@ -296,6 +256,8 @@ class TestMembershipCascadeDelete:
         # Verify organization still exists
         org_get = await client.get(f"/organizations/{organization_id}")
         assert org_get.status_code == HTTPStatus.OK
+
+    # COPIER:PROFILE-INTEGRATION-END
 
 
 class TestMembershipErrorHandling:

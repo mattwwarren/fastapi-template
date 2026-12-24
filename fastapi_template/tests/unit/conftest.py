@@ -13,10 +13,16 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from fastapi_template.tests.fixtures.settings import (  # noqa: F401
     test_settings,
     test_settings_factory,
+    # COPIER:PROFILE-DEMO-BEGIN
     test_settings_with_activity_logging_disabled,
+    # COPIER:PROFILE-DEMO-END
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     test_settings_with_auth,
+    # COPIER:PROFILE-INTEGRATION-END
     test_settings_with_redis,
+    # COPIER:PROFILE-DEMO-BEGIN
     test_settings_with_storage,
+    # COPIER:PROFILE-DEMO-END
 )
 
 
@@ -25,9 +31,13 @@ async def reset_db() -> None:
     """Override the parent reset_db fixture to be a no-op for unit tests."""
 
 
+# COPIER:PROFILE-DEMO-BEGIN
 @pytest.fixture(autouse=True)
 async def default_auth_user_in_org() -> None:
     """Override the parent default_auth_user_in_org fixture to be a no-op for unit tests."""
+
+
+# COPIER:PROFILE-DEMO-END
 
 
 @pytest.fixture

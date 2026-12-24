@@ -61,10 +61,20 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
-from fastapi_template.core import auth as auth_module
-from fastapi_template.core.config import Settings, injected_settings, settings
+from fastapi_template.core.config import (
+    # COPIER:PUBLIC-BEGIN
+    AUTH_PROVIDER_NONE,
+    # COPIER:PUBLIC-END
+    Settings,
+    # COPIER:PUBLIC-BEGIN
+    gateway_trust_configured,
+    # COPIER:PUBLIC-END
+    injected_settings,
+    settings,
+)
 from fastapi_template.core.exemptions import is_exempt_path
 from fastapi_template.models.membership import Membership, MembershipRole
+from fastapi_template.models.shared import CurrentUser
 
 # COPIER:PUBLIC-IMPORT-BEGIN
 from fastapi_template.services.single_tenant import (
@@ -120,8 +130,8 @@ def public_single_tenant_enabled(configuration: Settings | None = None) -> bool:
     return (
         selected.public_single_tenant
         and not selected.enforce_tenant_isolation
-        and selected.auth_provider_type == auth_module.AuthProviderType.NONE
-        and not auth_module.gateway_trust_configured(selected)
+        and selected.auth_provider_type == AUTH_PROVIDER_NONE
+        and not gateway_trust_configured(selected)
     )
 
 
@@ -263,7 +273,7 @@ def _extract_org_id_from_query(request: Request) -> tuple[UUID | None, Response 
 
 async def _validate_tenant_context(
     request: Request,
-    current_user: auth_module.CurrentUser,
+    current_user: CurrentUser,
     session: AsyncSession | None = None,
 ) -> tuple[TenantContext | None, Response | None]:
     """Validate and extract tenant context for request.
@@ -352,7 +362,7 @@ async def _dispatch_shared_tenant_request(
     request: Request,
     call_next: Callable[[Request], Awaitable[Response]],
 ) -> Response:
-    current_user: auth_module.CurrentUser | None = getattr(request.state, "user", None)
+    current_user: CurrentUser | None = getattr(request.state, "user", None)
     if current_user:
         tenant_context, error_response = await _validate_tenant_context(request, current_user)
         if error_response:
@@ -407,6 +417,7 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
     - Skips validation only for routes exempt from the tenant layer's shared policy
     - Stores tenant in request.state for downstream access
 
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     Usage in main.py, inside create_app():
         from fastapi_template.core.tenants import TenantIsolationMiddleware
         from fastapi_template.core.auth import AuthMiddleware
@@ -416,6 +427,7 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
         # reverse add order, so Auth runs before Tenant.
         application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
         application.add_middleware(AuthMiddleware, configuration=configuration)
+    # COPIER:PROFILE-INTEGRATION-END
     """
 
     def __init__(self, app: ASGIApp, configuration: Settings | None = None) -> None:
@@ -454,7 +466,7 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         # Get authenticated user from AuthMiddleware
-        current_user: auth_module.CurrentUser | None = getattr(request.state, "user", None)
+        current_user: CurrentUser | None = getattr(request.state, "user", None)
         if not current_user:
             missing_auth_msg = "Authentication required for tenant-isolated endpoint"
             LOGGER.warning("Tenant isolation check failed: no authenticated user")

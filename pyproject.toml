@@ -16,12 +16,16 @@ dependencies = [
   "pydantic[email]>=2.13.5",
   "prometheus-client>=0.26.0",
   "ecs-logging>=2.3.0",
+# COPIER:PROFILE-INTEGRATION-BEGIN
   "pyjwt[crypto]>=2.15.0",
   "httpx>=0.28.1",
+  "python-socketio>=5.17.0",
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
   "python-multipart>=0.0.32",
+# COPIER:PROFILE-DEMO-END
   "slowapi>=0.1.10",
   "tenacity>=9.1.4",
-  "python-socketio>=5.17.0",
   "redis>=8.0.0",
 ]
 
@@ -184,8 +188,10 @@ timeout = 120
 filterwarnings = [
   "error",
   'ignore:No path_separator found in configuration; falling back to legacy splitting on spaces, commas, and colons for prepend_sys_path\.  Consider adding path_separator=os to Alembic config\.:DeprecationWarning:alembic\.config',
+# COPIER:PROFILE-INTEGRATION-BEGIN
   'ignore:The HMAC key is 31 bytes long, which is below the minimum recommended length of 32 bytes for SHA256\.:jwt.warnings.InsecureKeyLengthWarning:jwt\.api_jwt$',
   'ignore:The HMAC key is 56 bytes long, which is below the minimum recommended length of 64 bytes for SHA512\.:jwt.warnings.InsecureKeyLengthWarning:jwt\.api_jwt$',
+# COPIER:PROFILE-INTEGRATION-END
 ]
 testpaths = ["fastapi_template/tests"]
 markers = [
@@ -194,18 +200,22 @@ markers = [
 ]
 
 [project.optional-dependencies]
+# COPIER:PROFILE-DEMO-BEGIN
 # Object storage provider dependencies (install as needed)
 # Local storage (default) requires no additional dependencies
 azure = ["azure-storage-blob>=12.30.0"]
 aws = ["aioboto3>=15.5.0"]
 gcs = ["google-cloud-storage>=3.13.0"]
 # Install all cloud providers: pip install .[azure,aws,gcs]
+# COPIER:PROFILE-DEMO-END
 # OpenTelemetry distributed tracing (enable with OTEL_ENABLED=true)
 otel = [
   "opentelemetry-sdk>=1.45.0",
   "opentelemetry-instrumentation-fastapi>=0.66b0",
   "opentelemetry-instrumentation-sqlalchemy>=0.66b0",
   "opentelemetry-instrumentation-httpx>=0.66b0",
+  # core/tracing.py instruments httpx; not every install has it as a runtime dependency.
+  "httpx>=0.28.1",
   "opentelemetry-exporter-otlp>=1.45.0",
 ]
 
@@ -226,7 +236,14 @@ dev = [
   "ruff>=0.16.9",
   "sphinx>=9.1.0",
   "myst-parser>=5.1.0",
+# COPIER:PROFILE-DEMO-BEGIN
   "types-aioboto3>=15.5.0",
   "types-aiobotocore[s3]",
+# COPIER:PROFILE-DEMO-END
+# COPIER:MAINTAINER-BEGIN
+  "types-pyyaml>=6.0.12",
+# COPIER:MAINTAINER-END
+# COPIER:PROFILE-INTEGRATION-BEGIN
   "aiohttp>=3.14.3",
+# COPIER:PROFILE-INTEGRATION-END
 ]

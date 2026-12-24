@@ -21,6 +21,7 @@ from sqlmodel import col
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
+from fastapi_template.tests.conftest import SeedUser
 
 # Test constants
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
@@ -580,6 +581,7 @@ class TestDataMigrationRoleAssignment:
     async def test_new_org_first_member_is_owner(
         self,
         client: AsyncClient,
+        seed_user: SeedUser,
     ) -> None:
         """First member added to new organization should get OWNER role.
 
@@ -601,11 +603,7 @@ class TestDataMigrationRoleAssignment:
         org_id = org_response.json()["id"]
 
         # Create a new user to add as first explicit member
-        user_response = await client.post(
-            "/users",
-            json={"name": "First User", "email": "first@example.com"},
-        )
-        user_id = user_response.json()["id"]
+        user_id = (await seed_user("First User", "first@example.com"))["id"]
 
         # Add first member with default test user as the authenticated user (who owns the org)
         membership_response = await client.post(

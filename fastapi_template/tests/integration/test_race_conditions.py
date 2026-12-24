@@ -2,17 +2,22 @@
 
 import asyncio
 from http import HTTPStatus
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from typing import Any
 
+# COPIER:PROFILE-INTEGRATION-END
 import pytest
 from httpx import AsyncClient, Response
 
 from fastapi_template.models.membership import MembershipRole
+from fastapi_template.tests.conftest import SeedUser
 
 
 @pytest.mark.asyncio
 async def test_concurrent_role_changes(
     client_bypass_auth: AsyncClient,
+    seed_user: SeedUser,
 ) -> None:
     """Test that concurrent role changes don't cause inconsistencies.
 
@@ -22,15 +27,7 @@ async def test_concurrent_role_changes(
     3. No database corruption or constraint violations occur
     """
     # Create dedicated user (will have membership in default org only)
-    user_response = await client_bypass_auth.post(
-        "/users",
-        json={
-            "name": "Race Test User 1",
-            "email": "race-test-1@example.com",
-        },
-    )
-    assert user_response.status_code == HTTPStatus.CREATED
-    user_id = user_response.json()["id"]
+    user_id = (await seed_user("Race Test User 1", "race-test-1@example.com"))["id"]
 
     # Create dedicated organization (default test user becomes OWNER)
     org_response = await client_bypass_auth.post(
@@ -83,6 +80,7 @@ async def test_concurrent_role_changes(
 @pytest.mark.asyncio
 async def test_concurrent_membership_creation(
     client_bypass_auth: AsyncClient,
+    seed_user: SeedUser,
 ) -> None:
     """Test that concurrent membership creation handles duplicates properly.
 
@@ -92,15 +90,7 @@ async def test_concurrent_membership_creation(
     3. No database corruption occurs
     """
     # Create dedicated user (will have membership in default org only)
-    user_response = await client_bypass_auth.post(
-        "/users",
-        json={
-            "name": "Race Test User 2",
-            "email": "race-test-2@example.com",
-        },
-    )
-    assert user_response.status_code == HTTPStatus.CREATED
-    user_id = user_response.json()["id"]
+    user_id = (await seed_user("Race Test User 2", "race-test-2@example.com"))["id"]
 
     # Create dedicated organization (default test user becomes OWNER)
     org_response = await client_bypass_auth.post(
@@ -149,6 +139,7 @@ async def test_concurrent_membership_creation(
 @pytest.mark.asyncio
 async def test_concurrent_role_changes_different_roles(
     client_bypass_auth: AsyncClient,
+    seed_user: SeedUser,
 ) -> None:
     """Test concurrent changes to different roles.
 
@@ -158,15 +149,7 @@ async def test_concurrent_role_changes_different_roles(
     3. No database errors occur
     """
     # Create dedicated user (will have membership in default org only)
-    user_response = await client_bypass_auth.post(
-        "/users",
-        json={
-            "name": "Race Test User 3",
-            "email": "race-test-3@example.com",
-        },
-    )
-    assert user_response.status_code == HTTPStatus.CREATED
-    user_id = user_response.json()["id"]
+    user_id = (await seed_user("Race Test User 3", "race-test-3@example.com"))["id"]
 
     # Create dedicated organization (default test user becomes OWNER)
     org_response = await client_bypass_auth.post(
@@ -226,6 +209,7 @@ async def test_concurrent_role_changes_different_roles(
 @pytest.mark.asyncio
 async def test_concurrent_membership_deletion(
     client_bypass_auth: AsyncClient,
+    seed_user: SeedUser,
 ) -> None:
     """Test that concurrent deletion attempts are idempotent.
 
@@ -235,15 +219,7 @@ async def test_concurrent_membership_deletion(
     3. No database corruption occurs
     """
     # Create dedicated user (will have membership in default org only)
-    user_response = await client_bypass_auth.post(
-        "/users",
-        json={
-            "name": "Race Test User 4",
-            "email": "race-test-4@example.com",
-        },
-    )
-    assert user_response.status_code == HTTPStatus.CREATED
-    user_id = user_response.json()["id"]
+    user_id = (await seed_user("Race Test User 4", "race-test-4@example.com"))["id"]
 
     # Create dedicated organization (default test user becomes OWNER)
     org_response = await client_bypass_auth.post(
@@ -291,6 +267,7 @@ async def test_concurrent_membership_deletion(
     assert len(memberships) == 0
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 @pytest.mark.asyncio
 async def test_role_check_during_role_change(
     authenticated_client: AsyncClient,
@@ -311,9 +288,13 @@ async def test_role_check_during_role_change(
     pass
 
 
+# COPIER:PROFILE-INTEGRATION-END
+
+
 @pytest.mark.asyncio
 async def test_concurrent_create_and_delete(
     client_bypass_auth: AsyncClient,
+    seed_user: SeedUser,
 ) -> None:
     """Test concurrent creation and deletion of memberships.
 
@@ -323,15 +304,7 @@ async def test_concurrent_create_and_delete(
     3. No database corruption occurs
     """
     # Create dedicated user (will have membership in default org only)
-    user_response = await client_bypass_auth.post(
-        "/users",
-        json={
-            "name": "Race Test User 5",
-            "email": "race-test-5@example.com",
-        },
-    )
-    assert user_response.status_code == HTTPStatus.CREATED
-    user_id = user_response.json()["id"]
+    user_id = (await seed_user("Race Test User 5", "race-test-5@example.com"))["id"]
 
     # Create dedicated organization (default test user becomes OWNER)
     org_response = await client_bypass_auth.post(
