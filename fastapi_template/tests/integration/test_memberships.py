@@ -41,57 +41,32 @@ class TestMembershipCRUD:
         assert "created_at" in membership
         assert "updated_at" in membership
 
-    # COPIER:PROFILE-INTEGRATION-BEGIN
     @pytest.mark.asyncio
-    async def test_delete_membership(self, client: AsyncClient) -> None:
-        """Delete a membership.
-
-        Note: Creating a user auto-creates a membership to the current tenant's org.
-        Creating an org auto-creates OWNER membership for the current user.
-        This test verifies that we can delete an *additional* membership.
-        """
+    async def test_delete_membership(self, client: AsyncClient, seed_user: SeedUser, session: AsyncSession) -> None:
+        """Delete a membership without deleting its user or organization."""
         # Create organization - auto-creates OWNER membership for current test user
         org_response = await client.post("/organizations", json={"name": "Acme"})
         organization_id = org_response.json()["id"]
-
-        # Create user - auto-creates membership to default test org
-        user_response = await client.post(
-            "/users",
-            json={"name": "Jane Doe", "email": "jane@example.com"},
-        )
-        user_id = user_response.json()["id"]
-        initial_org_count = len(user_response.json()["organizations"])
-
-        # Create additional membership for Jane to Acme
+        user_id = (await seed_user("Jane Doe", "jane@example.com"))["id"]
         create_response = await client.post(
             "/memberships",
             json={"user_id": user_id, "organization_id": organization_id},
         )
+        assert create_response.status_code == HTTPStatus.CREATED
         membership_id = create_response.json()["id"]
-
-        # Verify user now has one more organization
-        user_before = await client.get(f"/users/{user_id}")
-        assert len(user_before.json()["organizations"]) == initial_org_count + 1
-
-        # Get Acme's initial user count (should have test user + Jane)
         org_before = await client.get(f"/organizations/{organization_id}")
         initial_user_count = len(org_before.json()["users"])
 
-        # Delete Jane's membership to Acme
         delete_response = await client.delete(f"/memberships/{membership_id}")
         assert delete_response.status_code == HTTPStatus.NO_CONTENT
 
-        # Verify user is back to only the auto-created membership
-        user_get = await client.get(f"/users/{user_id}")
-        assert user_get.status_code == HTTPStatus.OK
-        assert len(user_get.json()["organizations"]) == initial_org_count
-
-        # Verify Acme has one fewer user (Jane removed, test user remains as OWNER)
-        org_get = await client.get(f"/organizations/{organization_id}")
-        assert org_get.status_code == HTTPStatus.OK
-        assert len(org_get.json()["users"]) == initial_user_count - 1
-
-    # COPIER:PROFILE-INTEGRATION-END
+        list_response = await client.get("/memberships")
+        assert membership_id not in [item["id"] for item in list_response.json()["items"]]
+        # Jane leaves Acme; the test user remains as OWNER.
+        org_after = await client.get(f"/organizations/{organization_id}")
+        assert org_after.status_code == HTTPStatus.OK
+        assert len(org_after.json()["users"]) == initial_user_count - 1
+        assert await session.get(User, UUID(user_id)) is not None
 
     @pytest.mark.asyncio
     async def test_list_memberships(self, client: AsyncClient, seed_user: SeedUser) -> None:
