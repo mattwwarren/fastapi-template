@@ -228,8 +228,9 @@ identity_database_record() {
   LEFT JOIN membership AS m ON m.user_id = u.id AND m.role = 'owner'
   LEFT JOIN organization AS o ON o.id = m.organization_id
   WHERE u.kratos_identity_id = :'identity_id';"
-  "${compose[@]}" exec -T postgres psql -X -qAt -U "$POSTGRES_USER" -d app \
-    -v "identity_id=$identity_id" -c "$record_query"
+  # psql interpolates variables only in scripts read from stdin, not in -c.
+  "${compose[@]}" exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d app \
+    -v "identity_id=$identity_id" <<< "$record_query"
 }
 
 assert_registration_rows() {
@@ -270,6 +271,10 @@ database_snapshot() {
     fi
     combined="$(jq -c --argjson record "$record" '. + [$record]' <<< "$combined")"
   done < <(jq -r '.[] | select(.email | endswith("-named@example.invalid") or endswith("-no-name@example.invalid")) | .id' <<< "$identities")
+  if ! jq -e 'length == 2' <<< "$combined" >/dev/null; then
+    echo "Expected database records for both registered identities" >&2
+    return 1
+  fi
   printf '%s\n' "$combined"
 }
 
