@@ -852,7 +852,11 @@ def registration_run(prefix: str) -> None:
         for email, expected_trait in expected_traits.items():
             identity = actual_by_email[email]
             if identity["state"] != expected_states[email] or identity["traits"] != expected_trait:
-                fail("Kratos registration changed identity state or traits unexpectedly")
+                # Synthetic traits only; safe to print.
+                fail(
+                    "Kratos registration changed identity state or traits unexpectedly: "
+                    f"{identity['state']} {identity['traits']}"
+                )
         if len(actual) != EXPECTED_REGISTRATION_IDENTITIES:
             fail("Kratos registration identity inventory differs from expected synthetic records")
         print(json.dumps({"identities": actual}))
