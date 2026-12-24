@@ -19,7 +19,7 @@ Use the paired call sites to keep the warning grounded in a working pattern. Pro
 
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 - **DO** use `fastapi_template/models/organization.py:OrganizationCreate.validate_name` for trimming and checking a name's local shape.
-- **DON'T** query the database from that validator to check uniqueness. Put database-dependent decisions in service work, such as `fastapi_template/services/organization_service.py:create_organization`.
+- **DON'T** query the database from that validator to check uniqueness. Such a check would belong in a service function like `fastapi_template/services/organization_service.py:create_organization`; no uniqueness check exists there today.
 <!-- COPIER:PROFILE-DEMO-END -->
 
 ## Shared endpoint work
