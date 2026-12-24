@@ -107,13 +107,15 @@ run_helper() {
 wait_until_ready() {
   local output=""
   for ((attempt = 1; attempt <= 90; attempt++)); do
-    if output="$(run_helper ready 2>/dev/null)"; then
+    if output="$(run_helper ready 2>&1)"; then
       printf '%s\n' "$output"
       return 0
     fi
     sleep 1
   done
   echo "Generated Ory services did not pass bounded readiness checks" >&2
+  # Helper failures are fixed assertion messages, never runtime values.
+  tail -n 3 <<< "$output" >&2
   report_services
   return 1
 }
