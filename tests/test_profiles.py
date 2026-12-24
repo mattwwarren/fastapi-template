@@ -789,6 +789,17 @@ def test_ory_preparation_is_deterministic_and_rejects_unsafe_paths(
     assert unsafe.returncode != 0
     assert sentinel.read_text(encoding="utf-8") == "preserve this file\n"
 
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked-parent"
+    linked_parent.symlink_to(real_parent, target_is_directory=True)
+    through_link = _run_ory_prepare(destination, env | {"KRATOS_CONFIG_DIR": str(linked_parent / "ory")})
+    assert through_link.returncode == 0, through_link.stdout + through_link.stderr
+
+    linked_dir = tmp_path / "linked-config"
+    linked_dir.symlink_to(real_parent, target_is_directory=True)
+    assert _run_ory_prepare(destination, env | {"KRATOS_CONFIG_DIR": f"{linked_dir}/"}).returncode != 0
+
 
 def _mutate_kratos_config(destination: Path, case: str) -> None:
     path = destination / "k8s/kratos-config.yaml"

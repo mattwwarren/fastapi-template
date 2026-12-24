@@ -12,20 +12,8 @@ case "$KRATOS_CONFIG_DIR" in
     exit 2
     ;;
 esac
-uv run --no-project python - "$KRATOS_CONFIG_DIR" <<'PY'
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-current = Path(path.anchor)
-for component in path.parts[1:]:
-    if component == "..":
-        current = current.parent
-    elif component not in {"", "."}:
-        current /= component
-    if current.is_symlink():
-        raise SystemExit("KRATOS_CONFIG_DIR cannot contain symlink path components")
-PY
+# Symlinked ancestors (macOS /tmp) are fine; the directory and outputs are not.
+KRATOS_CONFIG_DIR="${KRATOS_CONFIG_DIR%/}"
 if [[ -L "$KRATOS_CONFIG_DIR" || ( -e "$KRATOS_CONFIG_DIR" && ! -d "$KRATOS_CONFIG_DIR" ) ]]; then
   echo "KRATOS_CONFIG_DIR must be a real directory, not a symlink or file" >&2
   exit 2
@@ -54,10 +42,6 @@ def mapping(value: object, description: str) -> Mapping[str, object]:
         raise SystemExit(f"Expected {description} to be a mapping")
     return value
 
-
-for candidate in (config_dir, *config_dir.parents):
-    if candidate.is_symlink():
-        raise SystemExit("KRATOS_CONFIG_DIR cannot contain symlink path components")
 
 required_runtime_inputs = (
     "POSTGRES_USER",
