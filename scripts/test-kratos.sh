@@ -317,7 +317,7 @@ outputs = os.environ.get("CHECK_ORY_OUTPUTS", "").encode()
 for root in (Path(sys.argv[1]), Path(sys.argv[2])):
     for path in root.rglob("*"):
         if not path.is_file() or path.is_symlink() or any(
-            part in {".git", ".venv", ".cw", "__pycache__"} for part in path.parts
+            part in {".git", ".venv", ".cw", "__pycache__"} for part in path.relative_to(root).parts
         ):
             continue
         try:
@@ -353,6 +353,8 @@ shared_restart="$(run_helper shared-restart "$shared_identities")"
   echo "Shared Ory application database changed after restart" >&2
   exit 1
 }
+# Scan now: the next project replaces every secret and this config directory goes away.
+assert_no_secret_artifacts
 "${compose[@]}" down --volumes --remove-orphans
 compose_started=false
 docker image rm "$image_name" >/dev/null
