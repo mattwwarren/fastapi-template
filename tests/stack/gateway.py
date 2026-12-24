@@ -171,6 +171,13 @@ async def _seed_database(database_url: str) -> None:
                         email="stack-user-b@example.com",
                         kratos_identity_id=KRATOS_USER_B,
                     ),
+                ]
+            )
+            # The models declare no relationships, so the unit of work cannot order
+            # these inserts: the rows that memberships reference must exist first.
+            await session.flush()
+            session.add_all(
+                [
                     Membership(user_id=APP_USER_A, organization_id=ORG_A, role=MembershipRole.MEMBER),
                     Membership(user_id=APP_USER_B, organization_id=ORG_B, role=MembershipRole.MEMBER),
                 ]
