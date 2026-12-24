@@ -168,7 +168,7 @@ def move_ref_around_push(monkeypatch: pytest.MonkeyPatch, remote: Path, ref: str
         pushing = list(command[:2]) == ["git", "push"]
         if pushing and not after:
             git(remote, "update-ref", ref, sha)
-        result = real_run(command, cwd=cwd, env=env)
+        result: subprocess.CompletedProcess[str] = real_run(command, cwd=cwd, env=env)
         if pushing and after:
             git(remote, "update-ref", ref, sha)
         return result

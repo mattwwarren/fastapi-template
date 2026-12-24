@@ -243,7 +243,8 @@ def fake_upstream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeUpstre
             commands.append((args, cwd))
             stdout = ""
             if args[0] == "git":
-                return real_run(args, cwd=cwd, env=env)
+                completed: subprocess.CompletedProcess[str] = real_run(args, cwd=cwd, env=env)
+                return completed
             if args[:2] == ["uv", "lock"]:
                 (cwd / "uv.lock").write_text(lock, encoding="utf-8")
             elif args[:2] == ["uv", "run"]:
