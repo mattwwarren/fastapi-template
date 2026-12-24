@@ -34,6 +34,7 @@ API_EVENT_MODELS: dict[str, type[BaseModel]] = {
 }
 # Everything else constrains or shapes a payload, so it takes part in the comparison.
 METADATA_KEYS = frozenset({"title", "description", "examples"})
+CATALOG_SCHEMA = "RealtimeEventCatalogResponse"
 REFERENCE_PREFIXES = ("#/components/schemas/", "#/$defs/")
 UNORDERED_KEYS = frozenset({"anyOf", "oneOf", "enum", "required"})
 
@@ -93,10 +94,18 @@ def _assert_catalog_matches_worker(openapi_path: Path, worker_module: object, wo
     openapi = _mapping(openapi_value, where="OpenAPI")
     components = _mapping(openapi.get("components", {}), where="OpenAPI.components")
     schemas = _mapping(components.get("schemas", {}), where="OpenAPI.components.schemas")
-    for event_name, api_model in API_EVENT_MODELS.items():
-        assert api_model.__name__ in schemas, f"OpenAPI event catalog is missing {api_model.__name__}"
-        worker_model = cast(type[BaseModel], getattr(worker_module, api_model.__name__))
-        api_shape = _normalize_schema(schemas[api_model.__name__], schemas)
+    catalog = _mapping(schemas.get(CATALOG_SCHEMA), where=f"OpenAPI.{CATALOG_SCHEMA}")
+    references = _mapping(catalog.get("properties"), where=f"OpenAPI.{CATALOG_SCHEMA}.properties")
+    assert set(references) == set(API_EVENT_MODELS), (
+        f"Event catalog names drifted from the contract: {sorted(references)}"
+    )
+    for event_name, reference_value in references.items():
+        reference = _mapping(reference_value, where=f"catalog.{event_name}").get("$ref")
+        assert isinstance(reference, str), f"Catalog field {event_name} does not reference a model"
+        model_name = reference.rsplit("/", maxsplit=1)[-1]
+        worker_model = cast(type[BaseModel] | None, getattr(worker_module, model_name, None))
+        assert worker_model is not None, f"{worker_package} has no {model_name} for {event_name}"
+        api_shape = _normalize_schema(reference_value, schemas)
         worker_schema = worker_model.model_json_schema()
         worker_definitions = _mapping(worker_schema.get("$defs", {}), where=f"{worker_package}.$defs")
         worker_shape = _normalize_schema(worker_schema, worker_definitions)
