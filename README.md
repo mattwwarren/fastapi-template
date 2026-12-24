@@ -167,6 +167,9 @@ It does not create or overwrite `kratos.env`, `app.env`, or secret files. Keep
 any pre-existing local secret files protected and migrate their values into a
 secret manager or environment before starting this stack. Set `KRATOS_PORT`
 before preparation and startup to choose another loopback port.
+The public Kratos URL is `http://localhost:<port>/`. A browser UI must be
+same-site with it, or Kratos cookies are not sent: use `localhost` for both,
+not `127.0.0.1`.
 
 The companion React template login interface (`mattwwarren/react-template#58`)
 uses `VITE_ORY_SDK_URL` for its public Kratos SDK URL and the

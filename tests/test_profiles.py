@@ -758,7 +758,7 @@ def test_ory_preparation_is_deterministic_and_rejects_unsafe_paths(
     assert isinstance(kratos_config, dict)
     serve = cast(dict[str, object], kratos_config["serve"])
     public = cast(dict[str, object], serve["public"])
-    assert public["base_url"] == "http://127.0.0.1:14433/"
+    assert public["base_url"] == "http://localhost:14433/"
     assert legacy_kratos_env.read_text(encoding="utf-8") == "existing kratos value stays untouched\n"
     assert legacy_app_env.read_text(encoding="utf-8") == "existing app value stays untouched\n"
     artifact_contents = b"".join(first_artifacts.values()).decode()

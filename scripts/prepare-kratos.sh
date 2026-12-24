@@ -345,7 +345,8 @@ if not isinstance(postgres_init, str) or "CREATE DATABASE kratos" not in postgre
 kratos_config = dict(kratos_config)
 serve = dict(serve)
 public = dict(public)
-public["base_url"] = f"http://127.0.0.1:{port}/"
+# localhost, not 127.0.0.1: browser cookies must be same-site with the UI origin.
+public["base_url"] = f"http://localhost:{port}/"
 serve["public"] = public
 admin = mapping(serve.get("admin"), "Kratos admin serve configuration")
 serve["admin"] = {**admin, "base_url": "http://kratos:4434"}
