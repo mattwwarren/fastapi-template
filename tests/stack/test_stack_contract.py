@@ -298,13 +298,14 @@ def _assert_cors_and_socket_origins(api_root: Path) -> None:
     assert unrelated.status_code == SOCKET_ORIGIN_REJECTED
     assert unrelated.headers.get("access-control-allow-origin") != "https://unrelated.example"
 
+    # A non-default origin, so inheritance cannot pass on a hardcoded default.
     override_check = (
         "from fastapi_template.core.config import Settings; "
         "from fastapi_template.realtime.server import _build_cors_origins; "
-        "assert _build_cors_origins(Settings(cors_allowed_origins_raw='http://localhost:5173')) "
-        "== ['http://localhost:5173']; "
-        "assert _build_cors_origins(Settings(cors_allowed_origins_raw='http://localhost:5173', "
-        "socketio_cors_origins='http://localhost:5174')) == ['http://localhost:5174']"
+        "assert _build_cors_origins(Settings(CORS_ALLOWED_ORIGINS='http://localhost:5199')) "
+        "== ['http://localhost:5199']; "
+        "assert _build_cors_origins(Settings(CORS_ALLOWED_ORIGINS='http://localhost:5199', "
+        "SOCKETIO_CORS_ORIGINS='http://localhost:5174')) == ['http://localhost:5174']"
     )
     _run(["uv", "run", "python", "-c", override_check], cwd=api_root, env=_project_env())
 
