@@ -15,7 +15,8 @@ compose_override=""
 registration_prefix=""
 
 report_services() {
-  if ((${#compose[@]})); then
+  # Not the array-length form: its brace-hash opens a Jinja comment when rendering.
+  if [[ -n "${compose[*]-}" ]]; then
     "${compose[@]}" ps --all >&2 || true
   fi
 }
