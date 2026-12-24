@@ -164,8 +164,9 @@ and ``ENFORCE_TENANT_ISOLATION=false`` as environment variables there.
 Copier records the Git template source, selected revision, and remembered
 answers in the generated ``.copier-answers.yml``. The profile cannot be changed
 by an update; a project generated before profiles existed must pass one
-explicitly with ``--data profile=...`` (``external`` or ``ory`` if it used
-authentication or tenant isolation, otherwise ``standalone``). Commit this file with the
+explicitly with ``--data profile=...``: ``ory`` if its provider was Ory,
+``external`` or ``ory`` if it otherwise used authentication or tenant isolation,
+otherwise ``standalone``. Commit this file with the
 project. Generate from a Git-backed template to track its revision, then run
 ``copier update --defaults --trust --vcs-ref <tag-or-commit>`` from a clean
 working tree using a trusted, versioned template. Projects without
