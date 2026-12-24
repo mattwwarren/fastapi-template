@@ -309,19 +309,25 @@ alembic revision --autogenerate -m "your message"
 - `GET /health`
 - `GET /healthz`
 - `GET /ping`
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - `GET /organizations`
 - `POST /organizations`
 - `GET /organizations/{organization_id}`
 - `PATCH /organizations/{organization_id}`
 - `DELETE /organizations/{organization_id}`
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - `GET /users`
 - `POST /users`
 - `GET /users/{user_id}`
 - `PATCH /users/{user_id}`
 - `DELETE /users/{user_id}`
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - `GET /memberships`
 - `POST /memberships`
 - `DELETE /memberships/{membership_id}`
+<!-- COPIER:PROFILE-DEMO-END -->
 - `GET /metrics` (internal-only via infra)
 
 List endpoints use `fastapi-pagination` and return `Page` responses with stable
