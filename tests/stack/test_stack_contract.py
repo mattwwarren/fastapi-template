@@ -477,10 +477,12 @@ def _assert_react_project_defaults(react_project: Path) -> None:
     assert react_answers.get("api_url") == "http://localhost:8000", (
         f"Unexpected generated React API URL: {react_answers!r}"
     )
-    env_files = (react_project / ".env.development", react_project / ".env.example", react_project / ".env")
-    assert _dotenv_value(env_files, "VITE_API_URL") == "http://localhost:8000", (
-        "Generated React project does not target the default FastAPI port"
-    )
+    # .env.development.local takes precedence over .env.development, so check every copy.
+    for name in (".env.development", ".env.example", ".env.development.local"):
+        for key in ("VITE_API_URL", "VITE_WS_URL"):
+            assert _dotenv_value((react_project / name,), key) == f"http://localhost:{API_PORT}", (
+                f"Generated React {key} in {name} does not target the default FastAPI port"
+            )
 
 
 def _assert_vite_runtime_defaults(react_project: Path) -> None:
