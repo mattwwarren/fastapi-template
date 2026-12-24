@@ -123,12 +123,13 @@ def rule_signature(value: object, label: str) -> list[RuleSignature]:
             fail(f"{label} rule match is malformed")
         upstream = rule.get("upstream")
         upstream_url: str | None = None
+        # Oathkeeper serializes unset rule parts as null lists and an empty upstream URL.
         if upstream is not None:
             upstream_map = object_value(upstream, f"{label} rule upstream")
             raw_upstream_url = upstream_map.get("url")
             if not isinstance(raw_upstream_url, str):
                 fail(f"{label} rule upstream URL is malformed")
-            upstream_url = raw_upstream_url
+            upstream_url = raw_upstream_url or None
         authorizer_map = object_value(rule.get("authorizer"), f"{label} authorizer")
         authorizer_name = authorizer_map.get("handler")
         if authorizer_name is not None and not isinstance(authorizer_name, str):
@@ -139,10 +140,10 @@ def rule_signature(value: object, label: str) -> list[RuleSignature]:
                 upstream_url,
                 match_url,
                 tuple(methods),
-                handler_names(rule.get("authenticators", []), f"{label} authenticators"),
+                handler_names(rule.get("authenticators") or [], f"{label} authenticators"),
                 authorizer_name,
-                handler_names(rule.get("mutators", []), f"{label} mutators"),
-                handler_names(rule.get("errors", []), f"{label} errors"),
+                handler_names(rule.get("mutators") or [], f"{label} mutators"),
+                handler_names(rule.get("errors") or [], f"{label} errors"),
             )
         )
     return sorted(signatures)
