@@ -259,6 +259,12 @@ def check_ready() -> None:
     print(json.dumps({"status": "ready", "kratos": "v26.2.0", "oathkeeper": "v26.2.0"}))
 
 
+def check_oathkeeper_health() -> None:
+    with api_client(OATHKEEPER_API) as oathkeeper:
+        if oathkeeper.get("/health/ready").status_code != HTTP_OK:
+            fail("Oathkeeper readiness check failed")
+
+
 def identities(client: httpx.Client) -> list[Mapping[str, object]]:
     response = client.get("/admin/identities", params={"page_size": 500})
     if response.status_code != HTTP_OK:
@@ -851,6 +857,7 @@ def main() -> None:
         choices=(
             "jwks",
             "ready",
+            "oathkeeper-health",
             "shared",
             "shared-restart",
             "registration-duplicate",
@@ -865,6 +872,9 @@ def main() -> None:
         return
     if args.mode == "ready":
         check_ready()
+        return
+    if args.mode == "oathkeeper-health":
+        check_oathkeeper_health()
         return
     if not args.prefix or "@" in args.prefix:
         fail("A synthetic ORY_TEST_PREFIX is required")

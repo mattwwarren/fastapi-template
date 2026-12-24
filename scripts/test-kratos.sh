@@ -94,7 +94,7 @@ run_helper() {
   if [[ -n "$expected" ]]; then
     helper_command+=(-e "ORY_EXPECTED_IDENTITIES=$expected")
   fi
-  if [[ "$mode" == ready ]]; then
+  if [[ "$mode" == ready || "$mode" == oathkeeper-health ]]; then
     "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_flows.py "$mode"
   else
     helper_command+=(--interactive)
@@ -181,10 +181,29 @@ assert_empty_rules_fail_gate() {
     printf '%s\n' "$original_rules" > "$rules_file"
     return 1
   fi
+  # The gate must fail because of the rules, not because nothing is listening yet.
+  local alive=false
+  for ((attempt = 1; attempt <= 30; attempt++)); do
+    if run_helper oathkeeper-health >/dev/null 2>&1; then
+      alive=true
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$alive" != true ]]; then
+    printf '%s\n' "$original_rules" > "$rules_file"
+    echo "Oathkeeper did not become healthy with the disposable empty rule set" >&2
+    report_services
+    return 1
+  fi
   if negative_output="$(run_helper ready 2>&1)"; then
     printf '%s\n' "$original_rules" > "$rules_file"
-    "${compose[@]}" up --detach --no-deps oathkeeper >/dev/null || return 1
     echo "Oathkeeper readiness accepted an empty access-rule set" >&2
+    return 1
+  fi
+  if [[ "$negative_output" != *"Oathkeeper loaded zero access rules"* ]]; then
+    printf '%s\n' "$original_rules" > "$rules_file"
+    echo "Empty access-rule check failed for another reason: $negative_output" >&2
     return 1
   fi
   printf '%s\n' "$original_rules" > "$rules_file"
