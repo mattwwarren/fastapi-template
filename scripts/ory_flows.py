@@ -781,9 +781,12 @@ def registration_duplicate(prefix: str) -> None:
             )
             if duplicate_result == inactive_id:
                 fail("Inactive identity registration unexpectedly created an authenticated session")
-            has_error_id = duplicate_result.startswith("error:") and duplicate_result != "error:None"
-            if not has_error_id and not duplicate_messages:
-                fail("Inactive identity registration did not return structured flow error evidence")
+            # 4000007: an account with the same identifier exists already.
+            if duplicate_status != HTTP_BAD_REQUEST or duplicate_messages != ["4000007"]:
+                fail(
+                    "Inactive identity registration did not return the pinned duplicate-account error: "
+                    f"{duplicate_result}, message IDs {duplicate_messages}"
+                )
             if duplicate_client.get("/sessions/whoami").status_code == HTTP_OK:
                 fail("Inactive identity registration unexpectedly established a session")
         after_duplicate = managed_snapshot(admin, prefix)
