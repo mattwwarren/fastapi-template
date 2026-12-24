@@ -165,6 +165,8 @@ def test_rejects_invalid_ownership_and_skill_inputs(tmp_path: Path, case: str, e
 
     assert result.returncode != 0
     assert expected in result.stderr
+    if case == "unclaimed":
+        assert "add 'unclaimed-skill' to .claude/skills/hand-authored.txt" in result.stderr
 
 
 def test_reports_all_collisions_in_sorted_order(tmp_path: Path) -> None:

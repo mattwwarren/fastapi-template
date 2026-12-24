@@ -199,7 +199,11 @@ def ownership_problems(
     for name in sorted(claimed - installed_names):
         problems.append(f"claim {name!r} has no direct skill entry")
     for name in sorted(installed_names - claimed):
-        problems.append(f"unclaimed skill path {display(installed[name], project)}")
+        problems.append(
+            f"unclaimed skill path {display(installed[name], project)}; add {name!r} to "
+            ".claude/skills/hand-authored.txt if hand-authored, or to the package list in "
+            ".claude/skills/README.md if vendored"
+        )
     return problems
 
 
