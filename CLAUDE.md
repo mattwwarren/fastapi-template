@@ -23,6 +23,7 @@ Backend-specific review and implementation agents:
 ### Skills (`.claude/skills/`)
 
 - **implement** - Implement a feature from requirements (`/implement`)
+- **[devspace](.claude/skills/devspace/SKILL.md)** - Look up DevSpace commands and troubleshoot the local cluster (`/devspace`)
 - **follow-logs** - Follow service logs via DevSpace (`/follow-logs`)
 
 ### Shared Documentation (`.claude/shared/`)
@@ -325,24 +326,7 @@ adding a similar exception.
 
 **All cluster operations go through DevSpace or the devspace-mcp server. Raw kubectl/k3d/docker/helm commands are blocked by `.claude/settings.json` deny rules.**
 
-Full command map: [`.claude/domain/devspace-command-map.md`](.claude/domain/devspace-command-map.md)
-
-| Task | DevSpace Command | MCP Tool |
-|------|-----------------|----------|
-| Check cluster status | `devspace run status` | `devspace_status` |
-| View logs | `devspace logs -f` | `devspace_logs` |
-| Health check | `devspace run health` | `devspace_health_check` |
-| Enter container | `devspace enter --container api` | `devspace_container_exec` |
-| Run migrations | `devspace run alembic-upgrade` | `devspace_alembic_upgrade` |
-| Generate migration | `devspace run alembic-revision -- "msg"` | `devspace_alembic_revision` |
-| psql shell | `devspace run db-shell` | — |
-| Full diagnostics | `devspace run troubleshoot` | — |
-| Create cluster | `devspace run cluster-up` | — |
-| Tear down cluster | `devspace run k3d-down` | — |
-| Restart service | `devspace restart` | `devspace_restart` |
-| Rebuild & redeploy | `devspace deploy` | `devspace_redeploy` |
-
-**Standard workflow pattern:** status → changes → health → tests → logs
+Use the [`devspace` skill](.claude/skills/devspace/SKILL.md) (`/devspace`) for command mappings and the standard troubleshooting workflow.
 
 ### ORM-Exclusive Database Policy
 
