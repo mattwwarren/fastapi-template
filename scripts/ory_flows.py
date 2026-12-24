@@ -581,7 +581,7 @@ def initialize_contact_flows(client: httpx.Client, email: str) -> list[JsonObjec
         email_field = next((field for field in ("email", "identifier", "traits.email") if field in input_names), None)
         if email_field is None or "method" not in input_names or "csrf_token" not in input_names:
             fail(f"Kratos {name} flow omitted method, CSRF, or eligible email fields")
-        submitted = submit_flow(client, flow, {"method": "link", email_field: email})
+        submitted = submit_flow(client, flow, {"method": "code", email_field: email})
         payload = json_response(submitted, f"Kratos {name} eligible email flow")
         if submitted.status_code != HTTP_OK:
             fail(f"Kratos {name} rejected an active synthetic email with HTTP {submitted.status_code}")
