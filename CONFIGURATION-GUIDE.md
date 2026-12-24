@@ -623,13 +623,19 @@ CORS_ORIGINS=["http://localhost:3000", "https://app.example.com"]
 
 ## Example Configurations
 
+Existing installations must change `DATABASE_URL` and the image to one built
+from this version in the same rollout. Never change the URL ahead of the image.
+Rolling back to an earlier image also means restoring the previous
+`DATABASE_URL` value. Copier keeps existing `.env` files, so edit preserved
+`.env` files directly.
+
 ### Development Setup
 
 ```bash
 # .env
 SECRET_KEY=dev-key-do-not-use-in-production
 DEBUG=true
-DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/myapp
+DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/myapp
 ENVIRONMENT=development
 AUTH_PROVIDER_TYPE=none
 ENFORCE_TENANT_ISOLATION=false
@@ -647,7 +653,7 @@ CORS_ORIGINS=["http://localhost:3000", "http://localhost:8000"]
 # .env
 SECRET_KEY=<generate: python -c "import secrets; print(secrets.token_urlsafe(32))">
 DEBUG=false
-DATABASE_URL=postgresql+asyncpg://user:password@prod-db.example.com:5432/app_prod
+DATABASE_URL=postgresql+psycopg://user:password@prod-db.example.com:5432/app_prod
 ENVIRONMENT=production
 AUTH_PROVIDER_TYPE=auth0
 AUTH0_DOMAIN=your-domain.auth0.com
@@ -668,7 +674,7 @@ CORS_ORIGINS=["https://app.example.com", "https://admin.example.com"]
 # .env
 SECRET_KEY=<generate random 32+ chars>
 DEBUG=false
-DATABASE_URL=postgresql+asyncpg://...
+DATABASE_URL=postgresql+psycopg://...
 ENVIRONMENT=production
 AUTH_PROVIDER_TYPE=ory
 ORY_TENANT=your-tenant

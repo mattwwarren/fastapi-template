@@ -7,7 +7,7 @@ A production-ready FastAPI microservice with async database access, multi-tenant
 - Async-only API and data access
 - SQLModel models with UUID primary keys and timezone-aware timestamps
 - Alembic migrations with drift detection in tests
-- Postgres 18 (dev/test), asyncpg driver
+- Postgres 18 (dev/test), psycopg 3 driver (async)
 - ECS JSON logging via `logging.yaml`
 - `/health`, `/healthz`, `/ping`, and `/metrics` endpoints
 - Pagination via `fastapi-pagination`
@@ -209,7 +209,7 @@ devspace run k3d-down
 Configuration is driven by environment variables (see `.env.example`).
 Key values:
 
-- `DATABASE_URL`: async SQLAlchemy URL, e.g. `postgresql+asyncpg://app:app@localhost:5432/app`
+- `DATABASE_URL`: async SQLAlchemy URL, e.g. `postgresql+psycopg://app:app@localhost:5432/app`
 - `APP_NAME`, `ENVIRONMENT`
 - `ENABLE_METRICS`, `SQLALCHEMY_ECHO`
 - Pagination defaults: `PAGINATION_PAGE_SIZE`, `PAGINATION_PAGE_SIZE_MAX`

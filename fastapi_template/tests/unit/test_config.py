@@ -207,13 +207,21 @@ class TestRedisConfig:
 class TestValidateConfig:
     """Tests for validate_config method."""
 
+    def test_database_url_defaults_to_psycopg(
+        self,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        """The model and independent test factory defaults use psycopg."""
+        assert Settings.model_fields["database_url"].default == "postgresql+psycopg://app:app@localhost:5432/app"
+        assert test_settings_factory().database_url == "postgresql+psycopg://app:app@localhost:5432/app_test"
+
     def test_valid_config_returns_empty_warnings(
         self,
         test_settings_factory: Callable[..., Settings],
     ) -> None:
         """Valid minimal configuration should return empty warnings list."""
         settings = test_settings_factory(
-            database_url="postgresql+asyncpg://app:app@localhost:5432/app",
+            database_url="postgresql+psycopg://app:app@localhost:5432/app",
             auth_provider_type="none",
             storage_provider=StorageProvider.LOCAL,
         )

@@ -142,6 +142,43 @@ class TestLogActivityTransactional:
         assert activity is not None
         assert activity.details == details
 
+    @pytest.mark.asyncio
+    async def test_log_activity_details_round_trip_before_commit_and_rollback(
+        self,
+        session: AsyncSession,
+    ) -> None:
+        """Psycopg preserves JSON details inside the caller's transaction."""
+        resource_id = uuid4()
+        details = {"changes": {"status": {"from": "queued", "to": "active"}}, "count": 2}
+
+        await log_activity(
+            action=ActivityAction.UPDATE,
+            resource_type="test_transactional_details",
+            resource_id=resource_id,
+            details=details,
+            session=session,
+        )
+        await session.flush()
+
+        staged_result = await session.execute(
+            select(col(ActivityLog.resource_id), col(ActivityLog.details)).where(
+                col(ActivityLog.resource_id) == resource_id
+            )
+        )
+        staged_activity = staged_result.one_or_none()
+        assert staged_activity is not None
+        assert staged_activity[0] == resource_id
+        assert staged_activity[1] == details
+
+        await session.rollback()
+
+        rolled_back_result = await session.execute(
+            select(col(ActivityLog.resource_id), col(ActivityLog.details)).where(
+                col(ActivityLog.resource_id) == resource_id
+            )
+        )
+        assert rolled_back_result.one_or_none() is None
+
 
 class TestLogActivityFireAndForget:
     """Test fire-and-forget mode (without session)."""

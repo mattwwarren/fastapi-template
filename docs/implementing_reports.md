@@ -1203,7 +1203,7 @@ from sqlalchemy.orm import sessionmaker
 async def test_db():
     """Async database session for testing."""
     engine = create_async_engine(
-        "postgresql+asyncpg://user:pass@localhost/test_db",
+        "postgresql+psycopg://user:pass@localhost/test_db",
         echo=True
     )
 

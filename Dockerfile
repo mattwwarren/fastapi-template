@@ -6,6 +6,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 COPY pyproject.toml uv.lock ./
+# Production builds may prefer psycopg[c] against system libpq; binary remains the default.
 RUN uv sync --locked --no-dev -n --no-progress
 COPY scripts ./scripts
 COPY alembic ./alembic

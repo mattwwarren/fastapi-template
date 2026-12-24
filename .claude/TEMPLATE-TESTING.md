@@ -189,7 +189,7 @@ Do not add lenient mypy flags. CI's advisory `ty` report remains in application 
 
 ```bash
 # Set environment variables
-export DATABASE_URL="postgresql+asyncpg://user:pass@localhost/db"
+export DATABASE_URL="postgresql+psycopg://user:pass@localhost/db"
 export SECRET_KEY="dev-key-change-in-production"
 
 # Run development server
@@ -277,7 +277,7 @@ pipx install copier
 
 ### Pytest fails with database error
 
-**Problem:** `Can't connect to postgresql://localhost/test_db`
+**Problem:** `Can't connect to postgresql+psycopg://localhost/test_db`
 
 **Solution:**
 1. Ensure Docker is running: `docker ps`

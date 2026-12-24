@@ -246,7 +246,7 @@ Single-tenant can use separate databases for better isolation:
 # Deployment-specific database configuration
 class Settings(BaseSettings):
     database_url: str = Field(
-        default="postgresql://...",
+        default="postgresql+psycopg://...",
         alias="DATABASE_URL",
     )
 
@@ -362,7 +362,7 @@ Choose deployment variant based on:
 # .env for multi-tenant SaaS
 DEPLOYMENT_MODE=multi_tenant
 ENFORCE_TENANT_ISOLATION=true
-DATABASE_URL=postgresql://shared-db.example.com:5432/saas
+DATABASE_URL=postgresql+psycopg://shared-db.example.com:5432/saas
 STORAGE_PROVIDER=aws_s3
 ```
 
@@ -372,7 +372,7 @@ STORAGE_PROVIDER=aws_s3
 # .env for customer-specific deployment
 DEPLOYMENT_MODE=single_tenant
 DEFAULT_ORGANIZATION_ID=550e8400-e29b-41d4-a716-446655440000
-DATABASE_URL=postgresql://customer-db.example.com:5432/customer
+DATABASE_URL=postgresql+psycopg://customer-db.example.com:5432/customer
 STORAGE_PROVIDER=azure
 STORAGE_AZURE_CONTAINER=customer-bucket
 ```

@@ -56,7 +56,7 @@ models/       SQLModel tables + Pydantic schemas (Create/Read/Update)
 db/           async engine, session dependency, Alembic model registry
     │
     ▼
-Postgres 18 (asyncpg)
+Postgres 18 (psycopg 3, async)
 ```
 
 The dependency direction is strictly downward. Two rules carry most of the
@@ -382,7 +382,7 @@ infrastructure**, not mocks of our own code:
 
 See also §7 Principles and §8 Anti-patterns below for the reasoning behind these invariants and additional guidance not captured as hard rules.
 
-1. Async-only, end to end — API, DB (asyncpg), HTTP client, cache.
+1. Async-only, end to end — API, DB (psycopg 3, async), HTTP client, cache.
 2. Endpoints commit; services flush; `get_session` rolls back.
 3. Every table extends `TimestampedTable`; UUIDs and timestamps are
    DB-generated.
@@ -418,7 +418,7 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
 
 ## 7. Principles
 
-1. **Single Postgres driver in the runtime path.** The application talks to Postgres exclusively via `asyncpg` (`pyproject.toml`: `"asyncpg>=0.31.0"`, used through the async SQLAlchemy engine in `fastapi_template/db/`); `psycopg[binary]` is a dev-only dependency used solely by `fastapi_template/tests/conftest.py` for synchronous per-worker test-database setup. Keeping a single driver in the request path avoids two connection-pooling/error-handling models coexisting in production code. (Relates to Invariant 1.)
+1. **Single Postgres driver: psycopg 3.** The application and tests use `psycopg[binary,pool]` (`pyproject.toml`) through SQLAlchemy's `postgresql+psycopg` dialect. That dialect serves both async application engines and synchronous test setup, keeping parameter binding, type adaptation and database error handling on one driver. SQLAlchemy owns application pooling and its configured pool options; the installed psycopg pool extra is not instantiated. Separate connections cannot see each other's uncommitted writes, so sharing one driver avoids the current sync/async split in transactional tests. (Relates to Invariant 1.)
 2. **Generated primitives are refreshed via CLI, never hand-edited.** `alembic/CLAUDE.md` states migration files are generated artifacts, never hand-edited — use the migration-creator agent or `devspace run alembic-revision`, enforced by `.claude/settings.json` deny rules. Regenerating via `alembic revision --autogenerate` keeps the artifact in sync with `SQLModel.metadata` instead of drifting from hand-patches. (Extends Invariant 4.)
 3. **Dependency ceilings carry an expiry, not just a floor.** A ceiling must pin a `# Why:` comment naming the tracking issue and the condition that lifts it. A ceiling without a named tracking issue and removal condition becomes permanent by default. Historical example: `pyproject.toml`'s dev group pinned `"ruff>=0.15.22,<0.16"` (#49/#50) until #60 lifted it once the underlying PLR0917 sites in `tests/conftest.py` and the 0.16 Markdown formatter were handled.
 <!-- COPIER:MAINTAINER-BEGIN -->
@@ -427,7 +427,7 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
 
 ## 8. Anti-patterns
 
-1. **Adding a second synchronous Postgres driver to runtime code.** Do not import `psycopg` (or any sync driver) outside `fastapi_template/tests/`; runtime code goes through the async engine only. (Mirrors Principle 1; relates to Invariant 1.)
+1. **Adding a second Postgres driver or synchronous database access to application code.** Do not reintroduce another Postgres driver or use synchronous database access in the application; the request path uses psycopg through SQLAlchemy's async engine. Tests may use synchronous psycopg for database setup and Alembic. (Mirrors Principle 1; relates to Invariant 1.)
 2. **Hand-editing `alembic/versions/*.py`.** Enforced by `.claude/settings.json` deny rules; a hand-edited migration can pass locally while silently diverging from `SQLModel.metadata`, which `pytest-alembic` and `fastapi_template/tests/integration/test_migrations.py` exist to catch. (Mirrors Principle 2; extends Invariant 4.)
 3. **Bumping a dependency ceiling without a tracking issue or expiry condition.** State the reason and the issue that removes it — see Principle 3's ruff-ceiling history (#49/#50/#60) for the pattern. (Mirrors Principle 3.)
 <!-- COPIER:MAINTAINER-BEGIN -->
