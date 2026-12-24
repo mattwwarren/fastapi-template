@@ -95,7 +95,7 @@ run_helper() {
   if [[ -n "$expected" ]]; then
     helper_command+=(-e "ORY_EXPECTED_IDENTITIES=$expected")
   fi
-  if [[ "$mode" == ready || "$mode" == oathkeeper-health ]]; then
+  if [[ "$mode" == ready || "$mode" == oathkeeper-alive ]]; then
     "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_flows.py "$mode"
   else
     helper_command+=(--interactive)
@@ -199,7 +199,7 @@ assert_empty_rules_fail_gate() {
   # The gate must fail because of the rules, not because nothing is listening yet.
   local alive=false
   for ((attempt = 1; attempt <= 30; attempt++)); do
-    if run_helper oathkeeper-health >/dev/null 2>&1; then
+    if run_helper oathkeeper-alive >/dev/null 2>&1; then
       alive=true
       break
     fi
@@ -207,7 +207,7 @@ assert_empty_rules_fail_gate() {
   done
   if [[ "$alive" != true ]]; then
     printf '%s\n' "$original_rules" > "$rules_file"
-    echo "Oathkeeper did not become healthy with the disposable empty rule set" >&2
+    echo "Oathkeeper did not start listening with the disposable empty rule set" >&2
     report_services
     return 1
   fi

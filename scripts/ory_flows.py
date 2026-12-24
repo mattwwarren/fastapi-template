@@ -244,7 +244,6 @@ def check_ready() -> None:
     ):
         for client, path, service in (
             (admin, "/health/ready", "Kratos admin"),
-            (oathkeeper, "/health/ready", "Oathkeeper"),
             (app, "/health", "FastAPI"),
         ):
             if client.get(path).status_code != HTTP_OK:
@@ -257,13 +256,16 @@ def check_ready() -> None:
         verify_cors_origins(kratos, origins)
         verify_browser_returns(origins)
         verify_loaded_artifacts(kratos, oathkeeper)
+        # After the rule comparison: an empty rule set also fails readiness, less specifically.
+        if oathkeeper.get("/health/ready").status_code != HTTP_OK:
+            fail("Oathkeeper readiness check failed")
     print(json.dumps({"status": "ready", "kratos": "v26.2.0"}))
 
 
-def check_oathkeeper_health() -> None:
+def check_oathkeeper_alive() -> None:
     with api_client(OATHKEEPER_API) as oathkeeper:
-        if oathkeeper.get("/health/ready").status_code != HTTP_OK:
-            fail("Oathkeeper readiness check failed")
+        if oathkeeper.get("/health/alive").status_code != HTTP_OK:
+            fail("Oathkeeper liveness check failed")
 
 
 def identities(client: httpx.Client) -> list[Mapping[str, object]]:
@@ -882,7 +884,7 @@ def main() -> None:
         choices=(
             "jwks",
             "ready",
-            "oathkeeper-health",
+            "oathkeeper-alive",
             "shared",
             "shared-restart",
             "registration-duplicate",
@@ -898,8 +900,8 @@ def main() -> None:
     if args.mode == "ready":
         check_ready()
         return
-    if args.mode == "oathkeeper-health":
-        check_oathkeeper_health()
+    if args.mode == "oathkeeper-alive":
+        check_oathkeeper_alive()
         return
     if not args.prefix or "@" in args.prefix:
         fail("A synthetic ORY_TEST_PREFIX is required")
