@@ -84,10 +84,11 @@ async function snapshot(page) {
   return page.evaluate(() => window.__stackContract)
 }
 
-function assertPrincipal(result, expectedStatus, expectedSubject) {
+function assertPrincipal(result, expectedStatus, expectedSubject, expectedEmail) {
   assert.equal(result.api.principal.status, expectedStatus, 'gateway principal HTTP status')
   if (expectedSubject) {
     assert.equal(result.api.principal.body.subject, expectedSubject)
+    assert.equal(result.api.principal.body.email, expectedEmail)
     assert.equal(result.api.principal.body.organization_id, null)
   }
 }
@@ -125,8 +126,8 @@ try {
   assert.equal(validBState.listenersReady, true)
   assert.equal(validAState.api.users.status, 200)
   assert.equal(validBState.api.users.status, 200)
-  assertPrincipal(validAState, 200, 'e212f2da-2d8c-49c5-a856-0e008fed94c1')
-  assertPrincipal(validBState, 200, '801a623b-9ea8-42df-8062-dd5f850d7941')
+  assertPrincipal(validAState, 200, 'e212f2da-2d8c-49c5-a856-0e008fed94c1', 'stack-user-a@example.com')
+  assertPrincipal(validBState, 200, '801a623b-9ea8-42df-8062-dd5f850d7941', 'stack-user-b@example.com')
 
   const rejectedCases = [
     { name: 'missing gateway identity', session: null, organization: organizationA, users: 401, principal: 401 },
