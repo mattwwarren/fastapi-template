@@ -623,9 +623,11 @@ CORS_ORIGINS=["http://localhost:3000", "https://app.example.com"]
 
 ## Example Configurations
 
-Existing installations must update `DATABASE_URL` in preserved `.env` files
-and deployed environment values before switching to an image built from this
-version. Copier keeps existing `.env` files, so update those values directly.
+Existing installations must change `DATABASE_URL` and the image to one built
+from this version in the same rollout. Never change the URL ahead of the image.
+Rolling back to an earlier image also means restoring the previous
+`DATABASE_URL` value. Copier keeps existing `.env` files, so edit preserved
+`.env` files directly.
 
 ### Development Setup
 
