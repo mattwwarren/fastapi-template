@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import os
 import re
@@ -15,17 +16,32 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import NoReturn, cast
 from urllib.parse import urlsplit
 
+
+def load_checker() -> ModuleType:
+    """Load the sibling collision checker, which owns the skill inventory grammar."""
+    path = Path(__file__).with_name("check_skill_collisions.py")
+    spec = importlib.util.spec_from_file_location("check_skill_collisions", path)
+    if spec is None or spec.loader is None:
+        message = f"cannot load skill collision checker {path}"
+        raise ImportError(message)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CHECKER = load_checker()
 TITLE_PREFIX = "chore: upstream skill drift — "
 TITLE_LIMIT = 72
 BOT_BRANCH = "bot/skill-drift"
 BASE_BRANCH = "main"
 SKILLS_PATH = ".claude/skills"
 README_PATH = f"{SKILLS_PATH}/README.md"
-PACKAGE_ROW = re.compile(r"[-*] `(?P<name>[a-z0-9]+(?:-[a-z0-9]+)*)/` from (?P<source>.+)")
-SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+LOCK_PATH = "uv.lock"
+PR_LABEL = "enhancement"
 SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 PR_FIELDS = "number,state,isCrossRepository,headRepository,headRefName,baseRefName,headRefOid,url"
 GIT_NO_MATCH = 2
@@ -191,7 +207,7 @@ def parse_scan_entry(item: object, index: int) -> Skill:
         fail(f"library-skills scan entry {index} is missing name, package, version, or path")
     if not isinstance(name, str) or not isinstance(package, str) or not isinstance(version, str):
         fail(f"library-skills scan entry {index} is missing a string field")
-    if SKILL_NAME.fullmatch(name) is None:
+    if CHECKER.NAME.fullmatch(name) is None:
         fail(f"library-skills scan contains unsafe skill name {name!r}")
     return Skill(name=name, package=package, version=version)
 
@@ -247,7 +263,8 @@ def lock_packages(raw: str) -> tuple[dict[str, set[str]], dict[str, tuple[str, .
     return versions, displays, {key: tuple(value) for key, value in records.items()}
 
 
-def parse_inventory_row(line: str, match: re.Match[str]) -> InventoryRow:
+def parse_inventory_row(match: re.Match[str]) -> InventoryRow:
+    line = match.string
     source = match.group("source").rsplit(" ", 1)
     if len(source) != INVENTORY_SOURCE_PARTS or not source[1]:
         fail(f"malformed package inventory row: {line}")
@@ -257,35 +274,16 @@ def parse_inventory_row(line: str, match: re.Match[str]) -> InventoryRow:
 def parse_inventory(text: str) -> tuple[list[InventoryRow], int, int]:
     lines = text.splitlines()
     try:
-        heading = lines.index("# Vendored package skills")
-    except ValueError as error:
-        fail("skill README is missing '# Vendored package skills'", error)
-
-    start = -1
-    end = -1
-    rows: list[InventoryRow] = []
-    for index in range(heading + 1, len(lines)):
-        line = lines[index].strip()
-        match = PACKAGE_ROW.fullmatch(line)
-        if match is not None:
-            if start < 0:
-                start = index
-            end = index + 1
-            rows.append(parse_inventory_row(line, match))
-            continue
-        if line.startswith(("- ", "* ")):
-            fail(f"malformed package inventory row: {line}")
-        if start >= 0 and not line:
-            end = index + 1
-            continue
-        if start >= 0:
-            break
-    if start < 0:
+        matches = CHECKER.package_rows(lines, "skill README")
+    except CHECKER.CheckError as error:
+        fail(str(error), error)
+    if not matches:
         fail("skill README has no package inventory rows")
-    names = [row.name for row in rows]
-    if len(names) != len(set(names)):
-        fail("skill README contains duplicate package inventory names")
-    return rows, start, end
+    rows = [parse_inventory_row(match) for _, match in matches]
+    end = matches[-1][0] + 1
+    while end < len(lines) and not lines[end].strip():
+        end += 1
+    return rows, matches[0][0], end
 
 
 def inventory_map(rows: Sequence[InventoryRow]) -> dict[str, InventoryRow]:
@@ -403,7 +401,7 @@ def git_diff_code(root: Path) -> int:
     new_paths = [path for path in untracked.split("\0") if path]
     if new_paths:
         run_checked(["git", "add", "-N", "--", *new_paths], cwd=root)
-    result = run_command(["git", "diff", "--exit-code", "--", f"{SKILLS_PATH}/", "uv.lock"], cwd=root)
+    result = run_command(["git", "diff", "--exit-code", "--", f"{SKILLS_PATH}/", LOCK_PATH], cwd=root)
     if result.returncode not in (0, 1):
         detail = result.stderr or result.stdout
         fail(f"scoped git diff failed ({result.returncode}):\n{detail}")
@@ -413,7 +411,7 @@ def git_diff_code(root: Path) -> int:
 def discover(root: Path, patch_output: Path) -> bool:
     pin = installer_pin(root / "pyproject.toml")
     run_checked(["uv", "lock", "--upgrade"], cwd=root)
-    lock_text = (root / "uv.lock").read_text(encoding="utf-8")
+    lock_text = (root / LOCK_PATH).read_text(encoding="utf-8")
     scratch_root = Path(os.environ.get("RUNNER_TEMP", str(root / ".cw" / "tmp")))
     scratch_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="skill-drift-", dir=scratch_root) as temporary:
@@ -421,7 +419,7 @@ def discover(root: Path, patch_output: Path) -> bool:
         project_root = temporary_root / "project"
         project_root.mkdir()
         shutil.copy2(root / "pyproject.toml", project_root / "pyproject.toml")
-        shutil.copy2(root / "uv.lock", project_root / "uv.lock")
+        shutil.copy2(root / LOCK_PATH, project_root / LOCK_PATH)
         run_checked(["uv", "sync", "--locked", "--no-install-project"], cwd=project_root)
         run_checked(
             ["uvx", f"library-skills@{pin}", "install", "--claude", "--yes", "--copy", "--all"],
@@ -430,7 +428,7 @@ def discover(root: Path, patch_output: Path) -> bool:
         scan = run_checked(["uvx", f"library-skills@{pin}", "scan", "--all", "--json"], cwd=project_root)
         skills = parse_scan(scan.stdout)
         validate_scan_versions(skills, lock_text)
-        incoming = project_root / ".claude" / "skills"
+        incoming = project_root / SKILLS_PATH
         safe_skill_tree(incoming, {skill.name for skill in skills})
         old_names = {row.name for row in read_existing_inventory(root)}
         missing = sorted(old_names - {skill.name for skill in skills})
@@ -445,7 +443,7 @@ def discover(root: Path, patch_output: Path) -> bool:
         set_github_output("drift", "false")
         print("No upstream skill drift detected.")
         return False
-    patch = run_checked(["git", "diff", "--binary", "--full-index", "--", f"{SKILLS_PATH}/", "uv.lock"], cwd=root)
+    patch = run_checked(["git", "diff", "--binary", "--full-index", "--", f"{SKILLS_PATH}/", LOCK_PATH], cwd=root)
     if not patch.stdout:
         fail("scoped diff reported drift but produced an empty patch")
     patch_output.parent.mkdir(parents=True, exist_ok=True)
@@ -495,7 +493,7 @@ def validate_staged_patch(root: Path) -> list[str]:
     paths = staged_paths(root)
     if not paths:
         fail("drift patch did not stage any changes")
-    allowed: set[str] = {"uv.lock", README_PATH}
+    allowed: set[str] = {LOCK_PATH, README_PATH}
     before_rows = read_existing_inventory(root)
     after_text = staged_blob(root, README_PATH)
     after_rows, _, _ = parse_inventory(after_text)
@@ -559,7 +557,7 @@ def version_text(versions: Sequence[str]) -> str:
 
 
 def build_title(package_names: Sequence[str], limit: int = TITLE_LIMIT) -> str:
-    names = sorted(set(package_names)) or ["uv.lock"]
+    names = sorted(set(package_names)) or [LOCK_PATH]
     full = TITLE_PREFIX + ", ".join(names)
     if len(full) <= limit:
         return full
@@ -625,8 +623,8 @@ def lock_change_lines(changes: Sequence[PackageChange], global_metadata_changed:
 
 
 def summary_content(root: Path, source_sha: str) -> tuple[str, str]:
-    old_lock = head_blob(root, "uv.lock")
-    new_lock = staged_blob(root, "uv.lock")
+    old_lock = head_blob(root, LOCK_PATH)
+    new_lock = staged_blob(root, LOCK_PATH)
     changes, global_metadata_changed = package_changes(old_lock, new_lock)
     old_rows, _, _ = parse_inventory(read_inventory_text(root, staged=False))
     new_rows, _, _ = parse_inventory(read_inventory_text(root, staged=True))
@@ -636,7 +634,7 @@ def summary_content(root: Path, source_sha: str) -> tuple[str, str]:
     package_names = {change.name for change in changes} | skill_packages
 
     if not package_names and global_metadata_changed:
-        package_names.add("uv.lock")
+        package_names.add(LOCK_PATH)
     if not package_names:
         fail("staged drift contains no package or lock metadata changes")
 
@@ -918,7 +916,7 @@ def mutate_and_verify_pr(
                 "--body-file",
                 str(body_path),
                 "--label",
-                "enhancement",
+                PR_LABEL,
             ],
             cwd=cwd,
             env=publication.env,
@@ -940,7 +938,7 @@ def mutate_and_verify_pr(
                 "--body-file",
                 str(body_path),
                 "--add-label",
-                "enhancement",
+                PR_LABEL,
             ],
             cwd=cwd,
             env=publication.env,

@@ -378,6 +378,24 @@ def test_scoped_diff_error_is_not_treated_as_drift(monkeypatch: pytest.MonkeyPat
         drift.git_diff_code(tmp_path)
 
 
+def test_inventory_grammar_is_the_collision_checkers_and_needs_no_pyyaml() -> None:
+    source = "# Vendored package skills\n\n* `fastapi/` from FastAPI 0.1.0\n"
+    with pytest.raises(drift.DriftError, match="malformed package row"):
+        drift.parse_inventory(source)
+    script = (
+        "import runpy, sys\n"
+        "sys.modules['yaml'] = None\n"
+        "module = runpy.run_path(sys.argv[1], run_name='probe')\n"
+        "rows, _, _ = module['parse_inventory']('# Vendored package skills\\n- `a/` from A 1\\n')\n"
+        "print(rows[0].name)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(DRIFT_PATH)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "a\n"
+
+
 def test_render_inventory_changes_only_rows_and_preserves_display_spelling() -> None:
     source = (
         "# Vendored package skills\n\n"
