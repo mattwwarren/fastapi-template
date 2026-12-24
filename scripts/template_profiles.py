@@ -29,11 +29,13 @@ def _conditional_name(path: Path, condition: str) -> None:
 
 
 def _extend_directory_paths(package: Path, paths: list[str], directories: list[str]) -> None:
-    """Add existing directory contents to one profile's explicit file paths."""
+    """Add directory contents to one profile's explicit file paths."""
     for directory in directories:
-        folder = package / directory
-        if folder.exists():
-            paths.extend(str(path.relative_to(package)) for path in folder.rglob("*") if path.is_file())
+        found = [str(path.relative_to(package)) for path in (package / directory).rglob("*") if path.is_file()]
+        if not found:
+            msg = f"Expected profile directory is missing or empty: {package / directory}"
+            raise ValueError(msg)
+        paths.extend(found)
 
 
 def _conditionalize_files(root: Path, selections: dict[str, tuple[str, str]]) -> None:
@@ -49,12 +51,15 @@ def _conditionalize_files(root: Path, selections: dict[str, tuple[str, str]]) ->
 def _conditionalize_migrations(root: Path) -> None:
     """Keep demo migrations and a minimal-profile versions placeholder."""
     versions = root / "alembic" / "versions"
-    for path in versions.glob("*.py"):
+    revisions = list(versions.glob("*.py"))
+    if not revisions:
+        msg = f"Expected migration revisions in alembic/versions are missing: {versions}"
+        raise ValueError(msg)
+    for path in revisions:
         _conditional_name(path, PROFILE_CONDITIONS["DEMO"])
-    if versions.is_dir():
-        placeholder = versions / ".keep"
-        placeholder.write_text("", encoding="utf-8")
-        _conditional_name(placeholder, "profile == 'minimal'")
+    placeholder = versions / ".keep"
+    placeholder.write_text("", encoding="utf-8")
+    _conditional_name(placeholder, PROFILE_CONDITIONS["MINIMAL"])
 
 
 def _conditionalize_paths(root: Path) -> None:

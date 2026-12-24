@@ -34,6 +34,7 @@ LEGACY_METADATA = {"project_name": "Test Project", "project_slug": "test_project
 # dotenv.example exactly as the pre-profile template (9649bfa) rendered it.
 PRE_PROFILE_DOTENV = Path(__file__).parent / "fixtures/pre_profile_dotenv.txt"
 MISSING_SELECTION_ERROR = "Invalid choice for 'profile': ''"
+UNSTAGED = (".git", ".venv", ".cw", ".templatized", "__pycache__", ".*_cache", "_build")
 PROFILE_HELP = (
     """Which application profile should Copier generate?
   - minimal: FastAPI and PostgreSQL essentials without demo data, authentication or tenant isolation. """
@@ -630,3 +631,20 @@ def test_pre_profile_env_still_configures_standalone(
     refused = subprocess.run(command, cwd=destination, capture_output=True, text=True, check=False)
     assert refused.returncode != 0
     assert "AUTH_PROVIDER_TYPE" in refused.stderr
+
+
+@pytest.mark.parametrize("missing", ["cache", "services", "tests/unit/cache", "realtime", "alembic/versions"])
+def test_staging_rejects_missing_selections(missing: str, tmp_path: Path) -> None:
+    """A renamed directory or emptied revision set must not be skipped silently."""
+    checkout = tmp_path / "checkout"
+    shutil.copytree(Path(__file__).resolve().parents[1], checkout, ignore=shutil.ignore_patterns(*UNSTAGED))
+    shutil.rmtree(checkout / missing if missing.startswith("alembic") else checkout / "fastapi_template" / missing)
+
+    result = subprocess.run(
+        [str(checkout / "scripts/templatize.sh"), str(tmp_path / "staged")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert missing in result.stderr
