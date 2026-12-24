@@ -43,6 +43,7 @@ on:
       - 'pyproject.toml'
       - 'uv.lock'
       - 'Dockerfile'
+      - 'devspace.yaml'
       - 'alembic.ini'
       - 'alembic/**'
   pull_request:
