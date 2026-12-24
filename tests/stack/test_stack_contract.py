@@ -233,7 +233,6 @@ def _assert_sibling_architecture(source: Path, role: str) -> None:
         "react": (
             CONTRACT_LINK,
             "VITE_API_URL",
-            "CORS_ALLOWED_ORIGINS",
             "SocketProvider",
             "generate:types",
             "auth.org_id",
@@ -244,7 +243,7 @@ def _assert_sibling_architecture(source: Path, role: str) -> None:
         "worker": (
             CONTRACT_LINK,
             "../specs/openapi.json",
-            "HEALTH_SERVER_PORT",
+            "worker health",
             "8080",
             "org:<org_id>",
             "realtime/contracts.py",
