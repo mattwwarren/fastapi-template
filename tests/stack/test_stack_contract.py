@@ -524,6 +524,17 @@ def _assert_react_socket_provider(react_project: Path) -> None:
     assert not missing, f"React SocketProvider drifted from the stack contract: {missing}"
 
 
+def _assert_react_api_client(react_project: Path) -> None:
+    """Pin the fallback that applies without VITE_API_URL; the browser run always sets it."""
+    contents = (react_project / "src" / "api" / "client.ts").read_text(encoding="utf-8")
+    required = (
+        "? '/api'",
+        "import.meta.env.VITE_API_URL || '/api'",
+    )
+    missing = [value for value in required if value not in contents]
+    assert not missing, f"React API client drifted from the stack contract: {missing}"
+
+
 def _assert_worker_project_defaults(worker_project: Path) -> None:
     worker_answers = _load_yaml_mapping(worker_project / ".copier-answers.yml")
     assert worker_answers.get("port") == WORKER_HEALTH_PORT, (
@@ -543,6 +554,7 @@ def _assert_project_contracts(projects: StackProjects, react_source: Path, worke
     _assert_api_project_defaults(projects.api, projects.custom_api)
     _assert_react_project_defaults(projects.react)
     _assert_react_socket_provider(projects.react)
+    _assert_react_api_client(projects.react)
     _assert_worker_project_defaults(projects.worker)
 
 
