@@ -411,7 +411,7 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
     """Keep the public selector, its text, and generated-output matrix aligned."""
     config = read_yaml(template_path / "copier.yaml")
     questions = {key: value for key, value in config.items() if not str(key).startswith("_")}
-    assert set(questions) == {"project_name", "project_slug", "description", "profile"}
+    assert set(questions) == {"project_name", "project_slug", "description", "profile", "cors_origins"}
 
     profile_question = cast(dict[str, object], questions["profile"])
     assert profile_question["choices"] == list(PROFILES)
