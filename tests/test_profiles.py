@@ -273,6 +273,7 @@ def _assert_profile_architecture(destination: Path, profile: str) -> None:
     for term in integration_terms:
         assert (term in guide) is (profile in INTEGRATION_PROFILES), term
     assert ("api/admin.py" in guide) is (profile == "ory")
+    assert ("Redis client" in guide) is (profile in DEMO_PROFILES)
     assert ("Tenant isolation" in guide) is (profile in DEMO_PROFILES)
     assert ("RBAC" in guide) is (profile in DEMO_PROFILES)
 

@@ -128,12 +128,16 @@ or module-level settings.
 2. **Create DB engine + session maker into `app.state`** — pool settings come
    from `PoolConfig` (a frozen, validated Pydantic model). Connectivity is
    verified with `SELECT 1`; startup aborts if the database is unreachable.
-3. **Create Redis client** — optional; if `REDIS_URL` is unset or Redis is
-   unreachable, cache operations degrade to silent no-ops.
-4. On shutdown: dispose the engine pool, close Redis.
+3. On shutdown: dispose the engine pool.
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+After the database check, the lifespan also creates the optional Redis client
+and closes it on shutdown. If `REDIS_URL` is unset or Redis is unreachable,
+cache operations degrade to silent no-ops.
+
+<!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-Between the database check and the Redis client, the lifespan also mounts
+After the database check, the lifespan also mounts
 Socket.IO at `/ws` (`realtime/server.py`).
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
