@@ -54,6 +54,29 @@ matches the validated commit. Maintainers can recover a failed or superseded
 publication by dispatching **Publish Copier Template** from `main`; the same
 checks still apply.
 
+### Upstream skill drift PRs
+
+**Upstream Skill Drift** checks package skills every Monday at 06:17 UTC and
+can also run from **Actions → Upstream Skill Drift → Run workflow**. Dispatch
+from `main`; runs from other branches do not publish. Discovery runs without a
+publishing credential, and a clean result leaves the existing PR untouched.
+
+Before the first drift PR, add `SKILL_DRIFT_TOKEN` under the repository's
+**Settings → Secrets and variables → Actions**. Use a fine-grained token scoped
+to this repository with **Contents: Read and write** and **Pull requests: Read
+and write**. Keep the token dedicated to this workflow; do not reuse the Copier
+publisher credential. It is required only when the workflow finds drift.
+
+The workflow owns `bot/skill-drift` and updates its open PR against `main`,
+using the existing `enhancement` label. The collision guard blocks a refresh
+that overlaps a hand-authored skill such as `implement`; resolve ownership in
+the repository before dispatching again.
+
+If the selected PR or either remote branch changes during publication, the run
+stops without changing PR metadata. A branch push can remain if a later
+freshness check or PR operation fails. Inspect the PR and `bot/skill-drift`
+branch before dispatching again from the current `main` commit.
+
 ### Available Variables
 
 | Variable | Type | Default | Description |

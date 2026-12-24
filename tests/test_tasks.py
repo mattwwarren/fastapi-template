@@ -4,6 +4,7 @@ import importlib.util
 import json
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
@@ -11,11 +12,14 @@ from typing import NamedTuple
 
 import pytest
 import yaml
+from conftest import LowercaseImplementFactory, ProjectFactory, RecordingGH, SkillFactory
 
 TASKS_PATH = Path(__file__).resolve().parent.parent / "_tasks.py"
 GIT = shutil.which("git")
 NESTED_CI_NOTICE = "The generated .github/workflows/ci.yml is inside a project subdirectory"
 ROOT_WORKFLOW_PATH_FILTER_COUNT = 2
+SKILL_DRIFT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "skill_drift.py"
+CHECK_COLLISIONS_PATH = Path(__file__).resolve().parents[1] / "scripts" / "check_skill_collisions.py"
 
 
 class NestedProjectCase(NamedTuple):
@@ -34,6 +38,16 @@ def _load_tasks_module() -> ModuleType:
     return module
 
 
+def _load_skill_drift_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("skill_drift_for_tasks", SKILL_DRIFT_PATH)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _git(cwd: Path, *args: str) -> None:
     assert GIT is not None
     subprocess.run([GIT, *args], cwd=cwd, check=True, capture_output=True, text=True)
@@ -42,6 +56,12 @@ def _git(cwd: Path, *args: str) -> None:
 def _git_path() -> str:
     assert GIT is not None
     return GIT
+
+
+def _git_output(cwd: Path, *args: str) -> str:
+    assert GIT is not None
+    result = subprocess.run([GIT, *args], cwd=cwd, check=True, capture_output=True, text=True)
+    return result.stdout.strip()
 
 
 def _init_repo(path: Path) -> Path:
@@ -484,3 +504,147 @@ def test_main_summary_confirms_when_hooks_installed(
     assert exit_code == 0
     assert "ready for development" in summary
     assert "not installed" not in summary
+
+
+def assert_drift_patch_preserves_local_files(
+    target: Path,
+    changed_paths: list[str],
+    local_bytes: bytes,
+    ownership_bytes: bytes,
+) -> None:
+    assert ".claude/skills/hand-authored.txt" not in changed_paths
+    assert (target / ".claude" / "skills" / "implement" / "SKILL.md").read_bytes() == local_bytes
+    assert (target / ".claude" / "skills" / "hand-authored.txt").read_bytes() == ownership_bytes
+    assert not (target / ".agents" / "skills").exists()
+
+
+def test_drift_patch_applies_scoped_tree_and_preserves_local_files(
+    project: ProjectFactory,
+    skill: SkillFactory,
+    recording_gh: RecordingGH,
+    tmp_path: Path,
+) -> None:
+    base = _init_repo(tmp_path / "base")
+    base_skills = project(base, ("implement",), ("fastapi",))
+    local_entry = base_skills / "implement" / "SKILL.md"
+    local_bytes = local_entry.read_bytes()
+    ownership_bytes = (base_skills / "hand-authored.txt").read_bytes()
+    old_reference = base_skills / "fastapi" / "references" / "old.md"
+    old_reference.parent.mkdir()
+    old_reference.write_text("old reference\n", encoding="utf-8")
+    (base / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "fastapi"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    (base / "scripts").mkdir()
+    shutil.copyfile(CHECK_COLLISIONS_PATH, base / "scripts" / "check_skill_collisions.py")
+    _git(base, "add", "-A")
+    _git(base, "commit", "-q", "-m", "base")
+    remote = tmp_path / "remote.git"
+    subprocess.run([_git_path(), "init", "-q", "--bare", "--initial-branch=main", str(remote)], check=True)
+    _git(base, "remote", "add", "origin", str(remote))
+    _git(base, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    incoming_root = tmp_path / "incoming-project"
+    incoming_skills = project(incoming_root, (), ("fastapi",))
+    incoming_skill = skill(incoming_skills, "fastapi")
+    incoming_skill.write_text(
+        "---\nname: fastapi\ndescription: New FastAPI skill.\n---\nnew content\n",
+        encoding="utf-8",
+    )
+    skill(incoming_skills, "fastapi", "references/new.md").write_text("new reference\n", encoding="utf-8")
+
+    refresh = tmp_path / "refresh"
+    subprocess.run([_git_path(), "clone", "-q", str(remote), str(refresh)], check=True)
+    refreshed_skill = refresh / ".claude" / "skills" / "fastapi"
+    shutil.rmtree(refreshed_skill)
+    shutil.copytree(incoming_skills / "fastapi", refreshed_skill)
+    readme = refresh / ".claude" / "skills" / "README.md"
+    drift = _load_skill_drift_module()
+    readme.write_text(
+        drift.render_inventory(readme.read_text(encoding="utf-8"), [drift.Skill("fastapi", "fastapi", "0.2.0")]),
+        encoding="utf-8",
+    )
+    (refresh / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "fastapi"\nversion = "0.2.0"\n',
+        encoding="utf-8",
+    )
+    (refresh / "unrelated.txt").write_text("not part of the scoped patch\n", encoding="utf-8")
+    _git(refresh, "add", "-N", "--", ".claude/skills/fastapi/references/new.md")
+    patch_result = subprocess.run(
+        [_git_path(), "diff", "--binary", "--full-index", "--", ".claude/skills/", "uv.lock"],
+        cwd=refresh,
+        check=True,
+        capture_output=True,
+    )
+    patch_file = tmp_path / "drift.patch"
+    patch_file.write_bytes(patch_result.stdout)
+
+    target = tmp_path / "publication"
+    subprocess.run([_git_path(), "clone", "-q", str(remote), str(target)], check=True)
+    changed_paths = drift.prepare_publication(target, patch_file)
+    _git(refresh, "add", "--", ".claude/skills", "uv.lock")
+
+    assert _git_output(refresh, "write-tree") == _git_output(target, "write-tree")
+    assert ".claude/skills/fastapi/references/old.md" in changed_paths
+    assert ".claude/skills/fastapi/references/new.md" in changed_paths
+    assert_drift_patch_preserves_local_files(target, changed_paths, local_bytes, ownership_bytes)
+    assert "unrelated.txt" not in changed_paths
+
+    recording_gh.respond("pr list", "[]")
+    assert drift.lookup_open_pr("mattwwarren/fastapi-template", cwd=target, env={"GH_TOKEN": "fixture"}) is None
+    assert recording_gh.pending == 0
+
+
+def test_prepare_publication_rejects_paths_outside_scoped_drift(
+    project: ProjectFactory,
+    tmp_path: Path,
+) -> None:
+    checkout = _init_repo(tmp_path / "checkout")
+    project(checkout, (), ("fastapi",))
+    (checkout / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "fastapi"\nversion = "1.0.0"\n')
+    (checkout / "README.md").write_text("base README\n")
+    _git(checkout, "add", "-A")
+    _git(checkout, "commit", "-q", "-m", "base")
+
+    (checkout / "README.md").write_text("unexpected README edit\n")
+    patch_result = subprocess.run(
+        [_git_path(), "diff", "--binary", "--full-index", "--", "README.md"],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+    )
+    (checkout / "README.md").write_text("base README\n")
+    patch_file = tmp_path / "unexpected-path.patch"
+    patch_file.write_bytes(patch_result.stdout)
+
+    drift = _load_skill_drift_module()
+    with pytest.raises(drift.DriftError, match=r"unexpected path: README\.md"):
+        drift.prepare_publication(checkout, patch_file)
+
+
+def test_lowercase_implement_collision_keeps_local_bytes_and_skips_publication(
+    lowercase_implement: LowercaseImplementFactory,
+    skill: SkillFactory,
+    recording_gh: RecordingGH,
+    tmp_path: Path,
+) -> None:
+    checkout = tmp_path / "checkout"
+    skills, local_entry = lowercase_implement(checkout)
+    local_bytes = local_entry.read_bytes()
+    incoming = tmp_path / "incoming"
+    incoming_entry = skill(incoming, "implement")
+    checker = subprocess.run(
+        [sys.executable, str(CHECK_COLLISIONS_PATH), "--incoming", str(incoming)],
+        cwd=checkout,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert checker.returncode != 0
+    assert "implement" in checker.stderr
+    assert local_entry.read_bytes() == local_bytes
+    assert (skills / "hand-authored.txt").read_text(encoding="utf-8") == "implement\n"
+    assert incoming_entry.is_file()
+    assert recording_gh.log == []

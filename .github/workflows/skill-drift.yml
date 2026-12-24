@@ -1,0 +1,80 @@
+name: Upstream Skill Drift
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: upstream-skill-drift
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    name: Discover upstream skill drift
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      drift: ${{ steps.refresh.outputs.drift }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.19"
+
+      - name: Refresh and validate upstream skill copies
+        id: refresh
+        run: uv run --no-project python scripts/skill_drift.py discover --patch-output "$RUNNER_TEMP/skill-drift.patch"
+
+      - name: Upload validated drift patch
+        if: steps.refresh.outputs.drift == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: skill-drift-patch
+          path: ${{ runner.temp }}/skill-drift.patch
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish validated drift PR
+    needs: discover
+    if: needs.discover.outputs.drift == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout source commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.19"
+
+      - name: Download validated drift patch
+        uses: actions/download-artifact@v8
+        with:
+          name: skill-drift-patch
+          path: ${{ runner.temp }}/skill-drift
+
+      - name: Validate patch against source commit
+        run: uv run --no-project python scripts/skill_drift.py prepare-publication --patch "$RUNNER_TEMP/skill-drift/skill-drift.patch"
+
+      - name: Publish stable skill drift branch and PR
+        env:
+          SKILL_DRIFT_TOKEN: ${{ secrets.SKILL_DRIFT_TOKEN }}
+        run: uv run --no-project python scripts/skill_drift.py publish

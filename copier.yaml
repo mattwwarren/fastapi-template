@@ -6,6 +6,7 @@ _exclude:
   # Template-maintainer inputs and generated artifacts, not for project output.
   - ".github/workflows/validate-template.yml"
   - ".github/workflows/publish-template.yml"
+  - ".github/workflows/skill-drift.yml"
   - ".github/README.md"
   - ".claude/TEMPLATE-TESTING.md"
   - ".claude/commands/ship-it.md"
@@ -18,8 +19,11 @@ _exclude:
   # and revisions that ran `python3 _tasks.py` need the file in that render.
   - "{% if _copier_operation == 'copy' %}_tasks.py{% endif %}"
   - "scripts/templatize.sh"
-  - "tests/test_tasks.py"
-  - "tests/test_skill_collisions.py"
+  - "scripts/skill_drift.py"
+  - "/tests/conftest.py"
+  - "/tests/test_tasks.py"
+  - "/tests/test_skill_collisions.py"
+  - "/tests/test_skill_drift.py"
   - "tests/test_profiles.py"
   - "scripts/template_profiles.py"
   - "INSTANCES.md"

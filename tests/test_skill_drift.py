@@ -1,0 +1,861 @@
+"""Tests for upstream skill discovery, drift summaries, and guarded publication."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+from conftest import ProjectFactory, RecordingGH, SkillFactory
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIFT_PATH = ROOT / "scripts" / "skill_drift.py"
+REPOSITORY = "mattwwarren/fastapi-template"
+PR_NUMBER = 42
+SELECTED_NUMBER = 6
+EXPECTED_GUARD_RUNS = 2
+BASE_LOCK = 'version = 1\n\n[[package]]\nname = "fastapi"\nversion = "0.1.0"\n'
+SCAN_CAPTURE = {
+    "node_modules": "",
+    "project_root": "/redacted/project",
+    "target_environment": "/redacted/project/.venv",
+    "skills": [
+        {
+            "description": "<redacted-description>",
+            "name": "fastapi",
+            "package": "fastapi",
+            "version": "0.141.1",
+            "path": "/redacted/skill-path",
+        },
+        {
+            "description": "<redacted-description>",
+            "name": "sqlmodel",
+            "package": "sqlmodel",
+            "version": "0.0.47",
+            "path": "/redacted/skill-path",
+        },
+    ],
+    "warnings": [],
+}
+
+
+def load_drift() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("skill_drift", DRIFT_PATH)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+drift = load_drift()
+
+
+def git(root: Path, *args: str) -> str:
+    result = subprocess.run([git_path(), *args], cwd=root, capture_output=True, text=True, check=True)
+    return result.stdout.strip()
+
+
+def git_path() -> str:
+    executable = shutil.which("git")
+    if executable is None:
+        pytest.fail("git executable is required for these tests")
+    return executable
+
+
+def make_discovery_repo(root: Path) -> None:
+    root.mkdir(parents=True)
+    shutil.copy2(ROOT / "pyproject.toml", root / "pyproject.toml")
+    shutil.copy2(ROOT / "uv.lock", root / "uv.lock")
+    shutil.copytree(ROOT / ".claude" / "skills", root / ".claude" / "skills")
+    scripts = root / "scripts"
+    scripts.mkdir()
+    shutil.copy2(ROOT / "scripts" / "check_skill_collisions.py", scripts / "check_skill_collisions.py")
+    git(root, "init", "-q", "--initial-branch=main")
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "user.email", "test@example.invalid")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "base")
+
+
+def init_repo(root: Path, project: ProjectFactory, skill: SkillFactory) -> tuple[Path, str]:
+    skills = project(root, ("implement",), ("fastapi",))
+    (skills / "implement" / "SKILL.md").unlink()
+    local_entry = skill(skills, "implement", "skill.md")
+    local_entry.write_text(
+        "---\nname: implement\ndescription: Local implementation guide.\n---\nlocal bytes\n",
+        encoding="utf-8",
+    )
+    package_entry = skill(skills, "fastapi")
+    package_entry.write_text(
+        "---\nname: fastapi\ndescription: FastAPI skill.\n---\nbase content\n",
+        encoding="utf-8",
+    )
+    (skills / "README.md").write_text(
+        "# Vendored package skills\n\n"
+        "These directories contain package skills, not hand-authored guidance.\n\n"
+        "- `fastapi/` from FastAPI 0.1.0\n\n"
+        "Keep upstream skills directly under `.claude/skills/<name>/`.\n\n"
+        "## Upstream licenses\n\nMIT License (MIT)\n",
+        encoding="utf-8",
+    )
+    (root / "uv.lock").write_text(BASE_LOCK, encoding="utf-8")
+    scripts = root / "scripts"
+    scripts.mkdir()
+    shutil.copy2(ROOT / "scripts" / "check_skill_collisions.py", scripts / "check_skill_collisions.py")
+    git(root, "init", "-q", "--initial-branch=main")
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "user.email", "test@example.invalid")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "base")
+    source_sha = git(root, "rev-parse", "HEAD")
+    remote = root.parent / "origin.git"
+    subprocess.run([git_path(), "init", "-q", "--bare", "--initial-branch=main", str(remote)], check=True)
+    git(root, "remote", "add", "origin", str(remote))
+    git(root, "push", "-q", "origin", "HEAD:refs/heads/main")
+    return remote, source_sha
+
+
+def update_skill(root: Path, version: str, body: str) -> None:
+    skill_path = root / ".claude" / "skills" / "fastapi" / "SKILL.md"
+    skill_path.write_text(
+        f"---\nname: fastapi\ndescription: FastAPI skill.\n---\n{body}\n",
+        encoding="utf-8",
+    )
+    readme_path = root / ".claude" / "skills" / "README.md"
+    current = readme_path.read_text(encoding="utf-8")
+    readme_path.write_text(
+        drift.render_inventory(current, [drift.Skill("fastapi", "fastapi", version)]),
+        encoding="utf-8",
+    )
+    (root / "uv.lock").write_text(
+        f'version = 1\n\n[[package]]\nname = "fastapi"\nversion = "{version}"\n',
+        encoding="utf-8",
+    )
+    git(root, "add", "--", ".claude/skills", "uv.lock")
+
+
+def seed_bot_branch(remote: Path, tmp_path: Path, version: str, body: str) -> str:
+    checkout = tmp_path / f"bot-{version.replace('.', '-')}-{body.replace(' ', '-')[:8]}"
+    subprocess.run([git_path(), "clone", "-q", str(remote), str(checkout)], check=True)
+    git(checkout, "checkout", "-q", "-b", drift.BOT_BRANCH)
+    git(checkout, "config", "user.name", "Test")
+    git(checkout, "config", "user.email", "test@example.invalid")
+    update_skill(checkout, version, body)
+    git(checkout, "commit", "-q", "-m", "previous drift")
+    git(checkout, "push", "-q", "origin", f"HEAD:refs/heads/{drift.BOT_BRANCH}")
+    return git(checkout, "rev-parse", "HEAD")
+
+
+def seed_unrelated_commit(remote: Path, tmp_path: Path) -> str:
+    checkout = tmp_path / "race-source"
+    subprocess.run([git_path(), "clone", "-q", str(remote), str(checkout)], check=True)
+    git(checkout, "config", "user.name", "Test")
+    git(checkout, "config", "user.email", "test@example.invalid")
+    (checkout / "race.txt").write_text("concurrent remote update\n", encoding="utf-8")
+    git(checkout, "add", "race.txt")
+    git(checkout, "commit", "-q", "-m", "concurrent update")
+    race_sha = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "push", "-q", "origin", f"{race_sha}:refs/heads/race-object")
+    return race_sha
+
+
+def install_lease_race_hook(root: Path, remote: Path, race_sha: str) -> None:
+    hook = root / ".git" / "hooks" / "pre-push"
+    hook.write_text(
+        f'#!/bin/sh\ngit --git-dir="{remote}" update-ref refs/heads/{drift.BOT_BRANCH} "{race_sha}"\n',
+        encoding="utf-8",
+    )
+    hook.chmod(0o755)
+
+
+def pr_record(number: int, head_sha: str, **changes: object) -> dict[str, object]:
+    repository = changes.pop("repository", REPOSITORY)
+    head = changes.pop("head", "bot/skill-drift")
+    base = changes.pop("base", "main")
+    state = changes.pop("state", "OPEN")
+    cross_repository = changes.pop("cross_repository", False)
+    owner = repository if not cross_repository else "fork-owner/fastapi-template"
+    record: dict[str, object] = {
+        "baseRefName": base,
+        "headRefName": head,
+        "headRefOid": head_sha,
+        "headRepository": {"id": "<redacted-id>", "name": "fastapi-template", "nameWithOwner": owner},
+        "isCrossRepository": cross_repository,
+        "number": number,
+        "state": state,
+        "url": f"https://github.com/{repository}/pull/{number}",
+    }
+    record.update(changes)
+    return record
+
+
+def queue_create(recording_gh: RecordingGH, *, final_prs: str = "[]", viewed: str | None = None) -> None:
+    recording_gh.respond("auth setup-git")
+    recording_gh.respond("pr list", "[]")
+    recording_gh.respond("pr list", final_prs)
+    recording_gh.respond("pr create", f"https://github.com/{REPOSITORY}/pull/41\n")
+    recording_gh.respond("pr view", viewed or json.dumps(pr_record(41, "__HEAD_SHA__")))
+
+
+def set_publish_env(monkeypatch: pytest.MonkeyPatch, source_sha: str, summary_path: Path) -> None:
+    monkeypatch.setenv("SKILL_DRIFT_TOKEN", "recorded-secret-must-not-be-logged")
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPOSITORY)
+    monkeypatch.setenv("GITHUB_SHA", source_sha)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_path))
+    summary_path.write_text("", encoding="utf-8")
+
+
+@pytest.fixture
+def publishing_repo(project: ProjectFactory, skill: SkillFactory) -> Callable[[Path], tuple[Path, str]]:
+    def build(root: Path) -> tuple[Path, str]:
+        return init_repo(root, project, skill)
+
+    return build
+
+
+def test_pinned_scan_capture_parses_names_packages_versions_and_paths() -> None:
+    skills = drift.parse_scan(json.dumps(SCAN_CAPTURE))
+
+    assert [(skill.name, skill.package, skill.version) for skill in skills] == [
+        ("fastapi", "fastapi", "0.141.1"),
+        ("sqlmodel", "sqlmodel", "0.0.47"),
+    ]
+    drift.validate_scan_versions(
+        skills,
+        'version = 1\n\n[[package]]\nname = "fastapi"\nversion = "0.141.1"\n'
+        '\n[[package]]\nname = "sqlmodel"\nversion = "0.0.47"\n',
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ("not-json", "invalid JSON"),
+        (json.dumps({"skills": [], "warnings": ["package scan failed"]}), "incomplete"),
+        (json.dumps({"skills": [], "warnings": []}), "no skills"),
+    ],
+)
+def test_scan_rejects_invalid_or_incomplete_discovery(payload: str, message: str) -> None:
+    with pytest.raises(drift.DriftError, match=message):
+        drift.parse_scan(payload)
+
+
+def test_scan_rejects_duplicate_skill_names() -> None:
+    duplicate = dict(SCAN_CAPTURE)
+    duplicate["skills"] = [*SCAN_CAPTURE["skills"], SCAN_CAPTURE["skills"][0]]
+
+    with pytest.raises(drift.DriftError, match="duplicate skill name"):
+        drift.parse_scan(json.dumps(duplicate))
+
+
+def test_discover_clean_week_skips_gh_and_publication(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    make_discovery_repo(root)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    output_path = tmp_path / "github-output"
+    patch_path = tmp_path / "drift.patch"
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
+    monkeypatch.delenv("SKILL_DRIFT_TOKEN", raising=False)
+
+    commands: list[tuple[list[str], Path]] = []
+    guards: list[Path | None] = []
+
+    def fake_run(
+        command: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        args = list(command)
+        commands.append((args, cwd))
+        if command[0] == "git":
+            return subprocess.run(
+                [git_path(), *command[1:]], cwd=cwd, env=env, capture_output=True, text=True, check=False
+            )
+        if command[0] == "uvx" and command[2] == "install":
+            incoming = cwd / ".claude" / "skills"
+            incoming.mkdir(parents=True)
+            for name in ("fastapi", "sqlmodel"):
+                shutil.copytree(root / ".claude" / "skills" / name, incoming / name)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if command[0] == "uvx" and command[2] == "scan":
+            return subprocess.CompletedProcess(args, 0, json.dumps(SCAN_CAPTURE), "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def pass_guard(_checkout: Path, incoming: Path | None) -> None:
+        guards.append(incoming)
+
+    monkeypatch.setattr(drift, "run_command", fake_run)
+    monkeypatch.setattr(drift, "run_collision_check", pass_guard)
+
+    assert drift.discover(root, patch_path) is False
+
+    assert output_path.read_text(encoding="utf-8") == "drift=false\n"
+    assert not patch_path.exists()
+    assert len(guards) == EXPECTED_GUARD_RUNS
+    assert guards[0] is not None
+    assert guards[1] is None
+    assert all("gh" not in command for command, _ in commands)
+    temp_cwds = [cwd for command, cwd in commands if command[0] == "uvx" or command[:2] == ["uv", "sync"]]
+    assert temp_cwds
+    assert all(cwd.parent.parent == runner_temp for cwd in temp_cwds)
+
+
+def test_missing_collision_guard_blocks_discovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    calls: list[Sequence[str]] = []
+
+    def missing_guard(
+        command: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        _ = (cwd, env)
+        return subprocess.CompletedProcess(command, 2, "", "cannot open collision guard")
+
+    monkeypatch.setattr(drift, "run_command", missing_guard)
+
+    with pytest.raises(drift.DriftError, match="collision guard failed"):
+        drift.run_collision_check(tmp_path, None)
+
+    assert len(calls) == 1
+    assert calls[0][-1] == "scripts/check_skill_collisions.py"
+
+
+def test_install_failure_stops_before_scan_or_replacement(
+    project: ProjectFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    skills = project(root, (), ("fastapi",))
+    (root / "pyproject.toml").write_text(
+        '[dependency-groups]\nskill-tools = ["library-skills==0.0.5"]\n', encoding="utf-8"
+    )
+    (root / "uv.lock").write_text(BASE_LOCK, encoding="utf-8")
+    previous_skill = (skills / "fastapi" / "SKILL.md").read_bytes()
+    commands: list[list[str]] = []
+
+    def failed_install(
+        command: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        args = list(command)
+        commands.append(args)
+        _ = (cwd, env)
+        failed = command[0] == "uvx" and command[2] == "install"
+        return subprocess.CompletedProcess(args, 2 if failed else 0, "", "installer failed" if failed else "")
+
+    monkeypatch.setattr(drift, "run_command", failed_install)
+
+    with pytest.raises(drift.DriftError, match="installer failed"):
+        drift.discover(root, tmp_path / "drift.patch")
+
+    assert [command[0] for command in commands] == ["uv", "uv", "uvx"]
+    assert commands[-1][2] == "install"
+    assert (skills / "fastapi" / "SKILL.md").read_bytes() == previous_skill
+    assert not (tmp_path / "drift.patch").exists()
+
+
+def test_scoped_diff_error_is_not_treated_as_drift(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def failed_diff(
+        command: Sequence[str], *, cwd: Path, env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (cwd, env)
+        failed = command[1] == "diff"
+        return subprocess.CompletedProcess(command, 2 if failed else 0, "", "diff failed" if failed else "")
+
+    monkeypatch.setattr(drift, "run_command", failed_diff)
+
+    with pytest.raises(drift.DriftError, match="scoped git diff failed"):
+        drift.git_diff_code(tmp_path)
+
+
+def test_render_inventory_changes_only_rows_and_preserves_display_spelling() -> None:
+    source = (
+        "# Vendored package skills\n\n"
+        "These directories contain package skills, not hand-authored guidance.\n\n"
+        "- `fastapi/` from FastAPI 0.141.1\n"
+        "- `sqlmodel/` from SQLModel 0.0.47\n\n"
+        "Keep upstream skills directly under `.claude/skills/<name>/`.\n\n"
+        "## Upstream licenses\n\nMIT License (MIT)\n"
+    )
+
+    rendered = drift.render_inventory(
+        source,
+        [drift.Skill("sqlmodel", "sqlmodel", "0.0.48"), drift.Skill("fastapi", "fastapi", "0.142.0")],
+    )
+
+    assert "- `fastapi/` from FastAPI 0.142.0\n- `sqlmodel/` from SQLModel 0.0.48\n" in rendered
+    assert drift.inventory_without_rows(source) == drift.inventory_without_rows(rendered)
+
+
+def test_refresh_replaces_references_without_touching_local_ownership(
+    project: ProjectFactory,
+    skill: SkillFactory,
+    tmp_path: Path,
+) -> None:
+    skills = project(tmp_path, ("implement",), ("fastapi",))
+    local_entry = skill(skills, "implement", "skill.md")
+    local_entry.write_text("local bytes stay intact\n", encoding="utf-8")
+    ownership_before = (skills / "hand-authored.txt").read_bytes()
+    (skills / "fastapi" / "references").mkdir()
+    (skills / "fastapi" / "references" / "old.md").write_text("old reference\n", encoding="utf-8")
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    candidate = skill(incoming, "fastapi")
+    candidate.write_text("---\nname: fastapi\ndescription: New skill.\n---\n", encoding="utf-8")
+    (incoming / "fastapi" / "references").mkdir()
+    (incoming / "fastapi" / "references" / "new.md").write_text("new reference\n", encoding="utf-8")
+
+    drift.replace_package_skills(tmp_path, incoming, [drift.Skill("fastapi", "fastapi", "1.0.0")])
+
+    assert not (skills / "fastapi" / "references" / "old.md").exists()
+    assert (skills / "fastapi" / "references" / "new.md").is_file()
+    assert local_entry.read_text(encoding="utf-8") == "local bytes stay intact\n"
+    assert (skills / "hand-authored.txt").read_bytes() == ownership_before
+
+
+def test_refresh_rejects_missing_previously_owned_skill(
+    project: ProjectFactory,
+    tmp_path: Path,
+) -> None:
+    project(tmp_path, (), ("fastapi",))
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+
+    with pytest.raises(drift.DriftError, match="missing previously vendored skills"):
+        drift.replace_package_skills(tmp_path, incoming, [])
+
+
+def test_incoming_tree_rejects_symlinks(tmp_path: Path) -> None:
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    (incoming / "fastapi").mkdir()
+    target = incoming / "fastapi" / "SKILL.md"
+    target.write_text("skill\n", encoding="utf-8")
+    (incoming / "fastapi" / "reference.md").symlink_to(target)
+
+    with pytest.raises(drift.DriftError, match="symlink"):
+        drift.safe_skill_tree(incoming, {"fastapi"})
+
+
+def test_lock_changes_cover_multiple_versions_additions_removals_and_metadata() -> None:
+    old = (
+        'version = 1\n\n[[package]]\nname = "fastapi"\nversion = "0.1.0"\nsource = "registry"\n'
+        '\n[[package]]\nname = "gone-package"\nversion = "2.0.0"\n'
+        '\n[[package]]\nname = "metadata-package"\nversion = "3.0.0"\nsource = "registry"\n'
+    )
+    new = (
+        'version = 1\n\n[[package]]\nname = "fastapi"\nversion = "0.1.0"\nsource = "registry"\n'
+        '\n[[package]]\nname = "fastapi"\nversion = "0.2.0"\nsource = "git"\n'
+        '\n[[package]]\nname = "new-package"\nversion = "4.0.0"\n'
+        '\n[[package]]\nname = "metadata-package"\nversion = "3.0.0"\nsource = "git"\n'
+    )
+
+    changes, global_metadata_changed = drift.package_changes(old, new)
+
+    assert not global_metadata_changed
+    assert [(item.name, item.old_versions, item.new_versions, item.metadata_changed) for item in changes] == [
+        ("fastapi", ("0.1.0",), ("0.1.0", "0.2.0"), False),
+        ("gone-package", ("2.0.0",), (), False),
+        ("metadata-package", ("3.0.0",), ("3.0.0",), True),
+        ("new-package", (), ("4.0.0",), False),
+    ]
+
+
+def test_title_is_sorted_bounded_and_counts_omitted_names() -> None:
+    exact = drift.build_title(["x" * 42])
+    overflow = drift.build_title(["b" * 20, "a" * 30])
+
+    assert len(exact) == drift.TITLE_LIMIT
+    assert overflow == drift.TITLE_PREFIX + f"{'a' * 30} +1 packages"
+    assert len(overflow) == drift.TITLE_LIMIT
+
+
+def test_summary_names_content_only_skill_changes(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _, source_sha = publishing_repo(repo)
+    skill_path = repo / ".claude" / "skills" / "fastapi" / "SKILL.md"
+    skill_path.write_text("---\nname: fastapi\ndescription: Updated skill.\n---\nnew body\n", encoding="utf-8")
+    git(repo, "add", ".claude/skills/fastapi/SKILL.md")
+
+    title, body = drift.summary_content(repo, source_sha)
+
+    assert title == drift.TITLE_PREFIX + "FastAPI"
+    assert "`fastapi/` from FastAPI 0.1.0 (version unchanged; skill content or references changed)" in body
+    assert "→" not in body
+
+
+def test_workflow_is_scheduled_manual_main_only_and_separates_secret_job() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "skill-drift.yml").read_text(encoding="utf-8")
+    discovery = workflow.split("  publish:\n", maxsplit=1)[0]
+    publication = workflow.split("  publish:\n", maxsplit=1)[1]
+
+    assert "cron: '17 6 * * 1'" in workflow
+    assert "workflow_dispatch:" in workflow
+    assert "if: github.ref == 'refs/heads/main'" in discovery
+    assert "cancel-in-progress: false" in workflow
+    assert "permissions:\n  contents: read" in workflow
+    assert "persist-credentials: false" in discovery
+    assert "SKILL_DRIFT_TOKEN" not in discovery
+    assert "needs.discover.outputs.drift == 'true'" in publication
+    assert "SKILL_DRIFT_TOKEN" in publication
+    assert "actions/download-artifact@v8" in publication
+
+
+def test_recording_gh_uses_observed_empty_array_and_nested_pr_projection(
+    recording_gh: RecordingGH,
+) -> None:
+    recording_gh.respond("pr list", "[]")
+    assert drift.lookup_open_pr(REPOSITORY, cwd=ROOT, env={"GH_TOKEN": "secret"}) is None
+
+    record = pr_record(PR_NUMBER, "a" * 40)
+    recording_gh.respond("pr list", json.dumps([record]))
+    selected = drift.lookup_open_pr(REPOSITORY, cwd=ROOT, env={"GH_TOKEN": "secret"})
+
+    assert selected is not None
+    assert selected.number == PR_NUMBER
+    assert selected.url == f"https://github.com/{REPOSITORY}/pull/{PR_NUMBER}"
+    assert [" ".join(cast_args(entry["args"])[:2]) for entry in recording_gh.log] == ["pr list", "pr list"]
+    assert "secret" not in json.dumps(recording_gh.log)
+    assert recording_gh.pending == 0
+
+
+def cast_args(value: object) -> list[str]:
+    assert isinstance(value, list)
+    assert all(isinstance(item, str) for item in value)
+    return value
+
+
+def test_recording_gh_discards_forks_and_fails_multiple_same_repository_matches(
+    recording_gh: RecordingGH,
+) -> None:
+    fork = pr_record(5, "b" * 40, cross_repository=True)
+    selected = pr_record(SELECTED_NUMBER, "c" * 40)
+    recording_gh.respond("pr list", json.dumps([fork, selected]))
+
+    result = drift.lookup_open_pr(REPOSITORY, cwd=ROOT, env={"GH_TOKEN": "secret"})
+
+    assert result is not None
+    assert result.number == SELECTED_NUMBER
+    recording_gh.respond("pr list", json.dumps([selected, pr_record(7, "d" * 40)]))
+    with pytest.raises(drift.DriftError, match="multiple same-repository"):
+        drift.lookup_open_pr(REPOSITORY, cwd=ROOT, env={"GH_TOKEN": "secret"})
+
+
+def test_recording_gh_lookup_failure_is_not_treated_as_absence(recording_gh: RecordingGH) -> None:
+    recording_gh.respond("pr list", "", returncode=1)
+
+    with pytest.raises(drift.DriftError, match=r"command failed \(1\)"):
+        drift.lookup_open_pr(REPOSITORY, cwd=ROOT, env={"GH_TOKEN": "secret"})
+
+
+def test_publish_creates_one_verified_pr_and_pushes_leased_branch(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _, source_sha = publishing_repo(repo)
+    update_skill(repo, "0.2.0", "new reference content")
+    set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
+    queue_create(recording_gh, viewed=json.dumps(pr_record(41, "__HEAD_SHA__")))
+
+    url = drift.publish(repo)
+
+    pushed = git(repo, "ls-remote", "origin", f"refs/heads/{drift.BOT_BRANCH}").split()[0]
+    assert url == f"https://github.com/{REPOSITORY}/pull/41"
+    assert pushed == git(repo, "rev-parse", "HEAD")
+    assert pushed != source_sha
+    log = recording_gh.log
+    commands = [" ".join(cast_args(entry["args"])[:2]) for entry in log]
+    assert commands == ["auth setup-git", "pr list", "pr list", "pr create", "pr view"]
+    create_args = cast_args(log[3]["args"])
+    assert create_args[2:4] == ["--repo", REPOSITORY]
+    assert create_args[create_args.index("--base") + 1] == "main"
+    assert create_args[create_args.index("--head") + 1] == drift.BOT_BRANCH
+    assert create_args[create_args.index("--label") + 1] == "enhancement"
+    assert "`fastapi`: 0.1.0 → 0.2.0" in str(log[3]["body"])
+    assert "new reference content" not in str(log[3]["body"])
+    assert "Verified PR: " + url in (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "recorded-secret-must-not-be-logged" not in json.dumps(log)
+
+
+def test_stale_bot_branch_without_open_pr_is_reused_for_creation(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    remote, source_sha = publishing_repo(repo)
+    old_tip = seed_bot_branch(remote, tmp_path, "0.2.0", "previous content")
+    update_skill(repo, "0.3.0", "current content")
+    set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
+    queue_create(recording_gh, viewed=json.dumps(pr_record(41, "__HEAD_SHA__")))
+
+    url = drift.publish(repo)
+
+    new_tip = git(repo, "ls-remote", "origin", f"refs/heads/{drift.BOT_BRANCH}").split()[0]
+    assert url.endswith("/pull/41")
+    assert new_tip != old_tip
+    assert new_tip == git(repo, "rev-parse", "HEAD")
+
+
+def test_stale_main_stops_before_bot_push_or_pr_mutation(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    remote, source_sha = publishing_repo(repo)
+    update_skill(repo, "0.2.0", "new content")
+    racing_main = tmp_path / "main-race"
+    subprocess.run([git_path(), "clone", "-q", str(remote), str(racing_main)], check=True)
+    git(racing_main, "config", "user.name", "Test")
+    git(racing_main, "config", "user.email", "test@example.invalid")
+    (racing_main / "main-race.txt").write_text("main advanced\n", encoding="utf-8")
+    git(racing_main, "add", "main-race.txt")
+    git(racing_main, "commit", "-q", "-m", "advance main")
+    git(racing_main, "push", "-q", "origin", "HEAD:refs/heads/main")
+    set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
+    recording_gh.respond("auth setup-git")
+    recording_gh.respond("pr list", "[]")
+
+    with pytest.raises(drift.DriftError, match="source main changed"):
+        drift.publish(repo)
+
+    assert git(remote, "for-each-ref", "--format=%(refname)", f"refs/heads/{drift.BOT_BRANCH}") == ""
+    assert [" ".join(cast_args(entry["args"])[:2]) for entry in recording_gh.log] == [
+        "auth setup-git",
+        "pr list",
+    ]
+    assert (tmp_path / "summary.md").read_text(encoding="utf-8") == ""
+
+
+def test_lost_remote_lease_stops_before_pr_lookup_or_mutation(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    remote, source_sha = publishing_repo(repo)
+    old_tip = seed_bot_branch(remote, tmp_path, "0.2.0", "previous content")
+    race_sha = seed_unrelated_commit(remote, tmp_path)
+    install_lease_race_hook(repo, remote, race_sha)
+    update_skill(repo, "0.3.0", "new content")
+    set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
+    recording_gh.respond("auth setup-git")
+    recording_gh.respond("pr list", json.dumps([pr_record(18, old_tip)]))
+
+    with pytest.raises(drift.DriftError, match=r"command failed \(1\)"):
+        drift.publish(repo)
+
+    assert git(remote, "rev-parse", f"refs/heads/{drift.BOT_BRANCH}") == race_sha
+    assert [" ".join(cast_args(entry["args"])[:2]) for entry in recording_gh.log] == [
+        "auth setup-git",
+        "pr list",
+    ]
+    assert (tmp_path / "summary.md").read_text(encoding="utf-8") == ""
+
+
+def test_fork_pr_is_ignored_when_selecting_same_repository_pr(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _, source_sha = publishing_repo(repo)
+    update_skill(repo, "0.2.0", "new content")
+    set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
+    fork_list = json.dumps([pr_record(5, "b" * 40, cross_repository=True)])
+    recording_gh.respond("auth setup-git")
+    recording_gh.respond("pr list", fork_list)
+    recording_gh.respond("pr list", fork_list)
+    recording_gh.respond("pr create", f"https://github.com/{REPOSITORY}/pull/41\n")
+    recording_gh.respond("pr view", json.dumps(pr_record(41, "__HEAD_SHA__")))
+
+    assert drift.publish(repo) == f"https://github.com/{REPOSITORY}/pull/41"
+    assert [" ".join(cast_args(row["args"])[:2]) for row in recording_gh.log] == [
+        "auth setup-git",
+        "pr list",
+        "pr list",
+        "pr create",
+        "pr view",
+    ]
+
+
+def test_publish_updates_same_pr_and_uses_new_head_sha(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    remote, source_sha = publishing_repo(repo)
+    old_tip = seed_bot_branch(remote, tmp_path, "0.2.0", "previous skill content")
+    update_skill(repo, "0.3.0", "current skill content")
+    set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
+    recording_gh.respond("auth setup-git")
+    recording_gh.respond("pr list", json.dumps([pr_record(18, old_tip)]))
+    recording_gh.respond("pr list", json.dumps([pr_record(18, "__HEAD_SHA__")]))
+    recording_gh.respond("pr edit")
+    recording_gh.respond("pr view", json.dumps(pr_record(18, "__HEAD_SHA__")))
+
+    url = drift.publish(repo)
+
+    new_tip = git(repo, "ls-remote", "origin", f"refs/heads/{drift.BOT_BRANCH}").split()[0]
+    assert url == f"https://github.com/{REPOSITORY}/pull/18"
+    assert new_tip == git(repo, "rev-parse", "HEAD")
+    assert new_tip != old_tip
+    commands = [" ".join(cast_args(entry["args"])[:2]) for entry in recording_gh.log]
+    assert commands == ["auth setup-git", "pr list", "pr list", "pr edit", "pr view"]
+    edit_args = cast_args(recording_gh.log[3]["args"])
+    assert edit_args[2] == "18"
+    assert edit_args[3:5] == ["--repo", REPOSITORY]
+    assert edit_args[edit_args.index("--add-label") + 1] == "enhancement"
+    assert "`fastapi`: 0.1.0 → 0.3.0" in str(recording_gh.log[3]["body"])
+
+
+def test_identical_tree_same_base_skips_push_but_edits_existing_pr(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    remote, source_sha = publishing_repo(repo)
+    tip = seed_bot_branch(remote, tmp_path, "0.2.0", "same content")
+    update_skill(repo, "0.2.0", "same content")
+    set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
+    record = json.dumps([pr_record(21, tip)])
+    recording_gh.respond("auth setup-git")
+    recording_gh.respond("pr list", record)
+    recording_gh.respond("pr list", record)
+    recording_gh.respond("pr edit")
+    recording_gh.respond("pr view", json.dumps(pr_record(21, tip)))
+
+    drift.publish(repo)
+
+    assert git(repo, "rev-parse", "HEAD") == source_sha
+    assert git(repo, "ls-remote", "origin", f"refs/heads/{drift.BOT_BRANCH}").split()[0] == tip
+    commands = [" ".join(cast_args(entry["args"])[:2]) for entry in recording_gh.log]
+    assert commands == ["auth setup-git", "pr list", "pr list", "pr edit", "pr view"]
+
+
+@pytest.mark.parametrize(
+    "transition",
+    [
+        "disappeared",
+        "retargeted",
+        "replacement",
+        "changed-repository",
+        "changed-head",
+        "multiple",
+        "lookup-error",
+        "appeared",
+    ],
+)
+def test_publish_stops_on_prewrite_pr_selection_change(
+    transition: str,
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    remote, source_sha = publishing_repo(repo)
+    old_tip = seed_bot_branch(remote, tmp_path, "0.2.0", "previous content")
+    update_skill(repo, "0.3.0", "new content")
+    set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
+    initial = None if transition == "appeared" else pr_record(18, old_tip)
+    if transition == "disappeared":
+        final_text, final_status = "[]", 0
+    elif transition == "retargeted":
+        final_text, final_status = json.dumps([pr_record(18, "__HEAD_SHA__", base="release")]), 0
+    elif transition == "replacement":
+        final_text, final_status = json.dumps([pr_record(19, "__HEAD_SHA__")]), 0
+    elif transition == "changed-repository":
+        final_text, final_status = json.dumps([pr_record(18, "__HEAD_SHA__", repository="other/repo")]), 0
+    elif transition == "changed-head":
+        final_text, final_status = json.dumps([pr_record(18, "f" * 40)]), 0
+    elif transition == "multiple":
+        final_text, final_status = json.dumps([pr_record(18, "__HEAD_SHA__"), pr_record(19, "__HEAD_SHA__")]), 0
+    elif transition == "lookup-error":
+        final_text, final_status = "lookup failed", 1
+    else:
+        final_text, final_status = json.dumps([pr_record(19, "__HEAD_SHA__")]), 0
+    recording_gh.respond("auth setup-git")
+    recording_gh.respond("pr list", "[]" if initial is None else json.dumps([initial]))
+    recording_gh.respond("pr list", final_text, returncode=final_status)
+
+    with pytest.raises(drift.DriftError):
+        drift.publish(repo)
+
+    commands = [" ".join(cast_args(entry["args"])[:2]) for entry in recording_gh.log]
+    assert commands == ["auth setup-git", "pr list", "pr list"]
+    assert git(repo, "rev-parse", "HEAD") != source_sha
+    assert (tmp_path / "summary.md").read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize("state", ["CLOSED", "RETARGETED", "OPEN"])
+def test_publish_does_not_report_success_when_postwrite_view_mismatches(
+    state: str,
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _, source_sha = publishing_repo(repo)
+    update_skill(repo, "0.2.0", "new content")
+    set_publish_env(monkeypatch, source_sha, tmp_path / "summary.md")
+    wrong_sha = "e" * 40 if state == "OPEN" else "__HEAD_SHA__"
+    base = "release" if state == "RETARGETED" else "main"
+    queue_create(
+        recording_gh,
+        viewed=json.dumps(pr_record(41, wrong_sha, state="OPEN" if state == "RETARGETED" else state, base=base)),
+    )
+
+    with pytest.raises(drift.DriftError):
+        drift.publish(repo)
+
+    commands = [" ".join(cast_args(entry["args"])[:2]) for entry in recording_gh.log]
+    assert commands == ["auth setup-git", "pr list", "pr list", "pr create", "pr view"]
+    assert (tmp_path / "summary.md").read_text(encoding="utf-8") == ""
+
+
+def test_missing_publication_secret_fails_before_gh_or_git_push(
+    publishing_repo: Callable[[Path], tuple[Path, str]],
+    recording_gh: RecordingGH,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _, source_sha = publishing_repo(repo)
+    update_skill(repo, "0.2.0", "new content")
+    monkeypatch.delenv("SKILL_DRIFT_TOKEN", raising=False)
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPOSITORY)
+    monkeypatch.setenv("GITHUB_SHA", source_sha)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+
+    with pytest.raises(drift.DriftError, match="SKILL_DRIFT_TOKEN is required"):
+        drift.publish(repo)
+
+    assert recording_gh.log == []
+    assert git(repo, "rev-parse", "HEAD") == source_sha
