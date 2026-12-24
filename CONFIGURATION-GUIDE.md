@@ -639,7 +639,7 @@ For a new project, set the Copier answer `cors_origins`. For an existing
 project, update `CORS_ALLOWED_ORIGINS` in `.env` or the deployment environment;
 Copier preserves an existing `.env` during updates. Socket.IO inherits this
 allowlist unless `SOCKETIO_CORS_ORIGINS` overrides it. See the
-[stack contract](ARCHITECTURE.md#stack-contract) for the shared port and auth
+[stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract) for the shared port and auth
 contracts.
 
 ---

@@ -83,7 +83,7 @@ ACTIVITY_LOGGING_ENABLED=true
 the Copier `cors_origins` answer; for existing projects, edit `.env` or the
 deployment environment directly because Copier updates preserve `.env`.
 Socket.IO uses this allowlist unless `SOCKETIO_CORS_ORIGINS` is set. The
-[stack contract](../ARCHITECTURE.md#stack-contract) documents shared ports,
+[stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract) documents shared ports,
 OpenAPI export order, and realtime auth and event schemas.
 
 ## Core Configuration
