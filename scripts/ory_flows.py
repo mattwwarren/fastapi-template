@@ -201,30 +201,20 @@ def verify_browser_returns(origins: list[str]) -> None:
         rejected = client.get(
             "/self-service/login/browser",
             params={"return_to": f"{untrusted_origin}/after-login"},
+            headers={"accept": "application/json"},
         )
         payload = json_response(rejected, "Kratos rejected return destination")
-        if rejected.status_code >= HTTP_BAD_REQUEST:
-            if response_error_id(payload) is None:
-                fail("Kratos rejected an unconfigured return destination without a structured error")
-        else:
-            location = rejected.headers.get("location", "")
-            if rejected.status_code not in HTTP_REDIRECTS or "flow=" not in location:
-                fail("Kratos did not create a rejected-return browser flow")
-            rejected_flow = client.get(
-                "/self-service/login/flows",
-                params={"id": flow_id_from_location(location)},
+        if rejected.status_code != HTTP_BAD_REQUEST or response_error_id(payload) != "self_service_flow_return_to_forbidden":
+            fail(
+                "Kratos did not reject an unconfigured return destination: "
+                f"HTTP {rejected.status_code}, error {response_error_id(payload)}"
             )
-            rejected_payload = object_value(
-                json_response(rejected_flow, "Kratos untrusted return flow"),
-                "Kratos untrusted return flow",
-            )
-            if rejected_payload.get("return_to") == f"{untrusted_origin}/after-login":
-                fail("Kratos retained an unconfigured browser return destination")
 
 
-def verify_loaded_artifacts(admin: httpx.Client, oathkeeper: httpx.Client) -> None:
+def verify_loaded_artifacts(kratos: httpx.Client, oathkeeper: httpx.Client) -> None:
     expected_schema = load_json("/etc/ory-config/identity.schema.json", "identity schema")
-    schema_response = admin.get("/schemas/default")
+    # The admin API redirects schema reads to the public one.
+    schema_response = kratos.get("/schemas/default")
     actual_schema = json_response(schema_response, "Kratos default schema")
     if schema_response.status_code != HTTP_OK or actual_schema != expected_schema:
         fail("Kratos default identity schema differs from the extracted schema")
@@ -262,7 +252,7 @@ def check_ready() -> None:
         origins = configured_origins(kratos_config)
         verify_cors_origins(kratos, origins)
         verify_browser_returns(origins)
-        verify_loaded_artifacts(admin, oathkeeper)
+        verify_loaded_artifacts(kratos, oathkeeper)
     print(json.dumps({"status": "ready", "kratos": "v26.2.0", "oathkeeper": "v26.2.0"}))
 
 
