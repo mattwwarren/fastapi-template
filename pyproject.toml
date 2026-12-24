@@ -214,6 +214,8 @@ otel = [
   "opentelemetry-instrumentation-fastapi>=0.66b0",
   "opentelemetry-instrumentation-sqlalchemy>=0.66b0",
   "opentelemetry-instrumentation-httpx>=0.66b0",
+  # core/tracing.py instruments httpx; not every install has it as a runtime dependency.
+  "httpx>=0.28.1",
   "opentelemetry-exporter-otlp>=1.45.0",
 ]
 

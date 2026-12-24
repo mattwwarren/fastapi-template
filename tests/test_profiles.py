@@ -314,6 +314,9 @@ def _assert_profile_dependencies(destination: Path, profile: str) -> None:
     assert ("python-socketio" in dependency_names) is (profile in INTEGRATION_PROFILES)
     assert ("python-multipart" in dependency_names) is (profile in DEMO_PROFILES)
     assert project["name"] == "test_project"
+    # core/tracing.py ships everywhere and instruments httpx, so the extra must bring it.
+    extras = cast(dict[str, list[str]], project["optional-dependencies"])
+    assert "httpx" in {dependency.split(">=", 1)[0] for dependency in extras["otel"]}
     assert cast(dict[str, object], cast(dict[str, object], pyproject["tool"])["hatch"])
 
 
