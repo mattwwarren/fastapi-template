@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Protocol, cast
 from uuid import UUID, uuid4
 
@@ -24,7 +25,7 @@ from fastapi_template.api import documents, memberships, organizations
 from fastapi_template.core.config import ConfigurationError, Settings, settings
 from fastapi_template.core.storage import get_storage_service
 from fastapi_template.core.storage_providers import LocalStorageService
-from fastapi_template.core.tenants import TenantContext, TenantIsolationMiddleware
+from fastapi_template.core.tenants import TenantContext, TenantIsolationMiddleware, public_single_tenant_enabled
 from fastapi_template.main import create_app
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
@@ -605,6 +606,14 @@ async def test_ineligible_settings_do_not_provision_shared_identity(
     async with public_test_context.session_maker() as session:
         assert await session.scalar(select(User).where(col(User.email) == SHARED_ACTOR_EMAIL)) is None
     assert not any("single-tenant mode with shared default actor" in record.getMessage() for record in caplog.records)
+
+
+def test_eligibility_requires_the_declared_provider_setting() -> None:
+    """A renamed provider setting must break loudly, never read as no provider."""
+    undeclared = SimpleNamespace(public_single_tenant=True, enforce_tenant_isolation=False)
+
+    with pytest.raises(AttributeError, match="auth_provider_type"):
+        public_single_tenant_enabled(cast(Settings, undeclared))
 
 
 async def test_missing_initialized_public_identity_fails_closed(

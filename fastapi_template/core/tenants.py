@@ -62,6 +62,9 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
 from fastapi_template.core.config import (
+    # COPIER:PUBLIC-BEGIN
+    AUTH_PROVIDER_NONE,
+    # COPIER:PUBLIC-END
     Settings,
     # COPIER:PUBLIC-BEGIN
     gateway_trust_configured,
@@ -127,7 +130,7 @@ def public_single_tenant_enabled(configuration: Settings | None = None) -> bool:
     return (
         selected.public_single_tenant
         and not selected.enforce_tenant_isolation
-        and getattr(selected, "auth_provider_type", "none") == "none"
+        and selected.auth_provider_type == AUTH_PROVIDER_NONE
         and not gateway_trust_configured(selected)
     )
 

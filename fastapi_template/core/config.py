@@ -20,6 +20,9 @@ from fastapi_template.core.storage import StorageProvider
 if TYPE_CHECKING:
     from starlette.requests import Request
 
+# AUTH_PROVIDER_TYPE value that selects no authentication provider.
+AUTH_PROVIDER_NONE = "none"
+
 
 class ConfigurationError(ValueError):
     """Raised when configuration validation fails.
@@ -45,7 +48,9 @@ class _SharedWorkspaceSettings(BaseSettings):
     """Accept the provider key that every pre-profile ``.env`` carries."""
 
     # This profile ships no provider code, so any other value fails startup.
-    auth_provider_type: str = Field(default="none", alias="AUTH_PROVIDER_TYPE", pattern=r"^none$")
+    auth_provider_type: str = Field(
+        default=AUTH_PROVIDER_NONE, alias="AUTH_PROVIDER_TYPE", pattern=f"^{AUTH_PROVIDER_NONE}$"
+    )
 
 
 # COPIER:PROFILE-STANDALONE-END
@@ -121,7 +126,7 @@ class Settings(
     # COPIER:PROFILE-DEMO-END
     # COPIER:PROFILE-INTEGRATION-BEGIN
     auth_provider_type: str = Field(
-        default="none",
+        default=AUTH_PROVIDER_NONE,
         alias="AUTH_PROVIDER_TYPE",
         description="Authentication provider (none, ory, auth0, keycloak, cognito)",
     )
@@ -397,7 +402,7 @@ class Settings(
     # COPIER:PROFILE-INTEGRATION-BEGIN
     def _validate_auth_config(self, errors: list[str], warnings: list[str]) -> None:
         """Validate authentication configuration."""
-        if self.auth_provider_type == "none":
+        if self.auth_provider_type == AUTH_PROVIDER_NONE:
             return
 
         if not self.auth_provider_url:
