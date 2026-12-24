@@ -60,7 +60,8 @@ Profiles:
 - `ory`: `external` plus bundled Ory infrastructure and admin endpoints.
 
 A profile cannot be changed by `copier update`. A project generated before
-profiles existed must pass one explicitly: `external` or `ory` if it used
+profiles existed must pass one explicitly: `ory` if its provider was Ory,
+`external` or `ory` if it otherwise used
 authentication or tenant isolation, otherwise `standalone`.
 <!-- COPIER:MAINTAINER-END -->
 
