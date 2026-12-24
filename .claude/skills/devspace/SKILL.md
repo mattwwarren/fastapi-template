@@ -15,6 +15,12 @@ All cluster operations go through DevSpace or the `devspace-mcp` server. Do not 
 /devspace Find the DevSpace command for running Alembic migrations
 ```
 
+## Mappings Not in the Command Map
+
+- Rebuild and redeploy: `devspace deploy` or MCP `devspace_redeploy`
+- Health check: `devspace run health` or MCP `devspace_health_check`
+- Full diagnostics: `devspace run troubleshoot` (no MCP tool)
+
 ## References
 
 - Open [command-map.md](references/command-map.md) to find DevSpace or MCP equivalents for a task or a blocked raw command.
