@@ -44,6 +44,7 @@ on:
       - 'uv.lock'
       - 'Dockerfile'
       - 'alembic.ini'
+      - 'alembic/**'
   pull_request:
     # Validate every PR so branch and path filters cannot hide template defects.
 
