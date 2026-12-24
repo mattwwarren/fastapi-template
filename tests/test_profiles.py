@@ -289,6 +289,13 @@ def _assert_profile_readme_endpoints(destination: Path, profile: str) -> None:
     assert ("- `GET /users`" in readme) is (profile in INTEGRATION_PROFILES)
 
 
+def _assert_profile_readme_claims(destination: Path, profile: str) -> None:
+    """Check that the README claims only the access model this profile has."""
+    readme = " ".join((destination / "README.md").read_text(encoding="utf-8").split())
+    assert ("multi-tenant isolation" in readme) is (profile in INTEGRATION_PROFILES)
+    assert ("Authentication is intentionally excluded" in readme) is (profile not in INTEGRATION_PROFILES)
+
+
 def _assert_profile_guide_imports(destination: Path, profile: str) -> None:
     """Check that no guide tells a profile to import a module it omits."""
     if profile in INTEGRATION_PROFILES:
@@ -495,6 +502,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_toctrees(destination, profile)
     _assert_profile_architecture(destination, profile)
     _assert_profile_readme_endpoints(destination, profile)
+    _assert_profile_readme_claims(destination, profile)
     _assert_profile_guide_imports(destination, profile)
     _assert_profile_summary(result, profile)
 

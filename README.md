@@ -1,6 +1,9 @@
 # FastAPI Microservice
 
-A production-ready FastAPI microservice with async database access, multi-tenant isolation, and comprehensive testing.
+A production-ready FastAPI microservice with async database access and comprehensive testing.
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+It includes multi-tenant isolation.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 ## What you get
 
@@ -441,7 +444,15 @@ Key docs live in `docs/`:
 
 ## Notes
 
-- Authentication is intentionally excluded. Use a separate auth service (e.g.
-  Ory) and integrate via API gateway or shared identity flow.
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+- Authentication is intentionally excluded from the `minimal` profile. Use a
+  separate auth service (e.g. Ory) and integrate via API gateway or shared
+  identity flow.
+<!-- COPIER:PROFILE-MINIMAL-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+- Authentication is intentionally excluded from the `standalone` profile. Use a
+  separate auth service (e.g. Ory) and integrate via API gateway or shared
+  identity flow.
+<!-- COPIER:PROFILE-STANDALONE-END -->
 - Kubernetes manifests are currently static for Postgres credentials; update
   `k8s/postgres-secret.yaml` if you change these values.
