@@ -173,11 +173,14 @@ def _conditionalize_paths(root: Path) -> None:
         "docs/deployment_variants.md",
         "docs/testing_external_services.md",
         "docs/caching.md",
+    ]
+    integration_docs = [
+        "docs/background_jobs.md",
+        "docs/copier_auth_configuration.md",
         "docs/implementing_email_service.md",
         "docs/implementing_log_archival.md",
         "docs/implementing_reports.md",
     ]
-    integration_docs = ["docs/background_jobs.md", "docs/copier_auth_configuration.md"]
     _conditionalize_files(
         root,
         {relative_path: (PROFILE_CONDITIONS["DEMO"], "demo guide") for relative_path in demo_docs},

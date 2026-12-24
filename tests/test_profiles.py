@@ -220,6 +220,9 @@ def _assert_profile_support_files(destination: Path, profile: str) -> None:
     assert len(revisions) == (7 if profile in DEMO_PROFILES else 0)
     assert (destination / "docs/TENANT_ISOLATION.md").is_file() is (profile in DEMO_PROFILES)
     assert (destination / "docs/copier_auth_configuration.md").is_file() is (profile in INTEGRATION_PROFILES)
+    for guide in ("email_service", "log_archival", "reports"):
+        path = destination / f"docs/implementing_{guide}.md"
+        assert path.is_file() is (profile in INTEGRATION_PROFILES), guide
     assert (destination / "compose.kratos.yaml").is_file() is (profile == "ory")
 
     manifests = (
