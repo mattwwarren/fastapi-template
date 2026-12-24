@@ -17,10 +17,10 @@ Keep request handling, reusable business work, and persisted data in separate la
 ## Example
 
 - **DO** inject the request session as `SessionDep`; `fastapi_template/api/health.py:health` and `fastapi_template/db/session.py:get_session` show the route and dependency sides.
-- **DON'T** put reusable business or persistence workflows in a route. The resource example below keeps lookup in a service.
+- **DON'T** put reusable business or persistence workflows in a route. `fastapi_template/db/session.py:get_session` owns the session lifecycle; pass its `SessionDep` to reusable work.
 
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
-`fastapi_template/api/organizations.py:get_org` passes its session and tenant user ID to `fastapi_template/services/organization_service.py:get_organization`, then handles the HTTP response.
+`fastapi_template/api/organizations.py:get_org` passes its session and tenant user ID to `fastapi_template/services/organization_service.py:get_organization`, then handles the HTTP response. The lookup stays in the service, not the route.
 <!-- COPIER:PROFILE-DEMO-END -->
 
 ## Guides
