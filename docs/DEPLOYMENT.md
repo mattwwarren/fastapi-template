@@ -51,27 +51,63 @@ the `/login?flow=…` and `/registration?flow=…` routes belong to the React
 client interface; the shared profile keeps public enrollment disabled. React
 client acceptance and end-to-end proxy authorization remain separate work.
 
+#### Local-only values you must override
+
+The shipped ConfigMaps and Compose file are for the local reference stack. Do
+not deploy them unchanged, and never run Kratos with `serve --dev`: dev mode
+drops the `Secure` flag from cookies. Kratos reads these environment variables
+over the values in `kratos.yaml`:
+
+- `SERVE_PUBLIC_BASE_URL`: the external HTTPS Kratos URL, replacing
+  `http://localhost:4433/`. It must be same-site with the browser UI.
+- `SESSION_COOKIE_DOMAIN` (session cookie) and `COOKIES_DOMAIN` (CSRF and other
+  cookies): set only if the cookies must be shared across subdomains.
+  Otherwise leave them unset for host-only cookies.
+- `COURIER_SMTP_CONNECTION_URI`: a real SMTP relay with TLS, replacing the
+  Mailpit URI and its `disable_starttls=true`. No Kubernetes manifest provides
+  Mailpit.
+- `COURIER_SMTP_FROM_ADDRESS`: a sender you control, replacing
+  `no-reply@example.invalid`.
+- `DSN`, `SECRETS_COOKIE` and `SECRETS_CIPHER`: from your secret manager.
+
+Kratos serves plain HTTP inside the network; terminate TLS at your ingress or
+reverse proxy. UI URLs and allowed origins come from the `cors_origins` answer.
+The Oathkeeper config and rules address `kratos:4433` and
+`fastapi-template:8000`, which are Compose service names: edit those ConfigMap
+values to match your Services. Mount the private JWKS from a secret at
+`/run/secrets/jwks.json`.
+
 Before an existing deployment migration:
 
 1. Stop or quiesce writes and take a database backup. Protect the backup and
    the matching secret set together, including the values used for cookie and
    cipher keys. Record image digests, config, chart version, and schema and
    migration state with that backup.
-2. Restore the backup into an isolated database copy and supply the matching
-   secrets and configuration. Rehearse the pinned Kratos migration there; do
+2. Restore the backup into an isolated database copy with no network route to
+   production or its users. Supply the matching cookie and cipher secrets and
+   identity schema, but override every outbound endpoint before starting
+   Kratos: point the courier at a mail sink (the restored database can hold
+   queued messages), point webhooks at the rehearsal application, and use
+   non-production public URLs. Rehearse the pinned Kratos migration there; do
    not point the reference test stack at production data.
 3. Verify the default schema, identity IDs, credentials, traits, active state,
    recovery and verification eligibility, and existing `app_user` mappings.
    Authenticate representative synthetic accounts and confirm the app's owner
    memberships and organizations remain linked to the same Kratos identities.
-4. Promote only after the rehearsal passes. If migration or compatibility
-   checks fail, stop writes and restore the prior database, matching secret
-   set, configuration, chart, and image versions together. Reverting the image
-   alone does not roll back the database schema.
+4. After the rehearsal passes, stop all writes to Kratos and the application.
+   Take a new backup of both the Kratos and application databases from the same
+   point, with the matching secret set. Keep writes stopped through the
+   production migration and its verification. The rehearsal backup from step 1
+   is stale and must not be used for rollback.
+5. Promote. If migration or compatibility checks fail, keep writes stopped and
+   restore the step 4 backup of both databases with the matching secret set,
+   configuration, chart, and image versions together. Reverting the image alone
+   does not roll back the database schema. Restoring discards any write accepted
+   after that backup.
 
 Restore verification checklist:
 
-- [ ] Database backup and matching secret set came from the same backup point.
+- [ ] Kratos and application database backups and the secret set came from the same backup point.
 - [ ] Actual image IDs and chart versions match the recorded set.
 - [ ] Kratos and Oathkeeper readiness succeeds.
 - [ ] Default schema and loaded rules match the restored configuration.
