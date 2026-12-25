@@ -44,11 +44,6 @@ Use `TenantDep` on demo routes that read tenant-scoped resources.
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - `CurrentUserFromHeaders` - required auth, reads verified gateway headers
 
-```python
-async def read_current_user(current_user: CurrentUserFromHeaders) -> CurrentUser:
-    return current_user
-```
-
 The user list endpoint combines authentication with pagination:
 
 ```python
@@ -69,17 +64,24 @@ using `log_activity_decorator` leaves commit to the wrapper, which stages the
 activity and commits the request session after the handler returns.
 
 ```python
-@router.patch("/{document_id}")
-@log_activity_decorator(ActivityAction.UPDATE, "document")
-async def update_document_endpoint(document_id: UUID, payload: DocumentUpdate, session: SessionDep) -> Document:
-    document = await get_document(session, document_id)
-    updated = await update_document(session, document, payload)  # flushes changes
-    return updated  # wrapper commits update and activity together
+@router.patch("/{organization_id}", response_model=OrganizationRead)
+@log_activity_decorator(ActivityAction.UPDATE, "organization")
+async def update_org(
+    organization_id: UUID,
+    payload: OrganizationUpdate,
+    session: SessionDep,
+    tenant: tenant_core.TenantDep,
+    role_check: RequireAdmin,
+) -> OrganizationRead:
+    organization = await get_organization(session, organization_id, user_id=tenant.user_id)
+    if not organization:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
+    updated = await update_organization(session, organization, payload)  # flushes changes
+    return OrganizationRead.model_validate(updated)  # wrapper commits update and activity together
 
-# An undecorated endpoint commits its own transaction.
-document = await create_document(session, payload)
+# Code without the decorator commits its own transaction.
+organization = await create_organization(session, payload)
 await session.commit()
-return document
 ```
 <!-- COPIER:PROFILE-DEMO-END -->
 
@@ -93,18 +95,19 @@ For delete routes with no response body, return HTTP 204.
 IntegrityError for unique constraint violations should be handled around the
 service call that flushes the constraint:
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ```python
 try:
-    await create_record(session, payload)
+    membership = await create_membership(session, payload)
 except IntegrityError as e:
-    error_str = str(e).lower()
-    if "unique" in error_str:
+    if "uq_membership_user_org" in str(e):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="The value conflicts with an existing record",
+            detail="User is already a member of this organization",
         ) from None
     raise
 ```
+<!-- COPIER:PROFILE-DEMO-END -->
 
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 ## Activity Logging
@@ -116,9 +119,15 @@ row, so its caller calls `log_activity` before committing. Without a session,
 logging commits in its own transaction and suppresses failures.
 
 ```python
-@router.post("/", ...)
+@router.post("", response_model=DocumentRead, status_code=status.HTTP_201_CREATED)
 @log_activity_decorator(ActivityAction.CREATE, "document")
-async def create_document(...):
+async def upload_document(
+    session: SessionDep,
+    tenant: tenant_core.TenantDep,
+    storage_service: StorageServiceDep,
+    file: UploadFile = File(...),
+) -> DocumentRead:
+    ...
 ```
 
 For delete endpoints, specify the ID parameter:
@@ -149,8 +158,12 @@ For lists, use batch query functions (see services/CLAUDE.md) to prevent N+1.
 ## Background Tasks
 
 Use FastAPI `BackgroundTasks` when work should run after a successful response.
-This keeps follow-up work behind the decorated endpoint's commit:
+This keeps follow-up work behind the decorated endpoint's commit.
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
+The user create endpoint queues its welcome email this way:
 
 ```python
-background_tasks.add_task(send_notification, resource_id)
+background_tasks.add_task(send_welcome_email_task, user.id, user.email)
 ```
+<!-- COPIER:PROFILE-INTEGRATION-END -->

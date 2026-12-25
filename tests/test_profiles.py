@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import builtins
 import importlib.util
 import json
 import os
@@ -425,7 +426,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
         ("test_project/api/CLAUDE.md", api, "ParamsDep", profile in DEMO_PROFILES),
         ("test_project/api/CLAUDE.md", api, "services/CLAUDE.md", profile in DEMO_PROFILES),
         ("test_project/api/CLAUDE.md", api, "CurrentUserFromHeaders", profile in INTEGRATION_PROFILES),
-        ("test_project/api/CLAUDE.md", api, "read_current_user", profile in INTEGRATION_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "list_users_endpoint", profile in INTEGRATION_PROFILES),
         ("test_project/api/CLAUDE.md", api, "UserRead", profile in INTEGRATION_PROFILES),
         ("test_project/api/CLAUDE.md", api, "users.router", profile in INTEGRATION_PROFILES),
         ("test_project/core/CLAUDE.md", core, "tenants.py", profile in DEMO_PROFILES),
@@ -466,6 +467,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
         assert term in update_section, f"{profile}: GETTING-STARTED.md: {term}"
     assert "debug: bool = False" not in getting_started, f"{profile}: GETTING-STARTED.md: debug: bool = False"
     _assert_project_tree(destination / "test_project", profile, project_tree)
+    _assert_guide_example_names(destination / "test_project", profile)
 
     rendered_docs = (
         "CLAUDE.md",
@@ -484,6 +486,38 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
         assert "COPIER:PROFILE-" not in text, f"{profile}: {name}: leaked profile marker"
         empty = _empty_headings(text)
         assert not empty, f"{profile}: {name}: empty conditional headings {empty}"
+
+
+def _package_names(package: Path) -> set[str]:
+    """Collect every name the rendered package defines, assigns or imports outside its tests."""
+    names = set(dir(builtins))
+    for path in package.rglob("*.py"):
+        if "tests" in path.relative_to(package).parts:
+            continue
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(module):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                names.add(node.name)
+            elif isinstance(node, ast.Import | ast.ImportFrom):
+                names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        for statement in module.body:
+            targets = statement.targets if isinstance(statement, ast.Assign) else []
+            if isinstance(statement, ast.AnnAssign):
+                targets = [statement.target]
+            names.update(target.id for target in targets if isinstance(target, ast.Name))
+    return names
+
+
+def _assert_guide_example_names(package: Path, profile: str) -> None:
+    """Check that the API guide examples only use functions and schemas this profile ships."""
+    guide = (package / "api/CLAUDE.md").read_text(encoding="utf-8")
+    code = "\n".join(re.findall(r"(?ms)^```python\n(.*?)^```", guide))
+    assert code, f"{profile}: api/CLAUDE.md: no python examples"
+    code = re.sub(r'"[^"\n]*"|#[^\n]*', "", code)
+    used = set(re.findall(r"(?<![.\w])([a-z_]\w*)\s*\(", code))
+    used.update(re.findall(r"(?<![.\w])([A-Z][a-z]\w*)", code))
+    unknown = sorted(used - _package_names(package))
+    assert not unknown, f"{profile}: api/CLAUDE.md: names not in the package {unknown}"
 
 
 def _empty_headings(text: str) -> list[str]:
