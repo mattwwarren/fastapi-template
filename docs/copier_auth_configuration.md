@@ -295,7 +295,7 @@ from fastapi_template.tests.mocks.auth_providers import (
 cd fastapi_template
 
 # Copy the example environment file
-cp .env.example .env
+cp dotenv.example .env
 
 # Edit .env with your settings:
 # - Set DATABASE_URL
