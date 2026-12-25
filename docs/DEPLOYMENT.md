@@ -357,7 +357,12 @@ Kratos does not revoke an earlier recovery code when it issues another, so
 subject has expired: one hour after it was issued, plus a one-minute margin. A
 request whose answer was lost counts too. The error names the time to retry.
 A refused command changes nothing; to cut off an account before then, use
-``deactivate``.
+``deactivate``. ``grant-role`` and ``remove-role`` are refused while an identity
+or recovery code request is in flight, so that its answer is not discarded.
+
+``deactivate`` and the session revocation in ``recover`` act on the identity ID,
+so they still work after the account holder changes their Kratos email.
+Reactivation, recovery code issue and admission require the invited address.
 
 ``enroll`` only creates a service. Enrolling it again succeeds when the role
 matches and is refused otherwise, or when the service is disabled; change a
@@ -432,7 +437,9 @@ it reads current Kratos evidence and retries only a current safe effect. When a
 late or earlier call left Kratos in the wrong state, the result lists
 ``corrective_intent_ids``; run ``retry`` for each, and the account stays denied
 until they succeed. Running ``deactivate`` again resumes outstanding work and
-names any step that still needs ``reconcile``. Never
+names any step that still needs ``reconcile``. A command with several remote
+steps stops at the first one that does not complete and lists the rest in
+``not_run_intent_ids``. Never
 copy or reconstruct recovery codes from logs or database rows. Keep admission
 denied while account synchronization is pending or uncertain. Confirm the
 intent's expected revision still equals the subject's latest revision and
