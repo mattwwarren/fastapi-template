@@ -224,6 +224,7 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         "tests/integration/test_gateway_lifecycle.py",
         "tests/integration/test_gateway_operator.py",
         "tests/integration/test_gateway_policy.py",
+        "tests/integration/test_gateway_tenant_isolation.py",
         "tests/integration/test_admin_webhook.py",
         "tests/unit/test_gateway_kratos_admin.py",
         "tests/unit/test_gateway_policy.py",

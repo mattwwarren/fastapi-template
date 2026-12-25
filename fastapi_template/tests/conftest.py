@@ -1365,6 +1365,11 @@ class KratosIdentityTransport:
 
     async def _create(self, request: httpx.Request) -> httpx.Response:
         payload = json.loads((await request.aread()).decode("utf-8"))
+        email = payload["traits"]["email"].casefold()
+        if any(
+            cast(dict[str, str], known["traits"])["email"].casefold() == email for known in self.identities.values()
+        ):
+            return httpx.Response(409, json={"error": {"id": "conflict"}})
         identity_id = uuid4()
         self.add_identity(identity_id, payload["traits"]["email"], "unverified")
         # Kratos derives password identifiers from the schema, with no hash yet.
@@ -1392,6 +1397,8 @@ class KratosIdentityTransport:
 
     async def _existing(self, request: httpx.Request, identity: dict[str, object]) -> httpx.Response:
         if request.method == "DELETE":
+            if not request.url.path.endswith("/sessions"):
+                del self.identities[str(identity["id"])]
             return httpx.Response(204)
         if request.method == "PATCH":
             payload = json.loads((await request.aread()).decode("utf-8"))
@@ -1477,6 +1484,7 @@ async def gateway_operator_sessions(
                 )
             )
             connection.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(login)))
+            connection.execute(sql.SQL("GRANT DELETE ON TABLE gateway_subject TO {}").format(sql.Identifier(login)))
             connection.execute(
                 sql.SQL(
                     "GRANT SELECT, INSERT, UPDATE ON TABLE activity_log, app_user, gateway_subject, "

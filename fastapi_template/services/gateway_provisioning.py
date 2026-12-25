@@ -71,6 +71,7 @@ class AuditEvent:
     attempt_number: int | None = None
     expected_revision: int | None = None
     intended_state: str | None = None
+    identity_id: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,8 @@ def _audit(session: AsyncSession, event: AuditEvent) -> None:
     }
     if event.resource_type == "gateway_remote_intent":
         details["intent_id"] = str(event.record_id)
+    if event.identity_id is not None:
+        details["identity_id"] = str(event.identity_id)
     if event.service_id is not None:
         details["service_id"] = event.service_id
     if event.attempt_id is not None:
@@ -510,6 +513,14 @@ async def set_subject_service_deny(
     return deny
 
 
+async def _lock_email(session: AsyncSession, email: str) -> None:
+    """Serialize subject creation for one address until the transaction ends."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:email, 0))"),
+        {"email": email.casefold()},
+    )
+
+
 async def invite_subject(
     session: AsyncSession,
     email: str,
@@ -534,10 +545,7 @@ async def invite_subject(
     normalized_roles = {"member"}
     for role in roles or []:
         normalized_roles.add(_validated_slug(role, "role", ROLE_PATTERN))
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:email, 0))"),
-        {"email": normalized_email.casefold()},
-    )
+    await _lock_email(session, normalized_email)
     existing = await session.scalar(
         select(col(GatewaySubject.id)).where(
             text("lower(invited_email) = lower(:email)").bindparams(email=normalized_email)
@@ -578,6 +586,141 @@ async def invite_subject(
         ),
     )
     return subject, intent
+
+
+async def adopt_identity(
+    session: AsyncSession,
+    evidence: KratosIdentityEvidence,
+    *,
+    roles: list[str] | None = None,
+) -> GatewaySubject:
+    """Enroll one existing, operator-named identity as an active subject.
+
+    ``evidence`` must come from a lookup by identity ID. Nothing is matched by
+    email, and an identity or address that already has a subject is refused.
+    """
+    operator_id = await resolve_operator_id(session)
+    if not evidence.active or not evidence.email_verified or not evidence.password_enrolled:
+        msg = "identity must be active, verified and password-enabled"
+        raise GatewayOperationRejected(msg)
+    email = evidence.email.strip()
+    normalized_roles = {"member"}
+    for role in roles or []:
+        normalized_roles.add(_validated_slug(role, "role", ROLE_PATTERN))
+    await _lock_email(session, email)
+    existing = await session.scalar(
+        select(col(GatewaySubject.id)).where(
+            (col(GatewaySubject.kratos_identity_id) == evidence.identity_id)
+            | (func.lower(col(GatewaySubject.invited_email)) == func.lower(email))
+        )
+    )
+    if existing is not None:
+        msg = "a gateway subject already exists for this identity or email"
+        raise GatewayOperationRejected(msg)
+    subject = GatewaySubject(
+        kratos_identity_id=evidence.identity_id,
+        invited_email=email,
+        state=GatewaySubjectState.ACTIVE,
+        invitation_expires_at=datetime.now(UTC),
+        roles=sorted(normalized_roles),
+        remote_sync_status=GatewaySyncStatus.RESOLVED,
+    )
+    session.add(subject)
+    await session.flush()
+    _audit(
+        session,
+        AuditEvent(
+            action=ActivityAction.CREATE,
+            resource_type="gateway_subject",
+            record_id=_record_id(subject),
+            operator_id=operator_id,
+            operation="adopt",
+            phase="mutation",
+            outcome="active",
+            identity_id=evidence.identity_id,
+        ),
+    )
+    return subject
+
+
+async def _unresolved_creation(session: AsyncSession, subject_id: UUID) -> GatewaySubject:
+    """Lock a pending invitation that never obtained an identity."""
+    subject = await _locked_subject(session, subject_id)
+    if subject.state != GatewaySubjectState.PENDING or subject.kratos_identity_id is not None:
+        msg = "only a pending invitation without a bound identity can be cancelled"
+        raise GatewayOperationRejected(msg)
+    live_claim = await session.scalar(
+        select(col(GatewayRemoteIntent.id)).where(
+            col(GatewayRemoteIntent.subject_id) == subject.id,
+            col(GatewayRemoteIntent.status) == GatewayIntentStatus.IN_FLIGHT,
+            col(GatewayRemoteIntent.claim_expires_at) > datetime.now(UTC),
+        )
+    )
+    if live_claim is not None:
+        msg = "identity creation is still in flight; retry after its claim expires"
+        raise GatewayIntentBusy(msg)
+    return subject
+
+
+async def authorize_orphan_deletion(
+    session: AsyncSession,
+    subject_id: UUID,
+    evidence: KratosIdentityEvidence,
+) -> None:
+    """Allow deleting only the never-enrolled leftover of this failed invitation."""
+    operator_id = await resolve_operator_id(session)
+    subject = await _unresolved_creation(session, subject_id)
+    if evidence.email.strip().casefold() != subject.invited_email.strip().casefold():
+        msg = "identity email does not match this invitation"
+        raise GatewayOperationRejected(msg)
+    if evidence.password_enrolled or evidence.email_verified or evidence.credential_types - {"password", "code"}:
+        msg = "identity has been enrolled and will not be deleted; adopt it instead"
+        raise GatewayOperationRejected(msg)
+    linked = await session.scalar(
+        select(col(GatewaySubject.id)).where(col(GatewaySubject.kratos_identity_id) == evidence.identity_id)
+    )
+    mapped = await session.scalar(select(col(User.id)).where(col(User.kratos_identity_id) == evidence.identity_id))
+    if linked is not None or mapped is not None:
+        msg = "identity is linked to an account and will not be deleted"
+        raise GatewayOperationRejected(msg)
+    _audit(
+        session,
+        AuditEvent(
+            action=ActivityAction.DELETE,
+            resource_type="gateway_subject",
+            record_id=_record_id(subject),
+            operator_id=operator_id,
+            operation="delete_orphan_identity",
+            phase="requested",
+            outcome="pending",
+            identity_id=evidence.identity_id,
+        ),
+    )
+
+
+async def cancel_invitation(
+    session: AsyncSession,
+    subject_id: UUID,
+    *,
+    deleted_identity_id: UUID | None = None,
+) -> None:
+    """Remove an unresolved invitation so its email can be used again."""
+    operator_id = await resolve_operator_id(session)
+    subject = await _unresolved_creation(session, subject_id)
+    _audit(
+        session,
+        AuditEvent(
+            action=ActivityAction.DELETE,
+            resource_type="gateway_subject",
+            record_id=_record_id(subject),
+            operator_id=operator_id,
+            operation="cancel",
+            phase="mutation",
+            outcome="cancelled",
+            identity_id=deleted_identity_id,
+        ),
+    )
+    await session.delete(subject)
 
 
 async def _subject_for_remote_work(session: AsyncSession, subject_id: UUID) -> GatewaySubject:

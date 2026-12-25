@@ -29,6 +29,7 @@ class KratosIdentityEvidence:
     email: str
     email_verified: bool
     password_enrolled: bool
+    credential_types: frozenset[str] = frozenset()
 
 
 def _admin_url(configuration: Settings, path: str) -> str:
@@ -39,7 +40,7 @@ def _admin_url(configuration: Settings, path: str) -> str:
     return f"{base.rstrip('/')}{path}"
 
 
-def _identity_evidence(payload: object, expected_id: UUID, expected_email: str) -> KratosIdentityEvidence:
+def _identity_evidence(payload: object, expected_id: UUID, expected_email: str | None) -> KratosIdentityEvidence:
     if not isinstance(payload, dict):
         msg = "Kratos identity response is malformed"
         raise KratosAuthorityUnavailableError(msg)
@@ -54,7 +55,11 @@ def _identity_evidence(payload: object, expected_id: UUID, expected_email: str) 
     state = payload.get("state")
     traits = payload.get("traits")
     raw_email = traits.get("email") if isinstance(traits, dict) else None
-    if not isinstance(raw_email, str) or raw_email.strip().casefold() != expected_email.strip().casefold():
+    if not isinstance(raw_email, str) or not raw_email.strip():
+        msg = "Kratos identity has no email address"
+        raise KratosAuthorityUnavailableError(msg)
+    email_key = raw_email.strip().casefold()
+    if expected_email is not None and email_key != expected_email.strip().casefold():
         msg = "Kratos identity email did not match the invited address"
         raise KratosAuthorityUnavailableError(msg)
     addresses = payload.get("verifiable_addresses")
@@ -63,7 +68,7 @@ def _identity_evidence(payload: object, expected_id: UUID, expected_email: str) 
         and address.get("via") == "email"
         and address.get("verified") is True
         and isinstance(address.get("value"), str)
-        and address["value"].strip().casefold() == expected_email.strip().casefold()
+        and address["value"].strip().casefold() == email_key
         for address in addresses
     )
     credentials = payload.get("credentials")
@@ -79,15 +84,20 @@ def _identity_evidence(payload: object, expected_id: UUID, expected_email: str) 
         email=raw_email,
         email_verified=verified,
         password_enrolled=password_enrolled,
+        credential_types=frozenset(credentials) if isinstance(credentials, dict) else frozenset(),
     )
 
 
 async def get_identity_evidence(
     configuration: Settings,
     identity_id: UUID,
-    expected_email: str,
+    expected_email: str | None,
 ) -> KratosIdentityEvidence:
-    """Fetch live identity state and require an exact, verified invited address."""
+    """Fetch one identity by ID; match its email when an expected address is given.
+
+    ``expected_email=None`` is for operator operations that name the identity
+    itself. Admission checks must always pass the invited address.
+    """
     try:
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
             response = await client.get(
@@ -166,6 +176,17 @@ async def set_identity_state(configuration: Settings, identity_id: UUID, state: 
             response.raise_for_status()
     except httpx.HTTPError as error:
         msg = "Kratos identity state update failed"
+        raise KratosAuthorityUnavailableError(msg) from error
+
+
+async def delete_identity(configuration: Settings, identity_id: UUID) -> None:
+    """Delete one identity. Callers must first prove it was never enrolled."""
+    try:
+        async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
+            response = await client.delete(_admin_url(configuration, f"/admin/identities/{identity_id}"))
+            response.raise_for_status()
+    except httpx.HTTPError as error:
+        msg = "Kratos identity deletion failed"
         raise KratosAuthorityUnavailableError(msg) from error
 
 

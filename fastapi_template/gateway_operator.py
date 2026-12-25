@@ -24,6 +24,7 @@ from fastapi_template.services.gateway_provisioning import GatewayOperationRejec
 from fastapi_template.services.kratos_admin import (
     KratosAuthorityUnavailableError,
     KratosIdentityEvidence,
+    delete_identity,
     get_identity_evidence,
 )
 
@@ -90,6 +91,12 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("activate", "deactivate", "reactivate", "recover", "reinvite"):
         command = commands.add_parser(name)
         command.add_argument("subject_id", type=UUID)
+    adopt = commands.add_parser("adopt", help="enroll an existing verified identity")
+    adopt.add_argument("identity_id", type=UUID)
+    adopt.add_argument("--role", type=_role, action="append", default=[])
+    cancel = commands.add_parser("cancel", help="remove an invitation that never obtained an identity")
+    cancel.add_argument("subject_id", type=UUID)
+    cancel.add_argument("--delete-orphan", type=UUID, metavar="IDENTITY_ID")
     mapping = commands.add_parser("map-user")
     mapping.add_argument("subject_id", type=UUID)
     mapping.add_argument("--user-id", type=UUID)
@@ -230,6 +237,30 @@ async def _run_recovery(args: argparse.Namespace, maker: async_sessionmaker[Asyn
     return await gateway_provisioning.dispatch_intent(maker, settings, intent.id)
 
 
+async def _run_adopt(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
+    async with maker() as session, session.begin():
+        await gateway_provisioning.resolve_operator_id(session)
+    evidence = await get_identity_evidence(settings, args.identity_id, None)
+    async with maker() as session, session.begin():
+        subject = await gateway_provisioning.adopt_identity(session, evidence, roles=args.role or None)
+    return {"status": "active", "subject_id": str(subject.id), "identity_id": str(evidence.identity_id)}
+
+
+async def _run_cancel(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
+    result = {"status": "cancelled", "subject_id": str(args.subject_id)}
+    if args.delete_orphan is not None:
+        async with maker() as session, session.begin():
+            await gateway_provisioning.resolve_operator_id(session)
+        evidence = await get_identity_evidence(settings, args.delete_orphan, None)
+        async with maker() as session, session.begin():
+            await gateway_provisioning.authorize_orphan_deletion(session, args.subject_id, evidence)
+        await delete_identity(settings, args.delete_orphan)
+        result["deleted_identity_id"] = str(args.delete_orphan)
+    async with maker() as session, session.begin():
+        await gateway_provisioning.cancel_invitation(session, args.subject_id, deleted_identity_id=args.delete_orphan)
+    return result
+
+
 async def _run_remote(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
     if args.command == "retry":
         return await gateway_provisioning.dispatch_intent(maker, settings, args.intent_id)
@@ -242,8 +273,9 @@ async def _run_remote(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
 async def _execute(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
     if args.command in {"enroll", "restrict", "grant-role", "remove-role", "revoke", "restore", "map-user"}:
         return await _session_mutation(args, maker)
-    if args.command == "invite":
-        return await _run_invite(args, maker)
+    lifecycle = {"invite": _run_invite, "adopt": _run_adopt, "cancel": _run_cancel}
+    if args.command in lifecycle:
+        return await lifecycle[args.command](args, maker)
     if args.command in {"activate", "deactivate", "reactivate"}:
         return await _run_transition(args, maker)
     if args.command in {"recover", "reinvite"}:

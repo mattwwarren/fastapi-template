@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -14,6 +15,7 @@ from sqlmodel import col
 
 from fastapi_template import gateway_operator
 from fastapi_template.core.config import Settings
+from fastapi_template.models.activity_log import ActivityLog
 from fastapi_template.models.gateway_policy import (
     GatewayIntentStatus,
     GatewayRemoteIntent,
@@ -409,3 +411,137 @@ async def test_cli_runs_with_the_operator_database_url(
     args = gateway_operator._parser().parse_args(["enroll", "api"])
 
     assert json.dumps(await gateway_operator._run(args)) == '{"status": "enrolled", "service_id": "api"}'
+
+
+def _existing_user(operator: Operator, template: str = "active") -> UUID:
+    """An identity created before the gateway policy existed."""
+    identity_id = uuid4()
+    operator.transport.add_identity(identity_id, f"{identity_id.hex}@example.com", template, email_verified=True)
+    return identity_id
+
+
+async def _audit_rows(operator: Operator, record_id: str) -> list[ActivityLog]:
+    async with operator.maker() as session:
+        statement = select(ActivityLog).where(col(ActivityLog.resource_id) == UUID(record_id))
+        return list((await session.scalars(statement)).all())
+
+
+async def test_adopt_admits_exactly_the_named_identity_and_is_audited(
+    operator: Operator, configuration: Settings
+) -> None:
+    await operator.run("enroll", "api")
+    identity_id = _existing_user(operator)
+    bystander = _existing_user(operator)
+
+    adopted = await operator.run("adopt", identity_id, "--role", "auditor")
+
+    subject = await operator.subject(adopted["subject_id"])
+    assert subject.kratos_identity_id == identity_id
+    assert subject.roles == ["auditor", "member"]
+    assert await operator.admitted(adopted["subject_id"], configuration) == "allowed"
+    async with operator.maker() as session:
+        decision = await check_service_access(session, configuration, bystander, "api")
+    assert not decision.allowed
+    [audit] = await _audit_rows(operator, adopted["subject_id"])
+    assert audit.details["operation"] == "adopt"
+    assert audit.details["identity_id"] == str(identity_id)
+    assert audit.details["operator_id"]
+    # Only the lookup by ID reached Kratos: nothing was created, changed or searched.
+    assert {method for method, _ in operator.transport.requests} == {"GET"}
+    with pytest.raises(GatewayOperationRejectedError, match="already exists"):
+        await operator.run("adopt", identity_id)
+
+
+@pytest.mark.parametrize("missing", ["password", "verification", "active"])
+async def test_adopt_requires_an_enrolled_identity(operator: Operator, missing: str) -> None:
+    identity_id = _existing_user(operator, "inactive" if missing == "active" else "active")
+    identity = operator.transport.identities[str(identity_id)]
+    if missing == "password":
+        cast(dict[str, dict[str, object]], identity["credentials"])["password"]["config"] = {}
+    if missing == "verification":
+        cast(list[dict[str, object]], identity["verifiable_addresses"])[0]["verified"] = False
+
+    with pytest.raises(GatewayOperationRejectedError, match="active, verified and password-enabled"):
+        await operator.run("adopt", identity_id)
+
+    async with operator.maker() as session:
+        found = await session.scalar(
+            select(GatewaySubject).where(col(GatewaySubject.kratos_identity_id) == identity_id)
+        )
+    assert found is None
+
+
+async def test_adopt_never_takes_over_an_invitation_for_the_same_address(operator: Operator) -> None:
+    async with operator.maker() as session, session.begin():
+        await gateway_provisioning.invite_subject(session, "held@example.com")
+    identity_id = uuid4()
+    operator.transport.add_identity(identity_id, "Held@example.com", email_verified=True)
+
+    with pytest.raises(GatewayOperationRejectedError, match="already exists"):
+        await operator.run("adopt", identity_id)
+
+
+async def _stuck_invitation(operator: Operator, email: str) -> str:
+    """Invite an address Kratos already holds, leaving the creation unresolved."""
+    with pytest.raises(GatewayOperationRejectedError, match="reconcile the durable intent"):
+        await operator.run("invite", email)
+    async with operator.maker() as session:
+        subject = await session.scalar(select(GatewaySubject).where(col(GatewaySubject.invited_email) == email))
+    assert subject is not None
+    return str(subject.id)
+
+
+async def test_cancel_frees_the_address_so_the_real_account_can_be_adopted(operator: Operator) -> None:
+    identity_id = _existing_user(operator)
+    email = f"{identity_id.hex}@example.com"
+    subject_id = await _stuck_invitation(operator, email)
+    with pytest.raises(GatewayOperationRejectedError, match="adopt it instead"):
+        await operator.run("cancel", subject_id, "--delete-orphan", identity_id)
+
+    cancelled = await operator.run("cancel", subject_id)
+
+    assert cancelled["status"] == "cancelled"
+    assert str(identity_id) in operator.transport.identities
+    assert await operator.intents(subject_id) == []
+    assert "cancel" in {row.details["operation"] for row in await _audit_rows(operator, subject_id)}
+    assert (await operator.run("adopt", identity_id))["status"] == "active"
+
+
+async def test_cancel_deletes_only_the_named_empty_leftover(operator: Operator) -> None:
+    orphan = uuid4()
+    operator.transport.add_identity(orphan, "orphan@example.com", "unverified")
+    cast(dict[str, dict[str, object]], operator.transport.identities[str(orphan)]["credentials"])["password"][
+        "config"
+    ] = {}
+    subject_id = await _stuck_invitation(operator, "orphan@example.com")
+    unrelated = _existing_user(operator)
+    with pytest.raises(GatewayOperationRejectedError, match="does not match"):
+        await operator.run("cancel", subject_id, "--delete-orphan", unrelated)
+
+    result = await operator.run("cancel", subject_id, "--delete-orphan", orphan)
+
+    assert result["deleted_identity_id"] == str(orphan)
+    assert set(operator.transport.identities) == {str(unrelated)}
+    operations = {row.details["operation"] for row in await _audit_rows(operator, subject_id)}
+    assert {"delete_orphan_identity", "cancel"} <= operations
+    assert (await operator.run("invite", "orphan@example.com"))["subject_id"] != subject_id
+
+
+@pytest.mark.parametrize("kind", ["active", "bound_invitation", "live_claim"])
+async def test_cancel_refuses_anything_but_an_unresolved_creation(operator: Operator, kind: str) -> None:
+    message = "without a bound identity"
+    if kind == "active":
+        subject_id = await operator.active_subject()
+    elif kind == "bound_invitation":
+        subject_id = (await operator.run("invite", "bound@example.com"))["subject_id"]
+    else:
+        async with operator.maker() as session, session.begin():
+            subject, intent = await gateway_provisioning.invite_subject(session, "live@example.com")
+        assert intent.id is not None
+        await gateway_provisioning._claim_remote_intent(operator.maker, intent.id)
+        subject_id, message = str(subject.id), "still in flight"
+
+    with pytest.raises(GatewayOperationRejectedError, match=message):
+        await operator.run("cancel", subject_id)
+
+    assert await operator.subject(subject_id)

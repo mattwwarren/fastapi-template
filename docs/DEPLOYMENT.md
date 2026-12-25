@@ -140,6 +140,7 @@ GRANT SELECT, INSERT, UPDATE ON TABLE
   activity_log, app_user, gateway_subject, gateway_service,
   gateway_deny, gateway_remote_intent
   TO gateway_op_<32_lowercase_uuid_hex>;
+GRANT DELETE ON TABLE gateway_subject TO gateway_op_<32_lowercase_uuid_hex>;
 GRANT gateway_policy_operators TO gateway_op_<32_lowercase_uuid_hex>;
 ```
 
@@ -150,6 +151,49 @@ operator CLI validates the login name, authenticated session, role privileges,
 and direct group membership on every transaction. It rejects application,
 migration, pooler, superuser, role-admin, unverified, and revoked principals
 before changing policy or contacting Kratos.
+
+#### Migrating an existing deployment
+
+Once the gateway calls the policy service, every identity without a gateway
+subject is denied, including all users who existed before. ``invite`` cannot
+enroll them: it always creates a new identity, and Kratos refuses a known
+email address. Adopt each existing identity **before** switching the access
+rules:
+
+1. Apply the migrations and create the operator logins.
+2. ``enroll api``.
+3. List identities on the private Kratos admin API
+   (``GET /admin/identities``) and decide, one by one, who may keep access.
+4. For each of them run ``adopt <kratos-identity-uuid>``, adding ``--role``
+   for any role beyond ``member``.
+5. If the application user is not yet linked to the identity, run
+   ``map-user <subject-uuid> --user-id <application-user-uuid>``.
+6. Switch the Oathkeeper rules.
+
+``adopt`` enrolls exactly the identity you name and makes it active at once.
+It refuses an identity that is inactive, has no verified email address or no
+password hash, or whose identity or address already has a gateway subject. It
+never searches by email and there is no bulk mode. Identities that sign in
+only through a social or single sign-on provider have no password and cannot
+be adopted. The audit row records the operator, subject and identity IDs.
+
+#### Invitations whose identity was never created
+
+If identity creation fails or its outcome is unknown, the pending subject
+keeps the email address reserved. ``cancel <subject-uuid>`` removes it, along
+with its remote intents; the audit rows remain. It applies only to a pending
+subject with no bound identity, and waits out a live creation claim.
+
+If Kratos did create the identity, a new ``invite`` for that address fails.
+Look the identity up on the admin API
+(``GET /admin/identities?credentials_identifier=<email>``), then:
+
+- if it is a real, enrolled account, ``cancel`` and then ``adopt`` it;
+- if it is the empty leftover of the failed call, run
+  ``cancel <subject-uuid> --delete-orphan <identity-uuid>``. This deletes the
+  identity only when its address matches the invitation, it has no password
+  hash, verified address or other sign-in method, and no subject or
+  application user is linked to it.
 
 Bootstrap service access and the first operator with an authenticated personal
 login. The invite command creates a pending subject and a passwordless Kratos
@@ -173,12 +217,14 @@ uv run python -m fastapi_template.gateway_operator reactivate <subject-uuid>
 uv run python -m fastapi_template.gateway_operator map-user <subject-uuid> --user-id <application-user-uuid>
 uv run python -m fastapi_template.gateway_operator recover <subject-uuid>
 uv run python -m fastapi_template.gateway_operator reinvite <subject-uuid>
+uv run python -m fastapi_template.gateway_operator adopt <kratos-identity-uuid>
+uv run python -m fastapi_template.gateway_operator cancel <subject-uuid>
 ```
 
 An invitation lasts 24 hours and its recovery code one hour. ``reinvite``
 renews a pending invitation whose identity was created: it starts a new
 24-hour window and issues a new code. It does not repair an invitation whose
-identity creation is itself unresolved. ``recover`` is for an account that has
+identity creation is itself unresolved (see ``cancel`` above). ``recover`` is for an account that has
 been activated before; it denies access until ``reactivate`` succeeds.
 
 Activation and every admission check require a verified email address and a
