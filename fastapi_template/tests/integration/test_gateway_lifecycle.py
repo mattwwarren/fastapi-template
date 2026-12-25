@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -1000,3 +1001,37 @@ async def test_an_abandoned_disable_reconciles_after_the_email_changed(operator:
 
     assert (await operator.run("reconcile", disable.id))["status"] == "completed"
     assert operator.transport.identities[identity_id]["state"] == "inactive"
+
+
+@pytest.mark.parametrize(("call", "step"), [("create_identity", "invite"), ("issue_recovery_code", "recover")])
+async def test_a_role_change_cannot_discard_an_unrepeatable_answer(
+    operator: Operator, monkeypatch: pytest.MonkeyPatch, call: str, step: str
+) -> None:
+    if step == "recover":
+        subject_id = await operator.active_subject()
+        await operator.expire_codes(subject_id)
+    original = getattr(kratos_admin, call)
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def held(*args: object) -> object:
+        reached.set()
+        await release.wait()
+        return await original(*args)
+
+    monkeypatch.setattr(kratos_admin, call, held)
+    argv = ("invite", "barrier@example.com") if step == "invite" else ("recover", subject_id)
+    running = asyncio.create_task(operator.run(*argv))
+    await asyncio.wait_for(reached.wait(), timeout=10)
+    if step == "invite":
+        async with operator.maker() as session:
+            found = await session.scalar(
+                select(col(GatewaySubject.id)).where(col(GatewaySubject.invited_email) == "barrier@example.com")
+            )
+        subject_id = str(found)
+
+    with pytest.raises(GatewayIntentBusyError, match="still in flight"):
+        await operator.run("grant-role", subject_id, "auditor")
+    release.set()
+
+    assert (await running)["recovery_code"]
+    await operator.run("grant-role", subject_id, "auditor")

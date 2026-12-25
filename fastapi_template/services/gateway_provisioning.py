@@ -467,6 +467,29 @@ async def restrict_service(session: AsyncSession, service_id: str, required_role
     return service
 
 
+async def _refuse_during_one_time_step(session: AsyncSession, subject: GatewaySubject) -> None:
+    """Refuse a policy revision while Kratos is answering a step that cannot be replayed.
+
+    Advancing the revision would discard the new identity ID or recovery code.
+    The caller holds the subject lock, which every claim takes too.
+    """
+    live_claim = await session.scalar(
+        select(col(GatewayRemoteIntent.id))
+        .where(
+            col(GatewayRemoteIntent.subject_id) == subject.id,
+            col(GatewayRemoteIntent.step).in_(
+                [GatewayIntentStep.CREATE_IDENTITY, GatewayIntentStep.ISSUE_RECOVERY_CODE]
+            ),
+            col(GatewayRemoteIntent.status) == GatewayIntentStatus.IN_FLIGHT,
+            col(GatewayRemoteIntent.claim_expires_at) > datetime.now(UTC),
+        )
+        .limit(1)
+    )
+    if live_claim is not None:
+        msg = "an identity or recovery code request is still in flight; change roles after it answers"
+        raise GatewayIntentBusy(msg)
+
+
 async def update_subject_role(session: AsyncSession, subject_id: UUID, role: str, *, grant: bool) -> GatewaySubject:
     """Grant or remove one private gateway role without touching tenant roles."""
     role = _validated_slug(role, "role", ROLE_PATTERN)
@@ -478,6 +501,7 @@ async def update_subject_role(session: AsyncSession, subject_id: UUID, role: str
         msg = "default member role cannot be removed"
         raise GatewayOperationRejected(msg)
     if updated != roles:
+        await _refuse_during_one_time_step(session, subject)
         subject.roles = sorted(updated)
         await _advance_subject_revision_preserving_work(session, subject, operator_id)
         _audit(
