@@ -236,7 +236,16 @@ answers in the generated ``.copier-answers.yml``. The profile cannot be changed
 by an update; a project generated before profiles existed must pass one
 explicitly with ``--data profile=...``: ``ory`` if its provider was Ory,
 ``external`` or ``ory`` if it otherwise used authentication or tenant isolation,
-otherwise ``standalone``. Commit this file with the
+otherwise ``standalone``.
+
+Warning: Selecting standalone for a legacy public demo project can delete
+template-managed files and directories such as ``core/auth.py``,
+``api/users.py`` and ``realtime/`` if present. Commit or back up your work first.
+Before applying the update, preview the deletions with the commands in the
+`Updating from Template section of GETTING-STARTED.md
+<../GETTING-STARTED.md#updating-from-template>`_.
+
+Commit ``.copier-answers.yml`` with the
 project. Generate from a Git-backed template to track its revision, then run
 ``copier update --defaults --trust --vcs-ref <tag-or-commit>`` from a clean
 working tree using a trusted, versioned template. Projects without

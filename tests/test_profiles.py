@@ -79,6 +79,12 @@ LEGACY_WARNING_MARKDOWN = (
     f"{LEGACY_PREVIEW_INTRO} ```bash {' '.join(LEGACY_PREVIEW_COMMANDS)} ``` "
     f"{LEGACY_PREVIEW_OUTRO} `{LEGACY_APPLY_COMMAND}`."
 )
+# The part of the warning that any guide naming the legacy selection has to carry.
+LEGACY_DELETION_RST = (
+    "Warning: Selecting standalone for a legacy public demo project can delete "
+    "template-managed files and directories such as ``core/auth.py``, ``api/users.py`` "
+    "and ``realtime/`` if present. Commit or back up your work first."
+)
 EXPECTED_BEFORE_UPDATE = (
     "Profiles cannot be changed by an update. If your project was generated before "
     "profiles existed, select a compatible profile explicitly with --data profile=NAME. "
@@ -514,6 +520,15 @@ def _assert_schema_and_test_claims(destination: Path, profile: str) -> None:
     assert not wrong, "\n".join(wrong)
 
 
+def _assert_configuration_reference(destination: Path, profile: str) -> None:
+    """Check the Sphinx configuration reference against what the profile ships."""
+    text = " ".join((destination / "docs/configuration.rst").read_text(encoding="utf-8").split())
+    where = f"{profile}: docs/configuration.rst"
+    assert LEGACY_DELETION_RST in text, f"{where}: legacy selection warning"
+    for term in ("Updating from Template", "<../GETTING-STARTED.md#updating-from-template>"):
+        assert term in text, f"{where}: {term}"
+
+
 def _assert_profile_documentation(destination: Path, profile: str) -> None:
     """Check conditional package references and retained rendered guidance."""
     api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
@@ -584,6 +599,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     assert "debug: bool = False" not in getting_started, f"{profile}: GETTING-STARTED.md: debug: bool = False"
     _assert_project_tree(destination / "test_project", profile, project_tree)
     _assert_guide_example_names(destination / "test_project", profile)
+    _assert_configuration_reference(destination, profile)
     _assert_offload_guidance(destination, profile)
     _assert_minimal_api_sections(destination, profile)
     _assert_tenant_scoped_pagination(destination, profile)
