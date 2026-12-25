@@ -1949,6 +1949,12 @@ async def test_verified_bearer_token_does_not_trust_identity_headers(
         private_key,
         algorithm="RS256",
     )
+    middleware_app, middleware_handled = _middleware_app(app.state.async_session_maker, configuration)
+    middleware_response = await _get_protected(middleware_app, token)
+    assert middleware_response.status_code == HTTPStatus.OK
+    assert middleware_response.json() == {"id": str(provider_user.id)}
+    assert middleware_handled == [str(provider_user.id)]
+
     remove_auth_middleware(app)
     app.state.settings = configuration
     app.add_middleware(AuthMiddleware, configuration=configuration)
@@ -2174,12 +2180,15 @@ GATEWAY_SUBJECT = UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 HOUR_AGO_CLAIM = int((datetime.now(UTC) - timedelta(hours=1)).timestamp())
 
 
-def _middleware_app(session_maker: async_sessionmaker[AsyncSession]) -> tuple[FastAPI, list[str]]:
+def _middleware_app(
+    session_maker: async_sessionmaker[AsyncSession],
+    configuration: Settings | None = None,
+) -> tuple[FastAPI, list[str]]:
     """Build an app behind the real AuthMiddleware that records handler hits."""
     handled: list[str] = []
     middleware_app = FastAPI()
     middleware_app.state.async_session_maker = session_maker
-    middleware_app.add_middleware(AuthMiddleware)
+    middleware_app.add_middleware(AuthMiddleware, configuration=configuration)
 
     @middleware_app.get("/protected")
     async def protected(request: Request) -> dict[str, str]:
