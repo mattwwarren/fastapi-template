@@ -387,6 +387,7 @@ def _assert_profile_architecture(destination: Path, profile: str) -> None:
     assert ("RBAC" in guide) is (profile in DEMO_PROFILES)
     for term in ("CachePiiViolationError", "cache_set", "docs/caching.md", "tests/unit/cache/"):
         assert (term in guide) is (profile in DEMO_PROFILES), term
+    _assert_architecture_layers(guide, profile)
 
 
 def _assert_profile_readme_endpoints(destination: Path, profile: str) -> None:
@@ -712,6 +713,27 @@ def _assert_deployment_metrics(destination: Path, profile: str) -> None:
         assert term in section, f"{profile}: docs/DEPLOYMENT.md: {term}"
     for term in re.findall(r"/metrics \| grep (\S+)", guide):
         assert any(term in metric for metric in declared), f"{profile}: docs/DEPLOYMENT.md: grep {term}"
+
+
+def _assert_architecture_layers(guide: str, profile: str) -> None:
+    """Check that layer prose and invariants name only layers this profile ships."""
+    demo = profile in DEMO_PROFILES
+    integration = profile in INTEGRATION_PROFILES
+    services = re.search(r"\bservices\b", guide)
+    assert bool(services) is demo, f"{profile}: ARCHITECTURE.md: services"
+    invariants = guide.split("## Invariants", 1)[1].split("## 7. Principles", 1)[0]
+    numbers = [int(number) for number in re.findall(r"(?m)^(\d+)\. ", invariants)]
+    assert numbers == list(range(1, len(numbers) + 1)), f"{profile}: ARCHITECTURE.md: invariant numbers {numbers}"
+    for text, term, expected in (
+        (guide, "[auth]", integration),
+        (guide, "[tenant]", demo),
+        (invariants, "HTTP client", integration),
+        (invariants, "cache", demo),
+        (invariants, "storage SDKs", demo),
+        (guide, "pagination, cache", demo),
+        (guide, "counters/histograms recorded", demo),
+    ):
+        assert (term in text) is expected, f"{profile}: ARCHITECTURE.md: {term}"
 
 
 def _alert_names(guide: Path) -> tuple[str, list[str]]:

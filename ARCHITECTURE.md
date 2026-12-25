@@ -42,7 +42,15 @@ template the authenticated middleware examples remain commented out in
 HTTP request
     │
     ▼
+# COPIER:PROFILE-INTEGRATION-BEGIN
 Middleware stack (logging → rate limit → [auth] → [tenant] → CORS)
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-STANDALONE-BEGIN
+Middleware stack (logging → rate limit → [tenant] → CORS)
+# COPIER:PROFILE-STANDALONE-END
+# COPIER:PROFILE-MINIMAL-BEGIN
+Middleware stack (logging → rate limit → CORS)
+# COPIER:PROFILE-MINIMAL-END
     │
     ▼
 api/          routers — HTTP concerns only: routing, status codes,
@@ -163,7 +171,7 @@ Verified request flow for the active stack:
 
 1. **LoggingMiddleware** — extracts/generates `X-Request-ID`, stores
    `request_id` (and post-auth `user_id`/`org_id`) in ContextVars so every
-   log line in the request — including in services — carries the context via
+   log line in the request carries the context via
    `get_logging_context()`
 2. **AsyncRateLimitMiddleware** — SlowAPI default limits of 100 requests per
    minute and 2,000 per hour, keyed by remote address and URL path. With the
@@ -325,12 +333,22 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
 
 ## Cross-cutting subsystems
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - **Observability** — ECS JSON logging configured solely by
   `core/logging.yaml`; ContextVar-based request context; Prometheus metrics
   as a mounted ASGI app at `/metrics` with custom business metrics
   (counters/histograms recorded in services), designed to coexist with
   OpenTelemetry auto-instrumentation. Grafana dashboard and alerting rules
   ship in `k8s/` / `docs/`.
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+- **Observability** — ECS JSON logging configured solely by
+  `core/logging.yaml`; ContextVar-based request context; Prometheus metrics
+  as a mounted ASGI app at `/metrics` with no business metrics, designed to
+  coexist with
+  OpenTelemetry auto-instrumentation. Grafana dashboard and alerting rules
+  ship in `k8s/` / `docs/`.
+<!-- COPIER:PROFILE-MINIMAL-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 - **Caching** (`cache/`) — Redis with tenant-isolated key building
   (`build_cache_key(..., organization_id=...)`), explicit
@@ -544,9 +562,15 @@ infrastructure**, not mocks of our own code:
 - pytest-xdist compatibility comes from the lifespan/`app.state` design:
   each worker's fixtures swap the engine/session maker to a worker-specific
   database.
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - `fastapi_template/tests/unit/` — pure logic (config, middleware,
   pagination, cache, retry…); `fastapi_template/tests/integration/` — API +
   DB.
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+- `fastapi_template/tests/unit/` — pure logic (config, middleware,
+  pagination, retry…); `fastapi_template/tests/integration/` — API + DB.
+<!-- COPIER:PROFILE-MINIMAL-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 - The integration tests include dedicated suites for tenant isolation, RBAC,
   SQL injection, XSS, and race conditions.
@@ -579,8 +603,21 @@ infrastructure**, not mocks of our own code:
 
 See also §7 Principles and §8 Anti-patterns below for the reasoning behind these invariants and additional guidance not captured as hard rules.
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 1. Async-only, end to end — API, DB (psycopg 3, async), HTTP client, cache.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+1. Async-only, end to end — API, DB (psycopg 3, async), cache.
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+1. Async-only, end to end — API, DB (psycopg 3, async).
+<!-- COPIER:PROFILE-MINIMAL-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 2. Endpoints commit; services flush; `get_session` rolls back.
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+2. Endpoints commit; `get_session` rolls back.
+<!-- COPIER:PROFILE-MINIMAL-END -->
 3. Every table extends `TimestampedTable`; UUIDs and timestamps are
    DB-generated.
 4. Every new model is imported in `db/base.py`; every schema change goes
@@ -592,8 +629,14 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
 7. Errors leave the API only through the uniform error envelope.
 8. Internal surfaces (`/metrics`, and `/_admin` where it ships) are protected
    by the edge, and must be configured as such in any real deployment.
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 9. Optional infrastructure (Redis, storage SDKs) degrades gracefully or is
    feature-gated — the template boots with nothing but Postgres.
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+9. Optional infrastructure (Redis) degrades gracefully or is
+   feature-gated — the template boots with nothing but Postgres.
+<!-- COPIER:PROFILE-MINIMAL-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 10. Caching is not a data-classification boundary. `@cached`/`cache_set`
     serialize a model to plaintext JSON in Redis; adding caching to a model
