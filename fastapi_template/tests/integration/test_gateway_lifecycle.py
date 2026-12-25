@@ -20,7 +20,7 @@ from sqlmodel import col
 
 from fastapi_template import gateway_operator
 from fastapi_template.core.config import Settings
-from fastapi_template.models.activity_log import ActivityLog
+from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.gateway_policy import (
     GatewayIntentStatus,
     GatewayIntentStep,
@@ -202,6 +202,55 @@ async def test_deactivate_reactivate_and_recover_converge_with_kratos(
     await operator.run("deactivate", subject_id)
     assert identities[identity_id]["state"] == "inactive"
     assert operator.transport.requests[-1] == ("DELETE", f"/admin/identities/{identity_id}/sessions")
+
+
+async def test_each_lifecycle_command_audits_the_subject_mutation_under_its_operator(
+    operator: Operator, gateway_operator_sessions: GatewayOperatorSessions
+) -> None:
+    await operator.run("enroll", "api")
+    invited = await operator.run("invite", "audited@example.com")
+    subject_id = invited["subject_id"]
+    await operator.expire_codes(subject_id)
+    await operator.run("reinvite", subject_id)
+    operator.transport.complete_enrollment(UUID(invited["identity_id"]))
+    await operator.run("activate", subject_id)
+    await operator.run("deactivate", subject_id)
+    await operator.run("reactivate", subject_id)
+    await operator.expire_codes(subject_id)
+    await operator.run("recover", subject_id)
+
+    async with operator.maker() as session:
+        statement = (
+            select(ActivityLog)
+            .where(
+                col(ActivityLog.resource_type) == "gateway_subject",
+                col(ActivityLog.details)["phase"].as_string() == "mutation",
+            )
+            .order_by(col(ActivityLog.created_at))
+        )
+        audits = list((await session.scalars(statement)).all())
+
+    operator_a = gateway_operator_sessions.logins[0].removeprefix("gateway_op_")
+    assert [
+        (
+            audit.details["operation"],
+            audit.action,
+            audit.details["outcome"],
+            audit.resource_id,
+            audit.details["operator_id"],
+        )
+        for audit in audits
+    ] == [
+        (operation, action, outcome, UUID(subject_id), operator_a)
+        for operation, action, outcome in (
+            ("invite", ActivityAction.CREATE, "pending"),
+            ("reinvite", ActivityAction.UPDATE, "pending"),
+            ("activate", ActivityAction.UPDATE, "active"),
+            ("deactivate", ActivityAction.UPDATE, "remote_sync_pending"),
+            ("reactivate", ActivityAction.UPDATE, "remote_sync_pending"),
+            ("recover", ActivityAction.UPDATE, "access_denied"),
+        )
+    ]
 
 
 async def test_second_deactivation_cannot_revoke_sessions_before_identity_is_inactive(operator: Operator) -> None:
