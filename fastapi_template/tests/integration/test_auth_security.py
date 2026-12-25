@@ -1253,6 +1253,37 @@ class TestGatewayJWTValidation:
             )
         assert error.value.status_code == HTTPStatus.UNAUTHORIZED
 
+    @pytest.mark.parametrize(
+        "gateway_issuer",
+        [pytest.param("https://gateway.example/", id="gateway-configured"), pytest.param(None, id="no-gateway")],
+    )
+    @pytest.mark.asyncio
+    async def test_header_only_principal_takes_the_trusted_gateway_issuer(
+        self,
+        session: AsyncSession,
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+        test_settings_factory: Callable[..., Settings],
+        gateway_issuer: str | None,
+    ) -> None:
+        _organization, user = await tenant_factory(
+            "Header Issuer Organization",
+            "Header Issuer User",
+            "header-issuer@example.com",
+            kratos_identity_id=uuid4(),
+        )
+        assert user.kratos_identity_id is not None
+        application = FastAPI()
+        application.state.settings = test_settings_factory(
+            oathkeeper_jwks_url="https://gateway.example/jwks.json" if gateway_issuer else None,
+            oathkeeper_issuer=gateway_issuer,
+            oathkeeper_audience="gateway-audience" if gateway_issuer else None,
+        )
+        request = Request({"type": "http", "headers": [], "app": application, "state": {}})
+
+        principal = await get_user_from_headers(request, (user.kratos_identity_id, user.email, None), session)
+
+        assert principal.issuer == gateway_issuer
+
     @pytest.mark.asyncio
     async def test_unmapped_identity_is_rejected_without_or_with_organization_selection(
         self,
