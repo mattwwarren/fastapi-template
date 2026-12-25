@@ -851,6 +851,23 @@ class TestRealtimeTeardown:
             assert [client.reconnection for client in entered] == [False, False]
 
 
+@dataclass(frozen=True)
+class _GatewayCounting:
+    signer: GatewayTokenSigner
+    count_identity_queries: Callable[[], Any]
+
+
+@pytest.fixture
+def gateway_counting(
+    gateway_signer: GatewayTokenSigner,
+    mock_http_client_factory: MockHTTPClientFactory,
+    count_identity_queries: Callable[[], Any],
+) -> Generator[_GatewayCounting]:
+    mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+    with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+        yield _GatewayCounting(gateway_signer, count_identity_queries)
+
+
 @pytest.mark.integration
 class TestGatewayRealtime:
     """Exercise the production connect handler through the mounted FastAPI path."""
@@ -1251,6 +1268,43 @@ class TestGatewayRealtime:
                     auth={"token": "provider-token", "org_id": str(org_a.id)},
                 )
             assert revoked_counts == {"kratos": 0, "provider": 1, "membership": 1}
+
+    @pytest.mark.asyncio
+    async def test_gateway_identity_query_counts_are_fresh_after_membership_revocation(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        session_maker: async_sessionmaker[AsyncSession],
+        gateway_counting: _GatewayCounting,
+    ) -> None:
+        port, sio = gateway_server_stack
+        org_a, user_a, _org_b, _user_b = gateway_tenants
+        assert user_a.kratos_identity_id is not None
+        auth = {"org_id": str(org_a.id)}
+        headers = _bearer(gateway_counting.signer.sign(subject=user_a.kratos_identity_id))
+        with gateway_counting.count_identity_queries() as counts:
+            client = await self._connect(port, auth=auth, headers=headers)
+        assert counts == {"kratos": 1, "provider": 0, "membership": 1}
+        await client.disconnect()
+
+        async with session_maker.begin() as session:
+            membership = await session.scalar(
+                select(Membership).where(
+                    col(Membership.user_id) == user_a.id,
+                    col(Membership.organization_id) == org_a.id,
+                )
+            )
+            assert membership is not None
+            await session.delete(membership)
+
+        with gateway_counting.count_identity_queries() as revoked_counts:
+            await self._assert_namespace_rejected(port, sio, auth=auth, headers=headers)
+        assert revoked_counts == {"kratos": 1, "provider": 0, "membership": 1}
+
+        unmapped = _bearer(gateway_counting.signer.sign(subject=uuid4()))
+        with gateway_counting.count_identity_queries() as unmapped_counts:
+            await self._assert_namespace_rejected(port, sio, auth=auth, headers=unmapped)
+        assert unmapped_counts == {"kratos": 1, "provider": 0, "membership": 0}
 
     @pytest.mark.asyncio
     async def test_authorization_header_is_ignored_without_gateway_trust(
