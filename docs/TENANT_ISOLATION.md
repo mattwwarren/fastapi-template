@@ -22,8 +22,8 @@ request that is not exempt runs as one reserved `MEMBER` of that workspace.
 ### Defense in Depth
 
 The implementation provides multiple layers of protection:
-
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
 ```
 Request → AuthMiddleware → TenantIsolationMiddleware → Endpoint (TenantDep) → Service Layer → Database
    ↓              ↓                    ↓                      ↓                    ↓             ↓
@@ -37,6 +37,7 @@ Extract JWT   Validate user   Extract org_id from:     Require tenant    Filter 
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
 ```
 Request → TenantIsolationMiddleware → Endpoint (TenantDep) → Service Layer → Database
                     ↓                        ↓                    ↓             ↓
@@ -59,8 +60,8 @@ class TenantContext(BaseModel):
 - `is_isolated` - Returns True if tenant has valid organization_id and user_id
 
 ### 2. TenantIsolationMiddleware
-
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
 **Responsibilities:**
 - Extract organization_id from request (JWT claims, path params, query params)
 - Validate user has membership in the organization
@@ -74,6 +75,7 @@ class TenantContext(BaseModel):
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
 **Responsibilities:**
 - Verify the reserved shared actor and workspace on every request that is not exempt
 - Store tenant context in `request.state.tenant`
@@ -81,6 +83,7 @@ class TenantContext(BaseModel):
 
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
 **Route exemptions:** The canonical, layer-specific rules live in
 `fastapi_template/core/exemptions.py`. Both middleware layers call
 `is_exempt_path(request.url.path, layer=...)`; rules match the complete,
@@ -96,6 +99,7 @@ edge.
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
 **Route exemptions:** The canonical rules live in
 `fastapi_template/core/exemptions.py`. The middleware calls
 `is_exempt_path(request.url.path, layer="tenant")`; rules match the complete,
@@ -109,6 +113,7 @@ application middleware, so restrict its scrape path at the network edge.
 
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
 ### Optional Oathkeeper identity for personalization
 
 Use `OptionalUserFromHeaders` for a public endpoint that personalizes its
@@ -638,11 +643,12 @@ links.
 3. **Add TenantDep to all endpoints** that access tenant-scoped data
 
 4. **Update service layer** to use `add_tenant_filter()`
-
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
 5. **Enable middleware** in main.py
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
 5. **Keep shared mode on** with `PUBLIC_SINGLE_TENANT=true`
 <!-- COPIER:PROFILE-STANDALONE-END -->
 
@@ -719,13 +725,14 @@ stmt = stmt.where(Document.organization_id == tenant.organization_id)
 ```
 
 ### Caching
-
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
 Membership results are cached for one request or Socket.IO connection only, so
 a revoked membership is refused on the next request or reconnect. `user_id` is
 the application `User.id`:
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
 Membership results are cached for one request only, so a revoked membership is
 refused on the next request. `user_id` is the application `User.id`:
 <!-- COPIER:PROFILE-STANDALONE-END -->

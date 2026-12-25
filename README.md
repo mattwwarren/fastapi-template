@@ -289,8 +289,8 @@ Key values:
 - `APP_NAME`, `ENVIRONMENT`
 - `ENABLE_METRICS`, `SQLALCHEMY_ECHO`
 - Pagination defaults: `PAGINATION_PAGE_SIZE`, `PAGINATION_PAGE_SIZE_MAX`
-
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
 ### Standalone shared workspace
 
 Every caller of the standalone profile acts as the same MEMBER in one shared
@@ -320,11 +320,13 @@ workspace rows remain in the database after opting out.
 
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+
 This project has no authentication or tenant isolation. Protect exposed
 endpoints at the network edge.
 
 <!-- COPIER:PROFILE-MINIMAL-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
 ### Authentication and tenant isolation
 
 The external and ory profiles keep `ENFORCE_TENANT_ISOLATION=true` and have no
@@ -429,12 +431,13 @@ ordering by `created_at`.
 - `/metrics` exports Prometheus metrics (intended for internal networking only).
 
 ## Tests
-
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
+
 Tests use `pytest-docker` to launch Postgres (`tests/docker-compose.yml`) and
 `pytest-alembic` to ensure schema drift is caught.
 <!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+
 Tests use `pytest-docker` to launch Postgres (`tests/docker-compose.yml`).
 <!-- COPIER:PROFILE-MINIMAL-END -->
 
@@ -549,13 +552,14 @@ Key docs live in `docs/`:
 - Logs look wrong: `fastapi_template/core/logging.yaml` is the single source of truth.
 
 ## Notes
-
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+
 - Authentication is intentionally excluded from the `minimal` profile. Use a
   separate auth service (e.g. Ory) and integrate via API gateway or shared
   identity flow.
 <!-- COPIER:PROFILE-MINIMAL-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
 - Authentication is intentionally excluded from the `standalone` profile. Use a
   separate auth service (e.g. Ory) and integrate via API gateway or shared
   identity flow.
