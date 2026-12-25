@@ -453,8 +453,9 @@ def protected_prefixes(url: str) -> list[str] | None:
         return None
     alternatives = url[len(PROTECTED_RULE_PREFIX) : -len(PROTECTED_RULE_SUFFIX)]
     prefixes = alternatives.split("|")
-    prefix_pattern = r"[A-Za-z0-9_][A-Za-z0-9._~-]*"
-    if not prefixes or any(re.fullmatch(prefix_pattern, prefix) is None or prefix in {".", ".."} for prefix in prefixes):
+    # Why: the gateway reads each prefix as a regex, while the checks below compare literal text.
+    prefix_pattern = r"[A-Za-z0-9_][A-Za-z0-9_~-]*"
+    if not prefixes or any(re.fullmatch(prefix_pattern, prefix) is None for prefix in prefixes):
         return None
     if len(set(prefixes)) != len(prefixes):
         raise SystemExit("Oathkeeper protected route prefixes must be unique")

@@ -1208,9 +1208,13 @@ def _edit_ory_rule_match(match: dict[str, object], url: str, case: str) -> None:
         match["url"] = "http://<[^/]+>/.*"
     elif case == "broad-protected-match" and "users|organizations" in url:
         match["url"] = "http://<[^/]+>/<.*>"
-    elif case in {"missing-coverage", "metrics-prefix", "overlapping-prefix"} and "users|organizations" in url:
+    elif (
+        case in {"missing-coverage", "metrics-prefix", "overlapping-prefix", "wildcard-prefix"}
+        and "users|organizations" in url
+    ):
         suffixes = {
             "missing-coverage": "users|organizations|memberships|documents|realtime|ws|redoc",
+            "wildcard-prefix": "users|organizations|memberships|documents|realtime|ws|redoc|healthz|metric.",
             "metrics-prefix": "users|organizations|memberships|documents|realtime|ws|redoc|healthz|metrics",
             "overlapping-prefix": "users|users|organizations|memberships|documents|realtime|ws|redoc|healthz",
         }
@@ -1316,6 +1320,7 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "missing-coverage",
         "metrics-prefix",
         "overlapping-prefix",
+        "wildcard-prefix",
         "duplicate-id",
         "blank-id",
         "bypassed-membership",
@@ -1508,6 +1513,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         "admin-upstream",
         "metrics-prefix",
         "overlapping-prefix",
+        "wildcard-prefix",
         "bypassed-membership",
         "reordered-mutators",
         "unsafe-protected-headers",
