@@ -33,6 +33,7 @@ on:
       - 'docs/copier_auth_configuration.md'
       - 'docs/configuration.rst'
       - 'docs/DEPLOYMENT.md'
+      - 'docs/PRODUCTION_CHECKLIST.md'
       - 'tests/test_tasks.py'
       - 'tests/test_skill_collisions.py'
       - 'tests/test_skill_drift.py'
@@ -1104,6 +1105,17 @@ jobs:
           unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
           cd "$GENERATED_PROJECT_DIR"
           uv sync --locked --dev
+
+      - name: Minimal project passes documented pytest commands
+        if: matrix.name == 'minimal'
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          uv run pytest
+          mv .coverage "$RUNNER_TEMP/minimal-default.covdata"
+          uv run pytest -v -k "security or sql_injection or xss or auth" --no-cov 2>&1 | tee "$RUNNER_TEMP/minimal-security-pytest.log"
+          grep -E 'PASSED.*test_security_cors_rejects_unlisted_origin|test_security_cors_rejects_unlisted_origin.*PASSED' "$RUNNER_TEMP/minimal-security-pytest.log"
 
       - name: Generated CI and DevSpace gates target rendered project
         run: |

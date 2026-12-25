@@ -290,6 +290,26 @@ async def test_factory_cors_preflight_uses_selected_origins(
     assert response.headers["access-control-allow-origin"] == "https://ui.example"
 
 
+@pytest.mark.asyncio
+async def test_security_cors_rejects_unlisted_origin(
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    application = create_app(test_settings_factory(cors_allowed_origins_raw="https://ui.example"))
+    transport = ASGITransport(app=application)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.options(
+            "/health",
+            headers={
+                "Origin": "https://unlisted.example",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+
+    assert response.status_code == 400
+    assert "access-control-allow-origin" not in response.headers
+
+
 # COPIER:PROFILE-INTEGRATION-BEGIN
 @pytest.mark.asyncio
 async def test_lifespan_passes_the_app_settings_to_socketio(

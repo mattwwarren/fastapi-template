@@ -20,6 +20,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -175,6 +176,8 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         "api/health.py",
         "api/ping.py",
         "tests/unit/test_app_factory.py",
+        "tests/unit/test_main_exception_handlers.py",
+        "tests/unit/test_model_base.py",
         "core/metrics.py",
         "db/session.py",
     )
@@ -808,7 +811,14 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
     assert profile_question["choices"] == list(PROFILES)
     assert textwrap.dedent(str(profile_question["help"])).strip() == PROFILE_HELP
 
-    workflow = read_yaml(Path(__file__).resolve().parents[1] / ".github/workflows/validate-template.yml")
+    workflow_path = Path(__file__).resolve().parents[1] / ".github/workflows/validate-template.yml"
+    workflow = read_yaml(workflow_path)
+    workflow_keys = cast(dict[object, object], workflow)
+    triggers = cast(dict[str, object], workflow_keys.get("on", workflow_keys.get(True)))
+    push = cast(dict[str, object], triggers["push"])
+    push_paths = cast(list[object], push["paths"])
+    assert "docs/PRODUCTION_CHECKLIST.md" in push_paths
+
     jobs = cast(dict[str, object], workflow["jobs"])
     validate_job = cast(dict[str, object], jobs["validate"])
     strategy = cast(dict[str, object], validate_job["strategy"])
@@ -824,6 +834,20 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
     assert all(row["full_gates"] is True for row in rows)
 
     steps = cast(list[dict[str, object]], validate_job["steps"])
+    (minimal_pytest_step,) = [
+        step for step in steps if step.get("name") == "Minimal project passes documented pytest commands"
+    ]
+    assert minimal_pytest_step["if"] == "matrix.name == 'minimal'"
+    minimal_pytest_run = str(minimal_pytest_step["run"])
+    assert "set -euo pipefail" in minimal_pytest_run
+    assert "unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT" in minimal_pytest_run
+    assert 'cd "$GENERATED_PROJECT_DIR"' in minimal_pytest_run
+    assert "uv run pytest" in [line.strip() for line in minimal_pytest_run.splitlines()]
+    assert 'uv run pytest -v -k "security or sql_injection or xss or auth" --no-cov' in minimal_pytest_run
+    assert 'mv .coverage "$RUNNER_TEMP/minimal-default.covdata"' in minimal_pytest_run
+    assert 'tee "$RUNNER_TEMP/minimal-security-pytest.log"' in minimal_pytest_run
+    assert "test_security_cors_rejects_unlisted_origin" in minimal_pytest_run
+
     (provider_step,) = [step for step in steps if str(step.get("name", "")).startswith("Provider suite passes alone")]
     assert provider_step["if"] == "matrix.name == 'auth-auth0' || matrix.name == 'auth-ory'"
     alone, _, auth0_only = str(provider_step["run"]).partition('if [[ "${{ matrix.name }}" == "auth-auth0" ]]; then')
@@ -992,6 +1016,20 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
         profile in DEMO_PROFILES,
         "test_project",
     )
+    if profile == "minimal":
+        checklist = (destination / "docs/PRODUCTION_CHECKLIST.md").read_text(encoding="utf-8")
+        assert "`uv run pytest`" in checklist
+        assert 'uv run pytest -v -k "security or sql_injection or xss or auth" --no-cov' in checklist.splitlines()
+
+        project_config = tomllib.loads((destination / "pyproject.toml").read_text(encoding="utf-8"))
+        tool_config = cast(dict[str, object], project_config["tool"])
+        pytest_config = cast(dict[str, object], tool_config["pytest"])
+        pytest_options = cast(dict[str, object], pytest_config["ini_options"])
+        addopts = shlex.split(str(pytest_options["addopts"]))
+        assert "--cov=test_project" in addopts
+        assert "--cov-fail-under=90" in addopts
+        assert "--no-cov" not in addopts
+
     # The generated project's end-of-file hook rejects extra blank lines.
     dashboard_text = (destination / "k8s/grafana-dashboard.json").read_text(encoding="utf-8")
     assert dashboard_text.startswith("{")
