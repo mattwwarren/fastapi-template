@@ -1017,6 +1017,8 @@ def _assert_profile_compose_provider_environment(destination: Path, profile: str
     else:
         for variable in provider_variables:
             assert variable not in environment
+        for variable in ("KEYCLOAK_CLIENT_ID", "KEYCLOAK_CLIENT_SECRET"):
+            assert variable not in deployment_doc
 
 
 @pytest.mark.parametrize("profile", PROFILES)

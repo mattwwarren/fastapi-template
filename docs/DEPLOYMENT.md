@@ -258,10 +258,12 @@ services:
           memory: 512M
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 Leave unused provider variables unset. Set `KEYCLOAK_CLIENT_ID` and
 `KEYCLOAK_CLIENT_SECRET` together from deployment configuration when using
 Keycloak.
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ### 3. Deploy
 
 ```bash
