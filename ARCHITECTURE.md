@@ -395,7 +395,8 @@ Gateway header trust is disabled by default with
 `TRUST_GATEWAY_IDENTITY_HEADERS=false`. Enabling it is safe only when the
 application is reachable through a private gateway that replaces caller
 `X-User-ID` and `X-Email` values. Ordinary generated apps must remain off unless
-their own ingress enforces that boundary.
+their own ingress enforces that boundary; the setting cannot verify network
+topology, and provider or Oathkeeper JWT settings do not enable it.
 
 Gateway authentication establishes identity only. The selected organization
 remains a caller choice and is checked against the mapped application user

@@ -1883,6 +1883,104 @@ def gateway_probe(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings_overrides",
+    [
+        pytest.param(
+            {
+                "auth_provider_type": AuthProviderType.AUTH0,
+                "auth_provider_url": TEST_ISSUER,
+                "auth_provider_issuer": TEST_ISSUER,
+            },
+            id="provider-configured-alone",
+        ),
+        pytest.param(
+            {
+                "oathkeeper_jwks_url": "https://oathkeeper.example/.well-known/jwks.json",
+                "oathkeeper_issuer": "https://oathkeeper.example/",
+                "oathkeeper_audience": "fastapi-template",
+            },
+            id="gateway-jwt-configured-alone",
+        ),
+    ],
+)
+async def test_auth_configuration_alone_does_not_trust_identity_headers(
+    app: FastAPI,
+    test_settings_factory: Callable[..., Settings],
+    settings_overrides: dict[str, object],
+) -> None:
+    remove_auth_middleware(app)
+    app.state.settings = test_settings_factory(**settings_overrides)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        response = await http.get(
+            PROTECTED_ENDPOINT, headers={"X-User-ID": VALID_USER_ID, "X-Email": VALID_USER_EMAIL}
+        )
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert response.json() == {"detail": "Identity headers are not trusted"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_verified_bearer_token_does_not_trust_identity_headers(
+    app: FastAPI,
+    test_user: dict[str, Any],
+    provider_user: User,
+    rsa_key_pair_factory: Callable[[], tuple[rsa.RSAPrivateKey, str]],
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    victim_id = UUID(str(test_user["id"]))
+    private_key, public_key = rsa_key_pair_factory()
+    configuration = test_settings_factory(
+        auth_provider_type=AuthProviderType.AUTH0,
+        auth_provider_url=TEST_ISSUER,
+        auth_provider_issuer=TEST_ISSUER,
+        jwt_algorithm="RS256",
+        jwt_public_key=public_key,
+        trust_gateway_identity_headers=False,
+    )
+    token = jwt.encode(
+        {
+            "sub": PROVIDER_SUBJECT,
+            "email": provider_user.email,
+            "iss": TEST_ISSUER,
+            "exp": FUTURE_TOKEN_CLAIM_EXP,
+        },
+        private_key,
+        algorithm="RS256",
+    )
+    middleware_app, middleware_handled = _middleware_app(app.state.async_session_maker, configuration)
+    middleware_response = await _get_protected(middleware_app, token)
+    assert middleware_response.status_code == HTTPStatus.OK
+    assert middleware_response.json() == {"id": str(provider_user.id)}
+    assert middleware_handled == [str(provider_user.id)]
+
+    remove_auth_middleware(app)
+    app.state.settings = configuration
+    app.add_middleware(AuthMiddleware, configuration=configuration)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        response = await http.patch(
+            f"/users/{victim_id}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-User-ID": str(victim_id),
+                "X-Email": str(test_user["email"]),
+            },
+            json={"name": "Spoofed update"},
+        )
+
+    # The dependency's own refusal shows the token got past the middleware.
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert response.json() == {"detail": "Identity headers are not trusted"}
+    async with app.state.async_session_maker() as session:
+        victim = await session.get(User, victim_id)
+    assert victim is not None
+    assert victim.name == test_user["name"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_direct_bearer_and_headers_for_another_user_are_refused(
     session_maker: async_sessionmaker[AsyncSession],
     tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
@@ -2082,12 +2180,15 @@ GATEWAY_SUBJECT = UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 HOUR_AGO_CLAIM = int((datetime.now(UTC) - timedelta(hours=1)).timestamp())
 
 
-def _middleware_app(session_maker: async_sessionmaker[AsyncSession]) -> tuple[FastAPI, list[str]]:
+def _middleware_app(
+    session_maker: async_sessionmaker[AsyncSession],
+    configuration: Settings | None = None,
+) -> tuple[FastAPI, list[str]]:
     """Build an app behind the real AuthMiddleware that records handler hits."""
     handled: list[str] = []
     middleware_app = FastAPI()
     middleware_app.state.async_session_maker = session_maker
-    middleware_app.add_middleware(AuthMiddleware)
+    middleware_app.add_middleware(AuthMiddleware, configuration=configuration)
 
     @middleware_app.get("/protected")
     async def protected(request: Request) -> dict[str, str]:

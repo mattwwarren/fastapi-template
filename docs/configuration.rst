@@ -107,7 +107,8 @@ for local development.
    ``TRUST_GATEWAY_IDENTITY_HEADERS`` is a separate opt-in and defaults to
    ``false``. Enable it only when a private gateway removes caller-supplied
    ``X-User-ID`` and ``X-Email`` and injects the authenticated session values.
-   Leave it false for direct application ingress. Gateway headers check
+   Leave it false for direct application ingress; the application cannot verify
+   network topology. Gateway headers check
    identity and selection only: ``GET /users`` and ``GET /users/{id}`` return
    every user to any signed-in caller. Deploy the private sanitizing gateway
    before enabling the flag. For rollback, disable

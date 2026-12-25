@@ -305,6 +305,15 @@ deployment.
 - Applies WHERE clauses to all database queries
 - Protects documents, users, memberships, and custom data
 
+The users routes reject `X-User-ID` and `X-Email` unless
+`TRUST_GATEWAY_IDENTITY_HEADERS=true` is set explicitly; provider settings and
+Oathkeeper JWT verifier settings do not enable this header trust. Existing
+deployments that rely on gateway identity headers must opt in after securing
+the path to the backend. Keep the backend reachable only through that gateway,
+strip every caller-supplied `X-User-ID` and `X-Email`, and inject both from the
+authenticated identity. `X-Selected-Org` remains subject to backend membership
+validation. The setting cannot verify network topology.
+
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Logging
 
