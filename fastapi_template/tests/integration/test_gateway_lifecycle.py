@@ -1075,3 +1075,24 @@ async def test_reconcile_audits_the_reset_even_when_the_retry_never_starts(
     assert row.details["initiated_by"] == claim.initiated_by
     assert row.details["attempt_id"] == str(claim.attempt_id)
     assert row.details["expected_revision"] == disable.expected_subject_revision
+
+
+async def test_a_reactivation_during_deactivation_reports_the_corrections(
+    operator: Operator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subject_id = await operator.active_subject()
+    change_state = kratos_admin.set_identity_state
+
+    async def reactivated_meanwhile(selected: Settings, identity_id: UUID, value: str) -> None:
+        monkeypatch.setattr(kratos_admin, "set_identity_state", change_state)
+        await _queue(operator, subject_id, GatewaySubjectState.ACTIVE)
+        await change_state(selected, identity_id, value)
+
+    monkeypatch.setattr(kratos_admin, "set_identity_state", reactivated_meanwhile)
+
+    result = await operator.run("deactivate", subject_id)
+
+    intents = {str(intent.id): intent for intent in await operator.intents(subject_id)}
+    assert result["status"] == "uncertain"
+    assert intents[result["corrective_intent_ids"]].intended_remote_state == "active"
+    assert intents[result["not_run_intent_ids"]].step == "revoke_sessions"

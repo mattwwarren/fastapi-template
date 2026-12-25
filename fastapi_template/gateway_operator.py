@@ -158,11 +158,16 @@ async def _dispatch_all(
     intents: list[GatewayRemoteIntent],
 ) -> dict[str, str]:
     result = {"status": "remote_sync_pending"}
-    for intent in intents:
-        if intent.id is None:
-            msg = "remote intent identifier was not assigned"
-            raise GatewayOperationRejected(msg)
-        result = await gateway_provisioning.dispatch_intent(maker, settings, intent.id)
+    intent_ids = [intent.id for intent in intents if intent.id is not None]
+    if len(intent_ids) != len(intents):
+        msg = "remote intent identifier was not assigned"
+        raise GatewayOperationRejected(msg)
+    for position, intent_id in enumerate(intent_ids, start=1):
+        result = await gateway_provisioning.dispatch_intent(maker, settings, intent_id)
+        if result["status"] != "completed":
+            # Later steps may already be superseded; report this answer, not their refusal.
+            not_run = ",".join(str(item) for item in intent_ids[position:])
+            return {**result, "not_run_intent_ids": not_run} if not_run else result
     return result
 
 
