@@ -214,6 +214,8 @@ class TestAuthenticatedClientFixture:
         )
 
         assert response.status_code == HTTPStatus.UNAUTHORIZED
+        # VALID_USER_ID is unmapped here, so the header dependency would answer 401 too.
+        assert response.json() == {"detail": "Missing or invalid Authorization header"}
 
 
 class TestJWTValidation:
