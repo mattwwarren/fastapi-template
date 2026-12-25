@@ -1019,7 +1019,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     if profile == "minimal":
         checklist = (destination / "docs/PRODUCTION_CHECKLIST.md").read_text(encoding="utf-8")
         assert "`uv run pytest`" in checklist
-        assert '`uv run pytest -v -k "security or sql_injection or xss or auth" --no-cov`' in checklist
+        assert 'uv run pytest -v -k "security or sql_injection or xss or auth" --no-cov' in checklist.splitlines()
 
         project_config = tomllib.loads((destination / "pyproject.toml").read_text(encoding="utf-8"))
         tool_config = cast(dict[str, object], project_config["tool"])
