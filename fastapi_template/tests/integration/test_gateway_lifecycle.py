@@ -916,3 +916,42 @@ async def test_deny_on_one_service_leaves_the_subject_revision_alone(operator: O
     await operator.run("restore", "reports", subject_id)
 
     assert (await operator.subject(subject_id)).revision == before
+
+
+async def test_audit_rows_name_the_subject_after_cancel_removes_the_live_rows(operator: Operator) -> None:
+    await operator.run("enroll", "api")
+    email = f"{uuid4().hex}@example.com"
+    operator.transport.add_identity(uuid4(), email, "unverified")
+    subject_id = await _stuck_invitation(operator, email)
+    await operator.run("revoke", "api", subject_id)
+    await operator.run("restore", "api", subject_id)
+    [intent] = await operator.intents(subject_id)
+    await operator.run("cancel", subject_id)
+
+    async with operator.maker() as session:
+        rows = list((await session.scalars(select(ActivityLog))).all())
+    child_rows = [row for row in rows if row.resource_type in {"gateway_deny", "gateway_remote_intent"}]
+    assert {row.details["operation"] for row in child_rows} == {"revoke", "restore", "invite"}
+    assert {row.details["subject_id"] for row in child_rows} == {subject_id}
+    assert {row.resource_id for row in child_rows if row.resource_type == "gateway_remote_intent"} == {intent.id}
+
+
+@pytest.mark.parametrize("superseded", [False, True], ids=["completed", "late"])
+async def test_audit_rows_keep_the_identity_kratos_created(operator: Operator, superseded: bool) -> None:
+    async with operator.maker() as session, session.begin():
+        subject, intent = await gateway_provisioning.invite_subject(session, "traced@example.com")
+    assert intent.id is not None
+    claim = await _claim(operator, intent)
+    if superseded:
+        async with operator.maker() as session, session.begin():
+            stale = await session.get(GatewaySubject, subject.id)
+            assert stale is not None
+            stale.invitation_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    identity_id = uuid4()
+
+    await gateway_provisioning._record_remote_success(operator.maker, claim, {"identity_id": str(identity_id)})
+
+    phase = "late_result" if superseded else "completion"
+    [row] = [item for item in await _audit_rows(operator, str(intent.id)) if item.details["phase"] == phase]
+    assert row.details["identity_id"] == str(identity_id)
+    assert row.details["subject_id"] == str(subject.id)

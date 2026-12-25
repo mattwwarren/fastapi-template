@@ -79,6 +79,9 @@ class AuditEvent:
     outcome: str
     initiated_by: str | None = None
     service_id: str | None = None
+    # The gateway subject's internal ID. Deny and intent rows are cascade-deleted by
+    # cancel, so their audit rows must name the subject themselves.
+    subject_id: UUID | None = None
     attempt_id: UUID | None = None
     attempt_number: int | None = None
     expected_revision: int | None = None
@@ -105,6 +108,7 @@ class RemoteAttempt:
     """Committed claim data needed after the transaction releases its locks."""
 
     intent_id: UUID
+    subject_id: UUID
     attempt_id: UUID
     attempt_number: int
     initiated_by: str
@@ -112,6 +116,14 @@ class RemoteAttempt:
     intended_remote_state: str
     identity_binding: UUID | None
     email: str
+
+
+@dataclass(frozen=True)
+class LateResult:
+    """What is known about an answer that arrived after its claim or policy moved on."""
+
+    current_claim: bool
+    created_identity: UUID | None
 
 
 async def resolve_operator_id(session: AsyncSession) -> str:
@@ -201,6 +213,8 @@ def _audit(session: AsyncSession, event: AuditEvent) -> None:
     }
     if event.resource_type == "gateway_remote_intent":
         details["intent_id"] = str(event.record_id)
+    if event.subject_id is not None:
+        details["subject_id"] = str(event.subject_id)
     if event.identity_id is not None:
         details["identity_id"] = str(event.identity_id)
     if event.service_id is not None:
@@ -282,6 +296,7 @@ async def _supersede_pending_intents(session: AsyncSession, subject: GatewaySubj
                 action=ActivityAction.UPDATE,
                 resource_type="gateway_remote_intent",
                 record_id=_record_id(intent),
+                subject_id=intent.subject_id,
                 operator_id=operator_id,
                 initiated_by=intent.initiated_by,
                 operation=intent.operation,
@@ -365,6 +380,7 @@ async def _new_intent(
             action=ActivityAction.CREATE,
             resource_type="gateway_remote_intent",
             record_id=_record_id(intent),
+            subject_id=intent.subject_id,
             operator_id=spec.operator_id,
             initiated_by=intent.initiated_by,
             operation=spec.operation,
@@ -524,6 +540,7 @@ async def set_subject_service_deny(
             action=action,
             resource_type="gateway_deny",
             record_id=_record_id(deny),
+            subject_id=_record_id(subject),
             operator_id=operator_id,
             operation="revoke" if denied else "restore",
             phase="mutation",
@@ -1279,6 +1296,7 @@ async def _claim_remote_intent(
                     action=ActivityAction.UPDATE,
                     resource_type="gateway_remote_intent",
                     record_id=intent_id,
+                    subject_id=intent.subject_id,
                     operator_id=operator_id,
                     initiated_by=intent.initiated_by,
                     operation=intent.operation,
@@ -1309,6 +1327,7 @@ async def _claim_remote_intent(
                     action=ActivityAction.UPDATE,
                     resource_type="gateway_remote_intent",
                     record_id=intent_id,
+                    subject_id=intent.subject_id,
                     operator_id=operator_id,
                     initiated_by=intent.initiated_by,
                     operation=intent.operation,
@@ -1333,6 +1352,7 @@ async def _claim_remote_intent(
                 action=ActivityAction.UPDATE,
                 resource_type="gateway_remote_intent",
                 record_id=intent_id,
+                subject_id=intent.subject_id,
                 operator_id=operator_id,
                 initiated_by=intent.initiated_by,
                 operation=intent.operation,
@@ -1346,6 +1366,7 @@ async def _claim_remote_intent(
         )
         return RemoteAttempt(
             intent_id=intent_id,
+            subject_id=intent.subject_id,
             attempt_id=attempt_id,
             attempt_number=intent.attempt_number,
             initiated_by=intent.initiated_by,
@@ -1406,6 +1427,7 @@ async def _record_remote_failure(session_maker: async_sessionmaker[AsyncSession]
                     action=ActivityAction.UPDATE,
                     resource_type="gateway_remote_intent",
                     record_id=attempt.intent_id,
+                    subject_id=intent.subject_id,
                     operator_id=actor,
                     initiated_by=attempt.initiated_by,
                     operation=intent.operation,
@@ -1438,17 +1460,16 @@ async def _record_late_result(
     locked: tuple[GatewayRemoteIntent, GatewaySubject],
     attempt: RemoteAttempt,
     actor: str,
-    *,
-    current_claim: bool,
+    late: LateResult,
 ) -> dict[str, str]:
     """Audit a stale answer, keep access closed and correct what it may have undone."""
     intent, subject = locked
-    if current_claim:
+    if late.current_claim:
         intent.status = GatewayIntentStatus.SUPERSEDED
         intent.safe_outcome = "late_remote_result"
     if await _has_unresolved_work(session, subject):
         subject.remote_sync_status = GatewaySyncStatus.PENDING
-    elif current_claim:
+    elif late.current_claim:
         subject.remote_sync_status = GatewaySyncStatus.UNCERTAIN
     _audit(
         session,
@@ -1456,11 +1477,14 @@ async def _record_late_result(
             action=ActivityAction.UPDATE,
             resource_type="gateway_remote_intent",
             record_id=attempt.intent_id,
+            subject_id=intent.subject_id,
             operator_id=actor,
             initiated_by=attempt.initiated_by,
             operation=intent.operation,
             phase="late_result",
             outcome="late_remote_result",
+            # An identity Kratos created for a superseded invitation is bound nowhere else.
+            identity_id=late.created_identity,
             attempt_id=attempt.attempt_id,
             attempt_number=attempt.attempt_number,
             expected_revision=intent.expected_subject_revision,
@@ -1495,6 +1519,7 @@ async def _record_remote_success(
         intent, subject = locked
         if attempt.step == GatewayIntentStep.ISSUE_RECOVERY_CODE:
             _record_code_bound(intent)
+        created_identity = UUID(result["identity_id"]) if attempt.step == GatewayIntentStep.CREATE_IDENTITY else None
         current_claim = intent.attempt_id == attempt.attempt_id and intent.status == GatewayIntentStatus.IN_FLIGHT
         current_policy = (
             subject.revision == intent.expected_subject_revision
@@ -1504,12 +1529,17 @@ async def _record_remote_success(
             and (subject.state != GatewaySubjectState.PENDING or subject.invitation_expires_at > datetime.now(UTC))
         )
         if not current_claim or not current_policy:
-            return await _record_late_result(session, (intent, subject), attempt, actor, current_claim=current_claim)
+            return await _record_late_result(
+                session,
+                (intent, subject),
+                attempt,
+                actor,
+                LateResult(current_claim, created_identity),
+            )
         intent.status = GatewayIntentStatus.COMPLETED
         intent.safe_outcome = "completed"
         intent.claim_expires_at = None
-        if attempt.step == GatewayIntentStep.CREATE_IDENTITY:
-            created_identity = UUID(result["identity_id"])
+        if created_identity is not None:
             if subject.kratos_identity_id is not None and subject.kratos_identity_id != created_identity:
                 msg_0 = "identity binding conflict requires reconciliation"
                 raise GatewayOperationRejected(msg_0)
@@ -1534,11 +1564,13 @@ async def _record_remote_success(
                 action=ActivityAction.UPDATE,
                 resource_type="gateway_remote_intent",
                 record_id=attempt.intent_id,
+                subject_id=intent.subject_id,
                 operator_id=actor,
                 initiated_by=attempt.initiated_by,
                 operation=intent.operation,
                 phase="completion",
                 outcome="completed",
+                identity_id=created_identity,
                 attempt_id=attempt.attempt_id,
                 attempt_number=attempt.attempt_number,
                 expected_revision=intent.expected_subject_revision,
@@ -1607,6 +1639,7 @@ async def _supersede_reconciled(
             action=ActivityAction.UPDATE,
             resource_type="gateway_remote_intent",
             record_id=intent_id,
+            subject_id=intent.subject_id,
             operator_id=operator_id,
             initiated_by=intent.initiated_by,
             operation=intent.operation,
@@ -1678,6 +1711,7 @@ async def reconcile_intent(
                     action=ActivityAction.UPDATE,
                     resource_type="gateway_remote_intent",
                     record_id=intent_id,
+                    subject_id=current.subject_id,
                     operator_id=operator_id,
                     initiated_by=current.initiated_by,
                     operation=current.operation,
