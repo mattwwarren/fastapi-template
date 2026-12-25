@@ -401,6 +401,15 @@ class TestSQLInjectionAdvanced:
         if create_response.status_code == HTTPStatus.CREATED:
             user_id = create_response.json()["id"]
 
+            membership_response = await client.post(
+                "/memberships",
+                json={
+                    "user_id": user_id,
+                    "organization_id": client.headers["X-Selected-Org"],
+                },
+            )
+            assert membership_response.status_code == HTTPStatus.CREATED
+
             # Second, retrieve the user (this could trigger second-order injection)
             get_response = await client.get(f"/users/{user_id}")
             assert get_response.status_code == HTTPStatus.OK
@@ -415,6 +424,7 @@ class TestSQLInjectionAdvanced:
             data = list_response.json()
             assert "items" in data
             assert isinstance(data["items"], list)
+            assert user_id in {item["id"] for item in data["items"]}
 
 
 # COPIER:PROFILE-INTEGRATION-END

@@ -62,6 +62,25 @@ caller, create the first user in the database, then link it:
    VALUES ('<email>', '<name>')
    RETURNING id;
 
+Scoped user reads
+-----------------
+
+``GET /users`` and ``GET /users/{id}`` require a mapped caller. Without a
+selected organization, each endpoint exposes only that caller and the detail
+route returns 404 for every other user. With ``X-Selected-Org``, endpoints
+expose the caller and members of that organization, after the caller's
+membership in the selected organization is validated. A hidden user and an
+unknown user both return 404. An unmapped identity returns 401, and a caller
+who selects an organization they do not belong to receives 403.
+
+Nested organization data follows the same scope. Without a selected
+organization, the caller sees their own organization memberships. With one
+selected, every returned user shows only that organization. Pagination totals
+count only users visible under the same rule. Authorization, page counts,
+users, and organization expansion use one PostgreSQL ``REPEATABLE READ``
+snapshot, so a membership change during a request is visible on the next
+request.
+
 .. COPIER:PROFILE-INTEGRATION-END
 
 .. COPIER:PROFILE-ORY-BEGIN
