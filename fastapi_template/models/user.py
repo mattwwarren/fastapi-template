@@ -7,7 +7,7 @@ from typing import ClassVar
 from uuid import UUID
 
 import sqlalchemy as sa
-from pydantic import ConfigDict, EmailStr, ValidationInfo, field_validator
+from pydantic import ConfigDict, EmailStr, ValidationInfo, field_validator, model_validator
 from sqlmodel import Field, SQLModel
 
 from fastapi_template.models.base import TimestampedTable
@@ -20,6 +20,9 @@ MAX_NAME_LENGTH = 100
 class UserBase(SQLModel):
     email: EmailStr = Field(description="User email address")
     name: str = Field(min_length=1, description="User full name")
+
+
+class User(TimestampedTable, UserBase, table=True):
     kratos_identity_id: UUID | None = Field(
         default=None,
         unique=True,
@@ -27,8 +30,6 @@ class UserBase(SQLModel):
         description="Ory Kratos identity UUID (one-to-one mapping)",
     )
 
-
-class User(TimestampedTable, UserBase, table=True):
     __tablename__ = "app_user"
 
     __table_args__ = (
@@ -43,6 +44,14 @@ class User(TimestampedTable, UserBase, table=True):
 
 
 class UserCreate(UserBase):
+    @model_validator(mode="before")
+    @classmethod
+    def reject_kratos_identity_id(cls, values: object) -> object:
+        if isinstance(values, dict) and values.get("kratos_identity_id") is not None:
+            msg = "kratos_identity_id is reserved for trusted provisioning"
+            raise ValueError(msg)
+        return values
+
     @field_validator("name")
     @classmethod
     def validate_name(cls, value: str, info: ValidationInfo) -> str:  # noqa: ARG003
@@ -72,6 +81,10 @@ class UserRead(UserBase):
     id: UUID
     created_at: datetime
     updated_at: datetime
+    kratos_identity_id: UUID | None = Field(
+        default=None,
+        description="Ory Kratos identity UUID (one-to-one mapping)",
+    )
     organizations: list[OrganizationInfo] = Field(default_factory=list)
 
     # SQLModel expects SQLModelConfig but accepts ConfigDict at runtime
