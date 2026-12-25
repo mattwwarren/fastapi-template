@@ -79,7 +79,11 @@ Private service admission
 -------------------------
 
 ``POST /_admin/internal/check-service`` is an Oathkeeper-only policy call and
-is excluded from OpenAPI. It requires exactly one ``X-Gateway-Policy`` header
+is excluded from OpenAPI. It replaces the removed ``GET`` and ``POST
+/_admin/internal/check-org-membership`` routes: the gateway now asks for a
+service decision, and organization membership is checked by the application on
+each tenant request. The default per-address rate limit does not apply to
+it: Oathkeeper is its only caller. It requires exactly one ``X-Gateway-Policy`` header
 matching the configured runtime secret and accepts only a canonical ``subject``
 UUID plus a literal ``service_id`` slug. Duplicate JSON keys, extra fields,
 client identity headers, roles, and service selectors do not grant access.

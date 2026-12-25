@@ -115,7 +115,10 @@ for local development.
    the token into Oathkeeper's in-memory config and passes it as an
    environment-backed secret; do not put it in an extracted YAML file. The
    private operator CLI separately requires ``GATEWAY_OPERATOR_DATABASE_URL``
-   in its protected process environment, not in the API service config.
+   in its protected process environment, not in the API service config. That
+   job also needs ``KRATOS_ADMIN_URL`` for every command that reaches Kratos,
+   and ``GATEWAY_AUDIT_REFERENCE_KEY`` (at least 32 characters) for ``cancel``,
+   which records a keyed hash of the cancelled address.
 
    .. COPIER:PROFILE-ORY-END
 

@@ -137,9 +137,11 @@ CREATE ROLE gateway_op_<32_lowercase_uuid_hex>
 GRANT CONNECT ON DATABASE app TO gateway_op_<32_lowercase_uuid_hex>;
 GRANT USAGE ON SCHEMA public TO gateway_op_<32_lowercase_uuid_hex>;
 GRANT SELECT, INSERT, UPDATE ON TABLE
-  activity_log, app_user, gateway_subject, gateway_service,
+  app_user, gateway_subject, gateway_service,
   gateway_deny, gateway_remote_intent
   TO gateway_op_<32_lowercase_uuid_hex>;
+-- The audit trail is append-only for operators.
+GRANT SELECT, INSERT ON TABLE activity_log TO gateway_op_<32_lowercase_uuid_hex>;
 GRANT DELETE ON TABLE gateway_subject TO gateway_op_<32_lowercase_uuid_hex>;
 GRANT gateway_policy_operators TO gateway_op_<32_lowercase_uuid_hex>;
 ```
@@ -152,23 +154,79 @@ and direct group membership on every transaction. It rejects application,
 migration, pooler, superuser, role-admin, unverified, and revoked principals
 before changing policy or contacting Kratos.
 
+#### The operator job
+
+The operator CLI runs in a protected job with private network access to
+Postgres and to the Kratos admin API. It reads its own environment:
+
+- ``GATEWAY_OPERATOR_DATABASE_URL``: the personal login, for every command.
+- ``KRATOS_ADMIN_URL``: the private admin origin, for ``invite``, ``adopt``,
+  ``activate``, ``deactivate``, ``reactivate``, ``recover``, ``reinvite``,
+  ``map-user``, ``retry``, ``reconcile`` and ``cancel --delete-orphan``. The
+  CLI refuses these commands before changing anything when it is missing.
+- ``GATEWAY_AUDIT_REFERENCE_KEY``: a secret of at least 32 characters, for
+  ``cancel``. The audit row stores a keyed hash of the cancelled address under
+  it. Keep it in the secret manager, the same for every operator and apart
+  from the database, or earlier audit rows cannot be matched to an address.
+
+The reference Compose stack publishes neither Postgres nor the admin API, so
+run the CLI inside its network. With the stack's runtime inputs exported,
+create the logins above through ``psql`` and then run commands in the
+application container, which already has ``KRATOS_ADMIN_URL``:
+
+```bash
+./scripts/prepare-kratos.sh --run exec postgres psql -U "$POSTGRES_USER" -d app
+
+export GATEWAY_OPERATOR_DATABASE_URL='postgresql+psycopg://gateway_op_<uuidhex>:<secret>@postgres:5432/app'
+./scripts/prepare-kratos.sh --run exec \
+  -e GATEWAY_OPERATOR_DATABASE_URL -e GATEWAY_AUDIT_REFERENCE_KEY \
+  fastapi-template /app/.venv/bin/python -m fastapi_template.gateway_operator enroll api
+```
+
 #### Migrating an existing deployment
 
-Once the gateway calls the policy service, every identity without a gateway
-subject is denied, including all users who existed before. ``invite`` cannot
-enroll them: it always creates a new identity, and Kratos refuses a known
-email address. Adopt each existing identity **before** switching the access
-rules:
+The new application and the new gateway configuration do not work with the old
+ones, so they switch together:
 
-1. Apply the migrations and create the operator logins.
-2. ``enroll api``.
-3. List identities on the private Kratos admin API
+- ``GET`` and ``POST /_admin/internal/check-org-membership`` are removed. The
+  service policy call ``POST /_admin/internal/check-service`` replaces them.
+  Organization membership is still checked by the application on each tenant
+  request. A project that added its own caller of the old route must move it
+  before updating.
+- The JWT audience is now ``api``. Every upstream that validates the old
+  audience must change in the same window.
+- Every identity without a gateway subject is denied, including all users who
+  existed before, so enroll them **before** the switch.
+
+While the old application is still serving:
+
+1. Take backups, then apply the migrations. They only add tables.
+2. Create the operator logins.
+3. Run the following steps from a one-off operator job on the **new** image.
+   It needs no gateway traffic. Start with ``enroll api``.
+4. List identities on the private Kratos admin API
    (``GET /admin/identities``) and decide, one by one, who may keep access.
-4. For each of them run ``adopt <kratos-identity-uuid>``, adding ``--role``
-   for any role beyond ``member``.
-5. If the application user is not yet linked to the identity, run
+5. For each of them run ``adopt <kratos-identity-uuid>``, adding ``--role``
+   for any role beyond ``member``. ``invite`` cannot enroll them: it always
+   creates a new identity, and Kratos refuses a known email address.
+6. If the application user is not yet linked to the identity, run
    ``map-user <subject-uuid> --user-id <application-user-uuid>``.
-6. Switch the Oathkeeper rules.
+
+Then, in one maintenance window with traffic stopped:
+
+7. Set ``KRATOS_ADMIN_URL``, ``GATEWAY_POLICY_TOKEN`` and
+   ``OATHKEEPER_AUDIENCE=api`` on the application and deploy the new image.
+8. Put the same token in place of ``__GATEWAY_POLICY_TOKEN__`` in the
+   ``oathkeeper-config`` ConfigMap, from your secret manager, before applying
+   it. Never commit the substituted file.
+9. Apply the new Oathkeeper configuration and access rules together.
+10. Confirm that an adopted account is admitted, that an account without a
+    subject gets 403, and that ``/_admin`` is refused at the gateway. Then
+    restore traffic.
+
+To roll back, restore the previous application image, Oathkeeper configuration,
+access rules and audience together, never one of them alone. The added tables
+can stay; leave the migrations applied.
 
 ``adopt`` enrolls exactly the identity you name and makes it active at once.
 It refuses an identity that is inactive, has no verified email address or no
@@ -205,6 +263,8 @@ traits. Example commands:
 
 ```bash
 export GATEWAY_OPERATOR_DATABASE_URL='postgresql+psycopg://gateway_op_<uuidhex>:<secret>@<private-db-host>/app?sslmode=verify-full'
+export KRATOS_ADMIN_URL='http://<private-kratos-admin>:4434'
+export GATEWAY_AUDIT_REFERENCE_KEY='<secret-from-your-secret-manager>'
 uv run python -m fastapi_template.gateway_operator enroll api
 uv run python -m fastapi_template.gateway_operator invite operator@example.com
 uv run python -m fastapi_template.gateway_operator activate <subject-uuid>
@@ -224,8 +284,22 @@ uv run python -m fastapi_template.gateway_operator cancel <subject-uuid>
 An invitation lasts 24 hours and its recovery code one hour. ``reinvite``
 renews a pending invitation whose identity was created: it starts a new
 24-hour window and issues a new code. It does not repair an invitation whose
-identity creation is itself unresolved (see ``cancel`` above). ``recover`` is for an account that has
-been activated before; it denies access until ``reactivate`` succeeds.
+identity creation is itself unresolved (see ``cancel`` above). ``recover`` is
+for an account that has been activated before. It denies access, revokes the
+account's sessions and then issues a code; the account stays denied until
+``reactivate`` succeeds.
+
+Kratos does not revoke an earlier recovery code when it issues another, so
+``reinvite`` and ``recover`` are refused until every earlier code for that
+subject has expired: one hour after it was issued, plus a one-minute margin. A
+request whose answer was lost counts too. The error names the time to retry.
+A refused command changes nothing; to cut off an account before then, use
+``deactivate``.
+
+``enroll`` only creates a service. Enrolling it again succeeds when the role
+matches and is refused otherwise, or when the service is disabled; change a
+role with ``restrict``. A pending invitation is already denied, so
+``deactivate`` and ``reactivate`` refuse it; it lapses at its expiry.
 
 Activation and every admission check require a verified email address and a
 stored password hash. The policy host reads the latter with
@@ -235,6 +309,26 @@ fact that a hash exists. Restrict that API accordingly.
 Oathkeeper refuses a request that matches two access rules. The
 ``authenticated:api`` rule therefore excludes each public and denied path by
 name. A new public or internal-deny rule must be added to that exclusion.
+
+#### Protecting another upstream
+
+Each upstream has its own service ID, written literally in its rule. To add
+``reports``:
+
+1. In ``k8s/oathkeeper-rules.yaml`` copy the ``authenticated:api`` rule. Give
+   it a new ID, its own upstream, a match such as
+   ``http://<[^/]+>/reports<(/.*)?>`` and ``"service_id": "reports"`` in the
+   payload. Never build the service ID from anything the client sends. Keep
+   the ``id_token`` mutator only if the upstream validates the JWT.
+2. Add ``reports`` to the excluded paths of the ``authenticated:api`` match.
+3. Teach the preparation validator in ``scripts/prepare-kratos.sh`` about it:
+   ``expected_rule_ids``, the allowed upstream URL, and the ``protected_url``
+   catch-all. It refuses any rule set it does not expect.
+4. Run ``enroll reports``, with ``--required-role`` to restrict it.
+
+The upstream must accept traffic only from the gateway. It needs no database or
+Ory access. ``./scripts/test-kratos.sh`` runs such a second upstream and
+checks that a deny on ``api`` leaves it reachable and the reverse.
 
 ``revoke api <subject>`` sets only that user's deny for ``api``. ``restore``
 clears only that pair's deny; it does not change the user's roles, tenant
@@ -271,14 +365,19 @@ After a process interruption, timeout, late Kratos response, or failed
 completion commit, inspect unresolved ``gateway_remote_intent`` rows and their
 audit trail. Use the private ``retry <intent-uuid>`` only for a still-current
 pending intent. For an uncertain state change use ``reconcile <intent-uuid>``;
-it reads current Kratos evidence and retries only a current safe effect. Never
+it reads current Kratos evidence and retries only a current safe effect. When a
+late or earlier call left Kratos in the wrong state, the result lists
+``corrective_intent_ids``; run ``retry`` for each, and the account stays denied
+until they succeed. Running ``deactivate`` again resumes outstanding work and
+names any step that still needs ``reconcile``. Never
 copy or reconstruct recovery codes from logs or database rows. Keep admission
 denied while account synchronization is pending or uncertain. Confirm the
 intent's expected revision still equals the subject's latest revision and
 verify Kratos state before declaring convergence.
 
 The shared policy evaluator checks every protected HTTP request and socket
-handshake. Each Socket.IO replica renews policy with fresh database sessions;
+handshake. When it cannot reach Postgres or Kratos the policy route answers 503
+and Oathkeeper answers the client with 500, forwarding nothing. Each Socket.IO replica renews policy with fresh database sessions;
 denies, role loss, deactivation, revision changes, and policy outages evict
 existing sockets within 60 seconds, including idle sockets and when Redis
 notifications are unavailable. This guarantee covers the reference Socket.IO

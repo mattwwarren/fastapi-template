@@ -217,6 +217,8 @@ connection separate from ``DATABASE_URL`` and set
 
 ```bash
 export GATEWAY_OPERATOR_DATABASE_URL='postgresql+psycopg://gateway_op_<uuidhex>:<secret>@<private-db-host>/<database>?sslmode=verify-full'
+export KRATOS_ADMIN_URL='http://<private-kratos-admin>:4434'
+export GATEWAY_AUDIT_REFERENCE_KEY='<secret-from-your-secret-manager>'
 uv run python -m fastapi_template.gateway_operator enroll api
 uv run python -m fastapi_template.gateway_operator invite user@example.com
 uv run python -m fastapi_template.gateway_operator activate <subject-uuid>
@@ -233,7 +235,10 @@ not Kratos traits, and service admission does not create tenant membership.
 The invitation operation creates a passwordless identity and returns a
 one-time, expiring recovery code/link once to the protected operator channel.
 The invited person sets a password and verifies the email before an operator
-activates the subject. Public registration remains disabled.
+activates the subject. Public registration remains disabled. ``reinvite`` and
+``recover`` are refused until the previous one-hour recovery code has expired,
+because Kratos does not revoke it. The CLI needs ``KRATOS_ADMIN_URL`` for every
+command that reaches Kratos and ``GATEWAY_AUDIT_REFERENCE_KEY`` for ``cancel``.
 
 Every request and Socket.IO handshake checks current policy. Revocation closes
 existing reference-stack sockets on each replica within 60 seconds, including

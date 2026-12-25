@@ -276,6 +276,11 @@ membership. The default `member` role grants access only to explicitly
 enrolled services. A service can require another exact role; a retained deny
 for one subject/service pair takes precedence. Public enrollment is disabled.
 
+This replaces the gateway's organization-membership callback
+(`/_admin/internal/check-org-membership`, `GET` and `POST`), which is removed:
+admission is now a per-service decision made before an organization is chosen,
+and the application still checks membership on each tenant request.
+
 Oathkeeper's `remote_json` calls `POST /_admin/internal/check-service` on
 every protected HTTP request and Socket.IO polling or upgrade. It sends the
 verified Kratos `.Subject` and a literal service ID from the matched rule.
@@ -305,7 +310,10 @@ transaction, perform one bounded request without holding a database
 transaction, then re-lock and finalize only if that attempt and revision are
 still current. A timeout or late result leaves synchronization unresolved for
 an authenticated reconcile operation; it cannot overwrite a newer transition
-or release a lost recovery secret. Account admission stays closed until local
+or release a lost recovery secret. A stale account change that did reach
+Kratos queues a new corrective intent for the current state. Because Kratos
+keeps earlier recovery codes valid, a new code is refused until the recorded
+lifetime of every earlier one has passed. Account admission stays closed until local
 and remote state converge.
 
 Each Ory Socket.IO replica renews the same `api` decision with a fresh session
