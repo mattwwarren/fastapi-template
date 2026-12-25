@@ -7,6 +7,7 @@ import contextlib
 import secrets
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
+from typing import LiteralString
 from uuid import UUID, uuid4
 
 import psycopg
@@ -427,7 +428,7 @@ def _admin_connection(database_url: str) -> psycopg.Connection:
 
 
 @contextlib.contextmanager
-def _login(database_url: str, name: str, attributes: str = "") -> Iterator[str]:
+def _login(database_url: str, name: str, attributes: LiteralString = "") -> Iterator[str]:
     """A real SCRAM login in the operator group; yields its connection URL."""
     password = secrets.token_urlsafe(32)
     with _admin_connection(database_url) as admin:
@@ -469,7 +470,7 @@ async def _assert_rejected(url: str, *statements: str) -> None:
     ids=["createdb", "createrole", "badly-named"],
 )
 async def test_group_member_with_unacceptable_login_is_rejected(
-    database_url: str, prefix: str, attributes: str
+    database_url: str, prefix: str, attributes: LiteralString
 ) -> None:
     with _login(database_url, f"{prefix}{uuid4().hex}", attributes) as url:
         await _assert_rejected(url)
