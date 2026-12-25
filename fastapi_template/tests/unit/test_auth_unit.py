@@ -659,6 +659,22 @@ class TestExtractUserFromClaims:
                 gateway_mode=False,
             )
 
+    def test_rejects_conflicting_organization_claims(self) -> None:
+        """Two claims naming different organizations select neither."""
+        claims: dict[str, Any] = {
+            "sub": VALID_USER_ID,
+            "email": VALID_EMAIL,
+            "org_id": VALID_ORG_ID,
+            "organization_id": str(uuid4()),
+        }
+        with pytest.raises(TokenValidationError) as error:
+            _extract_verified_identity(
+                claims,
+                configuration=Settings.model_construct(auth_provider_type="ory", auth_provider_issuer="issuer"),
+                gateway_mode=False,
+            )
+        assert error.value.reason == "conflicting_org_id"
+
     def test_extracts_organization_id_claim(self) -> None:
         """Should extract organization_id from claims."""
         claims: dict[str, Any] = {
