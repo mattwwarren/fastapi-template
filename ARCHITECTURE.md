@@ -394,17 +394,21 @@ not activate globally.
 Gateway header trust is disabled by default with
 `TRUST_GATEWAY_IDENTITY_HEADERS=false`. Enabling it is safe only when the
 application is reachable through a private gateway that replaces caller
-`X-User-ID` and `X-Email` values. The Ory reference Compose app opts in because
-its Oathkeeper proxy and app share a private network; ordinary generated apps
-must remain off unless their own ingress enforces the same boundary. The
-Oathkeeper rules clear both headers on each public route, deny `/_admin`, and
-apply cookie authentication, membership authorization, JWT issuance, and
-verified header replacement only to known protected path prefixes.
+`X-User-ID` and `X-Email` values. Ordinary generated apps must remain off unless
+their own ingress enforces that boundary.
 
 Gateway authentication establishes identity only. The selected organization
 remains a caller choice and is checked against the mapped application user
 before the request reaches the API. `GET /users` and `GET /users/{id}` are not
-scoped to the caller or the selected organization.
+scoped to the caller or the selected organization. Roll out the private
+sanitizing gateway before enabling app trust. For rollback, disable
+`TRUST_GATEWAY_IDENTITY_HEADERS` before reverting the gateway rules.
+
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+The Ory reference Compose app opts in because its Oathkeeper proxy and app share
+a private network. The Oathkeeper rules clear both headers on each public route,
+deny `/_admin`, and apply cookie authentication, membership authorization, JWT
+issuance, and verified header replacement only to known protected path prefixes.
 
 The private membership callback answers 403 for every refusal of the caller,
 including an unmapped identity or a malformed selector, because Oathkeeper's
@@ -413,11 +417,10 @@ The private membership callback does not emit its own structured audit event.
 Its response status and the existing request lifecycle logs provide callback
 visibility when request logging is enabled. A request that passes the callback
 retains downstream `access_refused` and `organization_selected` audit behavior;
-the callback does not duplicate or replace those events. Roll out the private
-sanitizing gateway before enabling app trust. For rollback, disable
-`TRUST_GATEWAY_IDENTITY_HEADERS` before reverting the gateway rules. The
-generated-stack live check uses real Kratos sessions against pinned
-Oathkeeper v26.2.0 and checks the values that arrive at the upstream app.
+the callback does not duplicate or replace those events. The generated-stack
+live check uses real Kratos sessions against pinned Oathkeeper v26.2.0 and
+checks the values that arrive at the upstream app.
+<!-- COPIER:PROFILE-ORY-END -->
 
 Ory is the first-party authentication path for the self-hosted stack. The
 browser keeps its Kratos session cookie; Oathkeeper's `authenticated:api` rule
