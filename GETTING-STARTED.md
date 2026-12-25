@@ -299,25 +299,25 @@ my-new-service/
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 │   │   ├── documents.py      # Document endpoints
 │   │   ├── organizations.py  # Organization endpoints
-│   │   └── memberships.py    # Membership endpoints
+│   │   ├── memberships.py    # Membership endpoints
 <!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 │   │   ├── users.py          # User endpoints
-│   │   └── realtime_schemas.py # Socket.IO event schemas
+│   │   ├── realtime_schemas.py # Socket.IO event schemas
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 │   │   └── routes.py         # Router aggregation
 │   ├── core/                 # Core utilities
 │   │   ├── config.py         # Settings via pydantic-settings
-│   │   └── middleware.py     # Request middleware
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 │   │   ├── permissions.py    # Demo route authorization
 │   │   ├── storage_providers.py # Document storage backends
-│   │   └── tenants.py        # Tenant context
+│   │   ├── tenants.py        # Tenant context
 <!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-│   ├── core/auth.py          # Authentication
-│   └── core/http_client.py   # Provider HTTP client
+│   │   ├── auth.py           # Authentication
+│   │   ├── http_client.py    # Provider HTTP client
 <!-- COPIER:PROFILE-INTEGRATION-END -->
+│   │   └── middleware.py     # Request middleware
 │   ├── db/                   # Database
 │   │   ├── session.py        # Async session management
 │   │   └── base.py           # SQLAlchemy base
