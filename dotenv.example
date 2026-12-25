@@ -105,6 +105,13 @@ ENFORCE_TENANT_ISOLATION=true
 # =============================================================================
 AUTH_PROVIDER_TYPE=none
 
+# Users routes reject X-User-ID and X-Email unless a trusted gateway is set up.
+# Set true only when the backend is gateway-only, the gateway strips caller
+# values, and injects identity from an authenticated session. This flag cannot
+# verify network topology. In the Ory profile, the bundled Oathkeeper rule
+# lists only id_token, so confirm the HTTP identity headers are injected.
+TRUST_GATEWAY_IDENTITY_HEADERS=false
+
 # --- Common Auth Settings (required when AUTH_PROVIDER_TYPE != none) ---
 # AUTH_PROVIDER_URL=https://your-auth-provider.com
 # AUTH_PROVIDER_ISSUER=https://your-auth-provider.com/

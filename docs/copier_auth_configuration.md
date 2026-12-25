@@ -39,6 +39,19 @@ JWT_PUBLIC_KEY=-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----
 # AUTH_PROVIDER_URL and other auth vars are optional
 ```
 
+### Trusting HTTP identity headers
+
+The `external` profile ships without Oathkeeper. Users routes require
+`X-User-ID` and `X-Email`, and reject them unless
+`TRUST_GATEWAY_IDENTITY_HEADERS=true` is explicitly configured. Provider
+settings and the separate Oathkeeper JWT verifier do not enable this trust.
+Before opting in, keep the backend reachable only through a secured gateway,
+strip every caller-supplied `X-User-ID` and `X-Email`, and inject both from the
+authenticated identity. `X-Selected-Org` remains subject to backend membership
+validation. This flag cannot verify network topology. In the Ory profile, the
+bundled Oathkeeper authenticated rule lists only `id_token`; verify that the
+gateway also injects the HTTP identity headers before enabling the flag.
+
 ### Storage Configuration
 
 Configure file storage based on your environment:

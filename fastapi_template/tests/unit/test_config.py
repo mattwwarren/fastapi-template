@@ -624,6 +624,32 @@ class TestOathkeeperGatewayConfig:
             "JWT_PUBLIC_KEY not configured - will use remote validation (slower, more network calls)"
         ]
 
+    def test_gateway_identity_header_trust_defaults_false_and_reads_environment(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("TRUST_GATEWAY_IDENTITY_HEADERS", raising=False)
+        assert Settings().trust_gateway_identity_headers is False
+
+        monkeypatch.setenv("TRUST_GATEWAY_IDENTITY_HEADERS", "false")
+        assert Settings().trust_gateway_identity_headers is False
+
+        monkeypatch.setenv("TRUST_GATEWAY_IDENTITY_HEADERS", "true")
+        assert Settings().trust_gateway_identity_headers is True
+
+    def test_gateway_identity_header_trust_rejects_invalid_boolean(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("TRUST_GATEWAY_IDENTITY_HEADERS", "not-a-bool")
+
+        with pytest.raises(ValidationError):
+            Settings()
+
 
 # COPIER:PROFILE-INTEGRATION-END
 # COPIER:PROFILE-DEMO-END

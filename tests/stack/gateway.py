@@ -242,7 +242,7 @@ class GatewayProxy:
         headers = {
             name: value
             for name, value in request.headers.items()
-            if name.lower() not in HOP_BY_HOP_HEADERS | {"authorization", "cookie"}
+            if name.lower() not in HOP_BY_HOP_HEADERS | {"authorization", "cookie", "x-user-id", "x-email"}
         }
         credential = self._credential(request)
         if credential is not None:

@@ -43,6 +43,7 @@ POSTGRES_CREDENTIAL = "app"
 GATEWAY_ISSUER = "https://stack-gateway.test/"
 GATEWAY_AUDIENCE = "fastapi-template-stack-contract"
 HTTP_OK = 200
+HTTP_UNAUTHORIZED = 401
 SOCKET_ORIGIN_REJECTED = 400
 EVENT_NAMES = (
     "task_status_changed",
@@ -616,6 +617,7 @@ def _service_environment(docker_ip: str, postgres_port: int, redis_url: str) -> 
             "PUBLIC_SINGLE_TENANT": "false",
             "ENFORCE_TENANT_ISOLATION": "true",
             "AUTH_PROVIDER_TYPE": "none",
+            "TRUST_GATEWAY_IDENTITY_HEADERS": "true",
             "CORS_ALLOWED_ORIGINS": API_ORIGIN,
             "OATHKEEPER_JWKS_URL": f"http://127.0.0.1:{GATEWAY_PORT}/.well-known/jwks.json",
             "OATHKEEPER_ISSUER": GATEWAY_ISSUER,
@@ -690,6 +692,12 @@ def _run_live_stack(projects: StackProjects, service_env: dict[str, str], redis_
     try:
         _wait_for_url(f"http://127.0.0.1:{API_PORT}/healthz", gateway_process)
         _wait_for_url(f"http://127.0.0.1:{GATEWAY_PORT}/.well-known/jwks.json", gateway_process)
+        spoofed_identity = httpx.get(
+            f"http://127.0.0.1:{GATEWAY_PORT}/users",
+            headers={"x-uSeR-iD": "00000000-0000-0000-0000-000000000001", "x-eMaIl": "spoof@example.invalid"},
+            timeout=20,
+        )
+        assert spoofed_identity.status_code == HTTP_UNAUTHORIZED
         _assert_live_openapi(projects.spec)
         _assert_cors_and_socket_origins(projects.api)
         vite_process = subprocess.Popen(

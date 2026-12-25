@@ -25,6 +25,13 @@ NUM_TEST_USERS = 3
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
 
 
+@pytest.fixture
+def gateway_app(app: FastAPI) -> FastAPI:
+    """Isolated app behind a simulated gateway that owns the identity headers."""
+    app.state.settings.trust_gateway_identity_headers = True
+    return app
+
+
 class TestUserCRUD:
     """Test basic user CRUD operations."""
 
@@ -256,7 +263,7 @@ class TestUserValidation:
     )
     async def test_create_user_kratos_identity_link_rejected(
         self,
-        app: FastAPI,
+        gateway_app: FastAPI,
         tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
         session_maker: async_sessionmaker[AsyncSession],
         selected_org: bool,
@@ -279,7 +286,7 @@ class TestUserValidation:
         if selected_org:
             headers["X-Selected-Org"] = str(organization.id)
 
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        async with AsyncClient(transport=ASGITransport(app=gateway_app), base_url="http://test") as http:
             response = await http.post(
                 "/users",
                 json={
@@ -323,7 +330,7 @@ class TestUserValidation:
     @pytest.mark.parametrize("include_null", [False, True], ids=["omitted", "explicit-null"])
     async def test_create_user_kratos_identity_omitted_or_null(
         self,
-        app: FastAPI,
+        gateway_app: FastAPI,
         tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
         session_maker: async_sessionmaker[AsyncSession],
         include_null: bool,
@@ -350,7 +357,7 @@ class TestUserValidation:
         if include_null:
             payload["kratos_identity_id"] = None
 
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        async with AsyncClient(transport=ASGITransport(app=gateway_app), base_url="http://test") as http:
             response = await http.post("/users", json=payload, headers=headers)
 
         async with session_maker() as verification_session:

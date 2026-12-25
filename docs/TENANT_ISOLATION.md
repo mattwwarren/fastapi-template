@@ -87,9 +87,13 @@ The dependency returns `None` only when `X-User-ID`, `X-Email`, and
 `X-Selected-Org` are all absent. Any supplied value goes through the existing
 header parser and resolver: incomplete or malformed credentials and failed
 membership checks remain errors. Optional identity supplies no tenant context;
-continue to require `TenantDep` for tenant data. The deployment proxy must
-remove client-supplied identity headers and inject only values verified by
-Oathkeeper before these dependencies are used.
+continue to require `TenantDep` for tenant data.
+
+Both header dependencies return 401 for supplied identity headers unless
+`TRUST_GATEWAY_IDENTITY_HEADERS=true` (default `false`). Set it only when the
+backend is reachable through a trusted gateway alone, and that gateway removes
+client-supplied identity headers and injects only values verified by
+Oathkeeper. The setting cannot verify network topology.
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 ### 3. TenantDep (Dependency)

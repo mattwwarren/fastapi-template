@@ -1228,27 +1228,19 @@ def _parse_user_headers(
 
 
 async def get_user_from_headers(
+    request: Request,
     parsed_headers: Annotated[tuple[UUID, str, UUID | None], Depends(_parse_user_headers)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> CurrentUser:
-    """Extract user from Oathkeeper headers with organization membership validation.
+    """Resolve explicitly trusted gateway headers with organization validation.
 
-    Phase 4: Validates organization membership in backend.
-
-    CRITICAL SECURITY: Oathkeeper only validates authentication (user is logged in).
-    It does NOT validate organization membership. A malicious user could set
-    X-Selected-Org to any UUID and access other orgs' data without backend validation.
-
-    Security Model:
-    - X-User-ID and X-Email are trusted from Oathkeeper (validated by Kratos)
-    - X-Selected-Org is validated against database (user MUST be organization member)
-
-    Oathkeeper provides these headers:
-    - X-User-ID: User's identity ID from Kratos (trusted)
-    - X-Email: User's email address (trusted)
-    - X-Selected-Org: Organization ID from client (MUST BE VALIDATED)
+    Identity headers are rejected unless the application has explicitly enabled
+    gateway header trust. That setting assumes the gateway strips caller values
+    and injects identity from an authenticated session; it cannot verify the
+    network path itself. Selected organizations are still checked in the database.
 
     Args:
+        request: Request carrying application-local settings
         parsed_headers: Parsed headers from _parse_user_headers dependency
         session: Database session for membership validation
 
@@ -1258,9 +1250,17 @@ async def get_user_from_headers(
         the X-User-ID value and no database lookup happens.
 
     Raises:
-        HTTPException: 401 if an organization is selected by an unknown identity,
-            403 if user is not a member of selected organization
+        HTTPException: 401 if gateway header trust is not enabled or an
+            organization is selected by an unknown identity; 403 if user is not
+            a member of selected organization
     """
+    configuration = injected_settings(request, None)
+    if configuration is None or not configuration.trust_gateway_identity_headers:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Identity headers are not trusted",
+        )
+
     user_id, email, organization_id = parsed_headers
 
     # Validate organization membership if org is selected
@@ -1293,6 +1293,7 @@ async def get_user_from_headers(
 
 
 async def get_user_from_headers_optional(
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
     x_user_id: Annotated[str | None, Header()] = None,
     x_email: Annotated[str | None, Header()] = None,
@@ -1308,7 +1309,7 @@ async def get_user_from_headers_optional(
         return None
 
     parsed_headers = _parse_user_headers(x_user_id, x_email, x_selected_org)
-    return await get_user_from_headers(parsed_headers, session)
+    return await get_user_from_headers(request, parsed_headers, session)
 
 
 async def authorize_selected_organization(

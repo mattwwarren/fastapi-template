@@ -92,6 +92,11 @@ for local development.
    - ``AUTH_PROVIDER_ISSUER`` - Expected JWT issuer
    - ``JWT_ALGORITHM`` - JWT signing algorithm (default: ``RS256``)
    - ``JWT_PUBLIC_KEY`` - Public key for JWT validation
+   - ``TRUST_GATEWAY_IDENTITY_HEADERS`` - Accept ``X-User-ID`` and ``X-Email``
+     as caller identity (default: ``false``). Set ``true`` only when the
+     backend is reachable through a trusted gateway alone, and that gateway
+     strips client-supplied values and injects authenticated identity. The
+     application cannot verify network topology.
 
    .. COPIER:PROFILE-INTEGRATION-END
 

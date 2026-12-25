@@ -39,7 +39,9 @@ current_user: OptionalUserFromHeaders
 
 Both read Oathkeeper-injected headers (`X-User-ID`, `X-Email`, and optional `X-Selected-Org`). The optional dependency returns `None` only when all three are absent. Partial or malformed supplied credentials keep the required parser's errors, and selected organizations use the same membership check and audit event as the required dependency.
 
-Optional identity supports personalization; it does not establish tenant authority. Endpoints that access tenant data still need `TenantDep`. Before using these headers, the deployment proxy must strip client-supplied identity headers and inject only values verified by Oathkeeper.
+Optional identity supports personalization; it does not establish tenant authority. Endpoints that access tenant data still need `TenantDep`.
+
+Both dependencies return 401 for supplied identity headers unless `TRUST_GATEWAY_IDENTITY_HEADERS=true` (default `false`). Set it only when the backend is reachable through a trusted gateway alone, and that gateway strips client-supplied identity headers and injects only values verified by Oathkeeper.
 
 ## Middleware
 

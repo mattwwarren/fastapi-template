@@ -373,19 +373,30 @@ the dedicated `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER`, and
 even when `AUTH_PROVIDER_TYPE=none`; partial settings fail configuration
 validation.
 
-For HTTP, `CurrentUserFromHeaders` receives the trusted Kratos identity UUID
-from `X-User-ID`. Only when `X-Selected-Org` is present does it resolve that
-identity to the application `User.id` (401 if unmapped) and check database
-membership; the principal's `id` is then `User.id`. Without a selection there is
-no lookup and `id` stays the `X-User-ID` value. This dependency remains distinct
-from `AuthMiddleware`, which is opt-in and does not activate globally.
+For HTTP, `CurrentUserFromHeaders` rejects `X-User-ID` and `X-Email` by default.
+`TRUST_GATEWAY_IDENTITY_HEADERS=true` explicitly trusts them after a gateway
+strips every caller-supplied value and injects identity from an authenticated
+session. Keep the backend reachable only through that gateway; the setting
+cannot verify network topology. Provider configuration and the separate
+Oathkeeper JWT verifier do not enable header trust. The `external` profile
+ships without Oathkeeper, so users routes stay closed until a secured gateway
+is configured and the setting is enabled. In the Ory profile, the bundled
+Oathkeeper authenticated rule lists only `id_token`; verify that your
+deployment also injects the HTTP identity headers before enabling the setting.
+
+Once trusted, `X-Selected-Org` is still checked against database membership.
+With a selected organization, the dependency resolves the Kratos identity to
+the application `User.id` (401 if unmapped) and sets that as the principal ID.
+Without a selection, no database lookup happens and `id` stays the
+`X-User-ID` value. This dependency remains distinct from `AuthMiddleware`, which
+is opt-in and does not activate globally.
 
 Ory is the first-party authentication path for the self-hosted stack. The
 browser keeps its Kratos session cookie; Oathkeeper's `authenticated:api` rule
 validates it with the `cookie_session` authenticator, then its `id_token`
 mutator forwards a signed bearer JWT upstream for both HTTP requests and
-Socket.IO upgrades. FastAPI verifies gateway JWT trust independently of the
-trusted HTTP identity headers and checks selected-organization membership.
+Socket.IO upgrades. FastAPI verifies gateway JWT trust independently of HTTP
+identity header trust and checks selected-organization membership.
 
 The cross-template suite uses ephemeral gateway-shaped RS256 credentials to
 check FastAPI verification, the trusted HTTP identity dependency, and socket
