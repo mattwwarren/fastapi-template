@@ -842,7 +842,7 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
     assert "set -euo pipefail" in minimal_pytest_run
     assert "unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT" in minimal_pytest_run
     assert 'cd "$GENERATED_PROJECT_DIR"' in minimal_pytest_run
-    assert "uv run pytest" in minimal_pytest_run
+    assert "uv run pytest" in [line.strip() for line in minimal_pytest_run.splitlines()]
     assert 'uv run pytest -v -k "security or sql_injection or xss or auth" --no-cov' in minimal_pytest_run
     assert 'mv .coverage "$RUNNER_TEMP/minimal-default.covdata"' in minimal_pytest_run
     assert 'tee "$RUNNER_TEMP/minimal-security-pytest.log"' in minimal_pytest_run
