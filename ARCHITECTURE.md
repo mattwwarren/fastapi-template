@@ -479,6 +479,10 @@ public or deny rule names. The gateway reads no organization selector: the
 application checks `X-Selected-Org` against membership. The generated-stack live
 check uses real Kratos sessions against pinned Oathkeeper v26.2.0 and checks
 the values that arrive at the upstream app.
+
+For existing Ory projects, changing `CORS_ALLOWED_ORIGINS` updates FastAPI and
+the Socket.IO fallback, not the Kratos browser allowlist. Update Kratos origins
+and return URLs in `k8s/kratos-config.yaml` separately.
 <!-- COPIER:PROFILE-ORY-END -->
 
 Ory is the first-party authentication path for the self-hosted stack. The

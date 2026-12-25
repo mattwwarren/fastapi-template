@@ -90,7 +90,7 @@ new_project() {
   export ORY_TEST_PREFIX="$(python3 -c 'import secrets; print(secrets.token_hex(5), end="")')"
   registration_prefix="$ORY_TEST_PREFIX"
   export OATHKEEPER_JWKS="$(uv run --project "$PROJECT_ROOT" python "$PROJECT_ROOT/scripts/ory_flows.py" jwks)"
-  "$PROJECT_ROOT/scripts/prepare-kratos.sh"
+  "$PROJECT_ROOT/scripts/prepare-kratos.sh" --reference
   export OATHKEEPER_RUNTIME_CONFIG
   OATHKEEPER_RUNTIME_CONFIG="$(uv run --no-project --with pyyaml python - <<'PY'
 import os

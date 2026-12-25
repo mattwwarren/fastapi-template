@@ -2,6 +2,7 @@
 set -euo pipefail
 
 RUN_COMPOSE=false
+COMPOSE_ARGS=()
 if [[ "${1:-}" == "--run" ]]; then
   RUN_COMPOSE=true
   shift
@@ -9,6 +10,9 @@ if [[ "${1:-}" == "--run" ]]; then
     echo "Usage: scripts/prepare-kratos.sh --run <compose arguments>" >&2
     exit 2
   fi
+  COMPOSE_ARGS=("$@")
+  # The launcher starts the local stack, so it accepts only the reference destinations.
+  set -- --reference
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,26 +37,147 @@ chmod 755 "$KRATOS_CONFIG_DIR"
 export PROJECT_ROOT KRATOS_CONFIG_DIR
 export KRATOS_LAUNCH_MODE="$RUN_COMPOSE"
 
-uv run --no-project --with pyyaml python - <<'PY'
+uv run --no-project --with pyyaml python - "$@" <<'PY'
+import argparse
 import base64
+import ipaddress
 import json
 import os
 import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import SplitResult, urlsplit
 
 import yaml
 
 root = Path(os.environ["PROJECT_ROOT"])
 config_dir = Path(os.environ["KRATOS_CONFIG_DIR"])
 
+REFERENCE_PUBLIC_BASE_URL = "http://localhost:4433/"
+REFERENCE_ADMIN_BASE_URL = "http://kratos-admin:4434"
+REFERENCE_WEBHOOK_URL = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+REFERENCE_SESSION_URL = "http://kratos:4433/sessions/whoami"
+REFERENCE_POLICY_URL = "http://fastapi-template:8000/_admin/internal/check-service"
+REFERENCE_UPSTREAM_URL = "http://fastapi-template:8000"
+REFERENCE_SMTP_URI = "smtp://mailpit:1025/?disable_starttls=true"
+PUBLIC_RULE_URLS = {
+    "http://<[^/]+>/health",
+    "http://<[^/]+>/ping",
+    "http://<[^/]+>/docs<(/.*)?>",
+    "http://<[^/]+>/openapi.json",
+}
+ADMIN_RULE_URL = "http://<[^/]+>/_admin<(/.*)?>"
+METRICS_RULE_URL = "http://<[^/]+>/metrics<(/.*)?>"
+SOCKET_RULE_URL = "http://<[^/]+>/ws/socket.io<(/.*)?>"
+# Deny by default: the catch-all owns every path that no other rule names.
+CATCH_ALL_RULE_URL = (
+    r"http://<[^/]+>/<(?!(?:health$|ping$|openapi\.json$|(?:docs|metrics|_admin|ws/socket\.io)(?:/|$))).*>"
+)
+PROTECTED_RULE_PREFIX = "http://<[^/]+>/<((?:"
+PROTECTED_RULE_SUFFIX = ")(?:/.*)?)>"
+REQUIRED_PROTECTED_PREFIXES = {
+    "users",
+    "organizations",
+    "memberships",
+    "documents",
+    "realtime",
+    "ws",
+    "redoc",
+    "healthz",
+}
+RESERVED_PROTECTED_PREFIXES = {"_admin", "metrics", "health", "ping", "docs", "openapi.json"}
+
+parser = argparse.ArgumentParser(description="Validate and prepare Ory ConfigMaps")
+parser.add_argument("--reference", action="store_true", help="require isolated reference-stack destinations")
+options = parser.parse_args()
+
 
 def mapping(value: object, description: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping) or not all(isinstance(key, str) for key in value):
         raise SystemExit(f"Expected {description} to be a mapping")
     return value
+
+
+def valid_host(host: str) -> bool:
+    if not host or "*" in host:
+        return False
+    if ":" in host:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return True
+    dns_host = host[:-1] if host.endswith(".") else host
+    if not dns_host or len(dns_host) > 253:
+        return False
+    label_pattern = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    return all(re.fullmatch(label_pattern, label) is not None for label in dns_host.split("."))
+
+
+def parse_url(value: object, description: str, schemes: set[str]) -> SplitResult:
+    if not isinstance(value, str) or not value or "*" in value:
+        raise SystemExit(f"{description} must be a safe absolute URL")
+    if any(ord(character) <= 32 or ord(character) == 127 for character in value):
+        raise SystemExit(f"{description} must not contain whitespace or control characters")
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as error:
+        raise SystemExit(f"{description} has an invalid host or port") from error
+    if parsed.scheme not in schemes or not parsed.netloc:
+        raise SystemExit(f"{description} must use an allowed URL scheme and a host")
+    if parsed.netloc.endswith(":"):
+        raise SystemExit(f"{description} has an invalid host or port")
+    if parsed.username is not None or parsed.password is not None:
+        raise SystemExit(f"{description} must not contain credentials")
+    if not valid_host(parsed.hostname or ""):
+        raise SystemExit(f"{description} must contain a valid host")
+    if port is not None and not 1 <= port <= 65535:
+        raise SystemExit(f"{description} port must be from 1 to 65535")
+    if parsed.query or parsed.fragment or "?" in value or "#" in value:
+        raise SystemExit(f"{description} must not contain a query or fragment")
+    return parsed
+
+
+def validate_http_origin(value: object, description: str, *, allow_root_path: bool) -> str:
+    parsed = parse_url(value, description, {"http", "https"})
+    if parsed.path not in ({"", "/"} if allow_root_path else {""}):
+        raise SystemExit(f"{description} must be an origin without a path")
+    return str(value)
+
+
+def validate_http_endpoint(value: object, description: str, expected_path: str) -> str:
+    parsed = parse_url(value, description, {"http", "https"})
+    if parsed.path != expected_path:
+        raise SystemExit(f"{description} must use its required callback path")
+    return str(value)
+
+
+def validate_browser_origin(value: object) -> str:
+    parsed = parse_url(value, "Kratos browser origin", {"http", "https"})
+    host_pattern = (
+        r"(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+        r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)"
+    )
+    if parsed.path or re.fullmatch(host_pattern, parsed.hostname or "") is None:
+        raise SystemExit("Kratos browser origins must match the Copier HTTP(S) origin format")
+    if ":" in parsed.netloc:
+        port_text = parsed.netloc.rsplit(":", maxsplit=1)[1]
+        port_pattern = r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
+        if re.fullmatch(port_pattern, port_text) is None:
+            raise SystemExit("Kratos browser origin port must match the Copier range from 1 to 65535")
+    return str(value)
+
+
+def validate_smtp_uri(value: object) -> str:
+    if value == REFERENCE_SMTP_URI:
+        return REFERENCE_SMTP_URI
+    # Kratos uses smtp:// for STARTTLS and smtps:// for implicit TLS.
+    parsed = parse_url(value, "Kratos SMTP relay", {"smtp", "smtps"})
+    if parsed.path not in {"", "/"}:
+        raise SystemExit("Kratos SMTP relay must not contain a path")
+    return str(value)
 
 
 required_runtime_inputs = (
@@ -65,13 +190,6 @@ required_runtime_inputs = (
 missing_runtime_inputs = [name for name in required_runtime_inputs if not os.environ.get(name)]
 if missing_runtime_inputs:
     raise SystemExit(f"Missing required runtime input(s): {', '.join(missing_runtime_inputs)}")
-if os.environ.get("KRATOS_LAUNCH_MODE") == "true":
-    policy_token = os.environ.get("GATEWAY_POLICY_TOKEN", "")
-    if len(policy_token) < 32 or policy_token.strip().lower() in {"changeme", "replace-me", "secret", "token"}:
-        raise SystemExit("GATEWAY_POLICY_TOKEN must contain at least 32 non-placeholder characters")
-    # The token is substituted into a quoted YAML scalar, so nothing in it may need escaping.
-    if not re.fullmatch(r"[A-Za-z0-9._~-]+", policy_token):
-        raise SystemExit("GATEWAY_POLICY_TOKEN must use only RFC 3986 unreserved characters")
 for name in ("POSTGRES_USER", "POSTGRES_PASSWORD"):
     if not re.fullmatch(r"[A-Za-z0-9._~-]+", os.environ[name]):
         raise SystemExit(f"{name} must use RFC 3986 unreserved characters for the generated DSN")
@@ -89,6 +207,14 @@ if not isinstance(keys, list) or not keys or not any(
     isinstance(key, Mapping) and isinstance(key.get("d"), str) for key in keys
 ):
     raise SystemExit("OATHKEEPER_JWKS must contain at least one private signing key")
+
+if os.environ.get("KRATOS_LAUNCH_MODE") == "true":
+    policy_token = os.environ.get("GATEWAY_POLICY_TOKEN", "")
+    if len(policy_token) < 32 or policy_token.strip().lower() in {"changeme", "replace-me", "secret", "token"}:
+        raise SystemExit("GATEWAY_POLICY_TOKEN must contain at least 32 non-placeholder characters")
+    # The token is substituted into a quoted YAML scalar, so nothing in it may need escaping.
+    if not re.fullmatch(r"[A-Za-z0-9._~-]+", policy_token):
+        raise SystemExit("GATEWAY_POLICY_TOKEN must use only RFC 3986 unreserved characters")
 
 port = os.environ.get("KRATOS_PORT", "4433")
 if not port.isdecimal() or not 1 <= int(port) <= 65535:
@@ -173,12 +299,11 @@ if len(webhooks) != 1 or len(session_hooks) != 1:
 if hooks.index(webhooks[0]) >= hooks.index(session_hooks[0]):
     raise SystemExit("Password registration web_hook must precede the session hook")
 webhook = mapping(webhooks[0].get("config"), "password registration web_hook config")
-if (
-    webhook.get("method") != "POST"
-    or webhook.get("url")
-    != "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
-):
-    raise SystemExit("Password registration web_hook method or URL does not match the API")
+if webhook.get("method") != "POST":
+    raise SystemExit("Password registration web_hook must use POST")
+webhook_url = validate_http_endpoint(
+    webhook.get("url"), "Password registration web_hook URL", "/_admin/webhooks/kratos/registration"
+)
 body = webhook.get("body")
 if not isinstance(body, str) or not body.startswith("base64://"):
     raise SystemExit("Password registration web_hook body must use base64://")
@@ -191,26 +316,28 @@ if not jsonnet_source.strip():
 
 serve = mapping(kratos_config.get("serve"), "Kratos serve configuration")
 public = mapping(serve.get("public"), "Kratos public serve configuration")
-if public.get("base_url") != "http://localhost:4433/":
-    raise SystemExit("Kratos must retain its loopback development public URL")
+public_base_url = validate_http_origin(
+    public.get("base_url"), "Kratos public base URL", allow_root_path=True
+)
+admin = mapping(serve.get("admin"), "Kratos admin serve configuration")
+admin_base_url = validate_http_origin(
+    admin.get("base_url"), "Kratos admin base URL", allow_root_path=True
+)
 cors = mapping(public.get("cors"), "Kratos CORS configuration")
-origins = cors.get("allowed_origins")
+origin_values = cors.get("allowed_origins")
 if (
     cors.get("enabled") is not True
     or cors.get("allow_credentials") is not True
-    or not isinstance(origins, list)
-    or not origins
-    or not all(isinstance(origin, str) and origin != "*" for origin in origins)
+    or not isinstance(origin_values, list)
+    or not origin_values
 ):
     raise SystemExit("Kratos must use explicit credentialed browser origins")
+origins = [validate_browser_origin(origin) for origin in origin_values]
 if selfservice.get("allowed_return_urls") != origins:
     raise SystemExit("Kratos browser return allowlist must match its trusted origins")
 default_return = selfservice.get("default_browser_return_url")
 if default_return != f"{origins[0]}/":
     raise SystemExit("Kratos default browser return must use the primary trusted origin")
-primary_origin = urlparse(str(origins[0]))
-if primary_origin.scheme not in {"http", "https"} or not primary_origin.netloc:
-    raise SystemExit("Kratos primary browser origin is malformed")
 ui_urls = {
     "error": f"{origins[0]}/error",
     "settings": f"{origins[0]}/settings",
@@ -232,12 +359,11 @@ cookie = mapping(session.get("cookie"), "Kratos cookie")
 # v26.2.0 has no boolean session.cookie.secure key; `serve --dev` drops the Secure flag.
 if "domain" in cookie or "secure" in cookie:
     raise SystemExit("Local Kratos cookies must be host-only with no secure override")
-if cookie.get("same_site") != "Lax":
-    raise SystemExit("Local Kratos cookies must retain the Lax same-site policy")
+if cookie.get("same_site") not in ("Lax", "Strict"):
+    raise SystemExit("Kratos cookies must use the host-only Lax or Strict same-site policy")
 courier = mapping(kratos_config.get("courier"), "Kratos courier configuration")
 smtp = mapping(courier.get("smtp"), "Kratos SMTP configuration")
-if smtp.get("connection_uri") != "smtp://mailpit:1025/?disable_starttls=true":
-    raise SystemExit("Kratos courier must use the isolated private Mailpit service")
+smtp_uri = validate_smtp_uri(smtp.get("connection_uri"))
 
 identity_data = load_config_map(
     root / "k8s/kratos-identity-schema.yaml", "kratos-identity-schema"
@@ -288,26 +414,32 @@ api = mapping(serve_config.get("api"), "Oathkeeper API configuration")
 if proxy.get("port") != 4455 or api.get("port") != 4456:
     raise SystemExit("Oathkeeper must expose its private proxy and API ports")
 access_rules_config = mapping(oathkeeper_config.get("access_rules"), "Oathkeeper access rules configuration")
-if access_rules_config.get("matching_strategy") != "regexp":
-    raise SystemExit("Oathkeeper access rules must use regexp matching to keep rules disjoint")
 if access_rules_config.get("repositories") != ["file:///etc/config/access-rules.yaml"]:
     raise SystemExit("Oathkeeper must load the mounted access-rules.yaml")
 authenticators = mapping(oathkeeper_config.get("authenticators"), "Oathkeeper authenticators")
 cookie_session = mapping(authenticators.get("cookie_session"), "Oathkeeper cookie_session")
 cookie_session_config = mapping(cookie_session.get("config"), "Oathkeeper cookie_session config")
-if cookie_session_config.get("check_session_url") != "http://kratos:4433/sessions/whoami":
-    raise SystemExit("Oathkeeper must check sessions through the private Kratos service")
+session_url = validate_http_endpoint(
+    cookie_session_config.get("check_session_url"),
+    "Oathkeeper session check URL",
+    "/sessions/whoami",
+)
 if (
     cookie_session_config.get("force_method") != "GET"
     or cookie_session_config.get("preserve_path") is not True
     or cookie_session_config.get("preserve_query") is not True
 ):
     raise SystemExit("Oathkeeper session checks must use GET and preserve the protected request path and query")
+if access_rules_config.get("matching_strategy") != "regexp":
+    raise SystemExit("Oathkeeper access rules must use regexp matching to keep rules disjoint")
 authorizers = mapping(oathkeeper_config.get("authorizers"), "Oathkeeper authorizers")
 remote = mapping(authorizers.get("remote_json"), "Oathkeeper remote_json authorizer")
 remote_config = mapping(remote.get("config"), "Oathkeeper remote_json config")
-if remote_config.get("remote") != "http://fastapi-template:8000/_admin/internal/check-service":
-    raise SystemExit("Oathkeeper policy endpoint must target the private API service")
+policy_url = validate_http_endpoint(
+    remote_config.get("remote"),
+    "Oathkeeper policy endpoint",
+    "/_admin/internal/check-service",
+)
 if remote_config.get("payload") != "{}":
     raise SystemExit("Oathkeeper remote_json must retain its required empty global payload")
 remote_headers = mapping(remote_config.get("headers"), "Oathkeeper remote_json headers")
@@ -343,143 +475,271 @@ except yaml.YAMLError as error:
     raise SystemExit("Oathkeeper access rules contain invalid YAML") from error
 if not isinstance(parsed_rules, list) or not parsed_rules:
     raise SystemExit("Oathkeeper access rules must be a non-empty list")
-expected_rule_ids = {
-    "public:health",
-    "public:ping",
-    "public:docs",
-    "public:openapi",
-    "admin:block-external",
-    "internal:block-metrics",
-    "authenticated:api",
-    "authenticated:api-socket",
-}
-rule_ids = [rule.get("id") for rule in parsed_rules if isinstance(rule, Mapping)]
+
+
+def protected_prefixes(url: str) -> list[str] | None:
+    if not url.startswith(PROTECTED_RULE_PREFIX) or not url.endswith(PROTECTED_RULE_SUFFIX):
+        return None
+    alternatives = url[len(PROTECTED_RULE_PREFIX) : -len(PROTECTED_RULE_SUFFIX)]
+    prefixes = alternatives.split("|")
+    # Why: the gateway reads each prefix as a regex, while the checks below compare literal text.
+    prefix_pattern = r"[A-Za-z0-9_][A-Za-z0-9_~-]*"
+    if not prefixes or any(re.fullmatch(prefix_pattern, prefix) is None for prefix in prefixes):
+        return None
+    if len(set(prefixes)) != len(prefixes):
+        raise SystemExit("Oathkeeper protected route prefixes must be unique")
+    if any(prefix.casefold() in RESERVED_PROTECTED_PREFIXES for prefix in prefixes):
+        raise SystemExit("Oathkeeper protected rules must exclude public, admin, and metrics paths")
+    return prefixes
+
+
+def require_simple_handler(reference: object, expected: str, description: str) -> None:
+    handler = mapping(reference, description)
+    if set(handler) != {"handler"} or handler.get("handler") != expected:
+        raise SystemExit(f"{description} must use the {expected} handler without a per-rule override")
+
+
+def require_enabled_handler(definitions: Mapping[str, object], name: str, description: str) -> None:
+    definition = mapping(definitions.get(name), description)
+    if definition.get("enabled") is not True:
+        raise SystemExit(f"{description} is disabled")
+
+
+rule_maps = [mapping(rule, "Oathkeeper access rule") for rule in parsed_rules]
+rule_ids = [rule.get("id") for rule in rule_maps]
 if (
-    len(rule_ids) != len(parsed_rules)
-    or not all(isinstance(rule_id, str) for rule_id in rule_ids)
-    or set(rule_ids) != expected_rule_ids
+    not all(isinstance(rule_id, str) and rule_id.strip() and rule_id == rule_id.strip() for rule_id in rule_ids)
     or len(set(rule_ids)) != len(rule_ids)
 ):
-    raise SystemExit("Oathkeeper rules must contain the complete unique reference rule inventory")
-rules_by_id = {rule["id"]: mapping(rule, "Oathkeeper access rule") for rule in parsed_rules}
-for rule in parsed_rules:
-    rule_map = mapping(rule, "Oathkeeper access rule")
-    upstream = rule_map.get("upstream")
-    if upstream is not None:
-        upstream_url = mapping(upstream, "Oathkeeper upstream").get("url")
-        if upstream_url != "http://fastapi-template:8000":
-            raise SystemExit("Oathkeeper upstream must use the private API service port")
-    for name, configured in (
-        ("authenticator", authenticators),
-        ("authorizer", authorizers),
-        ("mutator", mutators),
+    raise SystemExit("Oathkeeper rule IDs must be unique nonblank strings")
+
+rule_keys = {"id", "match", "upstream", "authenticators", "authorizer", "mutators", "errors"}
+all_handler_groups = (
+    ("authenticators", authenticators),
+    ("authorizer", authorizers),
+    ("mutators", mutators),
+)
+errors_config = mapping(oathkeeper_config.get("errors"), "Oathkeeper errors configuration")
+error_definitions = mapping(errors_config.get("handlers"), "Oathkeeper error handlers")
+public_seen: set[str] = set()
+protected_seen: set[str] = set()
+public_rules: list[Mapping[str, object]] = []
+admin_rules: list[Mapping[str, object]] = []
+metrics_rules: list[Mapping[str, object]] = []
+socket_rules: list[Mapping[str, object]] = []
+catch_all_rules: list[Mapping[str, object]] = []
+protected_rules: list[Mapping[str, object]] = []
+upstream_urls: list[str] = []
+supported_methods = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+every_method = supported_methods | {"OPTIONS", "HEAD"}
+
+for rule in rule_maps:
+    if not set(rule).issubset(rule_keys):
+        raise SystemExit("Oathkeeper access rule contains an unsupported per-rule override")
+    rule_match = mapping(rule.get("match"), "Oathkeeper rule match")
+    if set(rule_match) != {"url", "methods"}:
+        raise SystemExit("Oathkeeper rule match must contain only URL and methods")
+    match_url = rule_match.get("url")
+    methods_for_rule = rule_match.get("methods")
+    if not isinstance(match_url, str) or not isinstance(methods_for_rule, list):
+        raise SystemExit("Oathkeeper rule match URL and methods must be explicit")
+    if not all(isinstance(method, str) for method in methods_for_rule) or len(set(methods_for_rule)) != len(
+        methods_for_rule
     ):
-        if name == "authorizer":
-            authorizer = rule_map.get("authorizer")
-            handlers = [authorizer] if authorizer is not None else []
+        raise SystemExit("Oathkeeper rule methods must be unique strings")
+
+    if match_url in PUBLIC_RULE_URLS:
+        if methods_for_rule != ["GET"] or match_url in public_seen:
+            raise SystemExit("Oathkeeper public routes must be unique GET matches")
+        public_seen.add(match_url)
+        public_rules.append(rule)
+    elif match_url == ADMIN_RULE_URL:
+        if set(methods_for_rule) != every_method:
+            raise SystemExit("Oathkeeper administrative deny rule must cover every supported HTTP method")
+        admin_rules.append(rule)
+    elif match_url == METRICS_RULE_URL:
+        if set(methods_for_rule) != {"GET", "HEAD", "OPTIONS"}:
+            raise SystemExit("Oathkeeper metrics deny rule must cover every read method")
+        metrics_rules.append(rule)
+    elif match_url == SOCKET_RULE_URL:
+        if set(methods_for_rule) != {"GET", "POST"}:
+            raise SystemExit("Oathkeeper socket rule must cover polling and upgrade requests")
+        socket_rules.append(rule)
+        protected_rules.append(rule)
+    elif match_url == CATCH_ALL_RULE_URL:
+        if set(methods_for_rule) != every_method:
+            raise SystemExit("Oathkeeper protected rules must cover every supported HTTP method")
+        catch_all_rules.append(rule)
+        protected_rules.append(rule)
+    else:
+        prefixes = protected_prefixes(match_url)
+        if prefixes is None:
+            raise SystemExit("Oathkeeper rule contains an unrecognized or overly broad route match")
+        if not supported_methods <= set(methods_for_rule) <= every_method:
+            raise SystemExit("Oathkeeper protected rules must cover every supported HTTP method")
+        if protected_seen.intersection(prefixes):
+            raise SystemExit("Oathkeeper protected rules overlap on a route prefix")
+        protected_seen.update(prefixes)
+        protected_rules.append(rule)
+
+    for group_name, definitions in all_handler_groups:
+        if group_name == "authorizer":
+            references = [rule.get("authorizer")]
         else:
-            handlers = rule_map.get(f"{name}s")
-        if not isinstance(handlers, list):
-            raise SystemExit(f"Oathkeeper rule {name} handlers must be a list")
-        for handler in handlers:
-            handler_map = mapping(handler, f"Oathkeeper {name} handler")
-            key = handler_map.get("handler")
-            if not isinstance(key, str) or key not in configured:
-                raise SystemExit(f"Oathkeeper rule refers to an unknown {name} handler")
-            if mapping(configured[key], f"Oathkeeper {name} definition").get("enabled") is not True:
-                raise SystemExit(f"Oathkeeper {name} handler is disabled")
-protected_rules = {
-    "authenticated:api",
-    "authenticated:api-socket",
+            references = rule.get(group_name)
+        if not isinstance(references, list):
+            raise SystemExit(f"Oathkeeper rule {group_name} handlers must be a list")
+        for reference in references:
+            reference_map = mapping(reference, f"Oathkeeper {group_name} handler")
+            handler_name = reference_map.get("handler")
+            if not isinstance(handler_name, str):
+                raise SystemExit(f"Oathkeeper rule {group_name} handler name must be a string")
+            require_enabled_handler(definitions, handler_name, f"Oathkeeper {group_name} handler {handler_name}")
+
+    error_references = rule.get("errors", [])
+    if not isinstance(error_references, list):
+        raise SystemExit("Oathkeeper rule errors must be a list")
+    for error_reference in error_references:
+        error_handler = mapping(error_reference, "Oathkeeper rule error handler")
+        error_name = error_handler.get("handler")
+        if not isinstance(error_name, str) or set(error_handler) != {"handler"}:
+            raise SystemExit("Oathkeeper rule errors must not override handler configuration")
+        require_enabled_handler(error_definitions, error_name, f"Oathkeeper error handler {error_name}")
+
+    if match_url not in {ADMIN_RULE_URL, METRICS_RULE_URL}:
+        upstream = mapping(rule.get("upstream"), "Oathkeeper rule upstream")
+        if not set(upstream).issubset({"url", "preserve_host", "strip_path"}):
+            raise SystemExit("Oathkeeper upstream contains an unsupported per-rule override")
+        if upstream.get("preserve_host", False) is not False or upstream.get("strip_path", "") != "":
+            raise SystemExit("Oathkeeper upstream must preserve the reference host and path behavior")
+        upstream_urls.append(
+            validate_http_origin(upstream.get("url"), "Oathkeeper upstream URL", allow_root_path=True)
+        )
+
+if public_seen != PUBLIC_RULE_URLS or len(admin_rules) != 1 or not protected_rules:
+    raise SystemExit("Oathkeeper rules must cover public routes, deny admin, and protect application routes")
+if len(metrics_rules) != 1:
+    raise SystemExit("Oathkeeper metrics deny rule must stay enabled")
+# Either the catch-all with its socket rule, or prefix rules as the only protected rules.
+if catch_all_rules or socket_rules:
+    if len(catch_all_rules) != 1 or len(socket_rules) != 1 or protected_seen:
+        raise SystemExit("Oathkeeper catch-all must be paired with one socket rule and no prefix rules")
+elif not REQUIRED_PROTECTED_PREFIXES.issubset(protected_seen):
+    raise SystemExit("Oathkeeper protected rules must cover every required application prefix")
+
+blank_identity_headers = dict.fromkeys(
+    ("X-User-ID", "X-Email", "X-Name-First", "X-Name-Last", "X-User-Role", "X-Service-ID"), ""
+)
+
+
+def name_header(part: str) -> str:
+    return (
+        go_action("with .Extra.identity.traits.name")
+        + go_action(f"with .{part}")
+        + go_action("print .")
+        + go_action("end")
+        + go_action("end")
+    )
+
+
+session_identity_headers = blank_identity_headers | {
+    "X-User-ID": go_action("print .Subject"),
+    "X-Email": go_action("print .Extra.identity.traits.email"),
+    "X-Name-First": name_header("first"),
+    "X-Name-Last": name_header("last"),
 }
-for rule in parsed_rules:
-    rule_map = mapping(rule, "Oathkeeper access rule")
-    if rule_map.get("id") not in protected_rules:
-        continue
-    authorizer = mapping(rule_map.get("authorizer"), "Oathkeeper policy authorizer")
-    config = mapping(authorizer.get("config"), "Oathkeeper rule policy config")
-    payload = config.get("payload")
+
+for public_rule in public_rules:
+    public_authenticators = public_rule.get("authenticators")
+    if not isinstance(public_authenticators, list) or len(public_authenticators) != 1:
+        raise SystemExit("Public Oathkeeper rules must use only the noop authenticator")
+    require_simple_handler(public_authenticators[0], "noop", "Oathkeeper public authenticator")
+    require_simple_handler(public_rule.get("authorizer"), "allow", "Oathkeeper public authorizer")
+    public_mutators = public_rule.get("mutators")
+    if not isinstance(public_mutators, list) or len(public_mutators) != 1:
+        raise SystemExit("Public Oathkeeper rules must have one identity-clearing header mutator")
+    header_mutator = mapping(public_mutators[0], "Oathkeeper public header mutator")
+    if set(header_mutator) != {"handler", "config"} or header_mutator.get("handler") != "header":
+        raise SystemExit("Public Oathkeeper rules must use the header mutator without an override")
+    header_config = mapping(header_mutator.get("config"), "Oathkeeper public header config")
+    if set(header_config) != {"headers"}:
+        raise SystemExit("Public Oathkeeper header configuration must contain only identity headers")
+    headers = mapping(header_config.get("headers"), "Oathkeeper public header values")
+    if dict(headers) != blank_identity_headers:
+        raise SystemExit("Every public Oathkeeper rule must clear caller identity headers")
+    if "errors" in public_rule and public_rule["errors"] != [{"handler": "json"}]:
+        raise SystemExit("Public Oathkeeper rule errors must use the enabled JSON handler")
+
+for description, deny_rule in (("admin", admin_rules[0]), ("metrics", metrics_rules[0])):
+    if "upstream" in deny_rule:
+        raise SystemExit(f"Oathkeeper {description} deny rule must not forward to the application")
+    deny_authenticators = deny_rule.get("authenticators")
+    if not isinstance(deny_authenticators, list) or len(deny_authenticators) != 1:
+        raise SystemExit(f"Oathkeeper {description} deny rule must use only the noop authenticator")
+    require_simple_handler(deny_authenticators[0], "noop", f"Oathkeeper {description} authenticator")
+    require_simple_handler(deny_rule.get("authorizer"), "deny", f"Oathkeeper {description} authorizer")
+    deny_mutators = deny_rule.get("mutators")
+    if not isinstance(deny_mutators, list) or len(deny_mutators) != 1:
+        raise SystemExit(f"Oathkeeper {description} deny rule must use only the noop mutator")
+    require_simple_handler(deny_mutators[0], "noop", f"Oathkeeper {description} mutator")
+    if deny_rule.get("errors") != [{"handler": "json"}]:
+        raise SystemExit(f"Oathkeeper {description} deny rule must use the JSON error handler")
+
+policy_payloads: set[str] = set()
+for protected_rule in protected_rules:
+    protected_authenticators = protected_rule.get("authenticators")
+    if not isinstance(protected_authenticators, list) or len(protected_authenticators) != 1:
+        raise SystemExit("Oathkeeper protected rules must use only the Kratos cookie session")
+    require_simple_handler(protected_authenticators[0], "cookie_session", "Oathkeeper protected authenticator")
+    authorizer = mapping(protected_rule.get("authorizer"), "Oathkeeper protected authorizer")
+    if authorizer.get("handler") != "remote_json":
+        raise SystemExit("Oathkeeper protected authorizer must use the remote_json handler")
+    policy_config = mapping(authorizer.get("config"), "Oathkeeper rule policy config")
+    payload = policy_config.get("payload")
+    # The payload is the only setting a rule may set: the endpoint and token stay global.
     if (
-        authorizer.get("handler") != "remote_json"
+        set(authorizer) != {"handler", "config"}
+        or set(policy_config) != {"payload"}
         or not isinstance(payload, str)
         or f'"subject": {subject_json}' not in payload
         or '"service_id": "api"' not in payload
         or any(selector in payload for selector in ("X-Selected-Org", "X-User-ID", "X-Service-ID"))
     ):
         raise SystemExit("Protected Oathkeeper rules must bind verified subject to fixed api service")
-    if payload != mapping(
-        next(item for item in parsed_rules if item["id"] == "authenticated:api"),
-        "API Oathkeeper rule",
-    )["authorizer"]["config"]["payload"]:
-        raise SystemExit("Protected Oathkeeper rules must use one service policy payload")
-admin_rule = next(rule for rule in parsed_rules if rule["id"] == "admin:block-external")
-if mapping(admin_rule.get("authorizer"), "Oathkeeper admin authorizer").get("handler") != "deny":
-    raise SystemExit("Oathkeeper administrative deny rule must stay enabled")
-metrics_rule = next(rule for rule in parsed_rules if rule["id"] == "internal:block-metrics")
-if mapping(metrics_rule.get("authorizer"), "Oathkeeper metrics authorizer").get("handler") != "deny":
-    raise SystemExit("Oathkeeper metrics deny rule must stay enabled")
-if "upstream" in admin_rule:
-    raise SystemExit("Oathkeeper administrative deny rule must not forward to the application")
-admin_match = mapping(admin_rule.get("match"), "Oathkeeper admin match")
-if admin_match.get("url") != "http://<[^/]+>/_admin<(/.*)?>" or admin_match.get("methods") != [
-    "GET",
-    "POST",
-    "PUT",
-    "PATCH",
-    "DELETE",
-    "OPTIONS",
-    "HEAD",
-]:
-    raise SystemExit("Oathkeeper must deny every administrative HTTP method on the private callback paths")
-for rule_id in ("public:health", "public:ping", "public:docs", "public:openapi"):
-    public_rule = rules_by_id[rule_id]
-    public_mutators = public_rule.get("mutators")
-    if not isinstance(public_mutators, list):
-        raise SystemExit("Public Oathkeeper rules must have a header mutator")
-    header_mutator = next(
-        (
-            mapping(item, "Oathkeeper public mutator")
-            for item in public_mutators
-            if isinstance(item, Mapping) and item.get("handler") == "header"
-        ),
-        None,
-    )
-    if header_mutator is None:
-        raise SystemExit("Public Oathkeeper rules must clear caller identity headers")
-    header_config = mapping(header_mutator.get("config"), "Oathkeeper public header config")
-    headers = mapping(header_config.get("headers"), "Oathkeeper public header values")
-    if headers.get("X-User-ID") != "" or headers.get("X-Email") != "":
-        raise SystemExit("Every public Oathkeeper rule must clear caller identity headers")
-# Deny by default: the catch-all owns every path that no other rule names.
-protected_url = r"http://<[^/]+>/<(?!(?:health$|ping$|openapi\.json$|(?:docs|metrics|_admin|ws/socket\.io)(?:/|$))).*>"
-if mapping(rules_by_id["authenticated:api"].get("match"), "Oathkeeper protected match").get("url") != protected_url:
-    raise SystemExit("Oathkeeper protected rule must cover every path not owned by another rule")
-for rule_id in ("authenticated:api", "authenticated:api-socket"):
-    protected_rule = rules_by_id[rule_id]
-    protected_authenticators = protected_rule.get("authenticators")
+    policy_payloads.add(payload)
     protected_mutators = protected_rule.get("mutators")
-    if (
-        not isinstance(protected_authenticators, list)
-        or [mapping(item, "Oathkeeper protected authenticator").get("handler") for item in protected_authenticators]
-        != ["cookie_session"]
-    ):
-        raise SystemExit("Oathkeeper protected rules must authenticate with the Kratos session cookie")
-    if (
-        not isinstance(protected_mutators, list)
-        or [mapping(item, "Oathkeeper protected mutator").get("handler") for item in protected_mutators]
-        != ["id_token", "header"]
-    ):
-        raise SystemExit("Oathkeeper protected rules must issue the bearer JWT and replace identity headers")
+    if not isinstance(protected_mutators, list) or len(protected_mutators) != 2:
+        raise SystemExit("Oathkeeper protected rules must issue and then sanitize identity")
+    require_simple_handler(protected_mutators[0], "id_token", "Oathkeeper protected token mutator")
     protected_header = mapping(protected_mutators[1], "Oathkeeper protected header mutator")
+    if set(protected_header) != {"handler", "config"} or protected_header.get("handler") != "header":
+        raise SystemExit("Oathkeeper protected rules must replace identity headers")
     protected_header_config = mapping(protected_header.get("config"), "Oathkeeper protected header config")
+    if set(protected_header_config) != {"headers"}:
+        raise SystemExit("Oathkeeper protected header configuration must contain only identity headers")
     protected_headers = mapping(protected_header_config.get("headers"), "Oathkeeper protected header values")
-    if (
-        protected_headers.get("X-User-ID") != go_action("print .Subject")
-        or protected_headers.get("X-Email") != go_action("print .Extra.identity.traits.email")
-        or protected_headers.get("X-User-Role") != ""
-        or protected_headers.get("X-Service-ID") != ""
-    ):
+    if dict(protected_headers) != session_identity_headers:
         raise SystemExit("Oathkeeper protected rules must replace identity headers from the Kratos session")
+    if protected_rule.get("errors") != [{"handler": "json"}]:
+        raise SystemExit("Oathkeeper protected rules must use the JSON error handler")
+
+if len(policy_payloads) != 1:
+    raise SystemExit("Protected Oathkeeper rules must use one service policy payload")
+
+reference_inputs = (
+    public_base_url == REFERENCE_PUBLIC_BASE_URL
+    and admin_base_url == REFERENCE_ADMIN_BASE_URL
+    and webhook_url == REFERENCE_WEBHOOK_URL
+    and session_url == REFERENCE_SESSION_URL
+    and policy_url == REFERENCE_POLICY_URL
+    and smtp_uri == REFERENCE_SMTP_URI
+    and cookie.get("same_site") == "Lax"
+    and "domain" not in cookie
+    and "secure" not in cookie
+    and all(upstream_url == REFERENCE_UPSTREAM_URL for upstream_url in upstream_urls)
+)
+if options.reference and not reference_inputs:
+    raise SystemExit("--reference requires the isolated Compose service addresses and local cookie policy")
 
 postgres_data = load_config_map(root / "k8s/postgres-init-configmap.yaml", "postgres-init")
 postgres_init = postgres_data.get("init.sql")
@@ -489,16 +749,21 @@ if not isinstance(postgres_init, str) or "CREATE DATABASE kratos" not in postgre
 kratos_config = dict(kratos_config)
 serve = dict(serve)
 public = dict(public)
-# localhost, not 127.0.0.1: browser cookies must be same-site with the UI origin.
-public["base_url"] = f"http://localhost:{port}/"
+if public_base_url == REFERENCE_PUBLIC_BASE_URL:
+    # localhost, not 127.0.0.1: browser cookies must be same-site with the UI origin.
+    public["base_url"] = f"http://localhost:{port}/"
 serve["public"] = public
-admin = mapping(serve.get("admin"), "Kratos admin serve configuration")
-serve["admin"] = {**admin, "base_url": "http://kratos:4434"}
+if admin_base_url == REFERENCE_ADMIN_BASE_URL:
+    admin = {**admin, "base_url": "http://kratos:4434"}
+serve["admin"] = admin
 kratos_config["serve"] = serve
 password_methods = mapping(selfservice.get("methods"), "Kratos methods")
 password_method = mapping(password_methods.get("password"), "Kratos password method")
 password_config = dict(mapping(password_method.get("config", {}), "Kratos password config"))
-password_config["haveibeenpwned_enabled"] = False
+if "haveibeenpwned_enabled" in password_config and not isinstance(password_config["haveibeenpwned_enabled"], bool):
+    raise SystemExit("Kratos password breach-check setting must be a boolean")
+if reference_inputs and "haveibeenpwned_enabled" not in password_config:
+    password_config["haveibeenpwned_enabled"] = False
 password_method = {**password_method, "config": password_config}
 selfservice = dict(selfservice)
 selfservice["methods"] = {**password_methods, "password": password_method}
@@ -522,6 +787,14 @@ if "ports" in app_service or "ports" in oathkeeper_service:
     raise SystemExit("The application and Oathkeeper proxy must remain private to the Compose network")
 if app_environment.get("PROJECT_SLUG") != packages[0].name:
     raise SystemExit("Compose PROJECT_SLUG must name the application package")
+if (
+    app_environment.get("TRUST_GATEWAY_IDENTITY_HEADERS") != "true"
+    or app_environment.get("OATHKEEPER_JWKS_URL") != "http://oathkeeper:4456/.well-known/jwks.json"
+    or app_environment.get("OATHKEEPER_ISSUER") != "http://oathkeeper:4456/"
+    or app_environment.get("OATHKEEPER_AUDIENCE") != "api"
+):
+    raise SystemExit("The private reference app must opt into gateway identity and JWT trust")
+
 if app_environment.get("KRATOS_ADMIN_URL") != "http://kratos:4434":
     raise SystemExit("Compose must configure the private Kratos admin origin")
 if app_environment.get("GATEWAY_POLICY_TOKEN") != "${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}":
@@ -531,13 +804,6 @@ if mapping(compose_secrets.get("oathkeeper-runtime-config"), "Oathkeeper runtime
     "environment"
 ) != "OATHKEEPER_RUNTIME_CONFIG":
     raise SystemExit("Oathkeeper runtime config must be an environment-backed secret")
-if (
-    app_environment.get("TRUST_GATEWAY_IDENTITY_HEADERS") != "true"
-    or app_environment.get("OATHKEEPER_JWKS_URL") != "http://oathkeeper:4456/.well-known/jwks.json"
-    or app_environment.get("OATHKEEPER_ISSUER") != "http://oathkeeper:4456/"
-    or app_environment.get("OATHKEEPER_AUDIENCE") != "api"
-):
-    raise SystemExit("The private reference app must opt into gateway identity and JWT trust")
 
 write_output(config_dir / "kratos.yaml", yaml.safe_dump(kratos_config, sort_keys=False))
 write_output(config_dir / "kratos.json", json.dumps(kratos_config, indent=2) + "\n")
@@ -565,5 +831,5 @@ if configuration.count(placeholder) != 1:
 print(configuration.replace(placeholder, token), end="")
 PY
 )"
-  exec docker compose -f "$PROJECT_ROOT/compose.kratos.yaml" "$@"
+  exec docker compose -f "$PROJECT_ROOT/compose.kratos.yaml" "${COMPOSE_ARGS[@]}"
 fi

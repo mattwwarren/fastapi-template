@@ -142,6 +142,10 @@ stack publishes only Kratos on a loopback port; Postgres, the application,
 Kratos admin API, Oathkeeper, and Mailpit stay on the private Compose network.
 It does not configure a production deployment.
 
+For existing Ory projects, changing `CORS_ALLOWED_ORIGINS` updates FastAPI and
+the Socket.IO fallback only. Update the Kratos browser allowlist separately in
+`k8s/kratos-config.yaml`; see the deployment guide for the full procedure.
+
 Set runtime values before starting Compose. `POSTGRES_USER` and
 `POSTGRES_PASSWORD` must use RFC 3986 unreserved characters because Compose
 derives both database DSNs from them. `SECRETS_COOKIE` must contain at least
@@ -158,7 +162,7 @@ export SECRETS_COOKIE='<random local cookie key of at least 32 characters>'
 export SECRETS_CIPHER='<exactly 32 characters>'
 export GATEWAY_POLICY_TOKEN='<random policy caller secret of at least 32 characters>'
 export OATHKEEPER_JWKS='<private JWK set supplied through a secret manager>'
-./scripts/prepare-kratos.sh
+./scripts/prepare-kratos.sh --reference
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --build --detach
 ```
 

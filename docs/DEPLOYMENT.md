@@ -70,12 +70,76 @@ over the values in `kratos.yaml`:
   `no-reply@example.invalid`.
 - `DSN`, `SECRETS_COOKIE` and `SECRETS_CIPHER`: from your secret manager.
 
-Kratos serves plain HTTP inside the network; terminate TLS at your ingress or
-reverse proxy. UI URLs and allowed origins come from the `cors_origins` answer.
-The Oathkeeper config and rules address `kratos:4433` and
-`fastapi-template:8000`, which are Compose service names: edit those ConfigMap
-values to match your Services. Mount the private JWKS from a secret at
+Kratos serves plain HTTP inside the network; terminate browser-facing TLS at
+your ingress or reverse proxy. UI URLs and allowed origins come from the
+`cors_origins` answer. For a deployment, edit the ConfigMap data before running
+`./scripts/prepare-kratos.sh` without `--reference`. `--run` starts the local
+stack and always applies `--reference`.
+
+The script stops unless these five variables are set in its environment:
+
+- `POSTGRES_USER` and `POSTGRES_PASSWORD`: only RFC 3986 unreserved characters
+  (letters, digits, `.`, `_`, `~`, `-`).
+- `SECRETS_COOKIE`: at least 32 characters.
+- `SECRETS_CIPHER`: exactly 32 characters.
+- `OATHKEEPER_JWKS`: a JSON object whose `keys` list holds at least one private
+  signing key (a key with a `d` member).
+
+It checks these values and does not write them into the prepared files. Output
+goes to `build/kratos/`, or to `KRATOS_CONFIG_DIR` when set (an absolute path,
+or one starting with `./` or `../`).
+
+Edit these keys first:
+
+- In `k8s/kratos-config.yaml`, set `data.kratos.yaml.serve.public.base_url` to
+  the public Kratos HTTPS origin and `data.kratos.yaml.serve.admin.base_url` to
+  the private admin service. For example:
+  `https://identity.example.org/` and `https://kratos-admin.auth.svc:9444`.
+- In `k8s/oathkeeper-config.yaml`, set
+  `data.config.yaml.authenticators.cookie_session.config.check_session_url`
+  to the private Kratos service, retaining `/sessions/whoami`, such as
+  `http://identity.auth.svc:8443/sessions/whoami`. Set
+  `data.config.yaml.authorizers.remote_json.config.remote` to the private app
+  service and retain `/_admin/internal/check-service`, such as
+  `http://api.apps.svc:8080/_admin/internal/check-service`.
+- In `k8s/oathkeeper-rules.yaml`, set `data.access-rules.yaml[].upstream.url`
+  on every public and protected rule to the private app origin, such as
+  `http://api.apps.svc:8080`. The administrative deny rule has no upstream.
+- In `k8s/kratos-config.yaml`, set the registration hook at
+  `data.kratos.yaml.selfservice.flows.registration.after.password.hooks` to
+  `POST` `/_admin/webhooks/kratos/registration` on the private app service,
+  such as `https://api.apps.svc:8443/_admin/webhooks/kratos/registration`.
+- In `k8s/kratos-config.yaml`, set
+  `data.kratos.yaml.courier.smtp.connection_uri`, replacing the Mailpit URI, to
+  a credential-free SMTP relay URI that uses
+  TLS, for example `smtp://smtp.auth.svc:587` for STARTTLS or
+  `smtps://smtp.auth.svc:465` for implicit TLS. Keep relay credentials in the
+  runtime secret input; do not disable STARTTLS outside the local Mailpit URI.
+
+The preparation check rejects malformed URLs, unexpected callback paths,
+missing route coverage, protected rules that reach public, admin or metrics
+paths, and identity-header bypasses. It checks configuration only; it does not prove that private routes, DNS, certificates,
+or TLS work in the deployed network. Verify those from the Oathkeeper and
+Kratos network boundary. Keep the deployed Oathkeeper issuer and audience
+aligned with the FastAPI verifier, and mount the private JWKS from a secret at
 `/run/secrets/jwks.json`.
+
+For an existing Ory project, changing `CORS_ALLOWED_ORIGINS` in `.env` updates
+FastAPI where that environment is loaded and the Socket.IO fallback. It does
+not update the Kratos browser allowlist in `k8s/kratos-config.yaml`: keep
+`serve.public.cors.allowed_origins` and `selfservice.allowed_return_urls`
+aligned. When the first origin changes, also update
+`selfservice.default_browser_return_url`, the `error`, `settings`, `recovery`,
+`verification`, `login`, and `registration` `ui_url` values, and the logout
+`default_browser_return_url`. Run preparation again and roll out the updated
+Kratos ConfigMap.
+
+The isolated Compose reference stack reads the same `k8s/` ConfigMaps as your
+deployment. After you edit them in place, `--reference` and
+`./scripts/test-kratos.sh` fail by design, and preparing without the flag would
+start local Compose against your deployed addresses. Keep deployment edits on a
+separate branch or copy, do not start `compose.kratos.yaml` from edited
+ConfigMaps, and never point `scripts/test-kratos.sh` at deployed services.
 
 Before an existing deployment migration:
 
