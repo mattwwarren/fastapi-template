@@ -441,6 +441,30 @@ header dependency returns anonymous only when all three identity headers are
 absent. It remains distinct from `AuthMiddleware`, which is opt-in and does
 not activate globally.
 
+Gateway header trust is disabled by default with
+`TRUST_GATEWAY_IDENTITY_HEADERS=false`. Enabling it is safe only when the
+application is reachable through a private gateway that replaces caller
+`X-User-ID` and `X-Email` values. Ordinary generated apps must remain off unless
+their own ingress enforces that boundary.
+
+Gateway authentication establishes identity only. The selected organization
+remains a caller choice and is checked against the mapped application user
+before the request reaches the API. `GET /users` and `GET /users/{id}` are not
+scoped to the caller or the selected organization. Roll out the private
+sanitizing gateway before enabling app trust. For rollback, disable
+`TRUST_GATEWAY_IDENTITY_HEADERS` before reverting the gateway rules.
+
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+The Ory reference Compose app opts in because its Oathkeeper proxy and app share
+a private network. The Oathkeeper rules replace client identity, role and
+service headers on every route with an upstream, deny `/_admin` and `/metrics`,
+and require a Kratos session and a service policy decision on every path that no
+public or deny rule names. The gateway reads no organization selector: the
+application checks `X-Selected-Org` against membership. The generated-stack live
+check uses real Kratos sessions against pinned Oathkeeper v26.2.0 and checks
+the values that arrive at the upstream app.
+<!-- COPIER:PROFILE-ORY-END -->
+
 Ory is the first-party authentication path for the self-hosted stack. The
 browser keeps its Kratos session cookie; Oathkeeper's `authenticated:api` rule
 validates it with the `cookie_session` authenticator, then its `id_token`

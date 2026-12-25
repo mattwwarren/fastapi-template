@@ -69,6 +69,7 @@ LOGGER = logging.getLogger(__name__)
 AUTHORIZATION_HEADER = "Authorization"
 BEARER_PREFIX = "Bearer "
 TRUSTED_HEADER_SOURCE = "trusted_headers"
+UNTRUSTED_GATEWAY_HEADERS_DETAIL = "Identity headers are not trusted"
 TOKEN_EXPIRY_LEEWAY_SECONDS = 10
 SUCCESSFUL_HTTP_STATUS = 200
 JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour cache for JWKS
@@ -1362,9 +1363,32 @@ def _parse_user_headers(
     return user_id, x_email, organization_id
 
 
+def require_gateway_identity_headers(request: Request) -> Settings:
+    """Require this application to opt in before accepting gateway headers."""
+    configuration = injected_settings(request, None)
+    if configuration is None or not configuration.trust_gateway_identity_headers:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=UNTRUSTED_GATEWAY_HEADERS_DETAIL,
+        )
+    return configuration
+
+
+def _parse_trusted_user_headers(
+    request: Request,
+    x_user_id: Annotated[str | None, Header()] = None,
+    x_email: Annotated[str | None, Header()] = None,
+    x_selected_org: Annotated[str | None, Header()] = None,
+) -> tuple[UUID, str, UUID | None]:
+    """Check the app-local trust switch before parsing any supplied identity value."""
+    if x_user_id is not None or x_email is not None or x_selected_org is not None:
+        require_gateway_identity_headers(request)
+    return _parse_user_headers(x_user_id, x_email, x_selected_org)
+
+
 async def get_user_from_headers(
     request: Request,
-    parsed_headers: Annotated[tuple[UUID, str, UUID | None], Depends(_parse_user_headers)],
+    parsed_headers: Annotated[tuple[UUID, str, UUID | None], Depends(_parse_trusted_user_headers)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> CurrentUser:
     """Extract user from Oathkeeper headers with organization membership validation.
@@ -1396,6 +1420,7 @@ async def get_user_from_headers(
         HTTPException: 401 if the identity is unmapped, 403 if the user is not
             a member of a selected organization or selectors conflict
     """
+    require_gateway_identity_headers(request)
     subject_id, email, selected_org_id = parsed_headers
     middleware_user: CurrentUser | None = getattr(request.state, "user", None)
     injected = injected_settings(request, None)
@@ -1492,6 +1517,7 @@ async def get_user_from_headers_optional(
     if x_user_id is None and x_email is None and x_selected_org is None:
         return None
 
+    require_gateway_identity_headers(request)
     parsed_headers = _parse_user_headers(x_user_id, x_email, x_selected_org)
     return await get_user_from_headers(request, parsed_headers, session)
 

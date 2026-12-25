@@ -112,6 +112,15 @@ services:
   kratos:
     environment:
       SELFSERVICE_FLOWS_REGISTRATION_ENABLED: "true"
+  fastapi-template:
+    command:
+      - /app/.venv/bin/uvicorn
+      - scripts.ory_flows:observed_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
 YAML
   compose+=(--file "$compose_override")
 }
@@ -119,9 +128,16 @@ YAML
 run_helper() {
   local mode="$1"
   local expected="${2:-}"
+  local mappings="${3:-}"
   local helper_command=("${compose[@]}" exec -T -e "ORY_TEST_PREFIX=$registration_prefix")
   if [[ -n "$expected" ]]; then
     helper_command+=(-e "ORY_EXPECTED_IDENTITIES=$expected")
+  fi
+  if [[ -n "$mappings" ]]; then
+    helper_command+=(-e "ORY_EXPECTED_MAPPINGS=$mappings")
+  fi
+  if [[ "$mode" == gateway ]]; then
+    helper_command+=(-e "ORY_OPERATOR_DATABASE_URL=$operator_database_url")
   fi
   if [[ "$mode" == policy-contract ]]; then
     "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_policy_flows.py
@@ -260,6 +276,25 @@ assert_empty_rules_fail_gate() {
   wait_until_ready >/dev/null
 }
 
+# One disposable personal operator login, granted as docs/DEPLOYMENT.md describes.
+provision_gateway_operator() {
+  local login password
+  login="gateway_op_$(python3 -c 'import uuid; print(uuid.uuid4().hex, end="")')"
+  password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
+  export ORY_OPERATOR_PASSWORD="$password"
+  "${compose[@]}" exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d app >/dev/null <<SQL
+CREATE ROLE gateway_policy_operators NOLOGIN;
+CREATE ROLE $login LOGIN PASSWORD '$password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+GRANT CONNECT ON DATABASE app TO $login;
+GRANT USAGE ON SCHEMA public TO $login;
+GRANT SELECT, INSERT, UPDATE ON TABLE
+  activity_log, app_user, gateway_subject, gateway_service, gateway_deny, gateway_remote_intent TO $login;
+GRANT DELETE ON TABLE gateway_subject TO $login;
+GRANT gateway_policy_operators TO $login;
+SQL
+  operator_database_url="postgresql+psycopg://$login:$password@postgres:5432/app"
+}
+
 app_user_count() {
   "${compose[@]}" exec -T postgres psql -X -qAt -U "$POSTGRES_USER" -d app \
     -c 'SELECT count(*) FROM app_user;'
@@ -281,6 +316,7 @@ identity_database_record() {
     'user_count', count(DISTINCT u.id),
     'owner_membership_count', count(DISTINCT m.id),
     'organization_count', count(DISTINCT o.id),
+    'kratos_identity_id', :'identity_id'::uuid,
     'user_name', min(u.name),
     'mapping', COALESCE(json_agg(DISTINCT jsonb_build_object(
       'user_id', u.id,
@@ -344,7 +380,8 @@ database_snapshot() {
 
 assert_no_secret_artifacts() {
   local helper_outputs
-  helper_outputs="${shared_result:-}${shared_restart:-}${duplicate_result:-}${registration_result:-}${registration_restart_result:-}"
+  helper_outputs="${shared_result:-}${shared_restart:-}${duplicate_result:-}"
+  helper_outputs+="${registration_result:-}${gateway_result:-}${registration_restart_result:-}"
   CHECK_ORY_OUTPUTS="$helper_outputs" python3 - "$PROJECT_ROOT" "$config_dir" <<'PY'
 import os
 import sys
@@ -357,6 +394,7 @@ canaries = [
     os.environ.get("GATEWAY_POLICY_TOKEN", ""),
     os.environ.get("TEST_LOGIN_PASSWORD", ""),
     os.environ.get("OATHKEEPER_JWKS", ""),
+    os.environ.get("ORY_OPERATOR_PASSWORD", ""),
 ]
 canaries = [value.encode() for value in canaries if value]
 outputs = os.environ.get("CHECK_ORY_OUTPUTS", "").encode()
@@ -429,6 +467,8 @@ registration_result="$(run_helper registration)"
 registration_identities="$(jq -ce '.identities' <<< "$registration_result")"
 assert_registration_rows "$registration_identities"
 registration_database_before="$(database_snapshot "$registration_identities")"
+provision_gateway_operator
+gateway_result="$(run_helper gateway "$registration_identities" "$registration_database_before")"
 compose_restart
 registration_restart_result="$(run_helper registration-restart "$registration_identities")"
 [[ "$(jq -ce '.identities' <<< "$registration_restart_result")" == "$registration_identities" ]] || {

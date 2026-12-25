@@ -78,7 +78,8 @@ async def tenants(tenant_factory: TenantFactory, session: AsyncSession) -> Tenan
 
 @pytest.fixture
 async def gateway_client(app: FastAPI) -> AsyncGenerator[AsyncClient]:
-    """The application exactly as built, with no test identity injection."""
+    """The application as built, trusting its gateway, with no test identity injection."""
+    app.state.settings = app.state.settings.model_copy(update={"trust_gateway_identity_headers": True})
     installed: list[object] = [middleware.cls for middleware in app.user_middleware]
     assert AuthMiddleware not in installed
     assert TenantIsolationMiddleware not in installed

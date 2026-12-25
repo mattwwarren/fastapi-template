@@ -121,6 +121,36 @@ for local development.
 
    .. COPIER:PROFILE-INTEGRATION-BEGIN
 
+   ``TRUST_GATEWAY_IDENTITY_HEADERS`` is a separate opt-in and defaults to
+   ``false``. Enable it only when a private gateway removes caller-supplied
+   ``X-User-ID`` and ``X-Email`` and injects the authenticated session values.
+   Leave it false for direct application ingress. Gateway headers check
+   identity and selection only: ``GET /users`` and ``GET /users/{id}`` return
+   every user to any signed-in caller. Deploy the private sanitizing gateway
+   before enabling the flag. For rollback, disable
+   ``TRUST_GATEWAY_IDENTITY_HEADERS`` before reverting gateway rules.
+
+   .. COPIER:PROFILE-ORY-BEGIN
+
+   The Ory reference Compose app enables it because the application is private
+   to the Compose network. Oathkeeper replaces client identity, role and
+   service headers, denies ``/_admin`` and ``/metrics``, and requires a Kratos
+   session, a service policy decision and a signed bearer token on every path
+   that no public or deny rule names. ``X-Selected-Org`` is a caller-selected
+   selector; the application checks membership against the mapped user.
+
+   A new router is protected without a rule change. A new public or deny rule
+   must also be excluded from the ``authenticated:api`` rule in
+   ``k8s/oathkeeper-rules.yaml``. ``./scripts/test-kratos.sh`` exercises these
+   boundaries against pinned Oathkeeper v26.2.0 using real Kratos sessions and
+   upstream header observation.
+
+   .. COPIER:PROFILE-ORY-END
+
+   .. COPIER:PROFILE-INTEGRATION-END
+
+   .. COPIER:PROFILE-INTEGRATION-BEGIN
+
    Browser Socket.IO clients send the Ory session cookie
    to Oathkeeper; FastAPI verifies the forwarded bearer JWT and requires
    ``auth: { org_id }`` in the Socket.IO handshake. The selected organization

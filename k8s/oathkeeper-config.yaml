@@ -22,6 +22,8 @@ data:
         config:
           check_session_url: http://kratos:4433/sessions/whoami
           preserve_path: true
+          preserve_query: true
+          force_method: GET
           extra_from: "@this"
           subject_from: "identity.id"
           only:
@@ -58,22 +60,16 @@ data:
           ttl: 300s
           claims: |
             {
+              "sub": {{ print .Subject | toJson }},
               "aud": ["api"],
-              "sub": {{ printf "%q" .Subject }},
-              "email": {{ printf "%q" .Extra.identity.traits.email }},
+              "email": {{ print .Extra.identity.traits.email | toJson }},
               "name": {{ with .Extra.identity.traits.name }}{{ if and .first .last }}{{ printf "%s %s" .first .last | toJson }}{{ else if .first }}{{ .first | toJson }}{{ else }}""{{ end }}{{ else }}""{{ end }}
             }
 
       header:
         enabled: true
         config:
-          headers:
-            X-User-ID: "{{ print .Subject }}"
-            X-Email: "{{ print .Extra.identity.traits.email }}"
-            X-Name-First: "{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}"
-            X-Name-Last: "{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}"
-            X-User-Role: ""
-            X-Service-ID: ""
+          headers: {}
 
       noop:
         enabled: true

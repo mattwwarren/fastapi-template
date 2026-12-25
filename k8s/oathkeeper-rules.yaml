@@ -5,7 +5,7 @@ metadata:
   # namespace managed by DevSpace
 data:
   access-rules.yaml: |
-    # Public endpoints (no auth required)
+    # Public endpoints replace any caller-supplied identity values with blanks.
     - id: "public:health"
       upstream:
         url: "http://fastapi-template:8000"
@@ -18,7 +18,15 @@ data:
       authorizer:
         handler: allow
       mutators:
-        - handler: noop
+        - handler: header
+          config:
+            headers:
+              X-User-ID: ""
+              X-Email: ""
+              X-Name-First: ""
+              X-Name-Last: ""
+              X-User-Role: ""
+              X-Service-ID: ""
 
     - id: "public:ping"
       upstream:
@@ -32,7 +40,15 @@ data:
       authorizer:
         handler: allow
       mutators:
-        - handler: noop
+        - handler: header
+          config:
+            headers:
+              X-User-ID: ""
+              X-Email: ""
+              X-Name-First: ""
+              X-Name-Last: ""
+              X-User-Role: ""
+              X-Service-ID: ""
 
     - id: "public:docs"
       upstream:
@@ -46,7 +62,15 @@ data:
       authorizer:
         handler: allow
       mutators:
-        - handler: noop
+        - handler: header
+          config:
+            headers:
+              X-User-ID: ""
+              X-Email: ""
+              X-Name-First: ""
+              X-Name-Last: ""
+              X-User-Role: ""
+              X-Service-ID: ""
 
     - id: "public:openapi"
       upstream:
@@ -60,11 +84,17 @@ data:
       authorizer:
         handler: allow
       mutators:
-        - handler: noop
+        - handler: header
+          config:
+            headers:
+              X-User-ID: ""
+              X-Email: ""
+              X-Name-First: ""
+              X-Name-Last: ""
+              X-User-Role: ""
+              X-Service-ID: ""
 
-    # Block external access to /_admin (internal-only endpoints)
-    # These endpoints are only accessible from within the cluster
-    # External requests are blocked with 403 Forbidden
+    # Internal endpoints have no upstream and are always denied at the gateway.
     - id: "admin:block-external"
       match:
         url: "http://<[^/]+>/_admin<(/.*)?>"
@@ -117,12 +147,20 @@ data:
         config:
           payload: |
             {
-              "subject": {{ printf "%q" .Subject }},
+              "subject": {{ print .Subject | toJson }},
               "service_id": "api"
             }
       mutators:
         - handler: id_token
         - handler: header
+          config:
+            headers:
+              X-User-ID: "{{ print .Subject }}"
+              X-Email: "{{ print .Extra.identity.traits.email }}"
+              X-Name-First: "{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}"
+              X-Name-Last: "{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}"
+              X-User-Role: ""
+              X-Service-ID: ""
       errors:
         - handler: json
 
@@ -149,11 +187,19 @@ data:
         config:
           payload: |
             {
-              "subject": {{ printf "%q" .Subject }},
+              "subject": {{ print .Subject | toJson }},
               "service_id": "api"
             }
       mutators:
         - handler: id_token
         - handler: header
+          config:
+            headers:
+              X-User-ID: "{{ print .Subject }}"
+              X-Email: "{{ print .Extra.identity.traits.email }}"
+              X-Name-First: "{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}"
+              X-Name-Last: "{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}"
+              X-User-Role: ""
+              X-Service-ID: ""
       errors:
         - handler: json

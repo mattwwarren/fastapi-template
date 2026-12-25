@@ -37,6 +37,7 @@ services:
       PROJECT_SLUG: fastapi_template
       KRATOS_ADMIN_URL: http://kratos:4434
       GATEWAY_POLICY_TOKEN: ${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}
+      TRUST_GATEWAY_IDENTITY_HEADERS: "true"
       OATHKEEPER_JWKS_URL: http://oathkeeper:4456/.well-known/jwks.json
       OATHKEEPER_ISSUER: http://oathkeeper:4456/
       OATHKEEPER_AUDIENCE: api

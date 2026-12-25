@@ -13,13 +13,12 @@ import re
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, EmailStr, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
-from fastapi_template.core.config import settings
 from fastapi_template.db.session import get_session
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
@@ -27,7 +26,6 @@ from fastapi_template.models.user import User
 
 # COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.services.gateway_policy import check_service_access
-from fastapi_template.services.identity_service import IdentityResolver
 
 # COPIER:PROFILE-ORY-END
 
@@ -122,58 +120,6 @@ async def check_service(
 
 
 # COPIER:PROFILE-ORY-END
-
-
-@router.get("/check-org-membership")
-async def check_org_membership(
-    x_user_id: Annotated[str, Header()],
-    x_selected_org: Annotated[str, Header()],
-    session: Annotated[AsyncSession, Depends(get_session)],
-) -> dict[str, bool]:
-    """Validate organization membership for Ory Oathkeeper authorizer.
-
-    SECURITY: This endpoint MUST be blocked from external access via Traefik.
-    Only Ory Oathkeeper (internal cluster traffic) should reach this.
-
-    Ory Oathkeeper calls this endpoint to validate org membership before issuing JWT.
-    If this returns 403, Ory Oathkeeper will not generate a JWT and the request fails.
-
-    Args:
-        x_user_id: User UUID from X-User-ID header (Kratos identity ID)
-        x_selected_org: Organization UUID from X-Selected-Org header
-        session: Database session
-
-    Returns:
-        {"allowed": True} if user is a member of the organization
-
-    Raises:
-        HTTPException: 400 if UUIDs are invalid format
-        HTTPException: 401 if the Kratos identity is unmapped; 403 if user is not a member
-    """
-    try:
-        user_id = UUID(x_user_id)
-        org_id = UUID(x_selected_org)
-    except ValueError as err:
-        error_msg = "Invalid UUID format in headers"
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=error_msg,
-        ) from err
-
-    resolver = IdentityResolver()
-    application_user_id = await resolver.resolve_kratos(session, str(user_id), settings.oathkeeper_issuer)
-    if application_user_id is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unknown user identity")
-
-    role = await resolver.membership_role(session, application_user_id, org_id)
-    if role is None:
-        error_msg = f"User {application_user_id} is not a member of organization {org_id}"
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=error_msg,
-        )
-
-    return {"allowed": True}
 
 
 class KratosIdentityTraits(BaseModel):

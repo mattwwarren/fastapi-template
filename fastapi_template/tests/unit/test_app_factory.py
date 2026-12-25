@@ -124,7 +124,7 @@ def test_factory_keeps_the_export_and_instances_independent(
     first_paths = first.openapi()["paths"]
     assert "/health" in first_paths
     # COPIER:PROFILE-ORY-BEGIN
-    assert any(path.startswith("/_admin/internal") for path in first_paths)
+    assert first.url_path_for("check_service") == "/_admin/internal/check-service"
     assert "/_admin/webhooks/kratos/registration" in first_paths
     # COPIER:PROFILE-ORY-END
     # COPIER:PROFILE-DEMO-BEGIN

@@ -60,14 +60,10 @@ def _loaded_policy_payloads() -> list[tuple[str, str]]:
     payload: object = response.json()
     if not isinstance(payload, list):
         fail("Oathkeeper policy rule inventory was malformed")
-    result = [
-        parsed
-        for rule in cast(list[object], payload)
-        if (parsed := _policy_rule_payload(rule)) is not None
-    ]
+    result = [parsed for rule in cast(list[object], payload) if (parsed := _policy_rule_payload(rule)) is not None]
     if {rule_id for rule_id, _payload in result} != {"authenticated:api", "authenticated:api-socket"}:
         fail("Oathkeeper policy rule inventory is incomplete")
-    if any('.Subject' not in payload or '"service_id": "api"' not in payload for _, payload in result):
+    if any(".Subject" not in payload or '"service_id": "api"' not in payload for _, payload in result):
         fail("Oathkeeper policy rules must bind verified subject to literal api service")
     if result[0][1] != result[1][1]:
         fail("HTTP and Socket.IO policy rules must use the same fixed payload")
