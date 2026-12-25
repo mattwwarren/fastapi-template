@@ -288,6 +288,67 @@ To roll back, restore the previous application image, Oathkeeper configuration,
 access rules and audience together, never one of them alone. The added tables
 can stay; leave the migrations applied.
 
+**Rolling back drops every gateway denial.** The previous release enforces none
+of the gateway policy: it never reads ``gateway_subject``, ``gateway_deny`` or
+service roles. It admits every identity that can sign in and is linked to an
+application user, so revoked and recovering accounts get back in, as do
+identities you chose not to adopt. Removing organization memberships does not
+keep an account out, because a request that selects no organization needs none.
+
+Stop traffic and, before restoring the old gateway, list the subjects with a
+deny or a state other than ``active``:
+
+```sql
+SELECT s.id AS subject_id, s.kratos_identity_id, s.invited_email, s.state,
+       v.service_id AS denied_service
+  FROM gateway_subject s
+  LEFT JOIN gateway_deny d ON d.subject_id = s.id AND d.denied
+  LEFT JOIN gateway_service v ON v.id = d.service_id
+  WHERE s.state <> 'active' OR d.id IS NOT NULL
+  ORDER BY s.invited_email;
+```
+
+Decide for each one, and for each identity you did not adopt, whether it must
+stay out. A deny covers one service, but the old release can only refuse the
+whole account. For each account that must stay out:
+
+1. If the subject is ``active`` or ``disabled``, run
+   ``deactivate <subject-uuid>``. After ``recover``, which leaves the Kratos
+   identity active, this makes it inactive and revokes its sessions. On an
+   already deactivated subject it has nothing left to queue. If it reports
+   unresolved intents, ``reconcile`` or ``retry`` them as listed.
+2. ``deactivate`` refuses a ``pending`` subject, and an identity you did not
+   adopt has no subject. If there is a Kratos identity ID, use the private admin
+   API directly, as below. A subject without one needs no step.
+3. For every identity that must stay out, run the command below and check that
+   it prints ``inactive``. It is safe to repeat.
+
+```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory exec -T \
+  fastapi-template /app/.venv/bin/python - <kratos-identity-uuid> <<'PY'
+import os
+import sys
+
+import httpx
+
+url = f"{os.environ['KRATOS_ADMIN_URL'].rstrip('/')}/admin/identities/{sys.argv[1]}"
+patch = [{"op": "replace", "path": "/state", "value": "inactive"}]
+httpx.patch(url, json=patch).raise_for_status()
+sessions = httpx.delete(f"{url}/sessions")
+if sessions.status_code != httpx.codes.NOT_FOUND:  # 404: no sessions to delete
+    sessions.raise_for_status()
+identity = httpx.get(url)
+identity.raise_for_status()
+print(identity.json()["state"])
+PY
+```
+
+In Kubernetes, run the same Python in the application container. These direct
+calls write no audit row, so record them yourself. When you switch to the new
+release again, a ``pending`` subject cannot be activated until its Kratos
+identity is set back to ``active``, and a deactivated account needs
+``reactivate``.
+
 Do not run the previous image's migration step. It does not contain the
 ``157a00000001`` and ``157a00000002`` revisions, so ``alembic upgrade head``
 fails with ``Can't locate revision identified by '157a00000002'``, and an
