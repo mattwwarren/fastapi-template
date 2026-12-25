@@ -493,7 +493,7 @@ def _assert_gateway_validation_paths(destination: Path, profile: str) -> None:
 
 
 def _assert_schema_and_test_claims(destination: Path, profile: str) -> None:
-    """Claim the updated_at trigger and select security tests only where the profile ships them."""
+    """Claim the updated_at trigger only where it ships; every profile ships security tests."""
     demo = profile in DEMO_PROFILES
     claims = (
         ("test_project/models/CLAUDE.md", "`updated_at` trigger advances the value", demo),
@@ -504,7 +504,7 @@ def _assert_schema_and_test_claims(destination: Path, profile: str) -> None:
         ("ARCHITECTURE.md", "`updated_at` is maintained by a Postgres trigger", demo),
         ("ARCHITECTURE.md", "no `updated_at` trigger", not demo),
         ("docs/decision_log.rst", "handled by Postgres triggers", demo),
-        ("docs/PRODUCTION_CHECKLIST.md", '-k "security or sql_injection or xss or auth"', demo),
+        ("docs/PRODUCTION_CHECKLIST.md", '-k "security or sql_injection or xss or auth"', True),
     )
     wrong = [
         f"{profile}: {name}: {term!r} expected={expected}"
