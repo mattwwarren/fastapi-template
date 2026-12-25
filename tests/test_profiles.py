@@ -690,6 +690,13 @@ def _assert_shipped_test_claims(destination: Path, profile: str) -> None:
     assert not missing, f"{profile}: ARCHITECTURE.md: test files not in the project {missing}"
     howto = (destination / "docs/howto_add_feature.rst").read_text(encoding="utf-8")
     assert ("pytest-alembic drift" in howto) is demo, f"{profile}: docs/howto_add_feature.rst: pytest-alembic drift"
+    for name in ("README.md", "docs/decision_log.rst", "docs/troubleshooting.rst"):
+        text = (destination / name).read_text(encoding="utf-8")
+        drift = re.search(r"drift detection|schema drift|pytest-alembic", text)
+        assert bool(drift) is demo, f"{profile}: {name}: migration drift checks"
+    readme = (destination / "README.md").read_text(encoding="utf-8")
+    assert "pytest-docker" in readme, f"{profile}: README.md: pytest-docker"
+    assert ("List endpoints use" in readme) is demo, f"{profile}: README.md: list endpoints"
 
 
 def _alert_names(guide: Path) -> tuple[str, list[str]]:

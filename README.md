@@ -9,7 +9,12 @@ It includes multi-tenant isolation.
 
 - Async-only API and data access
 - SQLModel models with UUID primary keys and timezone-aware timestamps
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - Alembic migrations with drift detection in tests
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+- Alembic migrations, with scaffold tests for the first revision
+<!-- COPIER:PROFILE-MINIMAL-END -->
 - Postgres 18 (dev/test), psycopg 3 driver (async)
 - ECS JSON logging via `logging.yaml`
 - `/health`, `/healthz`, `/ping`, and `/metrics` endpoints
@@ -410,8 +415,10 @@ alembic revision --autogenerate -m "your message"
 <!-- COPIER:PROFILE-DEMO-END -->
 - `GET /metrics` (internal-only via infra)
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 List endpoints use `fastapi-pagination` and return `Page` responses with stable
 ordering by `created_at`.
+<!-- COPIER:PROFILE-DEMO-END -->
 
 ## Health and metrics
 
@@ -423,8 +430,13 @@ ordering by `created_at`.
 
 ## Tests
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 Tests use `pytest-docker` to launch Postgres (`tests/docker-compose.yml`) and
 `pytest-alembic` to ensure schema drift is caught.
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+Tests use `pytest-docker` to launch Postgres (`tests/docker-compose.yml`).
+<!-- COPIER:PROFILE-MINIMAL-END -->
 
 ### Running the Test Suite
 
