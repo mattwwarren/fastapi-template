@@ -586,6 +586,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_middleware_steps(destination, profile)
     _assert_gateway_validation_paths(destination, profile)
     _assert_socketio_mentions(destination, profile)
+    _assert_deployment_settings(destination, profile)
 
     rendered_docs = (
         "CLAUDE.md",
@@ -619,6 +620,20 @@ def _assert_socketio_mentions(destination: Path, profile: str) -> None:
         if name in configured:
             found = "SOCKETIO_CORS_ORIGINS" in text
             assert found is integration, f"{profile}: {name}: SOCKETIO_CORS_ORIGINS"
+
+
+def _assert_deployment_settings(destination: Path, profile: str) -> None:
+    """Check that the deployment guide only asks for settings this profile reads."""
+    guide = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    for term, expected in (
+        ("JWT_PUBLIC_KEY", profile in INTEGRATION_PROFILES),
+        ("AUTH_PROVIDER_URL", profile in INTEGRATION_PROFILES),
+        ("STORAGE_", profile in DEMO_PROFILES),
+    ):
+        assert (term in guide) is expected, f"{profile}: docs/DEPLOYMENT.md: {term}"
+    for fence in re.findall(r"(?ms)^```bash\n(.*?)^```", guide):
+        broken = re.search(r"\\\n[ \t]*(?:#|<!--|\n|\Z)", fence)
+        assert not broken, f"{profile}: docs/DEPLOYMENT.md: broken line continuation in {fence[:60]!r}"
 
 
 def _package_names(package: Path) -> set[str]:

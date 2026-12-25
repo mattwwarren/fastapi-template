@@ -232,8 +232,8 @@ services:
       - AUTH_PROVIDER_TYPE=${AUTH_PROVIDER_TYPE}
       - AUTH_PROVIDER_URL=${AUTH_PROVIDER_URL}
       - AUTH_PROVIDER_ISSUER=${AUTH_PROVIDER_ISSUER}
-<!-- COPIER:PROFILE-INTEGRATION-END -->
       - JWT_PUBLIC_KEY=${JWT_PUBLIC_KEY}
+<!-- COPIER:PROFILE-INTEGRATION-END -->
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS}
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
       - STORAGE_PROVIDER=${STORAGE_PROVIDER}
@@ -300,9 +300,14 @@ kubectl create secret generic fastapi_template-secrets \
 # Or create secret manually
 kubectl create secret generic fastapi_template-secrets \
   --namespace fastapi_template \
-  --from-literal=DATABASE_URL='postgresql+psycopg://user:pass@db:5432/app' \
-  --from-literal=JWT_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----...'
+  --from-literal=DATABASE_URL='postgresql+psycopg://user:pass@db:5432/app'
 ```
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
+With an identity provider, also pass
+`--from-literal=JWT_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----...'` to the manual
+command.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 ### 3. Create Deployment Manifest
 
@@ -727,8 +732,12 @@ docker logs fastapi_template
 
 # Common issues:
 # - DATABASE_URL not set or invalid
+# COPIER:PROFILE-INTEGRATION-BEGIN
 # - AUTH_PROVIDER_URL required when AUTH_PROVIDER_TYPE != none
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
 # - STORAGE_* variables required for cloud storage providers
+# COPIER:PROFILE-DEMO-END
 ```
 
 ### Database Connection Failures
