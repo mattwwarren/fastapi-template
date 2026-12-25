@@ -522,6 +522,12 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     for name, text, term, expected in conditional_terms:
         assert (term in text) is expected, f"{profile}: {name}: {term}"
 
+    package_links = re.findall(r"\]\((test_project/[^)#]+)(?:#[^)]*)?\)", root)
+    if profile in DEMO_PROFILES:
+        assert package_links, f"{profile}: CLAUDE.md: no package links"
+    missing_links = [link for link in package_links if not (destination / link).is_file()]
+    assert not missing_links, f"{profile}: CLAUDE.md: links to missing files {missing_links}"
+
     update_section = getting_started.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
     assert LEGACY_WARNING_MARKDOWN in " ".join(update_section.split()), (
         f"{profile}: GETTING-STARTED.md: legacy update warning"
