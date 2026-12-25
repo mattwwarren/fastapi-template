@@ -1,11 +1,12 @@
 """User CRUD endpoints and membership expansion."""
 
+from typing import cast
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fastapi_pagination import Page, create_page
 from fastapi_pagination.ext.sqlalchemy import apaginate
-from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col
 
@@ -24,9 +25,14 @@ from fastapi_template.services.user_service import (
     list_organizations_for_user,
     list_organizations_for_users,
     update_user,
+    visible_users_stmt,
 )
 
 router = APIRouter(prefix="/users", tags=["users"])
+
+
+async def _set_user_reads_repeatable_read(session: SessionDep) -> None:
+    await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
 
 
 @router.post("", response_model=UserRead, status_code=status.HTTP_201_CREATED)
@@ -47,7 +53,7 @@ async def create_user_endpoint(
     The API response is returned immediately without waiting for email delivery.
     Email failures are logged but do not affect user creation.
 
-    Note: Organization membership will be added in Phase 4.
+    User creation does not add organization memberships; use POST /memberships.
     """
     try:
         user = await create_user(session, payload)
@@ -66,23 +72,38 @@ async def create_user_endpoint(
         raise RuntimeError(user_id_error_msg)
     background_tasks.add_task(send_welcome_email_task, user.id, user.email)
 
-    # Load organizations for the newly created user (includes tenant's org)
+    # Load any organizations already associated with the new user.
     organizations = await list_organizations_for_user(session, user.id)
     response = UserRead.model_validate(user)
     response.organizations = [OrganizationInfo.model_validate(org) for org in organizations]
     return response
 
 
-@router.get("", response_model=Page[UserRead])
+@router.get(
+    "",
+    response_model=Page[UserRead],
+    dependencies=[Depends(_set_user_reads_repeatable_read)],
+)
 async def list_users_endpoint(
     session: SessionDep,
     params: ParamsDep,
-    current_user: CurrentUserFromHeaders,  # noqa: ARG001
+    current_user: CurrentUserFromHeaders,
 ) -> Page[UserRead]:
-    page = await apaginate(session, select(User).order_by(col(User.created_at)), params)
+    page = await apaginate(
+        session,
+        visible_users_stmt(current_user).order_by(col(User.created_at), col(User.id)),
+        params,
+    )
     users = page.items
-    user_ids = [user.id for user in users]
-    organizations_by_user = await list_organizations_for_users(session, user_ids)
+    organizations_by_user = (
+        await list_organizations_for_users(
+            session,
+            [user.id for user in users],
+            organization_id=current_user.organization_id,
+        )
+        if users
+        else {}
+    )
     responses: list[UserRead] = []
     for user in users:
         response = UserRead.model_validate(user)
@@ -90,25 +111,36 @@ async def list_users_endpoint(
             OrganizationInfo.model_validate(org) for org in organizations_by_user.get(user.id, [])
         ]
         responses.append(response)
-    return create_page(responses, total=page.total, params=params)  # type: ignore[return-value]
+    return cast(Page[UserRead], create_page(responses, total=page.total, params=params))
 
 
-@router.get("/{user_id}", response_model=UserRead)
+@router.get(
+    "/{user_id}",
+    response_model=UserRead,
+    dependencies=[Depends(_set_user_reads_repeatable_read)],
+)
 @log_activity_decorator(ActivityAction.READ, "user")
 async def get_user_endpoint(
     user_id: UUID,
     session: SessionDep,
-    current_user: CurrentUserFromHeaders,  # noqa: ARG001
+    current_user: CurrentUserFromHeaders,
 ) -> UserRead:
-    user = await get_user(session, user_id)
+    user = await get_user(session, user_id, viewer=current_user)
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
-    organizations = await list_organizations_for_user(session, user_id)
+    if user.id is None:
+        user_id_error_msg = "Persisted user is missing its application ID"
+        raise RuntimeError(user_id_error_msg)
+    organizations_by_user = await list_organizations_for_users(
+        session,
+        [user.id],
+        organization_id=current_user.organization_id,
+    )
     response = UserRead.model_validate(user)
-    response.organizations = [OrganizationInfo.model_validate(org) for org in organizations]
+    response.organizations = [OrganizationInfo.model_validate(org) for org in organizations_by_user.get(user.id, [])]
     return response
 
 

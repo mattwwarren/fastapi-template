@@ -184,8 +184,10 @@ after a private gateway replaces caller-supplied `X-User-ID` and `X-Email`.
 Oathkeeper clears these headers on public routes, denies `/_admin`, and checks
 the session-derived subject plus any `X-Selected-Org` selector before proxying
 protected paths. An absent or empty selector means no organization authority.
-The check covers identity and selection only: `GET /users` and
-`GET /users/{id}` return every user to any signed-in caller.
+The check covers identity and selection only; the API scopes user reads itself.
+`GET /users` and `GET /users/{id}` expose only the caller, plus the members of
+the selected organization when there is one. A hidden user returns 404. This
+holds even when `ENFORCE_TENANT_ISOLATION` is false.
 
 Deploy the sanitizing gateway before setting the app trust flag. Roll back by
 turning the flag off before reverting gateway rules. The callback has no
@@ -310,6 +312,15 @@ deployment.
 - Enforces tenant context from JWT claims
 - Applies WHERE clauses to all database queries
 - Protects documents, users, memberships, and custom data
+
+The users routes reject `X-User-ID` and `X-Email` unless
+`TRUST_GATEWAY_IDENTITY_HEADERS=true` is set explicitly; provider settings and
+Oathkeeper JWT verifier settings do not enable this header trust. Existing
+deployments that rely on gateway identity headers must opt in after securing
+the path to the backend. Keep the backend reachable only through that gateway,
+strip every caller-supplied `X-User-ID` and `X-Email`, and inject both from the
+authenticated identity. `X-Selected-Org` remains subject to backend membership
+validation. The setting cannot verify network topology.
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Logging

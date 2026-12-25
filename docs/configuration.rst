@@ -107,10 +107,14 @@ for local development.
    ``TRUST_GATEWAY_IDENTITY_HEADERS`` is a separate opt-in and defaults to
    ``false``. Enable it only when a private gateway removes caller-supplied
    ``X-User-ID`` and ``X-Email`` and injects the authenticated session values.
-   Leave it false for direct application ingress. Gateway headers check
-   identity and selection only: ``GET /users`` and ``GET /users/{id}`` return
-   every user to any signed-in caller. Deploy the private sanitizing gateway
-   before enabling the flag. For rollback, disable
+   Leave it false for direct application ingress; the application cannot verify
+   network topology. Gateway headers check
+   identity and selection only; the API scopes user reads itself.
+   ``GET /users`` and ``GET /users/{id}`` expose only the caller, plus the
+   members of the selected organization when there is one. A hidden user
+   returns 404. This holds even when ``ENFORCE_TENANT_ISOLATION`` is false.
+   Deploy the private sanitizing gateway before enabling the flag. For
+   rollback, disable
    ``TRUST_GATEWAY_IDENTITY_HEADERS`` before reverting gateway rules.
 
    .. COPIER:PROFILE-ORY-BEGIN
