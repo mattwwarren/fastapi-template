@@ -140,6 +140,14 @@ class Settings(
         alias="AUTH_PROVIDER_ISSUER",
         description="Expected token issuer (iss claim) for JWT validation",
     )
+    trust_gateway_identity_headers: bool = Field(
+        default=False,
+        alias="TRUST_GATEWAY_IDENTITY_HEADERS",
+        description=(
+            "Trust X-User-ID and X-Email only when a secured gateway strips caller-supplied values "
+            "and injects verified identity headers"
+        ),
+    )
     jwt_algorithm: str = Field(
         default="RS256",
         alias="JWT_ALGORITHM",

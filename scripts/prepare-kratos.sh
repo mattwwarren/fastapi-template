@@ -76,6 +76,11 @@ if not port.isdecimal() or not 1 <= int(port) <= 65535:
     raise SystemExit("KRATOS_PORT must be an integer from 1 to 65535")
 
 
+# Copier renders this file, so the Go template opening braces are never written literally.
+def go_action(body: str) -> str:
+    return "{" "{ " + body + " }}"
+
+
 def load_config_map(path: Path, expected_name: str) -> dict[str, str]:
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -271,16 +276,44 @@ cookie_session = mapping(authenticators.get("cookie_session"), "Oathkeeper cooki
 cookie_session_config = mapping(cookie_session.get("config"), "Oathkeeper cookie_session config")
 if cookie_session_config.get("check_session_url") != "http://kratos:4433/sessions/whoami":
     raise SystemExit("Oathkeeper must check sessions through the private Kratos service")
+if (
+    cookie_session_config.get("force_method") != "GET"
+    or cookie_session_config.get("preserve_path") is not True
+    or cookie_session_config.get("preserve_query") is not True
+):
+    raise SystemExit("Oathkeeper session checks must use GET and preserve the protected request path and query")
+if access_rules_config.get("matching_strategy") != "regexp":
+    raise SystemExit("Oathkeeper access rules must use regexp matching")
 authorizers = mapping(oathkeeper_config.get("authorizers"), "Oathkeeper authorizers")
 remote = mapping(authorizers.get("remote_json"), "Oathkeeper remote_json authorizer")
 remote_config = mapping(remote.get("config"), "Oathkeeper remote_json config")
 if remote_config.get("remote") != "http://fastapi-template:8000/_admin/internal/check-org-membership":
     raise SystemExit("Oathkeeper membership endpoint must target the private API service")
+remote_payload = remote_config.get("payload")
+subject_json = go_action("print .Subject | toJson")
+selection_guard = go_action('if .MatchContext.Header.Get "X-Selected-Org"')
+if not isinstance(remote_payload, str) or f'"subject": {subject_json}' not in remote_payload:
+    raise SystemExit("Oathkeeper must JSON-encode the session subject for the membership check")
+if (
+    f'"org_id": {selection_guard}' not in remote_payload
+    or go_action("else") + "null" + go_action("end") not in remote_payload
+):
+    raise SystemExit("Oathkeeper must encode an absent organization selection as JSON null")
 mutators = mapping(oathkeeper_config.get("mutators"), "Oathkeeper mutators")
 id_token = mapping(mutators.get("id_token"), "Oathkeeper id_token mutator")
 id_token_config = mapping(id_token.get("config"), "Oathkeeper id_token config")
 if id_token_config.get("jwks_url") != "file:///run/secrets/jwks.json":
     raise SystemExit("Oathkeeper signing key must use the runtime secret mount")
+claims = id_token_config.get("claims")
+if (
+    not isinstance(claims, str)
+    or f'"sub": {subject_json}' not in claims
+    or '"aud": ["fastapi-template"]' not in claims
+    or f'"email": {go_action("print .Extra.identity.traits.email | toJson")}' not in claims
+    or f'"org_id": {selection_guard}' not in claims
+    or f'"name": {go_action("with .Extra.identity.traits.name")}' not in claims
+):
+    raise SystemExit("Oathkeeper JWT claims must JSON-encode session values and preserve the audience")
 
 rules_data = load_config_map(root / "k8s/oathkeeper-rules.yaml", "oathkeeper-rules")
 rules_source = rules_data.get("access-rules.yaml")
@@ -308,6 +341,7 @@ if (
     or len(set(rule_ids)) != len(rule_ids)
 ):
     raise SystemExit("Oathkeeper rules must contain the complete unique reference rule inventory")
+rules_by_id = {rule["id"]: mapping(rule, "Oathkeeper access rule") for rule in parsed_rules}
 for rule in parsed_rules:
     rule_map = mapping(rule, "Oathkeeper access rule")
     upstream = rule_map.get("upstream")
@@ -337,6 +371,70 @@ for rule in parsed_rules:
 admin_rule = next(rule for rule in parsed_rules if rule["id"] == "admin:block-external")
 if mapping(admin_rule.get("authorizer"), "Oathkeeper admin authorizer").get("handler") != "deny":
     raise SystemExit("Oathkeeper administrative deny rule must stay enabled")
+if "upstream" in admin_rule:
+    raise SystemExit("Oathkeeper administrative deny rule must not forward to the application")
+admin_match = mapping(admin_rule.get("match"), "Oathkeeper admin match")
+if admin_match.get("url") != "http://<[^/]+>/_admin<(/.*)?>" or admin_match.get("methods") != [
+    "GET",
+    "POST",
+    "PUT",
+    "PATCH",
+    "DELETE",
+]:
+    raise SystemExit("Oathkeeper must deny every administrative HTTP method on the private callback paths")
+for rule_id in ("public:health", "public:ping", "public:docs", "public:openapi"):
+    public_rule = rules_by_id[rule_id]
+    public_mutators = public_rule.get("mutators")
+    if not isinstance(public_mutators, list):
+        raise SystemExit("Public Oathkeeper rules must have a header mutator")
+    header_mutator = next(
+        (
+            mapping(item, "Oathkeeper public mutator")
+            for item in public_mutators
+            if isinstance(item, Mapping) and item.get("handler") == "header"
+        ),
+        None,
+    )
+    if header_mutator is None:
+        raise SystemExit("Public Oathkeeper rules must clear caller identity headers")
+    header_config = mapping(header_mutator.get("config"), "Oathkeeper public header config")
+    headers = mapping(header_config.get("headers"), "Oathkeeper public header values")
+    if headers.get("X-User-ID") != "" or headers.get("X-Email") != "":
+        raise SystemExit("Every public Oathkeeper rule must clear caller identity headers")
+protected_rule = rules_by_id["authenticated:api"]
+protected_match = mapping(protected_rule.get("match"), "Oathkeeper protected match")
+protected_url = protected_match.get("url")
+if not isinstance(protected_url, str) or not all(
+    prefix in protected_url
+    for prefix in ("users", "organizations", "memberships", "documents", "realtime", "ws", "redoc", "healthz")
+):
+    raise SystemExit("Oathkeeper protected rule must list every application API prefix")
+if protected_match.get("methods") != ["GET", "POST", "PUT", "PATCH", "DELETE"]:
+    raise SystemExit("Oathkeeper protected rule must cover the supported application HTTP methods")
+protected_authenticators = protected_rule.get("authenticators")
+protected_mutators = protected_rule.get("mutators")
+if (
+    not isinstance(protected_authenticators, list)
+    or [mapping(item, "Oathkeeper protected authenticator").get("handler") for item in protected_authenticators]
+    != ["cookie_session"]
+):
+    raise SystemExit("Oathkeeper protected rule must authenticate with the Kratos session cookie")
+if mapping(protected_rule.get("authorizer"), "Oathkeeper protected authorizer").get("handler") != "remote_json":
+    raise SystemExit("Oathkeeper protected rule must authorize through the private membership callback")
+if (
+    not isinstance(protected_mutators, list)
+    or [mapping(item, "Oathkeeper protected mutator").get("handler") for item in protected_mutators]
+    != ["id_token", "header"]
+):
+    raise SystemExit("Oathkeeper protected rule must issue the bearer JWT and replace identity headers")
+protected_header = mapping(protected_mutators[1], "Oathkeeper protected header mutator")
+protected_header_config = mapping(protected_header.get("config"), "Oathkeeper protected header config")
+protected_headers = mapping(protected_header_config.get("headers"), "Oathkeeper protected header values")
+if (
+    protected_headers.get("X-User-ID") != go_action("print .Subject")
+    or protected_headers.get("X-Email") != go_action("print .Extra.identity.traits.email")
+):
+    raise SystemExit("Oathkeeper protected rule must replace identity headers from the Kratos session")
 
 postgres_data = load_config_map(root / "k8s/postgres-init-configmap.yaml", "postgres-init")
 postgres_init = postgres_data.get("init.sql")
@@ -374,8 +472,18 @@ compose_source = yaml.safe_load((root / "compose.kratos.yaml").read_text(encodin
 compose_services = mapping(mapping(compose_source, "Compose file").get("services"), "Compose services")
 app_service = mapping(compose_services.get("fastapi-template"), "Compose application service")
 app_environment = mapping(app_service.get("environment"), "Compose application environment")
+oathkeeper_service = mapping(compose_services.get("oathkeeper"), "Compose Oathkeeper service")
+if "ports" in app_service or "ports" in oathkeeper_service:
+    raise SystemExit("The application and Oathkeeper proxy must remain private to the Compose network")
 if app_environment.get("PROJECT_SLUG") != packages[0].name:
     raise SystemExit("Compose PROJECT_SLUG must name the application package")
+if (
+    app_environment.get("TRUST_GATEWAY_IDENTITY_HEADERS") != "true"
+    or app_environment.get("OATHKEEPER_JWKS_URL") != "http://oathkeeper:4456/.well-known/jwks.json"
+    or app_environment.get("OATHKEEPER_ISSUER") != "http://oathkeeper:4456/"
+    or app_environment.get("OATHKEEPER_AUDIENCE") != "fastapi-template"
+):
+    raise SystemExit("The private reference app must opt into gateway identity and JWT trust")
 
 write_output(config_dir / "kratos.yaml", yaml.safe_dump(kratos_config, sort_keys=False))
 write_output(config_dir / "kratos.json", json.dumps(kratos_config, indent=2) + "\n")

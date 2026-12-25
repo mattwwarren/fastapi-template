@@ -105,6 +105,10 @@ ENFORCE_TENANT_ISOLATION=true
 # =============================================================================
 AUTH_PROVIDER_TYPE=none
 
+# Trust X-User-ID and X-Email only when a private gateway replaces caller values.
+# Keep false for direct application access; the reference Ory stack opts in.
+TRUST_GATEWAY_IDENTITY_HEADERS=false
+
 # --- Common Auth Settings (required when AUTH_PROVIDER_TYPE != none) ---
 # AUTH_PROVIDER_URL=https://your-auth-provider.com
 # AUTH_PROVIDER_ISSUER=https://your-auth-provider.com/

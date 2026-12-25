@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
 from fastapi_template.api.users import router as users_router
+from fastapi_template.core.config import settings
 from fastapi_template.db.session import get_session
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.organization import Organization
@@ -30,6 +31,7 @@ NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
 def _real_identity_app(session_maker: async_sessionmaker[AsyncSession]) -> FastAPI:
     application = FastAPI()
     application.state.async_session_maker = session_maker
+    application.state.settings = settings.model_copy(update={"trust_gateway_identity_headers": True})
     application.include_router(users_router)
 
     async def get_test_session() -> AsyncGenerator[AsyncSession]:
@@ -348,6 +350,82 @@ class TestUserCRUD:
         response_names = {item["name"] for item in data["items"]}
         assert test_user_names.issubset(response_names)
 
+    @pytest.mark.asyncio
+    async def test_debug_headers_requires_app_local_trust_and_returns_resolved_identity(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        """The debug endpoint never reflects caller values before app-local trust."""
+        _organization, user = await tenant_factory(
+            "Debug Header Organization",
+            "Debug Header User",
+            "debug-header@example.com",
+            kratos_identity_id=uuid4(),
+        )
+        assert user.kratos_identity_id is not None
+        app = _real_identity_app(session_maker)
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            app.state.settings = settings.model_copy(update={"trust_gateway_identity_headers": False})
+            untrusted = await http.get("/users/debug/headers", headers=headers)
+            app.state.settings = settings.model_copy(update={"trust_gateway_identity_headers": True})
+            trusted = await http.get("/users/debug/headers", headers=headers)
+
+        assert untrusted.status_code == HTTPStatus.UNAUTHORIZED
+        assert untrusted.json() == {"detail": "Identity headers are not trusted"}
+        assert str(user.kratos_identity_id) not in untrusted.text
+        assert trusted.status_code == HTTPStatus.OK
+        assert trusted.json() == {"x_user_id": str(user.kratos_identity_id), "x_email": user.email}
+
+    @pytest.mark.asyncio
+    async def test_user_routes_refuse_untrusted_headers_without_reflection_or_mutation(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        """All user routes reject supplied identity headers before reading or changing records."""
+        _organization, user = await tenant_factory(
+            "Untrusted User Organization",
+            "Untrusted User",
+            "untrusted-user@example.com",
+            kratos_identity_id=uuid4(),
+        )
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+        app = _real_identity_app(session_maker)
+        app.state.settings = settings.model_copy(update={"trust_gateway_identity_headers": False})
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            responses = [
+                await http.get("/users", headers=headers),
+                await http.get(f"/users/{user.id}", headers=headers),
+                await http.get("/users/debug/headers", headers=headers),
+                await http.post(
+                    "/users",
+                    json={"name": "Untrusted Create", "email": "untrusted-create@example.com"},
+                    headers=headers,
+                ),
+                await http.patch(f"/users/{user.id}", json={"name": "Changed"}, headers=headers),
+                await http.delete(f"/users/{user.id}", headers=headers),
+            ]
+
+        for response in responses:
+            assert response.status_code == HTTPStatus.UNAUTHORIZED
+            assert response.json() == {"detail": "Identity headers are not trusted"}
+            assert str(user.kratos_identity_id) not in response.text
+            assert user.email not in response.text
+        async with session_maker() as verification_session:
+            stored_user = await verification_session.get(User, user.id)
+            untrusted_create = (
+                await verification_session.execute(
+                    select(User).where(col(User.email) == "untrusted-create@example.com")
+                )
+            ).scalar_one_or_none()
+        assert stored_user is not None
+        assert stored_user.name == "Untrusted User"
+        assert untrusted_create is None
+
 
 class TestUserValidation:
     """Test user input validation."""
@@ -377,6 +455,7 @@ class TestUserValidation:
         assert member.id is not None
         assert member.id != caller_identity_id
         assert organization.id is not None
+        app.state.settings = app.state.settings.model_copy(update={"trust_gateway_identity_headers": True})
         target_identity_id = caller_identity_id if matching_identity else uuid4()
         create_email = f"kratos-rejected-{selected_org}-{matching_identity}@example.com"
         headers = {"X-User-ID": str(caller_identity_id), "X-Email": str(member.email)}
@@ -441,6 +520,7 @@ class TestUserValidation:
             kratos_identity_id=caller_identity_id,
         )
         assert organization.id is not None
+        app.state.settings = app.state.settings.model_copy(update={"trust_gateway_identity_headers": True})
         headers = {
             "X-User-ID": str(caller_identity_id),
             "X-Email": str(member.email),
