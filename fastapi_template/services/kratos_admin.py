@@ -98,7 +98,7 @@ async def get_identity_evidence(
     """Fetch one identity by ID; match its email when an expected address is given.
 
     ``expected_email=None`` is for operator operations that name the identity
-    itself. Admission checks must always pass the invited address.
+    itself or only restrict it. Admission checks must always pass the invited address.
     """
     try:
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:

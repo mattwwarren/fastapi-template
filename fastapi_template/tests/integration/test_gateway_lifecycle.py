@@ -958,3 +958,45 @@ async def test_audit_rows_keep_the_identity_kratos_created(operator: Operator, s
     [row] = [item for item in await _audit_rows(operator, str(intent.id)) if item.details["phase"] == phase]
     assert row.details["identity_id"] == str(identity_id)
     assert row.details["subject_id"] == str(subject.id)
+
+
+def _change_email(operator: Operator, identity_id: str) -> None:
+    """What the account holder can do through the Kratos settings flow."""
+    identity = operator.transport.identities[identity_id]
+    cast(dict[str, str], identity["traits"])["email"] = "moved@example.com"
+
+
+@pytest.mark.parametrize("command", ["deactivate", "recover"])
+async def test_a_changed_email_does_not_block_containment(
+    operator: Operator, configuration: Settings, command: str
+) -> None:
+    subject_id = await operator.active_subject()
+    identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
+    await operator.expire_codes(subject_id)
+    _change_email(operator, identity_id)
+    operator.transport.requests.clear()
+
+    if command == "deactivate":
+        assert (await operator.run("deactivate", subject_id))["status"] == "completed"
+        assert operator.transport.identities[identity_id]["state"] == "inactive"
+    else:
+        # Sessions are revoked, but no code is issued to an address that moved.
+        with pytest.raises(GatewayOperationRejectedError, match="issue_recovery_code failed"):
+            await operator.run("recover", subject_id)
+        assert ("POST", "/admin/recovery/code") not in operator.transport.requests
+    assert ("DELETE", f"/admin/identities/{identity_id}/sessions") in operator.transport.requests
+    assert await operator.admitted(subject_id, configuration) == "subject_inactive"
+    with pytest.raises(KratosAuthorityUnavailableError):
+        await operator.run("reactivate", subject_id)
+
+
+async def test_an_abandoned_disable_reconciles_after_the_email_changed(operator: Operator) -> None:
+    subject_id = await operator.active_subject()
+    identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
+    disable = (await _queue(operator, subject_id, GatewaySubjectState.DISABLED))[0]
+    claim = await _claim(operator, disable)
+    await gateway_provisioning._record_remote_failure(operator.maker, claim)
+    _change_email(operator, identity_id)
+
+    assert (await operator.run("reconcile", disable.id))["status"] == "completed"
+    assert operator.transport.identities[identity_id]["state"] == "inactive"

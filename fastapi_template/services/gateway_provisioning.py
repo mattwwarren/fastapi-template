@@ -1392,6 +1392,16 @@ async def _claim_remote_intent(
         )
 
 
+def _bound_email(intended_remote_state: str, invited_email: str) -> str | None:
+    """The address this step must still find, or None when it only restricts access.
+
+    The account holder can change their Kratos email, which must not stop an
+    operator from disabling the identity or ending its sessions.
+    """
+    restricting = {GatewayRemoteState.INACTIVE, GatewayRemoteState.SESSIONS_REVOKED}
+    return None if intended_remote_state in restricting else invited_email
+
+
 async def _perform_remote_step(configuration: Settings, attempt: RemoteAttempt) -> dict[str, str]:
     """Perform one bounded Kratos operation outside every database transaction."""
     if attempt.step == GatewayIntentStep.CREATE_IDENTITY:
@@ -1400,10 +1410,10 @@ async def _perform_remote_step(configuration: Settings, attempt: RemoteAttempt) 
     if attempt.identity_binding is None:
         msg = "remote intent identity binding is missing"
         raise GatewayOperationRejected(msg)
-    evidence = await kratos_admin.get_identity_evidence(configuration, attempt.identity_binding, attempt.email)
-    if (
-        evidence.identity_id != attempt.identity_binding
-        or evidence.email.strip().casefold() != attempt.email.strip().casefold()
+    expected_email = _bound_email(attempt.intended_remote_state, attempt.email)
+    evidence = await kratos_admin.get_identity_evidence(configuration, attempt.identity_binding, expected_email)
+    if evidence.identity_id != attempt.identity_binding or (
+        expected_email is not None and evidence.email.strip().casefold() != expected_email.strip().casefold()
     ):
         msg = "current Kratos identity evidence does not match the remote intent"
         raise GatewayOperationRejected(msg)
@@ -1695,7 +1705,8 @@ async def reconcile_intent(
     ):
         msg = "this uncertain step needs manual Kratos evidence and cannot be replayed"
         raise GatewayOperationRejected(msg)
-    evidence = await kratos_admin.get_identity_evidence(configuration, intent.identity_binding, subject.invited_email)
+    expected_email = _bound_email(intent.intended_remote_state, subject.invited_email)
+    evidence = await kratos_admin.get_identity_evidence(configuration, intent.identity_binding, expected_email)
     state_matches = (intent.intended_remote_state == GatewayRemoteState.ACTIVE and evidence.active) or (
         intent.intended_remote_state == GatewayRemoteState.INACTIVE and not evidence.active
     )
