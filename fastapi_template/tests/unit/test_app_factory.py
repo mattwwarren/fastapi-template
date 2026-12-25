@@ -67,8 +67,6 @@ from fastapi_template.main import (
     validation_exception_handler,
     value_error_exception_handler,
 )
-
-# COPIER:PROFILE-ORY-END
 from fastapi_template.main import (
     app as uvicorn_app,
 )
@@ -76,6 +74,7 @@ from fastapi_template.main import (
 # COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.realtime.revocation import SocketRevocationWatcher
 
+# COPIER:PROFILE-ORY-END
 # COPIER:PROFILE-DEMO-BEGIN
 from fastapi_template.services.identity_service import IdentityResolver
 
