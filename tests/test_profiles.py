@@ -513,7 +513,9 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     core = (destination / "test_project/core/CLAUDE.md").read_text(encoding="utf-8")
     models = (destination / "test_project/models/CLAUDE.md").read_text(encoding="utf-8")
     root = (destination / "CLAUDE.md").read_text(encoding="utf-8")
+    readme = (destination / "README.md").read_text(encoding="utf-8")
     getting_started = (destination / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    configuration = (destination / "CONFIGURATION-GUIDE.md").read_text(encoding="utf-8")
     project_tree = getting_started.split("## Project Structure", 1)[1].split("## Key Patterns", 1)[0]
     user_example = getting_started.split("## Key Patterns", 1)[1]
 
@@ -561,6 +563,23 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     )
     for name, text, term, expected in conditional_terms:
         assert (term in text) is expected, f"{profile}: {name}: {term}"
+
+    cache_section = configuration.partition("## Redis Caching Configuration")[2].split("\n## ", 1)[0]
+    integration_terms = (
+        ("README.md", readme, "Socket.IO inherits this list unless `SOCKETIO_CORS_ORIGINS` is set"),
+        (
+            "GETTING-STARTED.md",
+            getting_started,
+            "Socket.IO inherits this list unless `SOCKETIO_CORS_ORIGINS` is set",
+        ),
+        (
+            "CONFIGURATION-GUIDE.md Redis Caching Configuration",
+            cache_section,
+            "The external and ory profiles also use `REDIS_URL` for Socket.IO.",
+        ),
+    )
+    for name, text, term in integration_terms:
+        assert (term in text) is (profile in INTEGRATION_PROFILES), f"{profile}: {name}: {term}"
 
     package_links = re.findall(r"\]\((test_project/[^)#]+)(?:#[^)]*)?\)", root)
     if profile in DEMO_PROFILES:

@@ -454,13 +454,17 @@ made while handling it. The service name on every span is `APP_NAME`.
 ## Redis Caching Configuration
 
 Optional Redis caching for read-heavy endpoints. Caching is **enabled by the
-presence of `REDIS_URL`** — the same variable Socket.IO uses. There is no
-separate enable flag; an unset or unreachable Redis makes every cache operation
-a silent no-op (graceful degradation).
+presence of `REDIS_URL`**. There is no separate enable flag; an unset or
+unreachable Redis makes every cache operation a silent no-op (graceful
+degradation).
+
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+The external and ory profiles also use `REDIS_URL` for Socket.IO.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 ```bash
 # .env
-REDIS_URL=redis://localhost:6379/0         # Shared with Socket.IO; enables caching when set
+REDIS_URL=redis://localhost:6379/0         # Enables caching when set
 REDIS_POOL_SIZE=10                         # Max connections in the cache pool (1–100)
 REDIS_POOL_TIMEOUT=5                       # Seconds to wait for a pooled connection (≥1)
 REDIS_SOCKET_CONNECT_TIMEOUT=5             # Seconds to establish a socket connection (≥1)
@@ -471,8 +475,8 @@ CACHE_KEY_PREFIX=                          # Key namespace prefix (defaults to a
 
 **Environment variables**:
 
-- `REDIS_URL` — connection URL (`redis://host:port/db`). Shared with the
-  Socket.IO layer. When unset, caching is disabled.
+- `REDIS_URL` — connection URL (`redis://host:port/db`). When unset, caching
+  is disabled.
 - `REDIS_POOL_SIZE` — maximum connections in the cache connection pool
   (default `10`, range `1`–`100`).
 - `REDIS_POOL_TIMEOUT` — seconds to wait for a connection from the pool

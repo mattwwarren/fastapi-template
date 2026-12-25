@@ -148,8 +148,11 @@ OpenAPI docs:
 The local React template serves Vite on `http://localhost:5173`, which is the
 default FastAPI CORS origin. Set Copier's `cors_origins` answer when generating
 a project, or edit `CORS_ALLOWED_ORIGINS` in `.env` for an existing project;
-use comma-separated origins. Socket.IO inherits this list unless
-`SOCKETIO_CORS_ORIGINS` is set. See the [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract)
+use comma-separated origins.
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+Socket.IO inherits this list unless `SOCKETIO_CORS_ORIGINS` is set.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+See the [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract)
 for the API, React, worker, OpenAPI, and realtime defaults.
 
 <!-- COPIER:PROFILE-ORY-BEGIN -->

@@ -90,8 +90,11 @@ the clone, return to your project and apply the update with
 For local React development, FastAPI allows `http://localhost:5173` by
 default. Set the Copier `cors_origins` answer during generation, or update
 `CORS_ALLOWED_ORIGINS` in `.env` for an existing project. Use a comma-separated
-list for multiple origins. Socket.IO inherits this list unless
-`SOCKETIO_CORS_ORIGINS` is set. See the [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract)
+list for multiple origins.
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+Socket.IO inherits this list unless `SOCKETIO_CORS_ORIGINS` is set.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+See the [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract)
 for shared ports, OpenAPI generation order, and realtime event behavior.
 
 <!-- COPIER:PROFILE-ORY-BEGIN -->
