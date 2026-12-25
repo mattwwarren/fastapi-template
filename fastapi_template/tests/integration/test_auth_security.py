@@ -1431,9 +1431,20 @@ def _refusals(caplog: pytest.LogCaptureFixture) -> list[dict[str, str | None]]:
 async def test_gateway_header_trust_is_app_local_and_fails_closed_before_lookup(
     session_maker: async_sessionmaker[AsyncSession],
     session: AsyncSession,
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
     count_identity_queries: Callable[[], AbstractContextManager[dict[str, int]]],
     test_settings_factory: Callable[..., Settings],
 ) -> None:
+    # A mapped member, so a lookup that wrongly ran would be counted.
+    organization, user = await tenant_factory(
+        "Header Trust Organization",
+        "Header Trust User",
+        "header-trust@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    assert organization.id is not None
+    assert user.id is not None
+    assert user.kratos_identity_id is not None
     trusted_settings = test_settings_factory(trust_gateway_identity_headers=True)
     disabled_settings = test_settings_factory(trust_gateway_identity_headers=False)
     missing_app, _ = _header_identity_middleware_app(
@@ -1443,27 +1454,42 @@ async def test_gateway_header_trust_is_app_local_and_fails_closed_before_lookup(
     )
     disabled_app, _ = _header_identity_middleware_app(session_maker, disabled_settings)
     trusted_app, _ = _header_identity_middleware_app(session_maker, trusted_settings)
-    malformed_headers = {"X-User-ID": "not-a-uuid", "X-Email": VALID_USER_EMAIL}
-
-    async with AsyncClient(transport=ASGITransport(app=missing_app), base_url="http://test") as missing_http:
-        with count_identity_queries() as missing_counts:
-            missing_settings = await missing_http.get("/ping", headers=malformed_headers)
-    async with AsyncClient(transport=ASGITransport(app=disabled_app), base_url="http://test") as disabled_http:
-        with count_identity_queries() as disabled_counts:
-            disabled_settings_response = await disabled_http.get("/ping", headers=malformed_headers)
-        anonymous = await disabled_http.get("/health")
-    async with AsyncClient(transport=ASGITransport(app=trusted_app), base_url="http://test") as trusted_http:
-        trusted_malformed = await trusted_http.get("/ping", headers=malformed_headers)
-
+    valid_headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+    selected_headers = {**valid_headers, "X-Selected-Org": str(organization.id)}
+    supplied_headers = (
+        {"X-User-ID": str(user.kratos_identity_id)},
+        {"X-User-ID": "", "X-Email": ""},
+        {"X-Selected-Org": str(organization.id)},
+        {"X-User-ID": "not-a-uuid", "X-Email": user.email},
+        valid_headers,
+        selected_headers,
+    )
+    # /ping takes the required dependency, /health the optional one.
+    paths = ("/ping", "/health")
     fixed_refusal = {"detail": "Identity headers are not trusted"}
-    assert missing_settings.status_code == HTTPStatus.UNAUTHORIZED
-    assert missing_settings.json() == fixed_refusal
-    assert disabled_settings_response.status_code == HTTPStatus.UNAUTHORIZED
-    assert disabled_settings_response.json() == fixed_refusal
-    assert anonymous.status_code == HTTPStatus.OK
-    assert trusted_malformed.status_code == HTTPStatus.BAD_REQUEST
-    assert missing_counts == {"kratos": 0, "provider": 0, "membership": 0}
-    assert disabled_counts == {"kratos": 0, "provider": 0, "membership": 0}
+
+    for untrusted_app in (missing_app, disabled_app):
+        async with AsyncClient(transport=ASGITransport(app=untrusted_app), base_url="http://test") as http:
+            anonymous = await http.get("/health")
+            assert anonymous.status_code == HTTPStatus.OK
+            for path in paths:
+                for headers in supplied_headers:
+                    with count_identity_queries() as counts:
+                        refused = await http.get(path, headers=headers)
+                    assert refused.status_code == HTTPStatus.UNAUTHORIZED, (path, headers)
+                    assert refused.json() == fixed_refusal, (path, headers)
+                    assert counts == {"kratos": 0, "provider": 0, "membership": 0}, (path, headers)
+
+    async with AsyncClient(transport=ASGITransport(app=trusted_app), base_url="http://test") as trusted_http:
+        for path in paths:
+            with count_identity_queries() as trusted_counts:
+                accepted = await trusted_http.get(path, headers=selected_headers)
+            assert accepted.status_code == HTTPStatus.OK, path
+            assert accepted.json()["id"] == str(user.id)
+            assert trusted_counts == {"kratos": 1, "provider": 0, "membership": 1}
+            unselected = await trusted_http.get(path, headers=valid_headers)
+            assert unselected.status_code == HTTPStatus.OK, path
+            assert unselected.json()["id"] == str(user.id)
 
     bare_application = FastAPI()
     direct_request = Request(
@@ -1484,7 +1510,7 @@ async def test_gateway_header_trust_is_app_local_and_fails_closed_before_lookup(
     with count_identity_queries() as direct_counts, pytest.raises(HTTPException) as direct_error:
         await get_user_from_headers(
             direct_request,
-            (UUID(VALID_USER_ID), VALID_USER_EMAIL, None),
+            (user.kratos_identity_id, user.email, None),
             session,
         )
     assert direct_error.value.status_code == HTTPStatus.UNAUTHORIZED
