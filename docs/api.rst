@@ -20,6 +20,7 @@ Public user creation and Kratos identity links
 it as ``null``; both return a user with a null link. The field is available in
 user responses as read-only data. Sending any non-null value returns HTTP 422
 with ``VALIDATION_ERROR`` before a user is created.
+
 .. COPIER:PROFILE-INTEGRATION-END
 
 .. COPIER:PROFILE-ORY-BEGIN
@@ -30,6 +31,7 @@ The Ory Kratos registration workflow provisions linked users through
 ``POST /_admin/webhooks/kratos/registration``. Deployment edge rules must
 restrict access to this internal callback; the FastAPI route does not authorize
 the webhook itself.
+
 .. COPIER:PROFILE-ORY-END
 
 .. COPIER:PROFILE-DEMO-BEGIN
