@@ -14,9 +14,9 @@ Metrics Usage Examples:
 import time
 from uuid import UUID
 
-from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col
+from sqlmodel import col, select
+from sqlmodel.sql.expression import SelectOfScalar
 
 from fastapi_template.core.config import settings
 from fastapi_template.core.metrics import (
@@ -30,7 +30,7 @@ from fastapi_template.models.user import User, UserCreate, UserUpdate
 from fastapi_template.services.membership_service import user_org_ids_stmt
 
 
-def visible_users_stmt(viewer: CurrentUser) -> Select[tuple[User]]:
+def visible_users_stmt(viewer: CurrentUser) -> SelectOfScalar[User]:
     """Build a user query scoped to the caller and selected organization."""
     statement = select(User)
     if viewer.organization_id is None:
