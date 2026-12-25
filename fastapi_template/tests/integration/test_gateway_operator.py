@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+import contextlib
+import secrets
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 
+import psycopg
 import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from psycopg import sql
+from sqlalchemy import select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 from sqlmodel import col
 
 from fastapi_template.core.config import Settings
+from fastapi_template.core.config import settings as app_settings
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.gateway_policy import (
     GatewayIntentStatus,
@@ -22,6 +31,7 @@ from fastapi_template.models.gateway_policy import (
 )
 from fastapi_template.services import gateway_provisioning, kratos_admin
 from fastapi_template.services.gateway_provisioning import (
+    GatewayIntentBusyError,
     GatewayOperationRejectedError,
     OperatorIdentityRejectedError,
 )
@@ -384,3 +394,286 @@ async def test_late_remote_completion_preserves_current_revision_work(
         ("set_identity_state", GatewayIntentStatus.PENDING),
         ("revoke_sessions", GatewayIntentStatus.PENDING),
     }
+
+
+QueuedDisable = tuple[Settings, UUID]
+
+
+@pytest.fixture
+async def queued_disable(
+    gateway_operator_sessions: GatewayOperatorSessions,
+    gateway_policy_factory: GatewayPolicyFactory,
+    kratos_identity_transport: KratosIdentityTransport,
+    test_settings_factory: Callable[..., Settings],
+) -> QueuedDisable:
+    """An undispatched deactivation of a seeded subject, and its state intent."""
+    configuration = test_settings_factory(kratos_admin_url="http://kratos.test", gateway_policy_token="x1y2z3w4" * 5)
+    seed = await gateway_policy_factory()
+    kratos_identity_transport.add_identity(seed.identity_id, seed.email, "active", email_verified=True)
+    async with gateway_operator_sessions.operator_a() as session, session.begin():
+        [state, _revoke] = await gateway_provisioning.transition_subject(
+            session, seed.subject_id, target=GatewaySubjectState.DISABLED
+        )
+    assert state.id is not None
+    return configuration, state.id
+
+
+POLICY_GRANTS = sql.SQL("GRANT SELECT, INSERT, UPDATE ON TABLE gateway_service, gateway_subject TO {}")
+
+
+def _admin_connection(database_url: str) -> psycopg.Connection:
+    dsn = make_url(database_url).set(drivername="postgresql").render_as_string(hide_password=False)
+    return psycopg.connect(dsn, autocommit=True)
+
+
+@contextlib.contextmanager
+def _login(database_url: str, name: str, attributes: str = "") -> Iterator[str]:
+    """A real SCRAM login in the operator group; yields its connection URL."""
+    password = secrets.token_urlsafe(32)
+    with _admin_connection(database_url) as admin:
+        admin.execute(
+            sql.SQL("CREATE ROLE {} LOGIN " + attributes + " PASSWORD {}").format(
+                sql.Identifier(name), sql.Literal(password)
+            )
+        )
+        admin.execute(sql.SQL("GRANT gateway_policy_operators TO {}").format(sql.Identifier(name)))
+        admin.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(name)))
+        admin.execute(POLICY_GRANTS.format(sql.Identifier(name)))
+    try:
+        url = make_url(database_url).set(username=name, password=password)
+        yield url.render_as_string(hide_password=False)
+    finally:
+        with _admin_connection(database_url) as admin:
+            admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(name)))
+            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
+
+
+async def _assert_rejected(url: str, *statements: str) -> None:
+    engine = create_async_engine(url, poolclass=NullPool, hide_parameters=True)
+    try:
+        async with AsyncSession(engine) as session, session.begin():
+            for statement in statements:
+                await session.execute(text(statement))
+            with pytest.raises(OperatorIdentityRejectedError):
+                await gateway_provisioning.resolve_operator_id(session)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("gateway_operator_sessions")
+@pytest.mark.parametrize(
+    ("prefix", "attributes"),
+    [("gateway_op_", "CREATEDB"), ("gateway_op_", "CREATEROLE"), ("gateway_oper_", "")],
+    ids=["createdb", "createrole", "badly-named"],
+)
+async def test_group_member_with_unacceptable_login_is_rejected(
+    database_url: str, prefix: str, attributes: str
+) -> None:
+    with _login(database_url, f"{prefix}{uuid4().hex}", attributes) as url:
+        await _assert_rejected(url)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("gateway_operator_sessions")
+async def test_shared_application_login_is_rejected(database_url: str) -> None:
+    await _assert_rejected(database_url)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_switched_role_is_rejected(
+    database_url: str, gateway_operator_sessions: GatewayOperatorSessions
+) -> None:
+    first, second, _ = gateway_operator_sessions.logins
+    with _admin_connection(database_url) as admin:
+        admin.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(second), sql.Identifier(first)))
+    engine = gateway_operator_sessions.operator_a.kw["bind"]
+    await _assert_rejected(engine.url.render_as_string(hide_password=False), f'SET LOCAL ROLE "{second}"')
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_login_authenticated_as_someone_else_is_rejected(
+    database_url: str, gateway_operator_sessions: GatewayOperatorSessions
+) -> None:
+    """``system_user`` still names the superuser whose password opened the session."""
+    login = gateway_operator_sessions.logins[0]
+    await _assert_rejected(database_url, f'SET LOCAL SESSION AUTHORIZATION "{login}"')
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_membership_is_checked_again_in_every_transaction(
+    database_url: str, gateway_operator_sessions: GatewayOperatorSessions
+) -> None:
+    login = gateway_operator_sessions.logins[0]
+    async with gateway_operator_sessions.operator_a() as session:
+        async with session.begin():
+            await gateway_provisioning.resolve_operator_id(session)
+        with _admin_connection(database_url) as admin:
+            admin.execute(sql.SQL("REVOKE gateway_policy_operators FROM {}").format(sql.Identifier(login)))
+        with pytest.raises(OperatorIdentityRejectedError):
+            async with session.begin():
+                await gateway_provisioning.enroll_service(session, "after-revocation")
+
+
+def _set_audit_insert(database_url: str, login: str, *, allowed: bool) -> None:
+    statement = (
+        "GRANT INSERT ON TABLE activity_log TO {}" if allowed else "REVOKE INSERT ON TABLE activity_log FROM {}"
+    )
+    with _admin_connection(database_url) as admin:
+        admin.execute(sql.SQL(statement).format(sql.Identifier(login)))
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_failed_audit_rolls_back_the_change_and_blocks_dispatch(
+    database_url: str,
+    gateway_operator_sessions: GatewayOperatorSessions,
+    gateway_policy_factory: GatewayPolicyFactory,
+    kratos_identity_transport: KratosIdentityTransport,
+) -> None:
+    seed = await gateway_policy_factory()
+    _set_audit_insert(database_url, gateway_operator_sessions.logins[0], allowed=False)
+
+    with pytest.raises(ProgrammingError, match="activity_log"):
+        async with gateway_operator_sessions.operator_a() as session, session.begin():
+            await gateway_provisioning.transition_subject(
+                session, seed.subject_id, target=GatewaySubjectState.DISABLED
+            )
+
+    async with gateway_operator_sessions.operator_a() as session:
+        subject = await session.get(GatewaySubject, seed.subject_id)
+        intents = list(await session.scalars(select(GatewayRemoteIntent)))
+    assert subject is not None
+    assert (subject.state, subject.revision) == (GatewaySubjectState.ACTIVE, 1)
+    assert intents == []
+    assert kratos_identity_transport.requests == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_audit_failure_after_dispatch_leaves_the_intent_reconcilable(
+    database_url: str,
+    gateway_operator_sessions: GatewayOperatorSessions,
+    queued_disable: QueuedDisable,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configuration, intent_id = queued_disable
+    login = gateway_operator_sessions.logins[0]
+    change_state = kratos_admin.set_identity_state
+
+    async def change_then_lose_audit(selected: Settings, identity_id: UUID, value: str) -> None:
+        await change_state(selected, identity_id, value)
+        _set_audit_insert(database_url, login, allowed=False)
+
+    monkeypatch.setattr(kratos_admin, "set_identity_state", change_then_lose_audit)
+    with pytest.raises(ProgrammingError, match="activity_log"):
+        await gateway_provisioning.dispatch_intent(gateway_operator_sessions.operator_a, configuration, intent_id)
+
+    _set_audit_insert(database_url, login, allowed=True)
+    async with gateway_operator_sessions.operator_a() as session, session.begin():
+        current = await session.get(GatewayRemoteIntent, intent_id)
+        assert current is not None
+        assert current.status == GatewayIntentStatus.IN_FLIGHT
+        current.claim_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    result = await gateway_provisioning.reconcile_intent(
+        gateway_operator_sessions.operator_a, configuration, intent_id
+    )
+    assert result["status"] == "completed"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_policy_audit_survives_disabled_activity_logging(
+    gateway_operator_sessions: GatewayOperatorSessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(app_settings, "activity_logging_enabled", False)
+
+    async with gateway_operator_sessions.operator_a() as session, session.begin():
+        service = await gateway_provisioning.enroll_service(session, "quiet-api")
+
+    async with gateway_operator_sessions.operator_a() as session:
+        audit = await session.scalar(select(ActivityLog).where(col(ActivityLog.resource_id) == service.id))
+    assert audit is not None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_concurrent_retries_of_one_intent_reach_kratos_once(
+    gateway_operator_sessions: GatewayOperatorSessions,
+    queued_disable: QueuedDisable,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configuration, intent_id = queued_disable
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def held(_configuration: Settings, _identity_id: UUID, value: str) -> None:
+        calls.append(value)
+        await release.wait()
+
+    monkeypatch.setattr(kratos_admin, "set_identity_state", held)
+    attempts = {
+        asyncio.create_task(gateway_provisioning.dispatch_intent(maker, configuration, intent_id))
+        for maker in (gateway_operator_sessions.operator_a, gateway_operator_sessions.operator_b)
+    }
+    refused, waiting = await asyncio.wait(attempts, return_when=asyncio.FIRST_COMPLETED, timeout=10)
+    release.set()
+    [loser], [winner] = refused, waiting
+
+    assert isinstance(loser.exception(), GatewayIntentBusyError)
+    assert (await winner)["status"] == "completed"
+    assert calls == ["inactive"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_concurrent_role_grants_are_both_kept(
+    gateway_operator_sessions: GatewayOperatorSessions, gateway_policy_factory: GatewayPolicyFactory
+) -> None:
+    seed = await gateway_policy_factory()
+
+    async def grant(maker: async_sessionmaker[AsyncSession], role: str) -> None:
+        async with maker() as session, session.begin():
+            await gateway_provisioning.update_subject_role(session, seed.subject_id, role, grant=True)
+
+    await asyncio.gather(
+        grant(gateway_operator_sessions.operator_a, "auditor"),
+        grant(gateway_operator_sessions.operator_b, "support"),
+    )
+
+    async with gateway_operator_sessions.operator_a() as session:
+        subject = await session.get(GatewaySubject, seed.subject_id)
+    assert subject is not None
+    assert subject.roles == ["auditor", "member", "support"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_concurrent_invite_and_adopt_of_one_address_create_one_subject(
+    gateway_operator_sessions: GatewayOperatorSessions,
+) -> None:
+    email = "contested@example.com"
+    evidence = KratosIdentityEvidence(uuid4(), True, email, email_verified=True, password_enrolled=True)
+
+    async def invite() -> None:
+        async with gateway_operator_sessions.operator_a() as session, session.begin():
+            await gateway_provisioning.invite_subject(session, email)
+
+    async def adopt() -> None:
+        async with gateway_operator_sessions.operator_b() as session, session.begin():
+            await gateway_provisioning.adopt_identity(session, evidence)
+
+    outcomes = await asyncio.gather(invite(), adopt(), return_exceptions=True)
+
+    [refused] = [outcome for outcome in outcomes if outcome is not None]
+    assert isinstance(refused, GatewayOperationRejectedError)
+    async with gateway_operator_sessions.operator_a() as session:
+        subjects = list(
+            await session.scalars(select(GatewaySubject).where(col(GatewaySubject.invited_email) == email))
+        )
+    assert len(subjects) == 1
