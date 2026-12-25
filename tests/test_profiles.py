@@ -590,6 +590,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_testing_guide(destination, profile)
     _assert_services_references(destination, profile)
     _assert_shipped_test_claims(destination, profile)
+    _assert_alert_rules(destination, profile)
 
     rendered_docs = (
         "TESTING_GUIDE.md",
@@ -686,6 +687,28 @@ def _assert_shipped_test_claims(destination: Path, profile: str) -> None:
     assert not missing, f"{profile}: ARCHITECTURE.md: test files not in the project {missing}"
     howto = (destination / "docs/howto_add_feature.rst").read_text(encoding="utf-8")
     assert ("pytest-alembic drift" in howto) is demo, f"{profile}: docs/howto_add_feature.rst: pytest-alembic drift"
+
+
+def _alert_names(guide: Path) -> tuple[str, list[str]]:
+    """Parse the Prometheus rules fence and return its text and alert names."""
+    fence = re.search(r"(?ms)^### prometheus-rules.yaml\n+```yaml\n(.*?)^```", guide.read_text(encoding="utf-8"))
+    assert fence, f"{guide}: no prometheus-rules.yaml fence"
+    groups = yaml.safe_load(fence[1])["groups"]
+    return fence[1], [rule["alert"] for group in groups for rule in group["rules"]]
+
+
+def _assert_alert_rules(destination: Path, profile: str) -> None:
+    """Check that the alert rules parse and include the query alert only with its metric."""
+    rules, alerts = _alert_names(destination / "docs/alerting_rules.md")
+    demo = profile in DEMO_PROFILES
+    assert ("SlowDatabaseQueries" in alerts) is demo, f"{profile}: docs/alerting_rules.md: SlowDatabaseQueries"
+    assert ("# Slow Database Queries" in rules) is demo, f"{profile}: docs/alerting_rules.md: query alert comment"
+
+
+def test_source_alert_rules_parse_as_yaml() -> None:
+    """The source repository's copy of the alert rules is usable without rendering."""
+    _, alerts = _alert_names(Path(__file__).resolve().parents[1] / "docs/alerting_rules.md")
+    assert "SlowDatabaseQueries" in alerts
 
 
 def _package_names(package: Path) -> set[str]:
