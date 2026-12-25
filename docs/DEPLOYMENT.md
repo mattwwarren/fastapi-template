@@ -695,11 +695,27 @@ uv run alembic downgrade <revision_id>
 
 ### Prometheus Metrics
 
-The application exposes metrics at `/metrics`:
+The application exposes metrics at `/metrics` when `ENABLE_METRICS=true` (the
+default).
 
-- `http_requests_total` - Total HTTP requests
-- `http_request_duration_seconds` - Request latency histogram
-- `db_connection_pool_size` - Database connection pool status
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+Demo business metrics:
+
+- `users_created_total` - Users created
+- `organizations_created_total` - Organizations created
+- `memberships_created_total` - Memberships created
+- `active_memberships_gauge` - Current active memberships
+- `document_upload_size_bytes` - Uploaded document sizes, in bytes
+- `database_query_duration_seconds` - Database query latency, in seconds
+- `activity_log_entries_created` - Activity log entries created
+- `cache_hits_total` - Cache hits
+- `cache_misses_total` - Cache misses
+- `cache_errors_total` - Cache backend and serialization errors
+- `cache_operation_duration_seconds` - Cache operation latency, in seconds
+
+<!-- COPIER:PROFILE-DEMO-END -->
+HTTP request latency requires optional OpenTelemetry instrumentation; it is
+not registered by the default application metrics.
 
 ### Log Aggregation
 
@@ -748,9 +764,11 @@ docker exec fastapi_template python -c "
 from fastapi_template.core.config import settings
 print(f'Connecting to: {settings.database_url.split(\"@\")[-1]}')
 "
+# COPIER:PROFILE-DEMO-BEGIN
 
-# Check connection pool status via metrics
-curl http://localhost:8000/metrics | grep db_
+# Check database query latency via metrics
+curl http://localhost:8000/metrics | grep database_query_duration_seconds
+# COPIER:PROFILE-DEMO-END
 ```
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->

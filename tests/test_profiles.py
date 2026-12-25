@@ -594,6 +594,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_services_references(destination, profile)
     _assert_shipped_test_claims(destination, profile)
     _assert_alert_rules(destination, profile)
+    _assert_deployment_metrics(destination, profile)
 
     rendered_docs = (
         "TESTING_GUIDE.md",
@@ -604,6 +605,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
         "docs/PRODUCTION_CHECKLIST.md",
         "docs/alerting_rules.md",
         "docs/metrics.rst",
+        "docs/DEPLOYMENT.md",
         "test_project/api/CLAUDE.md",
         "test_project/core/CLAUDE.md",
         "test_project/models/CLAUDE.md",
@@ -697,6 +699,19 @@ def _assert_shipped_test_claims(destination: Path, profile: str) -> None:
     readme = (destination / "README.md").read_text(encoding="utf-8")
     assert "pytest-docker" in readme, f"{profile}: README.md: pytest-docker"
     assert ("List endpoints use" in readme) is demo, f"{profile}: README.md: list endpoints"
+
+
+def _assert_deployment_metrics(destination: Path, profile: str) -> None:
+    """Check that the deployment guide names and greps only registered metrics."""
+    guide = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    section = guide.split("### Prometheus Metrics", 1)[1].split("### Log Aggregation", 1)[0]
+    declared = _declared_metrics(destination / "test_project")
+    named = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", section))
+    assert named == declared, f"{profile}: docs/DEPLOYMENT.md: metrics {sorted(named)}"
+    for term in ("/metrics", "OpenTelemetry"):
+        assert term in section, f"{profile}: docs/DEPLOYMENT.md: {term}"
+    for term in re.findall(r"/metrics \| grep (\S+)", guide):
+        assert any(term in metric for metric in declared), f"{profile}: docs/DEPLOYMENT.md: grep {term}"
 
 
 def _alert_names(guide: Path) -> tuple[str, list[str]]:
