@@ -586,7 +586,13 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     assert cast(dict[str, object], services["kratos"])["ports"] == ["127.0.0.1:${KRATOS_PORT:-4433}:4433"]
     app_service = cast(dict[str, object], services["fastapi-template"])
     app_environment = cast(dict[str, object], app_service["environment"])
+    assert "ports" not in app_service
+    assert "ports" not in cast(dict[str, object], services["oathkeeper"])
     assert app_environment["PROJECT_SLUG"] == "ory_validation"
+    assert app_environment["TRUST_GATEWAY_IDENTITY_HEADERS"] == "true"
+    assert app_environment["OATHKEEPER_JWKS_URL"] == "http://oathkeeper:4456/.well-known/jwks.json"
+    assert app_environment["OATHKEEPER_ISSUER"] == "http://oathkeeper:4456/"
+    assert app_environment["OATHKEEPER_AUDIENCE"] == "fastapi-template"
 
 
 def _assert_ory_schema_contract(destination: Path) -> None:
@@ -615,12 +621,36 @@ def _assert_ory_oathkeeper_contract(destination: Path) -> None:
     assert "http://kratos:4433/sessions/whoami" in oathkeeper_text
     assert "http://fastapi-template:8000/_admin/internal/check-org-membership" in oathkeeper_text
     assert "file:///run/secrets/jwks.json" in oathkeeper_text
-    assert "{{ print .Subject }}" in oathkeeper_text
+    oathkeeper_config = yaml.safe_load(oathkeeper_text)
+    assert isinstance(oathkeeper_config, dict)
+    access_rules = cast(dict[str, object], oathkeeper_config["access_rules"])
+    assert access_rules["matching_strategy"] == "regexp"
+    authenticators = cast(dict[str, object], oathkeeper_config["authenticators"])
+    cookie = cast(dict[str, object], authenticators["cookie_session"])
+    cookie_config = cast(dict[str, object], cookie["config"])
+    assert cookie_config["force_method"] == "GET"
+    assert cookie_config["preserve_path"] is True
+    assert cookie_config["preserve_query"] is True
+    authorizers = cast(dict[str, object], oathkeeper_config["authorizers"])
+    remote = cast(dict[str, object], authorizers["remote_json"])
+    remote_config = cast(dict[str, object], remote["config"])
+    payload = str(remote_config["payload"])
+    assert '"subject": {{ print .Subject | toJson }}' in payload
+    assert '"org_id": {{ if .MatchContext.Header.Get "X-Selected-Org" }}' in payload
+    assert "{{ else }}null{{ end }}" in payload
+    mutators = cast(dict[str, object], oathkeeper_config["mutators"])
+    id_token = cast(dict[str, object], mutators["id_token"])
+    id_token_config = cast(dict[str, object], id_token["config"])
+    claims = str(id_token_config["claims"])
+    assert '"sub": {{ print .Subject | toJson }}' in claims
+    assert '"email": {{ print .Extra.identity.traits.email | toJson }}' in claims
+    assert '"aud": ["fastapi-template"]' in claims
+    assert '"org_id": {{ if .MatchContext.Header.Get "X-Selected-Org" }}' in claims
+    assert '"name": {{ with .Extra.identity.traits.name }}' in claims
     rules_manifest = read_yaml(destination / "k8s/oathkeeper-rules.yaml")
     rules_data = cast(dict[str, object], rules_manifest["data"])
     rules_text = str(rules_data["access-rules.yaml"])
-    assert rules_text.count('id: "') == EXPECTED_ORY_RULE_COUNT
-    assert "http://fastapi-template:8000" in rules_text
+    _assert_ory_oathkeeper_rules_contract(rules_text)
     combined = "\n".join(
         [
             str(cast(dict[str, object], read_yaml(destination / "k8s/kratos-config.yaml")["data"])["kratos.yaml"]),
@@ -632,6 +662,39 @@ def _assert_ory_oathkeeper_contract(destination: Path) -> None:
     assert "mwarren.dev" not in combined
     assert "env://" not in combined
     assert "postgres://app:" not in combined
+
+
+def _assert_ory_oathkeeper_rules_contract(rules_text: str) -> None:
+    assert rules_text.count('id: "') == EXPECTED_ORY_RULE_COUNT
+    assert "http://fastapi-template:8000" in rules_text
+    rules = yaml.safe_load(rules_text)
+    assert isinstance(rules, list)
+    rules_by_id = {rule["id"]: rule for rule in rules}
+    public_ids = {"public:health", "public:ping", "public:docs", "public:openapi"}
+    assert set(rules_by_id) == public_ids | {"admin:block-external", "authenticated:api"}
+    for rule_id in public_ids:
+        rule = rules_by_id[rule_id]
+        assert rule["match"]["methods"] == ["GET"]
+        assert rule["authorizer"]["handler"] == "allow"
+        assert rule["mutators"] == [{"handler": "header", "config": {"headers": {"X-User-ID": "", "X-Email": ""}}}]
+    admin = rules_by_id["admin:block-external"]
+    assert admin["authorizer"]["handler"] == "deny"
+    assert "upstream" not in admin
+    assert admin["match"]["methods"] == ["GET", "POST", "PUT", "PATCH", "DELETE"]
+    protected = rules_by_id["authenticated:api"]
+    assert protected["authenticators"] == [{"handler": "cookie_session"}]
+    assert protected["authorizer"]["handler"] == "remote_json"
+    assert protected["match"]["methods"] == ["GET", "POST", "PUT", "PATCH", "DELETE"]
+    assert [item["handler"] for item in protected["mutators"]] == ["id_token", "header"]
+    protected_headers = cast(dict[str, str], protected["mutators"][1]["config"]["headers"])
+    assert protected_headers == {
+        "X-User-ID": "{{ print .Subject }}",
+        "X-Email": "{{ print .Extra.identity.traits.email }}",
+    }
+    assert all(
+        path in protected["match"]["url"]
+        for path in ("users", "organizations", "memberships", "documents", "realtime", "ws", "redoc", "healthz")
+    )
 
 
 def _assert_ory_webhook_contract(destination: Path) -> None:
@@ -709,8 +772,16 @@ def test_ory_source_tree_prepares_with_runnable_defaults(tmp_path: Path) -> None
 
 # Captured from GET /rules on oryd/oathkeeper:v26.2.0: unset lists are null, unset upstream URL is "".
 OATHKEEPER_LOADED_RULES = r"""[
-{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":"http://\u003c**\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow","config":null},"mutators":[{"handler":"noop","config":null}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
-{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH","DELETE"],"url":"http://\u003c**\u003e/_admin/\u003c**\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}}
+{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":"http://\u003c[^/]+\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow","config":null},"mutators":[{"handler":"header","config":{"headers":{"X-Email":"","X-User-ID":""}}}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH","DELETE"],"url":"http://\u003c[^/]+\u003e/_admin\u003c(/.*)?\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}},
+{"id":"authenticated:api","version":"v26.2.0","description":"",
+"match":{"methods":["GET","POST","PUT","PATCH","DELETE"],"url":"http://\u003c[^/]+\u003e/\u003c((?:users|organizations|memberships|documents|realtime|ws|redoc|healthz)(?:/.*)?)\u003e"},
+"authenticators":[{"handler":"cookie_session","config":null}],"authorizer":{"handler":"remote_json","config":null},
+"mutators":[{"handler":"id_token","config":null},
+{"handler":"header","config":{"headers":{"X-Email":"{{ print .Extra.identity.traits.email }}",
+"X-User-ID":"{{ print .Subject }}"}}}],
+"errors":[{"handler":"json","config":null}],
+"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}}
 ]"""
 
 
@@ -865,6 +936,31 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         data = cast(dict[str, object], manifest["data"])
         data["access-rules.yaml"] = "- id: [invalid\n"
         path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    elif case == "untrusted-public-headers":
+        path = destination / "k8s/oathkeeper-rules.yaml"
+        manifest = read_yaml(path)
+        data = cast(dict[str, object], manifest["data"])
+        rules = yaml.safe_load(str(data["access-rules.yaml"]))
+        assert isinstance(rules, list)
+        public = next(rule for rule in rules if rule["id"] == "public:health")
+        public["mutators"][0]["config"]["headers"]["X-User-ID"] = "caller-value"
+        data["access-rules.yaml"] = yaml.safe_dump(rules, sort_keys=False)
+        path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    elif case == "gateway-trust-disabled":
+        path = destination / "compose.kratos.yaml"
+        compose = read_yaml(path)
+        services = cast(dict[str, object], compose["services"])
+        app = cast(dict[str, object], services["fastapi-template"])
+        environment = cast(dict[str, object], app["environment"])
+        environment["TRUST_GATEWAY_IDENTITY_HEADERS"] = "false"
+        path.write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
+    elif case == "selector-empty-string":
+        path = destination / "k8s/oathkeeper-config.yaml"
+        manifest = read_yaml(path)
+        data = cast(dict[str, object], manifest["data"])
+        config = str(data["config.yaml"])
+        data["config.yaml"] = config.replace("{{ else }}null{{ end }}", '{{ else }}""{{ end }}')
+        path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
     else:
         _mutate_kratos_config(destination, case)
 
@@ -879,6 +975,9 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "invalid-rules",
         "old-version",
         "registration-enabled",
+        "untrusted-public-headers",
+        "gateway-trust-disabled",
+        "selector-empty-string",
     ],
 )
 def test_ory_preparation_rejects_malformed_inputs(case: str, template_path: Path, tmp_path: Path) -> None:

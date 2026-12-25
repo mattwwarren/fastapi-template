@@ -84,6 +84,15 @@ services:
   kratos:
     environment:
       SELFSERVICE_FLOWS_REGISTRATION_ENABLED: "true"
+  fastapi-template:
+    command:
+      - /app/.venv/bin/uvicorn
+      - scripts.ory_flows:observed_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
 YAML
   compose+=(--file "$compose_override")
 }
@@ -91,9 +100,13 @@ YAML
 run_helper() {
   local mode="$1"
   local expected="${2:-}"
+  local mappings="${3:-}"
   local helper_command=("${compose[@]}" exec -T -e "ORY_TEST_PREFIX=$registration_prefix")
   if [[ -n "$expected" ]]; then
     helper_command+=(-e "ORY_EXPECTED_IDENTITIES=$expected")
+  fi
+  if [[ -n "$mappings" ]]; then
+    helper_command+=(-e "ORY_EXPECTED_MAPPINGS=$mappings")
   fi
   if [[ "$mode" == ready || "$mode" == oathkeeper-alive ]]; then
     "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_flows.py "$mode"
@@ -251,6 +264,7 @@ identity_database_record() {
     'user_count', count(DISTINCT u.id),
     'owner_membership_count', count(DISTINCT m.id),
     'organization_count', count(DISTINCT o.id),
+    'kratos_identity_id', :'identity_id'::uuid,
     'user_name', min(u.name),
     'mapping', COALESCE(json_agg(DISTINCT jsonb_build_object(
       'user_id', u.id,
@@ -314,7 +328,8 @@ database_snapshot() {
 
 assert_no_secret_artifacts() {
   local helper_outputs
-  helper_outputs="${shared_result:-}${shared_restart:-}${duplicate_result:-}${registration_result:-}${registration_restart_result:-}"
+  helper_outputs="${shared_result:-}${shared_restart:-}${duplicate_result:-}"
+  helper_outputs+="${registration_result:-}${gateway_result:-}${registration_restart_result:-}"
   CHECK_ORY_OUTPUTS="$helper_outputs" python3 - "$PROJECT_ROOT" "$config_dir" <<'PY'
 import os
 import sys
@@ -390,6 +405,7 @@ registration_result="$(run_helper registration)"
 registration_identities="$(jq -ce '.identities' <<< "$registration_result")"
 assert_registration_rows "$registration_identities"
 registration_database_before="$(database_snapshot "$registration_identities")"
+gateway_result="$(run_helper gateway "$registration_identities" "$registration_database_before")"
 compose_restart
 registration_restart_result="$(run_helper registration-restart "$registration_identities")"
 [[ "$(jq -ce '.identities' <<< "$registration_restart_result")" == "$registration_identities" ]] || {

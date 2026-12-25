@@ -12,7 +12,7 @@ data:
         port: 4456
 
     access_rules:
-      matching_strategy: glob
+      matching_strategy: regexp
       repositories:
         - file:///etc/config/access-rules.yaml
 
@@ -22,6 +22,8 @@ data:
         config:
           check_session_url: http://kratos:4433/sessions/whoami
           preserve_path: true
+          preserve_query: true
+          force_method: GET
           extra_from: "@this"
           subject_from: "identity.id"
           only:
@@ -44,8 +46,8 @@ data:
           forward_response_headers_to_upstream: []
           payload: |
             {
-              "subject": "{{ print .Subject }}",
-              "org_id": "{{ print .MatchContext.Header.Get \"X-Selected-Org\" }}"
+              "subject": {{ print .Subject | toJson }},
+              "org_id": {{ if .MatchContext.Header.Get "X-Selected-Org" }}{{ .MatchContext.Header.Get "X-Selected-Org" | toJson }}{{ else }}null{{ end }}
             }
           retry:
             max_delay: 100ms
@@ -60,20 +62,17 @@ data:
           ttl: 300s
           claims: |
             {
-              "sub": "{{ print .Subject }}",
-              "email": "{{ print .Extra.identity.traits.email }}",
-              "org_id": "{{ print .MatchContext.Header.Get \"X-Selected-Org\" }}",
-              "name": "{{ print .Extra.identity.traits.name.first }} {{ print .Extra.identity.traits.name.last }}"
+              "sub": {{ print .Subject | toJson }},
+              "aud": ["fastapi-template"],
+              "email": {{ print .Extra.identity.traits.email | toJson }},
+              "org_id": {{ if .MatchContext.Header.Get "X-Selected-Org" }}{{ .MatchContext.Header.Get "X-Selected-Org" | toJson }}{{ else }}null{{ end }},
+              "name": {{ with .Extra.identity.traits.name }}{{ if and .first .last }}{{ printf "%s %s" .first .last | toJson }}{{ else if .first }}{{ .first | toJson }}{{ else }}""{{ end }}{{ else }}""{{ end }}
             }
 
       header:
         enabled: true
         config:
-          headers:
-            X-User-ID: "{{ print .Subject }}"
-            X-Email: "{{ print .Extra.identity.traits.email }}"
-            X-Name-First: "{{ print .Extra.identity.traits.name.first }}"
-            X-Name-Last: "{{ print .Extra.identity.traits.name.last }}"
+          headers: {}
 
       noop:
         enabled: true

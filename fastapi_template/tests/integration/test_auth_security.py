@@ -147,6 +147,7 @@ async def auth_client(
     ``PRINCIPAL_PROBE`` reports the principal the middleware published.
     """
     del provider_user  # Its links are what the middleware resolves.
+    auth_settings.trust_gateway_identity_headers = True
 
     @app.get(PRINCIPAL_PROBE)
     async def principal_probe(request: Request) -> dict[str, str]:
@@ -156,6 +157,7 @@ async def auth_client(
     # can be added without mutating any other test's application. One that
     # create_app() opted into would run inside it and reset the verified user.
     remove_auth_middleware(app)
+    app.state.settings = auth_settings
     app.add_middleware(AuthMiddleware, configuration=auth_settings)
 
     inactive_provider = mock_http_client_factory(post_response={"active": False})
@@ -201,7 +203,9 @@ class TestAuthenticatedClientFixture:
         authenticated_client: AsyncClient,
     ) -> None:
         del real_provider
-        authenticated_app.add_middleware(AuthMiddleware, configuration=authenticated_app.state.settings)
+        configuration = authenticated_app.state.settings.model_copy(update={"trust_gateway_identity_headers": True})
+        authenticated_app.state.settings = configuration
+        authenticated_app.add_middleware(AuthMiddleware, configuration=configuration)
 
         # The identity headers satisfy /users, so only the middleware can reject.
         response = await authenticated_client.get(
@@ -1188,6 +1192,7 @@ class TestGatewayJWTValidation:
         self,
         session: AsyncSession,
         tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+        test_settings_factory: Callable[..., Settings],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         caplog.set_level(logging.DEBUG)
@@ -1200,6 +1205,9 @@ class TestGatewayJWTValidation:
         assert organization.id is not None
         assert user.id is not None
         assert user.kratos_identity_id is not None
+        trusted_settings = test_settings_factory(trust_gateway_identity_headers=True)
+        first_app = FastAPI()
+        first_app.state.settings = trusted_settings
         header_request = Request(
             {
                 "type": "http",
@@ -1211,7 +1219,7 @@ class TestGatewayJWTValidation:
                 "client": ("test", 1),
                 "scheme": "http",
                 "http_version": "1.1",
-                "app": FastAPI(),
+                "app": first_app,
                 "state": {},
             }
         )
@@ -1230,6 +1238,8 @@ class TestGatewayJWTValidation:
             for record in caplog.records
         )
 
+        another_app = FastAPI()
+        another_app.state.settings = trusted_settings
         another_request = Request(
             {
                 "type": "http",
@@ -1241,7 +1251,7 @@ class TestGatewayJWTValidation:
                 "client": ("test", 1),
                 "scheme": "http",
                 "http_version": "1.1",
-                "app": FastAPI(),
+                "app": another_app,
                 "state": {},
             }
         )
@@ -1274,6 +1284,7 @@ class TestGatewayJWTValidation:
         assert user.kratos_identity_id is not None
         application = FastAPI()
         application.state.settings = test_settings_factory(
+            trust_gateway_identity_headers=True,
             oathkeeper_jwks_url="https://gateway.example/jwks.json" if gateway_issuer else None,
             oathkeeper_issuer=gateway_issuer,
             oathkeeper_audience="gateway-audience" if gateway_issuer else None,
@@ -1288,6 +1299,7 @@ class TestGatewayJWTValidation:
     async def test_unmapped_identity_is_rejected_without_or_with_organization_selection(
         self,
         session_maker: async_sessionmaker[AsyncSession],
+        test_settings_factory: Callable[..., Settings],
     ) -> None:
         unmapped_identity = uuid4()
 
@@ -1296,6 +1308,7 @@ class TestGatewayJWTValidation:
                 yield session
 
         header_app = FastAPI()
+        header_app.state.settings = test_settings_factory(trust_gateway_identity_headers=True)
         header_app.dependency_overrides[get_session] = get_session_override
 
         @header_app.get("/principal")
@@ -1315,10 +1328,14 @@ class TestGatewayJWTValidation:
 def _header_identity_middleware_app(
     session_maker: async_sessionmaker[AsyncSession],
     configuration: Settings | None = None,
+    *,
+    set_app_settings: bool = True,
 ) -> tuple[FastAPI, list[str]]:
     handled: list[str] = []
     header_app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
     header_app.state.async_session_maker = session_maker
+    if configuration is not None and set_app_settings:
+        header_app.state.settings = configuration
 
     async def get_session_override() -> AsyncGenerator[AsyncSession]:
         async with session_maker() as session:
@@ -1409,6 +1426,72 @@ def _refusals(caplog: pytest.LogCaptureFixture) -> list[dict[str, str | None]]:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_gateway_header_trust_is_app_local_and_fails_closed_before_lookup(
+    session_maker: async_sessionmaker[AsyncSession],
+    session: AsyncSession,
+    count_identity_queries: Callable[[], AbstractContextManager[dict[str, int]]],
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    trusted_settings = test_settings_factory(trust_gateway_identity_headers=True)
+    disabled_settings = test_settings_factory(trust_gateway_identity_headers=False)
+    missing_app, _ = _header_identity_middleware_app(
+        session_maker,
+        trusted_settings,
+        set_app_settings=False,
+    )
+    disabled_app, _ = _header_identity_middleware_app(session_maker, disabled_settings)
+    trusted_app, _ = _header_identity_middleware_app(session_maker, trusted_settings)
+    malformed_headers = {"X-User-ID": "not-a-uuid", "X-Email": VALID_USER_EMAIL}
+
+    async with AsyncClient(transport=ASGITransport(app=missing_app), base_url="http://test") as missing_http:
+        with count_identity_queries() as missing_counts:
+            missing_settings = await missing_http.get("/ping", headers=malformed_headers)
+    async with AsyncClient(transport=ASGITransport(app=disabled_app), base_url="http://test") as disabled_http:
+        with count_identity_queries() as disabled_counts:
+            disabled_settings_response = await disabled_http.get("/ping", headers=malformed_headers)
+        anonymous = await disabled_http.get("/health")
+    async with AsyncClient(transport=ASGITransport(app=trusted_app), base_url="http://test") as trusted_http:
+        trusted_malformed = await trusted_http.get("/ping", headers=malformed_headers)
+
+    fixed_refusal = {"detail": "Identity headers are not trusted"}
+    assert missing_settings.status_code == HTTPStatus.UNAUTHORIZED
+    assert missing_settings.json() == fixed_refusal
+    assert disabled_settings_response.status_code == HTTPStatus.UNAUTHORIZED
+    assert disabled_settings_response.json() == fixed_refusal
+    assert anonymous.status_code == HTTPStatus.OK
+    assert trusted_malformed.status_code == HTTPStatus.BAD_REQUEST
+    assert missing_counts == {"kratos": 0, "provider": 0, "membership": 0}
+    assert disabled_counts == {"kratos": 0, "provider": 0, "membership": 0}
+
+    bare_application = FastAPI()
+    direct_request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/principal",
+            "headers": [],
+            "query_string": b"",
+            "server": ("test", 80),
+            "client": ("test", 1),
+            "scheme": "http",
+            "http_version": "1.1",
+            "app": bare_application,
+            "state": {},
+        }
+    )
+    with count_identity_queries() as direct_counts, pytest.raises(HTTPException) as direct_error:
+        await get_user_from_headers(
+            direct_request,
+            (UUID(VALID_USER_ID), VALID_USER_EMAIL, None),
+            session,
+        )
+    assert direct_error.value.status_code == HTTPStatus.UNAUTHORIZED
+    assert direct_error.value.detail == "Identity headers are not trusted"
+    assert direct_counts == {"kratos": 0, "provider": 0, "membership": 0}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_optional_header_dependency_preserves_strict_credentials(
     session_maker: async_sessionmaker[AsyncSession],
     tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
@@ -1424,7 +1507,8 @@ async def test_optional_header_dependency_preserves_strict_credentials(
         kratos_identity_id=UUID(VALID_USER_ID),
     )
     assert user.id is not None
-    header_app, handled = _header_identity_middleware_app(session_maker)
+    trusted_settings = test_settings_with_auth.model_copy(update={"trust_gateway_identity_headers": True})
+    header_app, handled = _header_identity_middleware_app(session_maker, trusted_settings)
 
     valid_headers = {"X-User-ID": VALID_USER_ID, "X-Email": VALID_USER_EMAIL}
     async with AsyncClient(transport=ASGITransport(app=header_app), base_url="http://test") as http:
@@ -1522,7 +1606,8 @@ async def test_optional_header_dependency_reuses_membership_and_audit_path(
     assert second_org.id is not None
     assert first_user.kratos_identity_id is not None
 
-    header_app, _ = _header_identity_middleware_app(session_maker)
+    trusted_settings = test_settings_with_auth.model_copy(update={"trust_gateway_identity_headers": True})
+    header_app, _ = _header_identity_middleware_app(session_maker, trusted_settings)
     first_headers = {
         "X-User-ID": str(first_user.kratos_identity_id),
         "X-Email": first_user.email,
@@ -1605,7 +1690,8 @@ async def test_identity_query_counter_scopes_mapping_and_membership_reads(
     )
     assert organization.id is not None
     assert user.id is not None
-    app, _handled = _header_identity_middleware_app(session_maker)
+    trusted_settings = test_settings_with_auth.model_copy(update={"trust_gateway_identity_headers": True})
+    app, _handled = _header_identity_middleware_app(session_maker, trusted_settings)
     headers = {"X-User-ID": VALID_USER_ID, "X-Email": VALID_USER_EMAIL}
     selected_headers = {**headers, "X-Selected-Org": str(organization.id)}
 
@@ -1681,6 +1767,7 @@ async def test_combined_direct_and_kratos_paths_share_request_resolver_and_selec
     direct_issuer = "https://combined-provider.example/"
     await provider_identity_factory(user.id, direct_issuer, direct_subject)
     configuration = test_settings_factory(
+        trust_gateway_identity_headers=True,
         auth_provider_type="ory",
         auth_provider_issuer=direct_issuer,
         oathkeeper_jwks_url=None,
@@ -1756,6 +1843,7 @@ def gateway_probe(
     caplog.set_level(logging.DEBUG, logger="fastapi_template.core.auth")
     signer = gateway_signer_unconfigured
     configuration = test_settings_factory(
+        trust_gateway_identity_headers=True,
         oathkeeper_jwks_url=signer.jwks_url,
         oathkeeper_issuer=signer.issuer,
         oathkeeper_audience=signer.audience,
@@ -1786,6 +1874,7 @@ async def test_direct_bearer_and_headers_for_another_user_are_refused(
     issuer = "https://mismatch-provider.example/"
     await provider_identity_factory(first_user.id, issuer, "opaque-mismatch-subject")
     configuration = test_settings_factory(
+        trust_gateway_identity_headers=True,
         auth_provider_type="ory",
         auth_provider_issuer=issuer,
         oathkeeper_jwks_url=None,

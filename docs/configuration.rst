@@ -102,6 +102,30 @@ for local development.
    Configure all three Oathkeeper settings together. They enable gateway JWT
    verification.
 
+   ``TRUST_GATEWAY_IDENTITY_HEADERS`` is a separate opt-in and defaults to
+   ``false``. Enable it only when a private gateway removes caller-supplied
+   ``X-User-ID`` and ``X-Email`` and injects the authenticated session values.
+   The Ory reference Compose app enables it because the application is private
+   to the Compose network. Leave it false for direct application ingress.
+   Oathkeeper clears both identity headers on public routes, denies ``/_admin``,
+   and protects the known API prefixes with a Kratos session, a membership
+   callback, and a signed bearer token. ``X-Selected-Org`` is a caller-selected
+   selector; the callback checks membership against the mapped application
+   user. This checks identity and selection only: ``GET /users`` and
+   ``GET /users/{id}`` return every user to any signed-in caller.
+
+   The gateway answers 404 for any path its rules do not list, including
+   ``/metrics``. Add the prefix of each new router to the ``authenticated:api``
+   rule in ``k8s/oathkeeper-rules.yaml``.
+
+   The callback emits no dedicated audit event. Existing request lifecycle
+   logs expose callback status when enabled, while downstream authentication
+   keeps ownership of ``access_refused`` and ``organization_selected`` events.
+   Deploy the private sanitizing gateway before enabling the flag. For rollback,
+   disable ``TRUST_GATEWAY_IDENTITY_HEADERS`` before reverting gateway rules.
+   ``./scripts/test-kratos.sh`` exercises these boundaries against pinned
+   Oathkeeper v26.2.0 using real Kratos sessions and upstream header observation.
+
    .. COPIER:PROFILE-INTEGRATION-BEGIN
 
    Browser Socket.IO clients send the Ory session cookie

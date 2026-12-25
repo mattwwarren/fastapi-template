@@ -8,14 +8,18 @@ import json
 import os
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import NoReturn
+from importlib import import_module
+from typing import NoReturn, cast
 from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import FastAPI, Request
 from jwt.algorithms import RSAAlgorithm
+from starlette.middleware.base import RequestResponseEndpoint
+from starlette.responses import Response
 
 type JsonObject = dict[str, object]
 HTTP_OK = 200
@@ -23,9 +27,12 @@ HTTP_CREATED = 201
 HTTP_NO_CONTENT = 204
 HTTP_BAD_REQUEST = 400
 HTTP_UNAUTHORIZED = 401
+HTTP_FORBIDDEN = 403
+HTTP_INTERNAL_SERVER_ERROR = 500
 HTTP_REDIRECTS = {302, 303, 307, 308}
 MIN_TEST_PASSWORD_LENGTH = 16
 EXPECTED_REGISTRATION_IDENTITIES = 3
+EXPECTED_APPLICATION_MAPPINGS = 2
 
 
 @dataclass(frozen=True)
@@ -35,9 +42,20 @@ class RegistrationContext:
     previous: list[JsonObject]
 
 
+@dataclass(frozen=True)
+class GatewayIdentity:
+    identity_id: str
+    email: str
+    user_id: str
+    organization_id: str
+    name: str
+    record: JsonObject
+
+
 KRATOS_PUBLIC = "http://kratos:4433"
 KRATOS_ADMIN = "http://kratos:4434"
 OATHKEEPER_API = "http://oathkeeper:4456"
+OATHKEEPER_PROXY = "http://oathkeeper:4455"
 APP_API = "http://127.0.0.1:8000"
 RETURN_TO_FORBIDDEN = "self_service_flow_return_to_forbidden"
 # Synthetic addresses use example.com: the app's EmailStr rejects the .invalid TLD.
@@ -47,6 +65,36 @@ MAIL_DELIVERY_SECONDS = 30
 
 def fail(message: str) -> NoReturn:
     raise SystemExit(message)
+
+
+def observed_app() -> FastAPI:
+    """Build the isolated registration app with non-sensitive upstream evidence."""
+    # The package name differs per generated project, so it cannot be a literal import.
+    project_slug = os.environ.get("PROJECT_SLUG")
+    if not project_slug:
+        fail("PROJECT_SLUG is required to build the observed application")
+    create_app = cast(Callable[[], FastAPI], import_module(f"{project_slug}.main").create_app)
+    application = create_app()
+
+    @application.middleware("http")
+    async def observe_gateway_headers(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        raw_headers = request.scope.get("headers", [])
+        user_ids = [value for name, value in raw_headers if name.lower() == b"x-user-id"]
+        emails = [value for name, value in raw_headers if name.lower() == b"x-email"]
+        authorization = any(name.lower() == b"authorization" for name, _value in raw_headers)
+        response = await call_next(request)
+        response.headers["X-Test-Observer-User-ID-Count"] = str(len(user_ids))
+        response.headers["X-Test-Observer-User-ID-Blank"] = str(
+            bool(user_ids) and all(not value for value in user_ids)
+        ).lower()
+        response.headers["X-Test-Observer-Email-Count"] = str(len(emails))
+        response.headers["X-Test-Observer-Email-Blank"] = str(
+            bool(emails) and all(not value for value in emails)
+        ).lower()
+        response.headers["X-Test-Observer-Bearer-Present"] = str(authorization).lower()
+        return response
+
+    return application
 
 
 def object_value(value: object, label: str) -> Mapping[str, object]:
@@ -574,6 +622,73 @@ def login(client: httpx.Client, email: str, password: str) -> str:
     return identity_id
 
 
+def _session_cookie(client: httpx.Client) -> str:
+    value = client.cookies.get("ory_kratos_session")
+    if not isinstance(value, str) or not value:
+        fail("Kratos login did not return the expected session cookie")
+    return value
+
+
+def _gateway_headers(
+    cookie: str | None,
+    *,
+    spoof_identity: bool = False,
+    selected_org: str | None = None,
+) -> list[tuple[str, str]]:
+    headers: list[tuple[str, str]] = []
+    if cookie is not None:
+        headers.append(("Cookie", f"ory_kratos_session={cookie}"))
+    if spoof_identity:
+        headers.extend(
+            [
+                ("X-User-ID", "caller-forged"),
+                ("x-user-id", "caller-forged-again"),
+                ("X-Email", "forged@example.net"),
+                ("x-email", "forged-again@example.net"),
+            ]
+        )
+    if selected_org is not None:
+        headers.append(("X-Selected-Org", selected_org))
+    return headers
+
+
+def _assert_gateway_status(response: httpx.Response, expected: set[int], label: str) -> None:
+    if (
+        response.status_code in HTTP_REDIRECTS
+        or response.status_code >= HTTP_INTERNAL_SERVER_ERROR
+        or response.status_code not in expected
+    ):
+        fail(f"Pinned Oathkeeper {label} returned unexpected HTTP {response.status_code}")
+
+
+def _assert_observer(
+    response: httpx.Response,
+    *,
+    expected_subject: str | None,
+    expected_email: str | None,
+    bearer_present: bool,
+) -> None:
+    expected = {
+        "x-test-observer-user-id-count": "1",
+        "x-test-observer-user-id-blank": str(expected_subject is None).lower(),
+        "x-test-observer-email-count": "1",
+        "x-test-observer-email-blank": str(expected_email is None).lower(),
+        "x-test-observer-bearer-present": str(bearer_present).lower(),
+    }
+    if any(response.headers.get(name) != value for name, value in expected.items()):
+        fail("Pinned Oathkeeper upstream identity observer evidence did not match the expected replacement")
+
+
+def verify_unmapped_gateway_identity(email: str, run_password: str) -> None:
+    with api_client(KRATOS_PUBLIC) as browser, api_client(OATHKEEPER_PROXY) as gateway:
+        login(browser, email, run_password)
+        response = gateway.get(
+            "/users/debug/headers",
+            headers=_gateway_headers(_session_cookie(browser)),
+        )
+        _assert_gateway_status(response, {HTTP_FORBIDDEN}, "unmapped identity refusal")
+
+
 def disabled_registration(client: httpx.Client, admin: httpx.Client, before: int) -> list[JsonObject]:
     results: list[JsonObject] = []
     for endpoint in ("/self-service/registration/api", "/self-service/registration/browser"):
@@ -691,6 +806,7 @@ def shared_run(prefix: str) -> None:
             with api_client(KRATOS_PUBLIC) as login_client:
                 if login(login_client, email, run_password) != created[suffix]:
                     fail("Kratos login returned a different active identity")
+        verify_unmapped_gateway_identity(f"{prefix}-named@example.com", run_password)
         contact_results = initialize_contact_flows(public, f"{prefix}-named@example.com")
         delivered = verify_mail_delivery(f"{prefix}-named@example.com", len(contact_results))
         with api_client(KRATOS_PUBLIC) as inactive_client:
@@ -864,6 +980,259 @@ def registration_run(prefix: str) -> None:
         print(json.dumps({"identities": actual}))
 
 
+def _expected_gateway_mappings() -> tuple[list[JsonObject], dict[str, JsonObject]]:
+    raw_mappings = os.environ.get("ORY_EXPECTED_MAPPINGS")
+    if raw_mappings is None:
+        fail("ORY_EXPECTED_MAPPINGS is required for pinned gateway verification")
+    try:
+        mappings_value = json.loads(raw_mappings)
+    except json.JSONDecodeError:
+        fail("ORY_EXPECTED_MAPPINGS is invalid JSON")
+    if not isinstance(mappings_value, list) or len(mappings_value) != EXPECTED_APPLICATION_MAPPINGS:
+        fail("ORY_EXPECTED_MAPPINGS must contain both registered application mappings")
+    records = [dict(object_value(item, "expected application mapping")) for item in mappings_value]
+    by_identity = {str(record.get("kratos_identity_id")): record for record in records}
+    if len(by_identity) != EXPECTED_APPLICATION_MAPPINGS:
+        fail("Registered application mappings do not identify two distinct Kratos subjects")
+    return records, by_identity
+
+
+def _assert_public_gateway_routes(gateway: httpx.Client) -> None:
+    for path in ("/health", "/ping", "/docs", "/openapi.json"):
+        response = gateway.get(path, headers=_gateway_headers(None, spoof_identity=True))
+        _assert_gateway_status(response, {HTTP_OK}, f"public {path}")
+        _assert_observer(
+            response,
+            expected_subject=None,
+            expected_email=None,
+            bearer_present=False,
+        )
+    for label, headers in (
+        ("anonymous", []),
+        ("invalid-cookie", [("Cookie", "ory_kratos_session=invalid-session")]),
+    ):
+        response = gateway.get("/users", headers=headers)
+        _assert_gateway_status(response, {HTTP_UNAUTHORIZED, HTTP_FORBIDDEN}, f"protected {label}")
+    for path in ("/metrics", "/unconfigured"):
+        response = gateway.get(path)
+        _assert_gateway_status(response, {404}, f"unmatched {path}")
+
+
+def _named_gateway_identity(identities_expected: list[JsonObject]) -> JsonObject:
+    named = next(
+        (item for item in identities_expected if str(item.get("email", "")).endswith("-named@example.com")),
+        None,
+    )
+    if named is None:
+        fail("Pinned gateway verification did not receive the named registered identity")
+    return named
+
+
+def _gateway_session_cookie(identity_id: str, email: str, run_password: str) -> str:
+    with api_client(KRATOS_PUBLIC) as browser:
+        if login(browser, email, run_password) != identity_id:
+            fail("Pinned gateway login returned an unexpected Kratos subject")
+        whoami_response = browser.get("/sessions/whoami")
+        if whoami_response.status_code != HTTP_OK:
+            fail("Kratos session introspection failed after pinned gateway login")
+        whoami = object_value(json_response(whoami_response, "Kratos session identity"), "Kratos session")
+        whoami_identity = object_value(whoami.get("identity"), "Kratos session identity")
+        traits = object_value(whoami_identity.get("traits"), "Kratos session traits")
+        if whoami_identity.get("id") != identity_id or traits.get("email") != email:
+            fail("Pinned gateway login did not match the verified Kratos session identity")
+        return _session_cookie(browser)
+
+
+def _gateway_identity_mapping(
+    identity: JsonObject,
+    prefix: str,
+    by_identity: dict[str, JsonObject],
+) -> GatewayIdentity:
+    identity_id = str(identity.get("id"))
+    email = str(identity.get("email"))
+    if not email.startswith(f"{prefix}-"):
+        fail("Pinned gateway verification received an identity outside the current test prefix")
+    record = by_identity.get(identity_id)
+    if record is None or str(record.get("kratos_identity_id")) != identity_id:
+        fail("Registered Kratos identity has no matching application database mapping")
+    entries = record.get("mapping")
+    if not isinstance(entries, list) or len(entries) != 1:
+        fail("Registered identity must map to exactly one application user and organization")
+    mapping_record = object_value(entries[0], "identity application mapping")
+    user_id = str(mapping_record.get("user_id"))
+    organization_id = str(mapping_record.get("organization_id"))
+    name = record.get("user_name")
+    if not isinstance(name, str):
+        fail("Registered application mapping omitted its expected profile name")
+    return GatewayIdentity(identity_id, email, user_id, organization_id, name, record)
+
+
+def _assert_gateway_admin_routes(
+    gateway: httpx.Client,
+    named_identity: JsonObject,
+    admin_cookie: str,
+) -> None:
+    for method in ("GET", "POST"):
+        response = gateway.request(
+            method,
+            "/_admin/internal/check-org-membership",
+            headers=_gateway_headers(admin_cookie),
+            json={"subject": str(named_identity["id"]), "org_id": None} if method == "POST" else None,
+        )
+        _assert_gateway_status(response, {HTTP_FORBIDDEN}, f"administrative {method}")
+
+
+def _assert_gateway_identity_headers(
+    gateway: httpx.Client,
+    cookie: str,
+    identity: GatewayIdentity,
+) -> None:
+    debug = gateway.get("/users/debug/headers", headers=_gateway_headers(cookie))
+    _assert_gateway_status(debug, {HTTP_OK}, "mapped debug headers")
+    _assert_observer(debug, expected_subject=identity.identity_id, expected_email=identity.email, bearer_present=True)
+    if debug.json() != {"x_user_id": identity.identity_id, "x_email": identity.email}:
+        fail("FastAPI debug endpoint did not receive the mapped Kratos identity")
+
+    spoofed = gateway.get(
+        "/users/debug/headers",
+        headers=_gateway_headers(cookie, spoof_identity=True),
+    )
+    _assert_gateway_status(spoofed, {HTTP_OK}, "spoofed debug headers")
+    _assert_observer(
+        spoofed,
+        expected_subject=identity.identity_id,
+        expected_email=identity.email,
+        bearer_present=True,
+    )
+    if spoofed.json() != {"x_user_id": identity.identity_id, "x_email": identity.email}:
+        fail("Pinned Oathkeeper did not replace duplicate caller identity headers")
+
+    empty_selector = gateway.get(
+        "/users/debug/headers",
+        headers=_gateway_headers(cookie, selected_org=""),
+    )
+    _assert_gateway_status(empty_selector, {HTTP_OK}, "empty organization selector")
+    _assert_observer(
+        empty_selector,
+        expected_subject=identity.identity_id,
+        expected_email=identity.email,
+        bearer_present=True,
+    )
+    selected = gateway.get(
+        "/users/debug/headers",
+        headers=_gateway_headers(cookie, selected_org=identity.organization_id),
+    )
+    _assert_gateway_status(selected, {HTTP_OK}, "member organization selector")
+    _assert_observer(
+        selected,
+        expected_subject=identity.identity_id,
+        expected_email=identity.email,
+        bearer_present=True,
+    )
+
+
+def _assert_gateway_user_collection(gateway: httpx.Client, cookie: str, identity: GatewayIdentity) -> None:
+    listed_without_spoof = gateway.get("/users", headers=_gateway_headers(cookie))
+    _assert_gateway_status(listed_without_spoof, {HTTP_OK}, "mapped user collection without spoofing")
+    _assert_observer(
+        listed_without_spoof,
+        expected_subject=identity.identity_id,
+        expected_email=identity.email,
+        bearer_present=True,
+    )
+    listed = gateway.get("/users", headers=_gateway_headers(cookie, spoof_identity=True))
+    _assert_gateway_status(listed, {HTTP_OK}, "mapped user collection")
+    _assert_observer(listed, expected_subject=identity.identity_id, expected_email=identity.email, bearer_present=True)
+
+
+def _assert_gateway_profile_updates(
+    gateway: httpx.Client,
+    cookie: str,
+    identity: GatewayIdentity,
+    records: list[JsonObject],
+) -> str:
+    own_patch = gateway.patch(
+        f"/users/{identity.user_id}",
+        headers=_gateway_headers(cookie),
+        json={"name": identity.name},
+    )
+    _assert_gateway_status(own_patch, {HTTP_OK}, "unchanged self profile update")
+    _assert_observer(
+        own_patch,
+        expected_subject=identity.identity_id,
+        expected_email=identity.email,
+        bearer_present=True,
+    )
+    other_record = next(item for item in records if item is not identity.record)
+    other_entries = other_record.get("mapping")
+    if not isinstance(other_entries, list) or len(other_entries) != 1:
+        fail("The other registered identity must have exactly one application mapping")
+    other_mapping = object_value(other_entries[0], "other identity application mapping")
+    other_user_id_value = other_mapping.get("user_id")
+    other_organization_id_value = other_mapping.get("organization_id")
+    if not isinstance(other_user_id_value, str) or not isinstance(other_organization_id_value, str):
+        fail("The other application mapping omitted its user or organization ID")
+    foreign_patch = gateway.patch(
+        f"/users/{other_user_id_value}",
+        headers=_gateway_headers(cookie),
+        json={"name": identity.name},
+    )
+    _assert_gateway_status(foreign_patch, {HTTP_FORBIDDEN}, "foreign profile update")
+    _assert_observer(
+        foreign_patch,
+        expected_subject=identity.identity_id,
+        expected_email=identity.email,
+        bearer_present=True,
+    )
+    return other_organization_id_value
+
+
+def _assert_gateway_nonmember_selectors(
+    gateway: httpx.Client,
+    cookie: str,
+    identity: GatewayIdentity,
+    other_organization_id: str,
+) -> None:
+    if other_organization_id == identity.organization_id:
+        fail("Registered identities must have separate organizations for the selector refusal check")
+    nonmember = gateway.get(
+        "/users/debug/headers",
+        headers=_gateway_headers(cookie, selected_org=other_organization_id),
+    )
+    _assert_gateway_status(nonmember, {HTTP_FORBIDDEN}, "selected nonmember organization")
+    malformed = gateway.get(
+        "/users/debug/headers",
+        headers=_gateway_headers(cookie, selected_org="not-a-uuid"),
+    )
+    _assert_gateway_status(malformed, {HTTP_FORBIDDEN}, "malformed organization selector")
+
+
+def gateway_run(prefix: str) -> None:
+    run_password = password()
+    identities_expected = expected_snapshot()
+    records, by_identity = _expected_gateway_mappings()
+
+    with api_client(OATHKEEPER_PROXY) as gateway:
+        _assert_public_gateway_routes(gateway)
+
+    named_identity = _named_gateway_identity(identities_expected)
+    with api_client(KRATOS_PUBLIC) as admin_browser:
+        login(admin_browser, str(named_identity["email"]), run_password)
+        admin_cookie = _session_cookie(admin_browser)
+    with api_client(OATHKEEPER_PROXY) as gateway:
+        _assert_gateway_admin_routes(gateway, named_identity, admin_cookie)
+        # The inventory also holds the inactive baseline, which has no application user.
+        for expected_identity in (item for item in identities_expected if str(item.get("id")) in by_identity):
+            identity = _gateway_identity_mapping(expected_identity, prefix, by_identity)
+            cookie = _gateway_session_cookie(identity.identity_id, identity.email, run_password)
+            _assert_gateway_identity_headers(gateway, cookie, identity)
+            _assert_gateway_user_collection(gateway, cookie, identity)
+            other_organization_id = _assert_gateway_profile_updates(gateway, cookie, identity, records)
+            _assert_gateway_nonmember_selectors(gateway, cookie, identity, other_organization_id)
+
+    print(json.dumps({"gateway": "pinned-v26.2.0", "public_rules": 4, "mapped_identities": 2, "spoof_checks": 2}))
+
+
 def registration_restart(prefix: str) -> None:
     expected = expected_snapshot()
     with api_client(KRATOS_ADMIN) as admin, api_client(KRATOS_PUBLIC) as public:
@@ -895,6 +1264,7 @@ def main() -> None:
             "shared-restart",
             "registration-duplicate",
             "registration",
+            "gateway",
             "registration-restart",
         ),
     )
@@ -919,6 +1289,8 @@ def main() -> None:
         registration_duplicate(args.prefix)
     elif args.mode == "registration":
         registration_run(args.prefix)
+    elif args.mode == "gateway":
+        gateway_run(args.prefix)
     else:
         registration_restart(args.prefix)
 
