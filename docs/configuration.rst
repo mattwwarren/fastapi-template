@@ -102,6 +102,23 @@ for local development.
    Configure all three Oathkeeper settings together. They enable gateway JWT
    verification.
 
+   .. COPIER:PROFILE-ORY-BEGIN
+
+   - ``KRATOS_ADMIN_URL`` - Private Kratos admin origin used for live identity
+     evidence by HTTP and Socket.IO policy checks
+   - ``GATEWAY_POLICY_TOKEN`` - Private caller secret shared by the policy host
+     and Oathkeeper's internal remote authorizer
+
+   Set both policy values together. Use a private admin route with no embedded
+   credentials and a high-entropy token of at least 32 characters. Missing
+   policy inputs deny policy checks. The reference Compose launcher substitutes
+   the token into Oathkeeper's in-memory config and passes it as an
+   environment-backed secret; do not put it in an extracted YAML file. The
+   private operator CLI separately requires ``GATEWAY_OPERATOR_DATABASE_URL``
+   in its protected process environment, not in the API service config.
+
+   .. COPIER:PROFILE-ORY-END
+
    .. COPIER:PROFILE-INTEGRATION-BEGIN
 
    Browser Socket.IO clients send the Ory session cookie
@@ -182,6 +199,7 @@ working tree using a trusted, versioned template. Projects without
    .. rubric:: Feature Flags
 
    - ``ENABLE_METRICS`` - Enable Prometheus metrics (default: ``true``)
+
    .. COPIER:PROFILE-DEMO-BEGIN
 
    - ``ACTIVITY_LOGGING_ENABLED`` - Enable audit logging (default: ``true``)

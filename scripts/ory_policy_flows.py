@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Exercise the private gateway-policy boundary in the pinned Ory stack."""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Mapping
+from http import HTTPStatus
+from typing import NoReturn, cast
+
+import httpx
+
+APP_API = "http://127.0.0.1:8000"
+OATHKEEPER_API = "http://oathkeeper:4456"
+OATHKEEPER_PROXY = "http://oathkeeper:4455"
+# Every request must match exactly one rule: Oathkeeper answers 500 when two match.
+PROXY_ROUTES = (
+    ("GET", "/health", HTTPStatus.OK),
+    ("GET", "/ping", HTTPStatus.OK),
+    ("GET", "/openapi.json", HTTPStatus.OK),
+    ("GET", "/_admin/internal/check-service", HTTPStatus.FORBIDDEN),
+    ("POST", "/_admin/internal/check-service", HTTPStatus.FORBIDDEN),
+    ("GET", "/metrics", HTTPStatus.FORBIDDEN),
+    ("GET", "/metrics/", HTTPStatus.FORBIDDEN),
+    ("GET", "/users", HTTPStatus.UNAUTHORIZED),
+    ("GET", "/healthz-extra", HTTPStatus.UNAUTHORIZED),
+    ("GET", "/ws/socket.io/?EIO=4&transport=polling", HTTPStatus.UNAUTHORIZED),
+)
+SUBJECT_ID = "00000000-0000-4000-8000-000000000157"
+
+
+def fail(message: str) -> NoReturn:
+    raise SystemExit(message)
+
+
+def _policy_rule_payload(rule: object) -> tuple[str, str] | None:
+    if not isinstance(rule, Mapping):
+        fail("Oathkeeper policy rule entry was malformed")
+    rule_data = cast(Mapping[str, object], rule)
+    rule_id_value = rule_data.get("id")
+    if not isinstance(rule_id_value, str):
+        fail("Oathkeeper policy rule entry was malformed")
+    rule_id: str = rule_id_value
+    if rule_id not in {"authenticated:api", "authenticated:api-socket"}:
+        return None
+    authorizer = rule_data.get("authorizer")
+    config = authorizer.get("config") if isinstance(authorizer, Mapping) else None
+    rule_payload = config.get("payload") if isinstance(config, Mapping) else None
+    if not isinstance(rule_payload, str):
+        fail("Oathkeeper policy rule omitted its remote payload")
+    return rule_id, rule_payload
+
+
+def _loaded_policy_payloads() -> list[tuple[str, str]]:
+    with httpx.Client(base_url=OATHKEEPER_API, timeout=5.0) as client:
+        response = client.get("/rules")
+    if response.status_code != HTTPStatus.OK:
+        fail("Oathkeeper policy rule inventory was unavailable")
+    payload: object = response.json()
+    if not isinstance(payload, list):
+        fail("Oathkeeper policy rule inventory was malformed")
+    result = [
+        parsed
+        for rule in cast(list[object], payload)
+        if (parsed := _policy_rule_payload(rule)) is not None
+    ]
+    if {rule_id for rule_id, _payload in result} != {"authenticated:api", "authenticated:api-socket"}:
+        fail("Oathkeeper policy rule inventory is incomplete")
+    if any('.Subject' not in payload or '"service_id": "api"' not in payload for _, payload in result):
+        fail("Oathkeeper policy rules must bind verified subject to literal api service")
+    if result[0][1] != result[1][1]:
+        fail("HTTP and Socket.IO policy rules must use the same fixed payload")
+    return result
+
+
+def verify_proxy_routes() -> None:
+    """Send anonymous requests through the proxy and require one rule for each."""
+    with httpx.Client(base_url=OATHKEEPER_PROXY, timeout=5.0) as client:
+        for method, path, expected in PROXY_ROUTES:
+            status_code = client.request(method, path).status_code
+            if status_code != expected:
+                fail(f"Gateway {method} {path} returned {status_code}, expected {expected.value}")
+
+
+def verify_policy_contract() -> None:
+    token = os.environ.get("GATEWAY_POLICY_TOKEN", "")
+    if not token:
+        fail("Gateway policy token is unavailable to the policy host")
+    rules = _loaded_policy_payloads()
+    body = {"subject": SUBJECT_ID, "service_id": "api"}
+    with httpx.Client(base_url=APP_API, timeout=5.0) as client:
+        missing_header = client.post("/_admin/internal/check-service", json=body)
+        duplicate_header = client.post(
+            "/_admin/internal/check-service",
+            json=body,
+            headers=[("X-Gateway-Policy", token), ("X-Gateway-Policy", token)],
+        )
+        spoofed_identity = client.post(
+            "/_admin/internal/check-service",
+            json=body,
+            headers={
+                "X-Gateway-Policy": token,
+                "X-User-ID": SUBJECT_ID,
+                "X-User-Role": "member",
+                "X-Service-ID": "api",
+            },
+        )
+        forged_selector = client.post(
+            "/_admin/internal/check-service",
+            json={**body, "role": "member"},
+            headers={"X-Gateway-Policy": token},
+        )
+    if missing_header.status_code != HTTPStatus.FORBIDDEN or duplicate_header.status_code != HTTPStatus.FORBIDDEN:
+        fail("Private policy route accepted a missing or duplicate caller credential")
+    if spoofed_identity.status_code != HTTPStatus.FORBIDDEN:
+        fail("Client identity headers changed a missing-policy denial")
+    if forged_selector.status_code != HTTPStatus.UNPROCESSABLE_ENTITY:
+        fail("Private policy route accepted a client-selected role")
+    responses = (missing_header, duplicate_header, spoofed_identity, forged_selector)
+    if token in "".join(response.text for response in responses):
+        fail("Private policy error response exposed the caller token")
+    print(
+        json.dumps(
+            {
+                "status": "policy-denied-by-default",
+                "missing_header": missing_header.status_code,
+                "duplicate_header": duplicate_header.status_code,
+                "spoofed_identity": spoofed_identity.status_code,
+                "forged_selector": forged_selector.status_code,
+                "loaded_policy_rules": [rule_id for rule_id, _payload in rules],
+            },
+            sort_keys=True,
+        )
+    )
+
+
+def main() -> None:
+    verify_proxy_routes()
+    verify_policy_contract()
+
+
+if __name__ == "__main__":
+    main()

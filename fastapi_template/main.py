@@ -18,20 +18,24 @@ Response flow is the reverse (CORS first, Logging last).
 AuthMiddleware and TenantIsolationMiddleware ship commented out in
 create_app() (public single-tenant mode registers tenant middleware itself).
 Their application.add_middleware() calls are deliberately placed in this
-order: Tenant, then Auth, then Logging (last) - so that uncommenting them in
-place yields this execution order:
+order: Tenant, then Auth, then Logging (last). Uncommenting them in place
+yields this execution order::
+
     Logging -> Auth -> Tenant -> AsyncRateLimitMiddleware -> CORS
+
 Auth runs before Tenant so request.state.user exists when tenant
 isolation checks it. See ARCHITECTURE.md's "Request lifecycle" section.
 
 # COPIER:PROFILE-INTEGRATION-END
 Performance Implications
 ------------------------
+
 - CORS: Minimal overhead, only affects preflight requests
 - Rate Limiting: Redis lookup per request when REDIS_URL is set (~1-2ms),
   bounded by Redis socket timeouts and falling back to in-process memory on
   outage; in-process memory otherwise (per-worker, not shared across replicas)
 - Structured Logging: ContextVar operations, negligible overhead (<0.1ms)
+
 # COPIER:PROFILE-INTEGRATION-BEGIN
 - Authentication: JWT validation (~5-10ms for RS256)
 - Tenant Isolation: Database lookup if not cached (~5-20ms)
@@ -97,9 +101,13 @@ from fastapi_template.core.tenants import TenantIsolationMiddleware, public_sing
 from fastapi_template.db.session import PoolConfig, create_db_engine, create_session_maker
 
 # COPIER:PROFILE-INTEGRATION-BEGIN
-from fastapi_template.realtime.server import init_sio
+from fastapi_template.realtime import server as realtime_server
 
 # COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-ORY-BEGIN
+from fastapi_template.realtime.revocation import SocketRevocationWatcher
+
+# COPIER:PROFILE-ORY-END
 # COPIER:PUBLIC-IMPORT-BEGIN
 from fastapi_template.services.single_tenant import provision_single_tenant_identity
 
@@ -205,7 +213,11 @@ async def _initialize_optional_services(app: FastAPI) -> None:
     """Initialize profile services and optional tracing for a ready app."""
     configuration: Settings = app.state.settings
     # COPIER:PROFILE-INTEGRATION-BEGIN
-    _, sio_app = init_sio(app.state.async_session_maker, configuration)
+    sockets = realtime_server.init_sio(app.state.async_session_maker, configuration)
+    sio_app = sockets[1]
+    # COPIER:PROFILE-ORY-BEGIN
+    app.state.socket_revocation_watcher = realtime_server.get_revocation_watcher(sockets[0])
+    # COPIER:PROFILE-ORY-END
     app.mount("/ws", _lowercase_header_names(sio_app))
     logger.info("socketio_mounted", extra={"path": "/ws/socket.io/"})
 
@@ -234,6 +246,12 @@ async def _shutdown_resources(app: FastAPI) -> None:
 
         shutdown_tracing(app, app.state.tracer_provider)
         logger.info("OpenTelemetry tracing shut down")
+    # COPIER:PROFILE-ORY-BEGIN
+    watcher = getattr(app.state, "socket_revocation_watcher", None)
+    if isinstance(watcher, SocketRevocationWatcher):
+        await watcher.close()
+        app.state.socket_revocation_watcher = None
+    # COPIER:PROFILE-ORY-END
     if getattr(app.state, "engine", None) is not None:
         logger.info("Shutting down: draining database connection pool")
         await app.state.engine.dispose()

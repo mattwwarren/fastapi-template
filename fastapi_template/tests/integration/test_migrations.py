@@ -1,6 +1,7 @@
 import os
 from collections.abc import Sequence
 
+from alembic.operations.ops import MigrationScript
 from alembic.runtime.migration import MigrationContext as AlembicMigrationContext
 from pytest_alembic.runner import MigrationContext
 from sqlalchemy import Engine, inspect
@@ -11,7 +12,7 @@ from fastapi_template.db import base  # noqa: F401
 # Constants for migration testing
 FIRST_DIRECTIVE_INDEX = 0
 BASE_MIGRATION = "base"
-DEMO_TABLE_COUNT = 7  # tables in a freshly generated project
+DEMO_TABLE_COUNT = 11  # tables in a freshly generated project
 
 
 def test_single_head_creates_every_model_table(alembic_runner: MigrationContext, alembic_engine: Engine) -> None:
@@ -48,7 +49,14 @@ def test_model_definitions_match_ddl(alembic_runner: MigrationContext) -> None:
     ) -> None:
         nonlocal has_changes
         script = directives[FIRST_DIRECTIVE_INDEX]
-        has_changes = not script.upgrade_ops.is_empty()  # type: ignore[attr-defined]
+        if not isinstance(script, MigrationScript):
+            message = "Alembic autogenerate did not produce a migration script"
+            raise TypeError(message)
+        upgrade_ops = script.upgrade_ops
+        if upgrade_ops is None:
+            message = "Alembic autogenerate produced no upgrade operations"
+            raise TypeError(message)
+        has_changes = not upgrade_ops.is_empty()
 
     alembic_config = alembic_runner.config.alembic_config
     assert alembic_config is not None

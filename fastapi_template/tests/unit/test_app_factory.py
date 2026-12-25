@@ -45,7 +45,13 @@ from starlette.responses import PlainTextResponse
 from fastapi_template.core.auth import AuthMiddleware
 
 # COPIER:PROFILE-INTEGRATION-END
-from fastapi_template.core.config import Settings, settings
+from fastapi_template.core.config import (
+    # COPIER:PROFILE-ORY-BEGIN
+    ConfigurationError,
+    # COPIER:PROFILE-ORY-END
+    Settings,
+    settings,
+)
 from fastapi_template.core.logging import LoggingMiddleware
 
 # COPIER:PROFILE-DEMO-BEGIN
@@ -305,7 +311,10 @@ async def test_lifespan_passes_the_app_settings_to_socketio(
     with (
         patch("fastapi_template.main.create_db_engine", return_value=engine),
         patch("fastapi_template.main.create_session_maker") as create_maker,
-        patch("fastapi_template.main.init_sio", return_value=(MagicMock(), Starlette())) as init_sio,
+        patch(
+            "fastapi_template.main.realtime_server.init_sio",
+            return_value=(MagicMock(), Starlette()),
+        ) as init_sio,
     ):
         async with application.router.lifespan_context(application):
             pass
@@ -593,3 +602,30 @@ def test_install_test_auth_removes_the_real_auth_middleware(
 
 
 # COPIER:PROFILE-INTEGRATION-END
+
+
+# COPIER:PROFILE-ORY-BEGIN
+def test_gateway_policy_configuration_is_optional_but_must_be_complete(
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    """Plain Postgres startup stays valid; partial or weak private trust fails."""
+    test_settings_factory().validate_config()
+    test_settings_factory(
+        kratos_admin_url="http://kratos:4434",
+        gateway_policy_token="a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1",
+    ).validate_config()
+    invalid = (
+        {"kratos_admin_url": "http://kratos:4434"},
+        {"gateway_policy_token": "a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1"},
+        {
+            "kratos_admin_url": "http://user:password@kratos:4434",
+            "gateway_policy_token": "a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1",
+        },
+        {"kratos_admin_url": "http://kratos:4434", "gateway_policy_token": "replace-me"},
+    )
+    for overrides in invalid:
+        with pytest.raises(ConfigurationError):
+            test_settings_factory(**overrides).validate_config()
+
+
+# COPIER:PROFILE-ORY-END

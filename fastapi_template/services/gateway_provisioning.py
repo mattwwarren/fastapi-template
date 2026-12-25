@@ -1,0 +1,1294 @@
+"""Authenticated, audited operator mutations for gateway policy."""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+from pydantic import EmailStr, TypeAdapter, ValidationError
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlmodel import col
+
+from fastapi_template.core.config import Settings
+from fastapi_template.models.activity_log import ActivityAction, ActivityLog
+from fastapi_template.models.gateway_policy import (
+    GatewayDeny,
+    GatewayIntentStatus,
+    GatewayRemoteIntent,
+    GatewayService,
+    GatewaySubject,
+    GatewaySubjectState,
+    GatewaySyncStatus,
+)
+from fastapi_template.models.user import User
+from fastapi_template.services import kratos_admin
+from fastapi_template.services.kratos_admin import KratosIdentityEvidence
+
+LOGGER = logging.getLogger(__name__)
+OPERATOR_LOGIN_PATTERN = re.compile(r"^gateway_op_([0-9a-f]{32})$")
+SERVICE_SLUG_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+OPERATOR_GROUP = "gateway_policy_operators"
+REMOTE_CLAIM_SECONDS = 60
+INVITATION_LIFETIME = timedelta(hours=24)
+
+
+class OperatorIdentityRejectedError(RuntimeError):
+    """The current authenticated database principal cannot mutate policy."""
+
+
+class GatewayOperationRejectedError(RuntimeError):
+    """An operator operation conflicts with current policy state."""
+
+
+class GatewayIntentBusyError(GatewayOperationRejectedError):
+    """Another remote attempt still owns an unexpired claim."""
+
+
+OperatorIdentityRejected = OperatorIdentityRejectedError
+GatewayOperationRejected = GatewayOperationRejectedError
+GatewayIntentBusy = GatewayIntentBusyError
+
+
+@dataclass(frozen=True)
+class AuditEvent:
+    """One mandatory audit event mapped to the shared activity vocabulary."""
+
+    action: ActivityAction
+    resource_type: str
+    record_id: UUID
+    operator_id: str
+    operation: str
+    phase: str
+    outcome: str
+    initiated_by: str | None = None
+    service_id: str | None = None
+    attempt_id: UUID | None = None
+    attempt_number: int | None = None
+    expected_revision: int | None = None
+    intended_state: str | None = None
+
+
+@dataclass(frozen=True)
+class RemoteIntentSpec:
+    """Durable remote operation parameters for one locked subject revision."""
+
+    operator_id: str
+    operation: str
+    step: str
+    intended_remote_state: str
+    identity_binding: UUID | None = None
+    initiated_by: str | None = None
+
+
+@dataclass(frozen=True)
+class RemoteAttempt:
+    """Committed claim data needed after the transaction releases its locks."""
+
+    intent_id: UUID
+    attempt_id: UUID
+    attempt_number: int
+    initiated_by: str
+    step: str
+    intended_remote_state: str
+    identity_binding: UUID | None
+    email: str
+
+
+async def resolve_operator_id(session: AsyncSession) -> str:
+    """Derive and validate the actor from PostgreSQL's authenticated session."""
+    try:
+        result = await session.execute(
+            text(
+                """
+                SELECT session_user::text, current_user::text, system_user,
+                       role.rolcanlogin, role.rolsuper, role.rolcreatedb,
+                       role.rolcreaterole, role.rolreplication, role.rolbypassrls,
+                       EXISTS (
+                           SELECT 1
+                           FROM pg_catalog.pg_auth_members membership
+                           JOIN pg_catalog.pg_roles operator_group ON operator_group.oid = membership.roleid
+                           WHERE membership.member = role.oid
+                             AND operator_group.rolname = :operator_group
+                             AND membership.admin_option = false
+                       ) AS direct_member
+                FROM pg_catalog.pg_roles role
+                WHERE role.rolname = session_user
+                """
+            ),
+            {"operator_group": OPERATOR_GROUP},
+        )
+        row = result.one_or_none()
+    except Exception as error:
+        LOGGER.warning("gateway_operator_identity_rejected", extra={"reason": "identity_query_failed"})
+        msg = "authenticated operator identity rejected"
+        raise OperatorIdentityRejected(msg) from error
+
+    if row is None:
+        LOGGER.warning("gateway_operator_identity_rejected", extra={"reason": "identity_missing"})
+        msg = "authenticated operator identity rejected"
+        raise OperatorIdentityRejected(msg)
+    (
+        login,
+        current_user,
+        system_user,
+        can_login,
+        superuser,
+        create_db,
+        create_role,
+        replication,
+        bypass_rls,
+        member,
+    ) = row
+    match = OPERATOR_LOGIN_PATTERN.fullmatch(login)
+    expected_evidence = f"scram-sha-256:{login}"
+    if (
+        match is None
+        or current_user != login
+        or system_user != expected_evidence
+        or not can_login
+        or superuser
+        or create_db
+        or create_role
+        or replication
+        or bypass_rls
+        or not member
+    ):
+        LOGGER.warning("gateway_operator_identity_rejected", extra={"reason": "identity_not_authorized"})
+        msg = "authenticated operator identity rejected"
+        raise OperatorIdentityRejected(msg)
+    if UUID(match.group(1)).int == 0:
+        LOGGER.warning("gateway_operator_identity_rejected", extra={"reason": "identity_not_authorized"})
+        msg = "authenticated operator identity rejected"
+        raise OperatorIdentityRejected(msg)
+    return match.group(1)
+
+
+def _validated_slug(value: str, label: str, pattern: re.Pattern[str]) -> str:
+    if not pattern.fullmatch(value):
+        msg = f"{label} must be a lowercase literal slug"
+        raise GatewayOperationRejected(msg)
+    return value
+
+
+def _audit(session: AsyncSession, event: AuditEvent) -> None:
+    details: dict[str, object] = {
+        "operator_id": event.operator_id,
+        "initiated_by": event.initiated_by if event.initiated_by is not None else event.operator_id,
+        "operation": event.operation,
+        "phase": event.phase,
+        "record_id": str(event.record_id),
+        "outcome": event.outcome,
+    }
+    if event.resource_type == "gateway_remote_intent":
+        details["intent_id"] = str(event.record_id)
+    if event.service_id is not None:
+        details["service_id"] = event.service_id
+    if event.attempt_id is not None:
+        details["attempt_id"] = str(event.attempt_id)
+    if event.attempt_number is not None:
+        details["attempt_number"] = event.attempt_number
+    if event.expected_revision is not None:
+        details["expected_revision"] = event.expected_revision
+    if event.intended_state is not None:
+        details["intended_state"] = event.intended_state
+    session.add(
+        ActivityLog(
+            action=event.action,
+            resource_type=event.resource_type,
+            resource_id=event.record_id,
+            details=details,
+        )
+    )
+
+
+async def _locked_subject(session: AsyncSession, subject_id: UUID) -> GatewaySubject:
+    subject = await session.scalar(
+        select(GatewaySubject).where(col(GatewaySubject.id) == subject_id).with_for_update()
+    )
+    if subject is None:
+        msg = "gateway subject not found"
+        raise GatewayOperationRejected(msg)
+    return subject
+
+
+async def _locked_intent_and_subject(
+    session: AsyncSession,
+    intent_id: UUID,
+) -> tuple[GatewayRemoteIntent, GatewaySubject] | None:
+    """Lock a subject before its intent, matching every mutation lock order."""
+    subject_id = await session.scalar(
+        select(col(GatewayRemoteIntent.subject_id)).where(col(GatewayRemoteIntent.id) == intent_id)
+    )
+    if subject_id is None:
+        return None
+    subject = await _locked_subject(session, subject_id)
+    intent = await session.scalar(
+        select(GatewayRemoteIntent).where(col(GatewayRemoteIntent.id) == intent_id).with_for_update()
+    )
+    if intent is None or intent.subject_id != subject.id:
+        return None
+    return intent, subject
+
+
+def _record_id(record: GatewaySubject | GatewayService | GatewayDeny | GatewayRemoteIntent) -> UUID:
+    if record.id is None:
+        msg = "record id missing after flush"
+        raise RuntimeError(msg)
+    return record.id
+
+
+async def _supersede_pending_intents(session: AsyncSession, subject: GatewaySubject, operator_id: str) -> None:
+    intents = (
+        await session.scalars(
+            select(GatewayRemoteIntent)
+            .where(
+                col(GatewayRemoteIntent.subject_id) == subject.id,
+                col(GatewayRemoteIntent.expected_subject_revision) != subject.revision,
+                col(GatewayRemoteIntent.status) == GatewayIntentStatus.PENDING,
+            )
+            .with_for_update()
+        )
+    ).all()
+    for intent in intents:
+        intent.status = GatewayIntentStatus.SUPERSEDED
+        intent.safe_outcome = "subject_revision_changed"
+        await session.flush()
+        _audit(
+            session,
+            AuditEvent(
+                action=ActivityAction.UPDATE,
+                resource_type="gateway_remote_intent",
+                record_id=_record_id(intent),
+                operator_id=operator_id,
+                initiated_by=intent.initiated_by,
+                operation=intent.operation,
+                phase="superseded",
+                outcome="subject_revision_changed",
+                expected_revision=intent.expected_subject_revision,
+                intended_state=intent.intended_remote_state,
+            ),
+        )
+
+
+async def _advance_subject_revision_preserving_work(
+    session: AsyncSession,
+    subject: GatewaySubject,
+    operator_id: str,
+) -> None:
+    """Advance policy and carry forward safe remote work at its new revision."""
+    active_intents = list(
+        (
+            await session.scalars(
+                select(GatewayRemoteIntent)
+                .where(
+                    col(GatewayRemoteIntent.subject_id) == subject.id,
+                    col(GatewayRemoteIntent.expected_subject_revision) == subject.revision,
+                    col(GatewayRemoteIntent.status).in_(
+                        [
+                            GatewayIntentStatus.PENDING,
+                            GatewayIntentStatus.IN_FLIGHT,
+                            GatewayIntentStatus.UNCERTAIN,
+                        ]
+                    ),
+                )
+                .with_for_update()
+            )
+        ).all()
+    )
+    subject.revision += 1
+    await _supersede_pending_intents(session, subject, operator_id)
+    for intent in active_intents:
+        safe_to_carry = intent.status == GatewayIntentStatus.PENDING or intent.step in {
+            "set_identity_state",
+            "revoke_sessions",
+        }
+        if not safe_to_carry:
+            continue
+        await _new_intent(
+            session,
+            subject,
+            RemoteIntentSpec(
+                operator_id=operator_id,
+                operation=intent.operation,
+                step=intent.step,
+                intended_remote_state=intent.intended_remote_state,
+                identity_binding=intent.identity_binding,
+                initiated_by=intent.initiated_by,
+            ),
+        )
+
+
+async def _new_intent(
+    session: AsyncSession,
+    subject: GatewaySubject,
+    spec: RemoteIntentSpec,
+) -> GatewayRemoteIntent:
+    intent = GatewayRemoteIntent(
+        subject_id=_record_id(subject),
+        operation=spec.operation,
+        step=spec.step,
+        expected_subject_revision=subject.revision,
+        expected_local_state=subject.state,
+        intended_remote_state=spec.intended_remote_state,
+        identity_binding=spec.identity_binding,
+        invitation_generation=subject.invitation_generation,
+        initiated_by=spec.initiated_by if spec.initiated_by is not None else spec.operator_id,
+    )
+    session.add(intent)
+    await session.flush()
+    _audit(
+        session,
+        AuditEvent(
+            action=ActivityAction.CREATE,
+            resource_type="gateway_remote_intent",
+            record_id=_record_id(intent),
+            operator_id=spec.operator_id,
+            initiated_by=intent.initiated_by,
+            operation=spec.operation,
+            phase="intent_created",
+            outcome="pending",
+            expected_revision=subject.revision,
+            intended_state=spec.intended_remote_state,
+        ),
+    )
+    return intent
+
+
+async def enroll_service(session: AsyncSession, service_id: str, required_role: str = "member") -> GatewayService:
+    """Enroll a service with its intended role atomically in one transaction."""
+    service_id = _validated_slug(service_id, "service", SERVICE_SLUG_PATTERN)
+    required_role = _validated_slug(required_role, "required role", ROLE_PATTERN)
+    operator_id = await resolve_operator_id(session)
+    service = await session.scalar(
+        select(GatewayService).where(col(GatewayService.service_id) == service_id).with_for_update()
+    )
+    if service is None:
+        service = GatewayService(service_id=service_id, required_role=required_role, enabled=True)
+        session.add(service)
+        await session.flush()
+        action = ActivityAction.CREATE
+        outcome = "enrolled"
+    else:
+        if service.required_role == required_role and service.enabled:
+            return service
+        service.required_role = required_role
+        service.enabled = True
+        service.revision += 1
+        action = ActivityAction.UPDATE
+        outcome = "policy_updated"
+        await session.flush()
+    service_uuid = _record_id(service)
+    _audit(
+        session,
+        AuditEvent(
+            action=action,
+            resource_type="gateway_service",
+            record_id=service_uuid,
+            operator_id=operator_id,
+            operation="enroll_service",
+            phase="mutation",
+            outcome=outcome,
+            service_id=service_id,
+        ),
+    )
+    return service
+
+
+async def restrict_service(session: AsyncSession, service_id: str, required_role: str) -> GatewayService:
+    """Set required role without creating an interval of default access."""
+    service_id = _validated_slug(service_id, "service", SERVICE_SLUG_PATTERN)
+    required_role = _validated_slug(required_role, "required role", ROLE_PATTERN)
+    operator_id = await resolve_operator_id(session)
+    service = await session.scalar(
+        select(GatewayService).where(col(GatewayService.service_id) == service_id).with_for_update()
+    )
+    if service is None:
+        msg = "gateway service is not enrolled"
+        raise GatewayOperationRejected(msg)
+    if service.required_role != required_role:
+        service.required_role = required_role
+        service.revision += 1
+        await session.flush()
+        _audit(
+            session,
+            AuditEvent(
+                action=ActivityAction.UPDATE,
+                resource_type="gateway_service",
+                record_id=_record_id(service),
+                operator_id=operator_id,
+                operation="restrict_service",
+                phase="mutation",
+                outcome="restricted",
+                service_id=service_id,
+            ),
+        )
+    return service
+
+
+async def update_subject_role(session: AsyncSession, subject_id: UUID, role: str, *, grant: bool) -> GatewaySubject:
+    """Grant or remove one private gateway role without touching tenant roles."""
+    role = _validated_slug(role, "role", ROLE_PATTERN)
+    operator_id = await resolve_operator_id(session)
+    subject = await _locked_subject(session, subject_id)
+    roles = set(subject.roles)
+    updated = roles | {role} if grant else roles - {role}
+    if "member" in roles and role == "member" and not grant:
+        msg = "default member role cannot be removed"
+        raise GatewayOperationRejected(msg)
+    if updated != roles:
+        subject.roles = sorted(updated)
+        await _advance_subject_revision_preserving_work(session, subject, operator_id)
+        _audit(
+            session,
+            AuditEvent(
+                action=ActivityAction.UPDATE,
+                resource_type="gateway_subject",
+                record_id=_record_id(subject),
+                operator_id=operator_id,
+                operation="grant_role" if grant else "remove_role",
+                phase="mutation",
+                outcome="role_updated",
+            ),
+        )
+    return subject
+
+
+async def set_subject_service_deny(
+    session: AsyncSession,
+    subject_id: UUID,
+    service_slug: str,
+    *,
+    denied: bool,
+) -> GatewayDeny:
+    """Set a retained service deny. Restore clears only this pair's deny."""
+    service_slug = _validated_slug(service_slug, "service", SERVICE_SLUG_PATTERN)
+    operator_id = await resolve_operator_id(session)
+    subject = await _locked_subject(session, subject_id)
+    service = await session.scalar(select(GatewayService).where(col(GatewayService.service_id) == service_slug))
+    if service is None:
+        msg = "gateway service is not enrolled"
+        raise GatewayOperationRejected(msg)
+    deny = await session.scalar(
+        select(GatewayDeny)
+        .where(col(GatewayDeny.subject_id) == subject.id, col(GatewayDeny.service_id) == service.id)
+        .with_for_update()
+    )
+    action = ActivityAction.UPDATE
+    if deny is None:
+        if not denied:
+            msg = "gateway service has no deny to restore"
+            raise GatewayOperationRejected(msg)
+        deny = GatewayDeny(subject_id=_record_id(subject), service_id=_record_id(service), denied=True)
+        session.add(deny)
+        action = ActivityAction.CREATE
+        await session.flush()
+    elif deny.denied != denied:
+        deny.denied = denied
+        deny.revision += 1
+        await session.flush()
+    else:
+        return deny
+    await _advance_subject_revision_preserving_work(session, subject, operator_id)
+    _audit(
+        session,
+        AuditEvent(
+            action=action,
+            resource_type="gateway_deny",
+            record_id=_record_id(deny),
+            operator_id=operator_id,
+            operation="revoke" if denied else "restore",
+            phase="mutation",
+            outcome="denied" if denied else "restored",
+            service_id=service_slug,
+        ),
+    )
+    return deny
+
+
+async def invite_subject(
+    session: AsyncSession,
+    email: str,
+    *,
+    roles: list[str] | None = None,
+    expires_at: datetime | None = None,
+) -> tuple[GatewaySubject, GatewayRemoteIntent]:
+    """Persist a denied invitation and durable identity-creation intent."""
+    operator_id = await resolve_operator_id(session)
+    try:
+        normalized_email = str(TypeAdapter(EmailStr).validate_python(email.strip()))
+    except ValidationError as error:
+        msg = "invitation email is invalid"
+        raise GatewayOperationRejected(msg) from error
+    if expires_at is not None and (expires_at.tzinfo is None or expires_at.utcoffset() is None):
+        msg = "invitation expiry must be timezone-aware"
+        raise GatewayOperationRejected(msg)
+    expiration = expires_at.astimezone(UTC) if expires_at is not None else datetime.now(UTC) + INVITATION_LIFETIME
+    if expiration <= datetime.now(UTC):
+        msg = "invitation expiry must be a future UTC timestamp"
+        raise GatewayOperationRejected(msg)
+    normalized_roles = {"member"}
+    for role in roles or []:
+        normalized_roles.add(_validated_slug(role, "role", ROLE_PATTERN))
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:email, 0))"),
+        {"email": normalized_email.casefold()},
+    )
+    existing = await session.scalar(
+        select(col(GatewaySubject.id)).where(
+            text("lower(invited_email) = lower(:email)").bindparams(email=normalized_email)
+        )
+    )
+    if existing is not None:
+        msg = "an invitation or gateway subject already exists for this email"
+        raise GatewayOperationRejected(msg)
+    subject = GatewaySubject(
+        invited_email=normalized_email,
+        state=GatewaySubjectState.PENDING,
+        invitation_expires_at=expiration,
+        roles=sorted(normalized_roles),
+        remote_sync_status=GatewaySyncStatus.PENDING,
+    )
+    session.add(subject)
+    await session.flush()
+    _audit(
+        session,
+        AuditEvent(
+            action=ActivityAction.CREATE,
+            resource_type="gateway_subject",
+            record_id=_record_id(subject),
+            operator_id=operator_id,
+            operation="invite",
+            phase="mutation",
+            outcome="pending",
+        ),
+    )
+    intent = await _new_intent(
+        session,
+        subject,
+        RemoteIntentSpec(
+            operator_id=operator_id,
+            operation="invite",
+            step="create_identity",
+            intended_remote_state="active_unverified",
+        ),
+    )
+    return subject, intent
+
+
+async def _subject_for_remote_work(session: AsyncSession, subject_id: UUID) -> GatewaySubject:
+    return await _locked_subject(session, subject_id)
+
+
+async def _deactivation_recorded(session: AsyncSession, subject: GatewaySubject) -> bool:
+    """Whether the current revision already carries a live or finished deactivation."""
+    recorded = await session.scalar(
+        select(col(GatewayRemoteIntent.id))
+        .where(
+            col(GatewayRemoteIntent.subject_id) == subject.id,
+            col(GatewayRemoteIntent.operation) == "deactivate",
+            col(GatewayRemoteIntent.expected_subject_revision) == subject.revision,
+            col(GatewayRemoteIntent.status) != GatewayIntentStatus.SUPERSEDED,
+        )
+        .limit(1)
+    )
+    return recorded is not None
+
+
+async def transition_subject(
+    session: AsyncSession,
+    subject_id: UUID,
+    *,
+    target: GatewaySubjectState,
+    verified_evidence: KratosIdentityEvidence | None = None,
+) -> list[GatewayRemoteIntent]:
+    """Set local lifecycle state first and queue revision-bound Kratos steps."""
+    if target not in {GatewaySubjectState.ACTIVE, GatewaySubjectState.DISABLED}:
+        msg = "gateway subject can only be activated or disabled"
+        raise GatewayOperationRejected(msg)
+    operator_id = await resolve_operator_id(session)
+    subject = await _subject_for_remote_work(session, subject_id)
+    if subject.kratos_identity_id is None:
+        msg = "gateway identity is not bound"
+        raise GatewayOperationRejected(msg)
+    if target == GatewaySubjectState.ACTIVE and subject.state == GatewaySubjectState.PENDING:
+        msg = "a pending invitation can only be activated, not reactivated"
+        raise GatewayOperationRejected(msg)
+    if target == GatewaySubjectState.ACTIVE and (
+        verified_evidence is None
+        or not verified_evidence.email_verified
+        or not verified_evidence.password_enrolled
+        or verified_evidence.identity_id != subject.kratos_identity_id
+    ):
+        msg = "reactivation requires current verified Kratos evidence"
+        raise GatewayOperationRejected(msg)
+    # Recovery also disables a subject, without touching Kratos. A deactivation
+    # must still reach Kratos then, so only a queued or finished one is a no-op.
+    if subject.state == target and (
+        target == GatewaySubjectState.ACTIVE or await _deactivation_recorded(session, subject)
+    ):
+        return []
+    subject.state = target
+    subject.revision += 1
+    subject.remote_sync_status = GatewaySyncStatus.PENDING
+    await session.flush()
+    await _supersede_pending_intents(session, subject, operator_id)
+    _audit(
+        session,
+        AuditEvent(
+            action=ActivityAction.UPDATE,
+            resource_type="gateway_subject",
+            record_id=_record_id(subject),
+            operator_id=operator_id,
+            operation="deactivate" if target == GatewaySubjectState.DISABLED else "reactivate",
+            phase="mutation",
+            outcome="remote_sync_pending",
+        ),
+    )
+    operation = "deactivate" if target == GatewaySubjectState.DISABLED else "reactivate"
+    steps = [("set_identity_state", "inactive" if target == GatewaySubjectState.DISABLED else "active")]
+    if target == GatewaySubjectState.DISABLED:
+        steps.append(("revoke_sessions", "sessions_revoked"))
+    return [
+        await _new_intent(
+            session,
+            subject,
+            RemoteIntentSpec(
+                operator_id=operator_id,
+                operation=operation,
+                step=step,
+                intended_remote_state=intended,
+                identity_binding=subject.kratos_identity_id,
+            ),
+        )
+        for step, intended in steps
+    ]
+
+
+async def activate_subject(
+    session: AsyncSession,
+    subject_id: UUID,
+    evidence: KratosIdentityEvidence,
+) -> GatewaySubject:
+    """Activate one unexpired invitation after live password and email evidence."""
+    if not evidence.active or not evidence.email_verified or not evidence.password_enrolled:
+        msg = "identity must be active, verified and password-enabled"
+        raise GatewayOperationRejected(msg)
+    operator_id = await resolve_operator_id(session)
+    locked = await _locked_subject(session, subject_id)
+    if locked.state != GatewaySubjectState.PENDING or locked.invitation_expires_at <= datetime.now(UTC):
+        msg = "invitation is expired or no longer pending"
+        raise GatewayOperationRejected(msg)
+    if (
+        locked.kratos_identity_id != evidence.identity_id
+        or evidence.email.strip().casefold() != locked.invited_email.strip().casefold()
+    ):
+        msg = "gateway identity evidence changed during activation"
+        raise GatewayOperationRejected(msg)
+    locked.state = GatewaySubjectState.ACTIVE
+    locked.remote_sync_status = GatewaySyncStatus.RESOLVED
+    locked.revision += 1
+    await _supersede_pending_intents(session, locked, operator_id)
+    _audit(
+        session,
+        AuditEvent(
+            action=ActivityAction.UPDATE,
+            resource_type="gateway_subject",
+            record_id=_record_id(locked),
+            operator_id=operator_id,
+            operation="activate",
+            phase="mutation",
+            outcome="active",
+        ),
+    )
+    return locked
+
+
+async def recover_subject(session: AsyncSession, subject_id: UUID) -> GatewayRemoteIntent:
+    """Keep an account denied while issuing a fresh, expiring recovery code."""
+    operator_id = await resolve_operator_id(session)
+    subject = await _locked_subject(session, subject_id)
+    if subject.kratos_identity_id is None or subject.state == GatewaySubjectState.PENDING:
+        msg = "recovery requires a previously bound identity"
+        raise GatewayOperationRejected(msg)
+    subject.state = GatewaySubjectState.DISABLED
+    subject.revision += 1
+    subject.remote_sync_status = GatewaySyncStatus.PENDING
+    await session.flush()
+    await _supersede_pending_intents(session, subject, operator_id)
+    _audit(
+        session,
+        AuditEvent(
+            action=ActivityAction.UPDATE,
+            resource_type="gateway_subject",
+            record_id=_record_id(subject),
+            operator_id=operator_id,
+            operation="recover",
+            phase="mutation",
+            outcome="access_denied",
+        ),
+    )
+    return await _new_intent(
+        session,
+        subject,
+        RemoteIntentSpec(
+            operator_id=operator_id,
+            operation="recover",
+            step="issue_recovery_code",
+            intended_remote_state="recovery_issued",
+            identity_binding=subject.kratos_identity_id,
+        ),
+    )
+
+
+async def reinvite_subject(session: AsyncSession, subject_id: UUID) -> GatewayRemoteIntent:
+    """Renew an expired or undelivered invitation for an already bound identity."""
+    operator_id = await resolve_operator_id(session)
+    subject = await _locked_subject(session, subject_id)
+    if subject.kratos_identity_id is None or subject.state != GatewaySubjectState.PENDING:
+        msg = "reinvitation requires a pending invitation with a bound identity"
+        raise GatewayOperationRejected(msg)
+    subject.invitation_generation += 1
+    subject.invitation_expires_at = datetime.now(UTC) + INVITATION_LIFETIME
+    subject.revision += 1
+    subject.remote_sync_status = GatewaySyncStatus.PENDING
+    await session.flush()
+    await _supersede_pending_intents(session, subject, operator_id)
+    _audit(
+        session,
+        AuditEvent(
+            action=ActivityAction.UPDATE,
+            resource_type="gateway_subject",
+            record_id=_record_id(subject),
+            operator_id=operator_id,
+            operation="reinvite",
+            phase="mutation",
+            outcome="pending",
+        ),
+    )
+    return await _new_intent(
+        session,
+        subject,
+        RemoteIntentSpec(
+            operator_id=operator_id,
+            operation="reinvite",
+            step="issue_recovery_code",
+            intended_remote_state="recovery_issued",
+            identity_binding=subject.kratos_identity_id,
+        ),
+    )
+
+
+async def bind_user(
+    session: AsyncSession,
+    subject_id: UUID,
+    user_id: UUID | None,
+    evidence: KratosIdentityEvidence,
+) -> User:
+    """Provision an explicit application mapping without creating tenant membership."""
+    operator_id = await resolve_operator_id(session)
+    subject = await _locked_subject(session, subject_id)
+    if (
+        subject.kratos_identity_id is None
+        or subject.invited_email is None
+        or evidence.identity_id != subject.kratos_identity_id
+        or not evidence.email_verified
+        or evidence.email.strip().casefold() != subject.invited_email.strip().casefold()
+    ):
+        msg = "application mapping requires matching verified identity evidence"
+        raise GatewayOperationRejected(msg)
+    existing_link = await session.scalar(
+        select(User).where(col(User.kratos_identity_id) == subject.kratos_identity_id).with_for_update()
+    )
+    if existing_link is not None:
+        if user_id is not None and existing_link.id != user_id:
+            msg = "identity is linked to another application user"
+            raise GatewayOperationRejected(msg)
+        return existing_link
+    user = await session.scalar(select(User).where(col(User.id) == user_id).with_for_update()) if user_id else None
+    if user_id is not None and user is None:
+        msg = "explicit application user does not exist"
+        raise GatewayOperationRejected(msg)
+    if user is None:
+        collision = await session.scalar(
+            select(col(User.id))
+            .where(func.lower(col(User.email)) == subject.invited_email.casefold())
+            .with_for_update()
+        )
+        if collision is not None:
+            msg = "application user email already exists"
+            raise GatewayOperationRejected(msg)
+        user = User(email=subject.invited_email, name=subject.invited_email.split("@", 1)[0])
+        session.add(user)
+        await session.flush()
+    if user.kratos_identity_id not in {None, subject.kratos_identity_id}:
+        msg = "application user is linked to another identity"
+        raise GatewayOperationRejected(msg)
+    if user.kratos_identity_id is None:
+        user.kratos_identity_id = subject.kratos_identity_id
+        await session.flush()
+        _audit(
+            session,
+            AuditEvent(
+                action=ActivityAction.UPDATE,
+                resource_type="gateway_subject",
+                record_id=_record_id(subject),
+                operator_id=operator_id,
+                operation="map_user",
+                phase="mutation",
+                outcome="mapped",
+            ),
+        )
+    return user
+
+
+async def dispatch_intent(
+    session_maker: async_sessionmaker[AsyncSession],
+    configuration: Settings,
+    intent_id: UUID,
+) -> dict[str, str]:
+    """Claim a current intent, call one bounded remote step, and audit completion."""
+    claim = await _claim_remote_intent(session_maker, intent_id)
+    if isinstance(claim, dict):
+        return claim
+    try:
+        result = await _perform_remote_step(configuration, claim)
+    except Exception as error:
+        await _record_remote_failure(session_maker, claim)
+        LOGGER.warning(
+            "gateway_remote_intent_unresolved",
+            extra={"reason": "remote_error", "intent_id": str(claim.intent_id)},
+        )
+        msg = f"remote operation failed; reconcile the durable intent {claim.intent_id}"
+        raise GatewayOperationRejected(msg) from error
+    return await _record_remote_success(session_maker, claim, result)
+
+
+async def _claim_remote_intent(
+    session_maker: async_sessionmaker[AsyncSession], intent_id: UUID
+) -> RemoteAttempt | dict[str, str]:
+    """Commit a current attempt claim before the network request starts."""
+    now = datetime.now(UTC)
+    async with session_maker() as session, session.begin():
+        operator_id = await resolve_operator_id(session)
+        locked = await _locked_intent_and_subject(session, intent_id)
+        if locked is None:
+            msg = "gateway intent not found"
+            raise GatewayOperationRejected(msg)
+        intent, subject = locked
+        if intent.status == GatewayIntentStatus.COMPLETED:
+            return {"status": "completed", "intent_id": str(intent_id)}
+        if intent.status in {GatewayIntentStatus.FAILED, GatewayIntentStatus.SUPERSEDED}:
+            msg = "gateway intent is not dispatchable"
+            raise GatewayOperationRejected(msg)
+        if intent.status == GatewayIntentStatus.IN_FLIGHT:
+            if intent.claim_expires_at is not None and intent.claim_expires_at > now:
+                msg = "gateway intent is already in flight"
+                raise GatewayIntentBusy(msg)
+            intent.status = GatewayIntentStatus.UNCERTAIN
+            subject.remote_sync_status = GatewaySyncStatus.UNCERTAIN
+            intent.safe_outcome = "claim_expired_requires_reconcile"
+            _audit(
+                session,
+                AuditEvent(
+                    action=ActivityAction.UPDATE,
+                    resource_type="gateway_remote_intent",
+                    record_id=intent_id,
+                    operator_id=operator_id,
+                    initiated_by=intent.initiated_by,
+                    operation=intent.operation,
+                    phase="uncertain",
+                    outcome="claim_expired_requires_reconcile",
+                    attempt_id=intent.attempt_id,
+                    attempt_number=intent.attempt_number,
+                    expected_revision=intent.expected_subject_revision,
+                    intended_state=intent.intended_remote_state,
+                ),
+            )
+            return {"status": "uncertain", "intent_id": str(intent_id)}
+        if intent.status == GatewayIntentStatus.UNCERTAIN:
+            msg = "uncertain remote attempt requires reconciliation"
+            raise GatewayOperationRejected(msg)
+        if (
+            subject.revision != intent.expected_subject_revision
+            or subject.state != intent.expected_local_state
+            or subject.invitation_generation != intent.invitation_generation
+            or subject.kratos_identity_id != intent.identity_binding
+            or (subject.state == GatewaySubjectState.PENDING and subject.invitation_expires_at <= now)
+        ):
+            intent.status = GatewayIntentStatus.SUPERSEDED
+            intent.safe_outcome = "current_policy_mismatch"
+            _audit(
+                session,
+                AuditEvent(
+                    action=ActivityAction.UPDATE,
+                    resource_type="gateway_remote_intent",
+                    record_id=intent_id,
+                    operator_id=operator_id,
+                    initiated_by=intent.initiated_by,
+                    operation=intent.operation,
+                    phase="superseded",
+                    outcome="current_policy_mismatch",
+                    expected_revision=intent.expected_subject_revision,
+                    intended_state=intent.intended_remote_state,
+                ),
+            )
+            return {"status": "superseded", "intent_id": str(intent_id)}
+        if intent.step == "revoke_sessions":
+            # Only the newest state change counts: an earlier deactivation that
+            # was since reversed says nothing about the identity today.
+            latest_state = await session.scalar(
+                select(GatewayRemoteIntent)
+                .where(
+                    col(GatewayRemoteIntent.subject_id) == intent.subject_id,
+                    col(GatewayRemoteIntent.step) == "set_identity_state",
+                    col(GatewayRemoteIntent.identity_binding) == intent.identity_binding,
+                    col(GatewayRemoteIntent.status) != GatewayIntentStatus.SUPERSEDED,
+                )
+                .order_by(col(GatewayRemoteIntent.expected_subject_revision).desc())
+                .limit(1)
+            )
+            if (
+                latest_state is None
+                or latest_state.status != GatewayIntentStatus.COMPLETED
+                or latest_state.intended_remote_state != "inactive"
+            ):
+                msg = "identity state update must complete before session revocation"
+                raise GatewayOperationRejected(msg)
+        attempt_id = uuid4()
+        intent.status = GatewayIntentStatus.IN_FLIGHT
+        intent.attempt_number += 1
+        intent.attempt_id = attempt_id
+        intent.claim_expires_at = now + timedelta(seconds=REMOTE_CLAIM_SECONDS)
+        _audit(
+            session,
+            AuditEvent(
+                action=ActivityAction.UPDATE,
+                resource_type="gateway_remote_intent",
+                record_id=intent_id,
+                operator_id=operator_id,
+                initiated_by=intent.initiated_by,
+                operation=intent.operation,
+                phase="attempt_claimed",
+                outcome="in_flight",
+                attempt_id=attempt_id,
+                attempt_number=intent.attempt_number,
+                expected_revision=intent.expected_subject_revision,
+                intended_state=intent.intended_remote_state,
+            ),
+        )
+        return RemoteAttempt(
+            intent_id=intent_id,
+            attempt_id=attempt_id,
+            attempt_number=intent.attempt_number,
+            initiated_by=intent.initiated_by,
+            step=intent.step,
+            intended_remote_state=intent.intended_remote_state,
+            identity_binding=intent.identity_binding,
+            email=subject.invited_email,
+        )
+
+
+async def _perform_remote_step(configuration: Settings, attempt: RemoteAttempt) -> dict[str, str]:
+    """Perform one bounded Kratos operation outside every database transaction."""
+    if attempt.step == "create_identity":
+        identity_id = await kratos_admin.create_identity(configuration, attempt.email)
+        return {"identity_id": str(identity_id)}
+    if attempt.identity_binding is None:
+        msg = "remote intent identity binding is missing"
+        raise GatewayOperationRejected(msg)
+    evidence = await kratos_admin.get_identity_evidence(configuration, attempt.identity_binding, attempt.email)
+    if (
+        evidence.identity_id != attempt.identity_binding
+        or evidence.email.strip().casefold() != attempt.email.strip().casefold()
+    ):
+        msg = "current Kratos identity evidence does not match the remote intent"
+        raise GatewayOperationRejected(msg)
+    if attempt.step == "set_identity_state":
+        if attempt.intended_remote_state == "active" and (
+            not evidence.email_verified or not evidence.password_enrolled
+        ):
+            msg = "reactivation requires current verified password evidence"
+            raise GatewayOperationRejected(msg)
+        await kratos_admin.set_identity_state(configuration, attempt.identity_binding, attempt.intended_remote_state)
+    elif attempt.step == "revoke_sessions":
+        await kratos_admin.revoke_identity_sessions(configuration, attempt.identity_binding)
+    elif attempt.step == "issue_recovery_code":
+        return await kratos_admin.issue_recovery_code(configuration, attempt.identity_binding)
+    else:
+        msg = "remote intent step is unsupported"
+        raise GatewayOperationRejected(msg)
+    return {}
+
+
+async def _record_remote_failure(session_maker: async_sessionmaker[AsyncSession], attempt: RemoteAttempt) -> None:
+    """Mark the matching committed attempt uncertain after network failure."""
+    async with session_maker() as session, session.begin():
+        actor = await resolve_operator_id(session)
+        locked = await _locked_intent_and_subject(session, attempt.intent_id)
+        if locked is None:
+            return
+        intent, subject = locked
+        if intent.attempt_id == attempt.attempt_id:
+            intent.status = GatewayIntentStatus.UNCERTAIN
+            intent.safe_outcome = "remote_error"
+            subject.remote_sync_status = GatewaySyncStatus.UNCERTAIN
+            _audit(
+                session,
+                AuditEvent(
+                    action=ActivityAction.UPDATE,
+                    resource_type="gateway_remote_intent",
+                    record_id=attempt.intent_id,
+                    operator_id=actor,
+                    initiated_by=attempt.initiated_by,
+                    operation=intent.operation,
+                    phase="uncertain",
+                    outcome="remote_error",
+                    attempt_id=attempt.attempt_id,
+                    attempt_number=attempt.attempt_number,
+                    expected_revision=intent.expected_subject_revision,
+                    intended_state=intent.intended_remote_state,
+                ),
+            )
+
+
+async def _record_remote_success(
+    session_maker: async_sessionmaker[AsyncSession], attempt: RemoteAttempt, result: dict[str, str]
+) -> dict[str, str]:
+    """Finalize only the still-current claim and preserve late results as uncertain."""
+
+    async with session_maker() as session, session.begin():
+        actor = await resolve_operator_id(session)
+        locked = await _locked_intent_and_subject(session, attempt.intent_id)
+        if locked is None:
+            msg_0 = "gateway intent disappeared after remote operation"
+            raise GatewayOperationRejected(msg_0)
+        intent, subject = locked
+        current_claim = intent.attempt_id == attempt.attempt_id and intent.status == GatewayIntentStatus.IN_FLIGHT
+        current_policy = (
+            subject.revision == intent.expected_subject_revision
+            and subject.state == intent.expected_local_state
+            and subject.invitation_generation == intent.invitation_generation
+            and subject.kratos_identity_id == intent.identity_binding
+            and (subject.state != GatewaySubjectState.PENDING or subject.invitation_expires_at > datetime.now(UTC))
+        )
+        if not current_claim or not current_policy:
+            if current_claim:
+                intent.status = GatewayIntentStatus.SUPERSEDED
+                intent.safe_outcome = "late_remote_result"
+            unresolved_current = await session.scalar(
+                select(col(GatewayRemoteIntent.id)).where(
+                    col(GatewayRemoteIntent.subject_id) == subject.id,
+                    col(GatewayRemoteIntent.expected_subject_revision) == subject.revision,
+                    col(GatewayRemoteIntent.status).in_(
+                        [GatewayIntentStatus.PENDING, GatewayIntentStatus.IN_FLIGHT, GatewayIntentStatus.UNCERTAIN]
+                    ),
+                )
+            )
+            if unresolved_current is not None:
+                subject.remote_sync_status = GatewaySyncStatus.PENDING
+            elif current_claim:
+                subject.remote_sync_status = GatewaySyncStatus.UNCERTAIN
+            _audit(
+                session,
+                AuditEvent(
+                    action=ActivityAction.UPDATE,
+                    resource_type="gateway_remote_intent",
+                    record_id=attempt.intent_id,
+                    operator_id=actor,
+                    initiated_by=attempt.initiated_by,
+                    operation=intent.operation,
+                    phase="late_result",
+                    outcome="late_remote_result",
+                    attempt_id=attempt.attempt_id,
+                    attempt_number=attempt.attempt_number,
+                    expected_revision=intent.expected_subject_revision,
+                    intended_state=intent.intended_remote_state,
+                ),
+            )
+            LOGGER.warning(
+                "gateway_remote_intent_unresolved",
+                extra={"reason": "late_remote_result", "intent_id": str(attempt.intent_id)},
+            )
+            return {"status": "uncertain", "intent_id": str(attempt.intent_id)}
+        intent.status = GatewayIntentStatus.COMPLETED
+        intent.safe_outcome = "completed"
+        intent.claim_expires_at = None
+        if attempt.step == "create_identity":
+            created_identity = UUID(result["identity_id"])
+            if subject.kratos_identity_id is not None and subject.kratos_identity_id != created_identity:
+                msg_0 = "identity binding conflict requires reconciliation"
+                raise GatewayOperationRejected(msg_0)
+            subject.kratos_identity_id = created_identity
+            await _new_intent(
+                session,
+                subject,
+                RemoteIntentSpec(
+                    operator_id=actor,
+                    operation="invite",
+                    step="issue_recovery_code",
+                    intended_remote_state="recovery_issued",
+                    identity_binding=created_identity,
+                    initiated_by=attempt.initiated_by,
+                ),
+            )
+        unresolved = await session.scalar(
+            select(col(GatewayRemoteIntent.id)).where(
+                col(GatewayRemoteIntent.subject_id) == subject.id,
+                col(GatewayRemoteIntent.expected_subject_revision) == subject.revision,
+                col(GatewayRemoteIntent.status).in_(
+                    [GatewayIntentStatus.PENDING, GatewayIntentStatus.IN_FLIGHT, GatewayIntentStatus.UNCERTAIN]
+                ),
+            )
+        )
+        if unresolved is None:
+            subject.remote_sync_status = GatewaySyncStatus.RESOLVED
+        _audit(
+            session,
+            AuditEvent(
+                action=ActivityAction.UPDATE,
+                resource_type="gateway_remote_intent",
+                record_id=attempt.intent_id,
+                operator_id=actor,
+                initiated_by=attempt.initiated_by,
+                operation=intent.operation,
+                phase="completion",
+                outcome="completed",
+                attempt_id=attempt.attempt_id,
+                attempt_number=attempt.attempt_number,
+                expected_revision=intent.expected_subject_revision,
+                intended_state=intent.intended_remote_state,
+            ),
+        )
+    LOGGER.info(
+        "gateway_operator_operation_completed",
+        extra={"intent_id": str(attempt.intent_id), "operation": attempt.step},
+    )
+    return {"status": "completed", "intent_id": str(attempt.intent_id), **result}
+
+
+def _needs_reconciliation(intent: GatewayRemoteIntent) -> bool:
+    """Superseded, pending and actively claimed intents must never be replayed here."""
+    if intent.status == GatewayIntentStatus.UNCERTAIN:
+        return True
+    return intent.status == GatewayIntentStatus.IN_FLIGHT and (
+        intent.claim_expires_at is None or intent.claim_expires_at <= datetime.now(UTC)
+    )
+
+
+async def _read_intent_and_subject(
+    session_maker: async_sessionmaker[AsyncSession], intent_id: UUID
+) -> tuple[GatewayRemoteIntent, GatewaySubject]:
+    """Read one intent and its subject as an authenticated operator."""
+    async with session_maker() as session, session.begin():
+        await resolve_operator_id(session)
+        locked = await _locked_intent_and_subject(session, intent_id)
+    if locked is None:
+        msg = "gateway intent not found"
+        raise GatewayOperationRejected(msg)
+    return locked
+
+
+async def reconcile_intent(
+    session_maker: async_sessionmaker[AsyncSession],
+    configuration: Settings,
+    intent_id: UUID,
+) -> dict[str, str]:
+    """Resolve a remote state attempt from fresh Kratos evidence before retry."""
+    intent, subject = await _read_intent_and_subject(session_maker, intent_id)
+    if intent.status == GatewayIntentStatus.COMPLETED:
+        return {"status": "completed", "intent_id": str(intent_id)}
+    if not _needs_reconciliation(intent):
+        msg = "only an uncertain or abandoned remote attempt can be reconciled"
+        raise GatewayOperationRejected(msg)
+    if intent.step in {"create_identity", "issue_recovery_code"} or intent.identity_binding is None:
+        msg = "this uncertain step needs manual Kratos evidence and cannot be replayed"
+        raise GatewayOperationRejected(msg)
+    evidence = await kratos_admin.get_identity_evidence(configuration, intent.identity_binding, subject.invited_email)
+    state_matches = (intent.intended_remote_state == "active" and evidence.active) or (
+        intent.intended_remote_state == "inactive" and not evidence.active
+    )
+    async with session_maker() as session, session.begin():
+        operator_id = await resolve_operator_id(session)
+        current_pair = await _locked_intent_and_subject(session, intent_id)
+        if current_pair is None:
+            msg_0 = "gateway intent or subject disappeared"
+            raise GatewayOperationRejected(msg_0)
+        current, current_subject = current_pair
+        if not _needs_reconciliation(current):
+            msg_0 = "gateway intent changed during reconciliation"
+            raise GatewayOperationRejected(msg_0)
+        if (
+            current_subject.revision != current.expected_subject_revision
+            or current_subject.state != current.expected_local_state
+        ):
+            current.status = GatewayIntentStatus.SUPERSEDED
+            current.safe_outcome = "current_policy_mismatch"
+            unresolved_current = await session.scalar(
+                select(col(GatewayRemoteIntent.id)).where(
+                    col(GatewayRemoteIntent.subject_id) == current_subject.id,
+                    col(GatewayRemoteIntent.expected_subject_revision) == current_subject.revision,
+                    col(GatewayRemoteIntent.status).in_(
+                        [GatewayIntentStatus.PENDING, GatewayIntentStatus.IN_FLIGHT, GatewayIntentStatus.UNCERTAIN]
+                    ),
+                )
+            )
+            if unresolved_current is not None:
+                current_subject.remote_sync_status = GatewaySyncStatus.PENDING
+            _audit(
+                session,
+                AuditEvent(
+                    action=ActivityAction.UPDATE,
+                    resource_type="gateway_remote_intent",
+                    record_id=intent_id,
+                    operator_id=operator_id,
+                    initiated_by=current.initiated_by,
+                    operation=current.operation,
+                    phase="superseded",
+                    outcome="current_policy_mismatch",
+                    expected_revision=current.expected_subject_revision,
+                    intended_state=current.intended_remote_state,
+                ),
+            )
+            return {"status": "superseded", "intent_id": str(intent_id)}
+        if state_matches:
+            current.status = GatewayIntentStatus.COMPLETED
+            current.safe_outcome = "reconciled_remote_state"
+            current.claim_expires_at = None
+            _audit(
+                session,
+                AuditEvent(
+                    action=ActivityAction.UPDATE,
+                    resource_type="gateway_remote_intent",
+                    record_id=intent_id,
+                    operator_id=operator_id,
+                    initiated_by=current.initiated_by,
+                    operation=current.operation,
+                    phase="reconciled",
+                    outcome="remote_state_matches",
+                    attempt_id=current.attempt_id,
+                    attempt_number=current.attempt_number,
+                    expected_revision=current.expected_subject_revision,
+                    intended_state=current.intended_remote_state,
+                ),
+            )
+            unresolved = await session.scalar(
+                select(col(GatewayRemoteIntent.id)).where(
+                    col(GatewayRemoteIntent.subject_id) == current_subject.id,
+                    col(GatewayRemoteIntent.expected_subject_revision) == current_subject.revision,
+                    col(GatewayRemoteIntent.status).in_(
+                        [GatewayIntentStatus.PENDING, GatewayIntentStatus.IN_FLIGHT, GatewayIntentStatus.UNCERTAIN]
+                    ),
+                )
+            )
+            if unresolved is None:
+                current_subject.remote_sync_status = GatewaySyncStatus.RESOLVED
+            return {"status": "completed", "intent_id": str(intent_id)}
+        current.status = GatewayIntentStatus.PENDING
+        current.safe_outcome = "remote_state_requires_current_retry"
+        current_subject.remote_sync_status = GatewaySyncStatus.PENDING
+    return await dispatch_intent(session_maker, configuration, intent_id)

@@ -156,9 +156,10 @@ export POSTGRES_USER=ory_reference
 export POSTGRES_PASSWORD='<URL-safe local password>'
 export SECRETS_COOKIE='<random local cookie key of at least 32 characters>'
 export SECRETS_CIPHER='<exactly 32 characters>'
+export GATEWAY_POLICY_TOKEN='<random policy caller secret of at least 32 characters>'
 export OATHKEEPER_JWKS='<private JWK set supplied through a secret manager>'
 ./scripts/prepare-kratos.sh
-docker compose --project-name fastapi-ory --file compose.kratos.yaml up --build --detach
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --build --detach
 ```
 
 Preparation validates and extracts the Kratos and Oathkeeper ConfigMaps, the
@@ -191,6 +192,40 @@ traffic only to its private Mailpit service, and removes only its own Compose
 projects, volumes, custom app images, and temporary config. For a manually
 started local stack, `docker compose ... down` preserves its Postgres volume; use
 `down --volumes` only when deleting that reference database intentionally.
+
+The private ``fastapi_template.gateway_operator`` command manages service
+enrollment and invited users. Only the policy host needs the application
+database and private Kratos admin API. A generic HTTP upstream enrolled for a
+service needs neither Ory nor an application database. Keep the operator
+connection separate from ``DATABASE_URL`` and set
+``GATEWAY_OPERATOR_DATABASE_URL`` only in the operator's protected job:
+
+```bash
+export GATEWAY_OPERATOR_DATABASE_URL='postgresql+psycopg://gateway_op_<uuidhex>:<secret>@<private-db-host>/<database>?sslmode=verify-full'
+uv run python -m fastapi_template.gateway_operator enroll api
+uv run python -m fastapi_template.gateway_operator invite user@example.com
+uv run python -m fastapi_template.gateway_operator activate <subject-uuid>
+uv run python -m fastapi_template.gateway_operator revoke api <subject-uuid>
+uv run python -m fastapi_template.gateway_operator restore api <subject-uuid>
+```
+
+Provision one non-reassigned ``gateway_op_<32 lowercase UUID hex digits>``
+Postgres login per operator. Grant it direct membership in
+``gateway_policy_operators`` and only the required table access. Use direct
+certificate-verified TLS and SCRAM authentication; do not use the shared app,
+migration, service or pooler identity. Gateway roles are private policy rows,
+not Kratos traits, and service admission does not create tenant membership.
+The invitation operation creates a passwordless identity and returns a
+one-time, expiring recovery code/link once to the protected operator channel.
+The invited person sets a password and verifies the email before an operator
+activates the subject. Public registration remains disabled.
+
+Every request and Socket.IO handshake checks current policy. Revocation closes
+existing reference-stack sockets on each replica within 60 seconds, including
+idle sockets. Long-lived upstreams need the same bounded local renewal on every
+replica; otherwise deny their upgrades and streams at ingress. See
+``docs/DEPLOYMENT.md`` for login provisioning, audit lookup, migration and
+backup practice, and uncertain remote-operation reconciliation.
 
 <!-- COPIER:PROFILE-ORY-END -->
 ## Quickstart (k3d + DevSpace)

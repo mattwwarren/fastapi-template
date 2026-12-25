@@ -1,0 +1,180 @@
+"""Bounded access to the private Kratos administrative API."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from uuid import UUID
+
+import httpx
+
+from fastapi_template.core.config import Settings
+from fastapi_template.core.http_client import http_client
+
+KRATOS_HTTP_TIMEOUT_SECONDS = 3.0
+
+
+class KratosAuthorityUnavailableError(RuntimeError):
+    """Kratos did not provide usable authoritative evidence."""
+
+
+KratosAuthorityUnavailable = KratosAuthorityUnavailableError
+
+
+@dataclass(frozen=True)
+class KratosIdentityEvidence:
+    """Minimal account evidence required by gateway policy."""
+
+    identity_id: UUID
+    active: bool
+    email: str
+    email_verified: bool
+    password_enrolled: bool
+
+
+def _admin_url(configuration: Settings, path: str) -> str:
+    base = configuration.kratos_admin_url
+    if not base:
+        msg = "Kratos admin authority is not configured"
+        raise KratosAuthorityUnavailableError(msg)
+    return f"{base.rstrip('/')}{path}"
+
+
+def _identity_evidence(payload: object, expected_id: UUID, expected_email: str) -> KratosIdentityEvidence:
+    if not isinstance(payload, dict):
+        msg = "Kratos identity response is malformed"
+        raise KratosAuthorityUnavailableError(msg)
+    raw_id = payload.get("id")
+    try:
+        identity_id = UUID(raw_id) if isinstance(raw_id, str) else None
+    except ValueError:
+        identity_id = None
+    if identity_id != expected_id:
+        msg = "Kratos identity response did not match the requested identity"
+        raise KratosAuthorityUnavailableError(msg)
+    state = payload.get("state")
+    traits = payload.get("traits")
+    raw_email = traits.get("email") if isinstance(traits, dict) else None
+    if not isinstance(raw_email, str) or raw_email.strip().casefold() != expected_email.strip().casefold():
+        msg = "Kratos identity email did not match the invited address"
+        raise KratosAuthorityUnavailableError(msg)
+    addresses = payload.get("verifiable_addresses")
+    verified = isinstance(addresses, list) and any(
+        isinstance(address, dict)
+        and address.get("via") == "email"
+        and address.get("verified") is True
+        and isinstance(address.get("value"), str)
+        and address["value"].strip().casefold() == expected_email.strip().casefold()
+        for address in addresses
+    )
+    credentials = payload.get("credentials")
+    password = credentials.get("password") if isinstance(credentials, dict) else None
+    # Identifiers exist on passwordless identities too, because the schema derives them
+    # from the email trait. Only a stored hash proves that a password was set.
+    password_config = password.get("config") if isinstance(password, dict) else None
+    hashed_password = password_config.get("hashed_password") if isinstance(password_config, dict) else None
+    password_enrolled = isinstance(hashed_password, str) and bool(hashed_password)
+    return KratosIdentityEvidence(
+        identity_id=expected_id,
+        active=state == "active",
+        email=raw_email,
+        email_verified=verified,
+        password_enrolled=password_enrolled,
+    )
+
+
+async def get_identity_evidence(
+    configuration: Settings,
+    identity_id: UUID,
+    expected_email: str,
+) -> KratosIdentityEvidence:
+    """Fetch live identity state and require an exact, verified invited address."""
+    try:
+        async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
+            response = await client.get(
+                _admin_url(configuration, f"/admin/identities/{identity_id}"),
+                params={"include_credential": "password"},
+            )
+            response.raise_for_status()
+            payload: object = response.json()
+    except (httpx.HTTPError, ValueError) as error:
+        msg = "Kratos identity lookup failed"
+        raise KratosAuthorityUnavailableError(msg) from error
+    return _identity_evidence(payload, identity_id, expected_email)
+
+
+async def create_identity(configuration: Settings, email: str) -> UUID:
+    """Create a passwordless Kratos identity for a private invitation."""
+    try:
+        async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
+            response = await client.post(
+                _admin_url(configuration, "/admin/identities"),
+                json={"schema_id": "default", "traits": {"email": email}},
+            )
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, ValueError) as error:
+        msg = "Kratos identity creation failed"
+        raise KratosAuthorityUnavailableError(msg) from error
+    if not isinstance(payload, dict) or not isinstance(payload.get("id"), str):
+        msg = "Kratos identity creation response is malformed"
+        raise KratosAuthorityUnavailableError(msg)
+    try:
+        return UUID(payload["id"])
+    except ValueError as error:
+        msg = "Kratos identity creation response is malformed"
+        raise KratosAuthorityUnavailableError(msg) from error
+
+
+async def issue_recovery_code(configuration: Settings, identity_id: UUID) -> dict[str, str]:
+    """Issue one explicitly expiring code; caller delivers returned secrets once."""
+    try:
+        async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
+            response = await client.post(
+                _admin_url(configuration, "/admin/recovery/code"),
+                json={"identity_id": str(identity_id), "expires_in": "1h"},
+            )
+            response.raise_for_status()
+            payload: object = response.json()
+    except (httpx.HTTPError, ValueError) as error:
+        msg = "Kratos recovery code issuance failed"
+        raise KratosAuthorityUnavailableError(msg) from error
+    if not isinstance(payload, dict):
+        msg = "Kratos recovery response is malformed"
+        raise KratosAuthorityUnavailableError(msg)
+    result: dict[str, str] = {}
+    for key in ("recovery_code", "recovery_link"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            result[key] = value
+    if not result:
+        msg = "Kratos recovery response contained no deliverable credential"
+        raise KratosAuthorityUnavailableError(msg)
+    return result
+
+
+async def set_identity_state(configuration: Settings, identity_id: UUID, state: str) -> None:
+    """Set an identity state through Kratos' private admin API."""
+    if state not in {"active", "inactive"}:
+        msg = "unsupported Kratos identity state"
+        raise ValueError(msg)
+    try:
+        async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
+            response = await client.patch(
+                _admin_url(configuration, f"/admin/identities/{identity_id}"),
+                json=[{"op": "replace", "path": "/state", "value": state}],
+            )
+            response.raise_for_status()
+    except httpx.HTTPError as error:
+        msg = "Kratos identity state update failed"
+        raise KratosAuthorityUnavailableError(msg) from error
+
+
+async def revoke_identity_sessions(configuration: Settings, identity_id: UUID) -> None:
+    """Invalidate all sessions for an identity using the pinned admin endpoint."""
+    try:
+        async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
+            response = await client.delete(_admin_url(configuration, f"/admin/identities/{identity_id}/sessions"))
+            response.raise_for_status()
+    except httpx.HTTPError as error:
+        msg = "Kratos session revocation failed"
+        raise KratosAuthorityUnavailableError(msg) from error

@@ -1,0 +1,411 @@
+"""Operator CLI lifecycle against real Postgres and a Kratos-shaped transport."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import col
+
+from fastapi_template import gateway_operator
+from fastapi_template.core.config import Settings
+from fastapi_template.models.gateway_policy import (
+    GatewayIntentStatus,
+    GatewayRemoteIntent,
+    GatewaySubject,
+    GatewaySubjectState,
+    GatewaySyncStatus,
+)
+from fastapi_template.models.user import User
+from fastapi_template.services import gateway_provisioning
+from fastapi_template.services.gateway_policy import check_service_access
+from fastapi_template.services.gateway_provisioning import (
+    GatewayIntentBusyError,
+    GatewayOperationRejectedError,
+)
+from fastapi_template.services.kratos_admin import KratosAuthorityUnavailableError, KratosIdentityEvidence
+from fastapi_template.tests.conftest import (
+    GatewayOperatorSessions,
+    GatewayPolicyFactory,
+    GatewayPolicySeed,
+    KratosIdentityTransport,
+)
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+@pytest.fixture
+def configuration(
+    test_settings_factory: Callable[..., Settings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Settings:
+    selected = test_settings_factory(
+        kratos_admin_url="http://kratos.test",
+        gateway_policy_token="policy-test-token-3e62113f-8bca-4fc0-9fe4",
+    )
+    monkeypatch.setattr(gateway_operator, "settings", selected)
+    return selected
+
+
+class Operator:
+    """Run operator commands exactly as the module CLI parses them."""
+
+    def __init__(self, sessions: GatewayOperatorSessions, transport: KratosIdentityTransport) -> None:
+        self.maker = sessions.operator_a
+        self.transport = transport
+
+    async def run(self, *argv: object) -> dict[str, str]:
+        args = gateway_operator._parser().parse_args([str(value) for value in argv])
+        return await gateway_operator._execute(args, self.maker)
+
+    async def subject(self, subject_id: str) -> GatewaySubject:
+        async with self.maker() as session:
+            found = await session.get(GatewaySubject, UUID(subject_id))
+        assert found is not None
+        return found
+
+    async def intents(self, subject_id: str) -> list[GatewayRemoteIntent]:
+        async with self.maker() as session:
+            statement = (
+                select(GatewayRemoteIntent)
+                .where(col(GatewayRemoteIntent.subject_id) == UUID(subject_id))
+                .order_by(col(GatewayRemoteIntent.created_at))
+            )
+            return list((await session.scalars(statement)).all())
+
+    async def admitted(self, subject_id: str, configuration: Settings) -> str:
+        subject = await self.subject(subject_id)
+        assert subject.kratos_identity_id is not None
+        async with self.maker() as session:
+            decision = await check_service_access(session, configuration, subject.kratos_identity_id, "api")
+        return decision.reason
+
+    async def active_subject(self) -> str:
+        await self.run("enroll", "api")
+        invited = await self.run("invite", f"{uuid4().hex}@example.com")
+        self.transport.complete_enrollment(UUID(invited["identity_id"]))
+        await self.run("activate", invited["subject_id"])
+        return invited["subject_id"]
+
+
+@pytest.fixture
+def operator(
+    gateway_operator_sessions: GatewayOperatorSessions,
+    kratos_identity_transport: KratosIdentityTransport,
+    configuration: Settings,
+) -> Operator:
+    del configuration  # requested so the CLI never reads process settings
+    return Operator(gateway_operator_sessions, kratos_identity_transport)
+
+
+async def test_invitee_cannot_be_activated_until_password_and_email_are_done(
+    operator: Operator, configuration: Settings
+) -> None:
+    await operator.run("enroll", "api")
+    invited = await operator.run("invite", "new-person@example.com")
+    subject_id = invited["subject_id"]
+    assert invited["recovery_code"]
+
+    with pytest.raises(GatewayOperationRejectedError, match="password-enabled"):
+        await operator.run("activate", subject_id)
+    assert await operator.admitted(subject_id, configuration) == "subject_inactive"
+    with pytest.raises(GatewayOperationRejectedError, match="only be activated"):
+        await operator.run("reactivate", subject_id)
+
+    operator.transport.complete_enrollment(UUID(invited["identity_id"]))
+    assert (await operator.run("activate", subject_id))["status"] == "active"
+    assert await operator.admitted(subject_id, configuration) == "allowed"
+
+
+async def test_cli_changes_admission_for_each_policy_command(operator: Operator, configuration: Settings) -> None:
+    subject_id = await operator.active_subject()
+
+    await operator.run("restrict", "api", "auditor")
+    assert await operator.admitted(subject_id, configuration) == "role_required"
+    await operator.run("grant-role", subject_id, "auditor")
+    assert await operator.admitted(subject_id, configuration) == "allowed"
+    await operator.run("remove-role", subject_id, "auditor")
+    assert await operator.admitted(subject_id, configuration) == "role_required"
+    await operator.run("enroll", "api")
+    await operator.run("revoke", "api", subject_id)
+    assert await operator.admitted(subject_id, configuration) == "explicit_deny"
+    await operator.run("revoke", "api", subject_id)
+    await operator.run("restore", "api", subject_id)
+    assert await operator.admitted(subject_id, configuration) == "allowed"
+
+    mapped = await operator.run("map-user", subject_id)
+    assert (await operator.run("map-user", subject_id))["user_id"] == mapped["user_id"]
+    with pytest.raises(GatewayOperationRejectedError, match="another application user"):
+        await operator.run("map-user", subject_id, "--user-id", uuid4())
+
+
+async def test_deactivate_reactivate_and_recover_converge_with_kratos(
+    operator: Operator, configuration: Settings
+) -> None:
+    subject_id = await operator.active_subject()
+    identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
+    identities = operator.transport.identities
+
+    await operator.run("deactivate", subject_id)
+    assert identities[identity_id]["state"] == "inactive"
+    assert await operator.admitted(subject_id, configuration) == "subject_inactive"
+    assert (await operator.run("deactivate", subject_id))["status"] == "remote_sync_pending"
+
+    await operator.run("reactivate", subject_id)
+    assert identities[identity_id]["state"] == "active"
+    assert await operator.admitted(subject_id, configuration) == "allowed"
+    assert (await operator.run("reactivate", subject_id))["status"] == "remote_sync_pending"
+
+    assert (await operator.run("recover", subject_id))["recovery_link"]
+    assert await operator.admitted(subject_id, configuration) == "subject_inactive"
+    # Recovery left Kratos active, so deactivation still has to reach it.
+    await operator.run("deactivate", subject_id)
+    assert identities[identity_id]["state"] == "inactive"
+    assert operator.transport.requests[-1] == ("DELETE", f"/admin/identities/{identity_id}/sessions")
+
+
+async def test_second_deactivation_cannot_revoke_sessions_before_identity_is_inactive(operator: Operator) -> None:
+    subject_id = await operator.active_subject()
+    await operator.run("deactivate", subject_id)
+    await operator.run("reactivate", subject_id)
+    async with operator.maker() as session, session.begin():
+        intents = await gateway_provisioning.transition_subject(
+            session, UUID(subject_id), target=GatewaySubjectState.DISABLED
+        )
+    revoke_id = next(intent.id for intent in intents if intent.step == "revoke_sessions")
+
+    with pytest.raises(GatewayOperationRejectedError, match="must complete before session revocation"):
+        await operator.run("retry", revoke_id)
+
+
+async def test_expired_invitation_is_renewed_by_reinvite(operator: Operator, configuration: Settings) -> None:
+    await operator.run("enroll", "api")
+    invited = await operator.run("invite", "late@example.com", "--role", "auditor")
+    subject_id = invited["subject_id"]
+    operator.transport.complete_enrollment(UUID(invited["identity_id"]))
+    async with operator.maker() as session, session.begin():
+        stale = await session.get(GatewaySubject, UUID(subject_id))
+        assert stale is not None
+        stale.invitation_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    with pytest.raises(GatewayOperationRejectedError, match="expired"):
+        await operator.run("activate", subject_id)
+
+    assert (await operator.run("reinvite", subject_id))["recovery_code"]
+    renewed = await operator.subject(subject_id)
+    assert renewed.invitation_generation == 2
+    assert renewed.invitation_expires_at > datetime.now(UTC)
+    await operator.run("activate", subject_id)
+    assert await operator.admitted(subject_id, configuration) == "allowed"
+    with pytest.raises(GatewayOperationRejectedError, match="requires a pending invitation"):
+        await operator.run("reinvite", subject_id)
+
+
+async def test_failed_remote_step_keeps_access_denied_until_reconciled(
+    operator: Operator, configuration: Settings
+) -> None:
+    subject_id = await operator.active_subject()
+    identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
+    await operator.run("deactivate", subject_id)
+    working = dict(operator.transport.identities)
+    operator.transport.identities.clear()
+    async with operator.maker() as session, session.begin():
+        intents = await gateway_provisioning.transition_subject(
+            session,
+            UUID(subject_id),
+            target=GatewaySubjectState.ACTIVE,
+            verified_evidence=KratosIdentityEvidence(
+                UUID(identity_id), False, "ignored@example.com", email_verified=True, password_enrolled=True
+            ),
+        )
+    intent_id = intents[0].id
+    with pytest.raises(GatewayOperationRejectedError, match="only an uncertain"):
+        await operator.run("reconcile", intent_id)
+
+    with pytest.raises(GatewayOperationRejectedError, match=str(intent_id)):
+        await operator.run("retry", intent_id)
+    assert await operator.admitted(subject_id, configuration) == "remote_state_unresolved"
+    with pytest.raises(GatewayOperationRejectedError, match="requires reconciliation"):
+        await operator.run("retry", intent_id)
+
+    operator.transport.identities.update(working)
+    assert (await operator.run("reconcile", intent_id))["status"] == "completed"
+    assert operator.transport.identities[identity_id]["state"] == "active"
+    assert await operator.admitted(subject_id, configuration) == "allowed"
+    assert (await operator.run("reconcile", intent_id))["status"] == "completed"
+    assert (await operator.run("retry", intent_id))["status"] == "completed"
+
+
+async def test_abandoned_claim_is_uncertain_and_live_claim_is_left_alone(operator: Operator) -> None:
+    subject_id = await operator.active_subject()
+    async with operator.maker() as session, session.begin():
+        intents = await gateway_provisioning.transition_subject(
+            session, UUID(subject_id), target=GatewaySubjectState.DISABLED
+        )
+    intent_id = intents[0].id
+    assert intent_id is not None
+    claim = await gateway_provisioning._claim_remote_intent(operator.maker, intent_id)
+    assert isinstance(claim, gateway_provisioning.RemoteAttempt)
+    with pytest.raises(GatewayIntentBusyError):
+        await operator.run("retry", intent_id)
+    with pytest.raises(GatewayOperationRejectedError, match="only an uncertain"):
+        await operator.run("reconcile", intent_id)
+
+    async with operator.maker() as session, session.begin():
+        claimed = await session.get(GatewayRemoteIntent, intent_id)
+        assert claimed is not None
+        claimed.claim_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    assert (await operator.run("retry", intent_id))["status"] == "uncertain"
+    assert (await operator.subject(subject_id)).remote_sync_status == GatewaySyncStatus.UNCERTAIN
+    assert (await operator.run("reconcile", intent_id))["status"] == "completed"
+
+
+async def test_policy_change_supersedes_stale_recovery_delivery(operator: Operator) -> None:
+    subject_id = await operator.active_subject()
+    async with operator.maker() as session, session.begin():
+        intent = await gateway_provisioning.recover_subject(session, UUID(subject_id))
+    assert intent.id is not None
+    await operator.run("grant-role", subject_id, "auditor")
+
+    with pytest.raises(GatewayOperationRejectedError, match="not dispatchable"):
+        await operator.run("retry", intent.id)
+    assert (await operator.intents(subject_id))[-1].status == GatewayIntentStatus.SUPERSEDED
+
+
+async def test_unresolved_creation_is_not_replayed_or_reinvited(operator: Operator) -> None:
+    async with operator.maker() as session, session.begin():
+        subject, intent = await gateway_provisioning.invite_subject(session, "lost@example.com")
+    assert intent.id is not None
+    claim = await gateway_provisioning._claim_remote_intent(operator.maker, intent.id)
+    assert isinstance(claim, gateway_provisioning.RemoteAttempt)
+    await gateway_provisioning._record_remote_failure(operator.maker, claim)
+
+    with pytest.raises(GatewayOperationRejectedError, match="manual Kratos evidence"):
+        await operator.run("reconcile", intent.id)
+    with pytest.raises(GatewayOperationRejectedError, match="bound identity"):
+        await operator.run("reinvite", subject.id)
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (("invite", "taken@example.com"), "already exists"),
+        (("invite", "past@example.com", "--expires-at", "2000-01-01T00:00:00+00:00"), "future UTC"),
+        (("restrict", "unknown", "member"), "not enrolled"),
+        (("revoke", "unknown", "SUBJECT"), "not enrolled"),
+        (("restore", "api", "SUBJECT"), "no deny to restore"),
+        (("remove-role", "SUBJECT", "member"), "cannot be removed"),
+        (("grant-role", "MISSING", "auditor"), "subject not found"),
+        (("activate", "MISSING"), "not bound"),
+        (("retry", "MISSING"), "intent not found"),
+        (("reconcile", "MISSING"), "intent not found"),
+        (("recover", "PENDING"), "previously bound identity"),
+        (("deactivate", "MISSING"), "subject not found"),
+        (("map-user", "PENDING"), "matching verified identity"),
+    ],
+)
+async def test_invalid_operations_are_refused(operator: Operator, argv: tuple[str, ...], message: str) -> None:
+    subject_id = await operator.active_subject()
+    pending = await operator.run("invite", "taken@example.com")
+    names = {"SUBJECT": subject_id, "PENDING": pending["subject_id"], "MISSING": str(uuid4())}
+
+    with pytest.raises(GatewayOperationRejectedError, match=message):
+        await operator.run(*(names.get(value, value) for value in argv))
+
+
+async def test_mapping_never_takes_over_an_existing_account(operator: Operator) -> None:
+    subject_id = await operator.active_subject()
+    subject = await operator.subject(subject_id)
+    async with operator.maker() as session, session.begin():
+        collision = User(email=subject.invited_email, name="collision")
+        linked = User(email="linked@example.com", name="linked", kratos_identity_id=uuid4())
+        session.add_all([collision, linked])
+
+    with pytest.raises(GatewayOperationRejectedError, match="email already exists"):
+        await operator.run("map-user", subject_id)
+    with pytest.raises(GatewayOperationRejectedError, match="linked to another identity"):
+        await operator.run("map-user", subject_id, "--user-id", linked.id)
+    with pytest.raises(GatewayOperationRejectedError, match="does not exist"):
+        await operator.run("map-user", subject_id, "--user-id", uuid4())
+    assert (await operator.run("map-user", subject_id, "--user-id", collision.id))["user_id"] == str(collision.id)
+
+
+async def test_kratos_outage_leaves_the_subject_unchanged(operator: Operator, configuration: Settings) -> None:
+    subject_id = await operator.active_subject()
+    operator.transport.identities.clear()
+
+    with pytest.raises(KratosAuthorityUnavailableError):
+        await operator.run("map-user", subject_id)
+    assert await operator.admitted(subject_id, configuration) == "authority_unavailable"
+
+
+async def test_service_layer_validates_input_without_the_cli(
+    gateway_operator_sessions: GatewayOperatorSessions,
+    gateway_policy_factory: GatewayPolicyFactory,
+) -> None:
+    seed: GatewayPolicySeed = await gateway_policy_factory()
+    unverified = KratosIdentityEvidence(seed.identity_id, True, seed.email, False, True)
+    calls: list[tuple[str, Callable[[AsyncSession], Awaitable[object]]]] = [
+        ("literal slug", lambda session: gateway_provisioning.enroll_service(session, "Bad Slug")),
+        ("email is invalid", lambda session: gateway_provisioning.invite_subject(session, "nope")),
+        (
+            "timezone-aware",
+            lambda session: gateway_provisioning.invite_subject(
+                session,
+                "naive@example.com",
+                expires_at=datetime.fromisoformat("2999-01-01T00:00:00"),
+            ),
+        ),
+        (
+            "activated or disabled",
+            lambda session: gateway_provisioning.transition_subject(
+                session, seed.subject_id, target=GatewaySubjectState.PENDING
+            ),
+        ),
+        (
+            "current verified Kratos evidence",
+            lambda session: gateway_provisioning.transition_subject(
+                session, seed.subject_id, target=GatewaySubjectState.ACTIVE, verified_evidence=unverified
+            ),
+        ),
+    ]
+    for message, call in calls:
+        with pytest.raises(GatewayOperationRejectedError, match=message):
+            async with gateway_operator_sessions.operator_a() as session, session.begin():
+                await call(session)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["enroll", "Bad"],
+        ["grant-role", str(uuid4()), "Bad"],
+        ["invite", "nope"],
+        ["invite", "a@example.com", "--expires-at", "soon"],
+        ["invite", "a@example.com", "--expires-at", "2999-01-01T00:00:00"],
+    ],
+)
+async def test_cli_rejects_malformed_arguments(argv: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        gateway_operator._parser().parse_args(argv)
+
+
+async def test_cli_requires_its_own_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GATEWAY_OPERATOR_DATABASE_URL", raising=False)
+    args = gateway_operator._parser().parse_args(["enroll", "api"])
+    with pytest.raises(GatewayOperationRejectedError, match="GATEWAY_OPERATOR_DATABASE_URL"):
+        await gateway_operator._run(args)
+
+
+async def test_cli_runs_with_the_operator_database_url(
+    gateway_operator_sessions: GatewayOperatorSessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = gateway_operator_sessions.operator_a.kw["bind"]
+    monkeypatch.setenv("GATEWAY_OPERATOR_DATABASE_URL", engine.url.render_as_string(hide_password=False))
+    args = gateway_operator._parser().parse_args(["enroll", "api"])
+
+    assert json.dumps(await gateway_operator._run(args)) == '{"status": "enrolled", "service_id": "api"}'

@@ -114,6 +114,131 @@ Restore verification checklist:
 - [ ] Representative existing identities authenticate and keep their application mappings.
 - [ ] Public registration remains disabled and courier traffic targets the intended environment.
 - [ ] Verification evidence is redacted; it contains no credentials, tokens, cookies, private keys, or identity data.
+
+### Private gateway policy and operator access
+
+Apply the application migrations before enabling Oathkeeper policy calls. The
+policy tables belong only to the Ory application profile. Keep Postgres and the
+Kratos admin API reachable only from the policy host and trusted operator
+jobs. The reference Compose launcher puts ``GATEWAY_POLICY_TOKEN`` into an
+environment-backed Oathkeeper secret at runtime; production should use the
+equivalent secret manager and authenticated private transport.
+
+Create the non-login operator group once, then create one direct, non-reassigned
+personal login for each person. The opaque suffix is a random UUID without
+hyphens and is mapped to a person in deployment-owned access records. Keep
+these logins out of the application and migration connection pools:
+
+```sql
+CREATE ROLE gateway_policy_operators NOLOGIN;
+CREATE ROLE gateway_op_<32_lowercase_uuid_hex>
+  LOGIN PASSWORD '<operator-secret>'
+  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+GRANT CONNECT ON DATABASE app TO gateway_op_<32_lowercase_uuid_hex>;
+GRANT USAGE ON SCHEMA public TO gateway_op_<32_lowercase_uuid_hex>;
+GRANT SELECT, INSERT, UPDATE ON TABLE
+  activity_log, app_user, gateway_subject, gateway_service,
+  gateway_deny, gateway_remote_intent
+  TO gateway_op_<32_lowercase_uuid_hex>;
+GRANT gateway_policy_operators TO gateway_op_<32_lowercase_uuid_hex>;
+```
+
+Use certificate-verified TLS and SCRAM authentication in production. Confirm
+the server-side ``system_user`` authentication evidence reports that personal
+login; do not connect through a pooler that replaces ``session_user``. The
+operator CLI validates the login name, authenticated session, role privileges,
+and direct group membership on every transaction. It rejects application,
+migration, pooler, superuser, role-admin, unverified, and revoked principals
+before changing policy or contacting Kratos.
+
+Bootstrap service access and the first operator with an authenticated personal
+login. The invite command creates a pending subject and a passwordless Kratos
+identity, then returns the expiring recovery code/link once to the protected
+operator channel. Deliver it privately. The invited person sets a password and
+completes a separate email verification. Activate only after confirming those
+steps. Do not enable public registration or store a role in editable Kratos
+traits. Example commands:
+
+```bash
+export GATEWAY_OPERATOR_DATABASE_URL='postgresql+psycopg://gateway_op_<uuidhex>:<secret>@<private-db-host>/app?sslmode=verify-full'
+uv run python -m fastapi_template.gateway_operator enroll api
+uv run python -m fastapi_template.gateway_operator invite operator@example.com
+uv run python -m fastapi_template.gateway_operator activate <subject-uuid>
+uv run python -m fastapi_template.gateway_operator restrict api operator
+uv run python -m fastapi_template.gateway_operator grant-role <subject-uuid> operator
+uv run python -m fastapi_template.gateway_operator revoke api <subject-uuid>
+uv run python -m fastapi_template.gateway_operator restore api <subject-uuid>
+uv run python -m fastapi_template.gateway_operator deactivate <subject-uuid>
+uv run python -m fastapi_template.gateway_operator reactivate <subject-uuid>
+uv run python -m fastapi_template.gateway_operator map-user <subject-uuid> --user-id <application-user-uuid>
+uv run python -m fastapi_template.gateway_operator recover <subject-uuid>
+uv run python -m fastapi_template.gateway_operator reinvite <subject-uuid>
+```
+
+An invitation lasts 24 hours and its recovery code one hour. ``reinvite``
+renews a pending invitation whose identity was created: it starts a new
+24-hour window and issues a new code. It does not repair an invitation whose
+identity creation is itself unresolved. ``recover`` is for an account that has
+been activated before; it denies access until ``reactivate`` succeeds.
+
+Activation and every admission check require a verified email address and a
+stored password hash. The policy host reads the latter with
+``include_credential=password`` on the private admin API and keeps only the
+fact that a hash exists. Restrict that API accordingly.
+
+Oathkeeper refuses a request that matches two access rules. The
+``authenticated:api`` rule therefore excludes each public and denied path by
+name. A new public or internal-deny rule must be added to that exclusion.
+
+``revoke api <subject>`` sets only that user's deny for ``api``. ``restore``
+clears only that pair's deny; it does not change the user's roles, tenant
+membership, account state, or other service decisions. Gateway admission never
+creates an ``app_user`` mapping or tenant membership. A protected upstream may
+use its own existing identity or tenant checks after Oathkeeper forwards the
+verified identity headers.
+
+Every effective change and remote intent phase inserts a mandatory
+``activity_log`` row in the same transaction. ``resource_type`` identifies
+``gateway_subject``, ``gateway_service``, ``gateway_deny`` or
+``gateway_remote_intent``; ``resource_id`` is that internal record's UUID.
+``details.operator_id`` is the authenticated executor and
+``details.initiated_by`` remains the original operator across retries. Remote
+events include the intent ID, expected subject revision, attempt ID and
+attempt number. Query by the internal record and then inspect the latest
+revision and intent state:
+
+```sql
+SELECT created_at, action, resource_type, resource_id,
+       details->>'operator_id' AS executing_operator,
+       details->>'initiated_by' AS initiating_operator,
+       details->>'operation' AS operation,
+       details->>'phase' AS phase,
+       details->>'expected_revision' AS expected_revision,
+       details->>'outcome' AS outcome
+FROM activity_log
+WHERE resource_type = 'gateway_remote_intent'
+  AND resource_id = '<intent-uuid>'
+ORDER BY created_at;
+```
+
+After a process interruption, timeout, late Kratos response, or failed
+completion commit, inspect unresolved ``gateway_remote_intent`` rows and their
+audit trail. Use the private ``retry <intent-uuid>`` only for a still-current
+pending intent. For an uncertain state change use ``reconcile <intent-uuid>``;
+it reads current Kratos evidence and retries only a current safe effect. Never
+copy or reconstruct recovery codes from logs or database rows. Keep admission
+denied while account synchronization is pending or uncertain. Confirm the
+intent's expected revision still equals the subject's latest revision and
+verify Kratos state before declaring convergence.
+
+The shared policy evaluator checks every protected HTTP request and socket
+handshake. Each Socket.IO replica renews policy with fresh database sessions;
+denies, role loss, deactivation, revision changes, and policy outages evict
+existing sockets within 60 seconds, including idle sockets and when Redis
+notifications are unavailable. This guarantee covers the reference Socket.IO
+server only. Every long-lived upstream must run an equivalent bounded local
+renewal on every replica, or its ingress must deny upgrades and streams. A
+300-second JWT TTL alone does not satisfy the revocation bound.
 <!-- COPIER:PROFILE-ORY-END -->
 
 ## Prerequisites

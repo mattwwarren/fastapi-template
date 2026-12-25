@@ -1,0 +1,261 @@
+"""Unit contracts for strict internal service policy and fail-closed decisions."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import cast
+from uuid import UUID, uuid4
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from fastapi_template.api import admin as admin_api
+from fastapi_template.api.admin import GatewayServiceCheck, _unique_json_object
+from fastapi_template.core.config import Settings
+from fastapi_template.db.session import get_session
+from fastapi_template.main import create_app
+from fastapi_template.models.gateway_policy import (
+    GatewayDeny,
+    GatewayService,
+    GatewaySubject,
+    GatewaySubjectState,
+    GatewaySyncStatus,
+)
+from fastapi_template.services import gateway_policy
+from fastapi_template.services.kratos_admin import KratosIdentityEvidence
+
+CANONICAL_SUBJECT = "1e3e4567-e89b-42d3-a456-426614174000"
+POLICY_TEST_TIMEOUT_SECONDS = 0.02
+
+
+@dataclass(frozen=True)
+class PolicyRowOptions:
+    """Input state for constructing one isolated policy tuple."""
+
+    state: GatewaySubjectState = GatewaySubjectState.ACTIVE
+    roles: tuple[str, ...] | None = None
+    required_role: str = "member"
+    enabled: bool = True
+    denied: bool = False
+    sync_status: GatewaySyncStatus = GatewaySyncStatus.RESOLVED
+    bound: bool = True
+
+
+def _policy_row(options: PolicyRowOptions | None = None) -> tuple[GatewaySubject, GatewayService, GatewayDeny | None]:
+    selected = options if options is not None else PolicyRowOptions()
+    subject = GatewaySubject(
+        kratos_identity_id=UUID(CANONICAL_SUBJECT) if selected.bound else None,
+        invited_email="policy-user@example.com",
+        state=selected.state,
+        invitation_expires_at=datetime.now(UTC) + timedelta(days=1),
+        roles=list(selected.roles) if selected.roles is not None else ["member"],
+        remote_sync_status=selected.sync_status,
+    )
+    service = GatewayService(service_id="api", required_role=selected.required_role, enabled=selected.enabled)
+    deny = GatewayDeny(subject_id=uuid4(), service_id=uuid4(), denied=selected.denied) if selected.denied else None
+    return subject, service, deny
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [
+        pytest.param(PolicyRowOptions(enabled=False), "service_disabled", id="disabled-service"),
+        pytest.param(PolicyRowOptions(state=GatewaySubjectState.PENDING), "subject_inactive", id="pending-subject"),
+        pytest.param(PolicyRowOptions(state=GatewaySubjectState.DISABLED), "subject_inactive", id="disabled-subject"),
+        pytest.param(
+            PolicyRowOptions(sync_status=GatewaySyncStatus.PENDING), "remote_state_unresolved", id="pending-sync"
+        ),
+        pytest.param(
+            PolicyRowOptions(sync_status=GatewaySyncStatus.UNCERTAIN), "remote_state_unresolved", id="uncertain-sync"
+        ),
+        pytest.param(PolicyRowOptions(roles=("bad role",)), "invalid_policy", id="malformed-role"),
+        pytest.param(PolicyRowOptions(roles=()), "invalid_policy", id="no-role"),
+        pytest.param(PolicyRowOptions(roles=("operator",)), "invalid_policy", id="missing-member"),
+        pytest.param(PolicyRowOptions(roles=("member", "member")), "invalid_policy", id="duplicate-role"),
+        pytest.param(PolicyRowOptions(required_role="operator"), "role_required", id="restricted-role-missing"),
+        pytest.param(PolicyRowOptions(bound=False), "identity_unbound", id="unbound-subject"),
+        pytest.param(PolicyRowOptions(denied=True, roles=()), "explicit_deny", id="deny-overrides-role"),
+    ],
+)
+def test_policy_refuses_incomplete_or_restricted_rows(options: PolicyRowOptions, reason: str) -> None:
+    row = _policy_row(options)
+    decision = gateway_policy._policy_refusal(row)
+    assert decision is not None
+    assert decision.reason == reason
+    assert not decision.allowed
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"subject": "", "service_id": "api"}, id="empty-subject"),
+        pytest.param({"subject": "not-a-uuid", "service_id": "api"}, id="non-uuid"),
+        pytest.param({"subject": CANONICAL_SUBJECT.upper(), "service_id": "api"}, id="uppercase-uuid"),
+        pytest.param({"subject": CANONICAL_SUBJECT.replace("-", ""), "service_id": "api"}, id="compact-uuid"),
+        pytest.param({"subject": CANONICAL_SUBJECT, "service_id": ""}, id="empty-service"),
+        pytest.param({"subject": CANONICAL_SUBJECT, "service_id": "API"}, id="uppercase-service"),
+        pytest.param({"subject": CANONICAL_SUBJECT, "service_id": "api/other"}, id="path-service"),
+        pytest.param({"subject": CANONICAL_SUBJECT, "service_id": "api?x=y"}, id="query-service"),
+        pytest.param({"subject": CANONICAL_SUBJECT, "service_id": "api value"}, id="spaced-service"),
+        pytest.param({"subject": CANONICAL_SUBJECT, "service_id": "_api"}, id="prefixed-service"),
+        pytest.param({"subject": CANONICAL_SUBJECT, "service_id": "a" * 64}, id="long-service"),
+        pytest.param({"subject": 3, "service_id": "api"}, id="numeric-subject"),
+        pytest.param({"subject": None, "service_id": "api"}, id="null-subject"),
+        pytest.param({"subject": CANONICAL_SUBJECT, "service_id": 3}, id="numeric-service"),
+        pytest.param({"subject": CANONICAL_SUBJECT}, id="missing-service"),
+        pytest.param({"service_id": "api"}, id="missing-subject"),
+        pytest.param({"subject": CANONICAL_SUBJECT, "service_id": "api", "role": "member"}, id="extra-role"),
+        pytest.param({"subject": CANONICAL_SUBJECT, "service_id": "api", "org_id": CANONICAL_SUBJECT}, id="extra-org"),
+        pytest.param([CANONICAL_SUBJECT, "api"], id="array-body"),
+        pytest.param("api", id="string-body"),
+    ],
+)
+def test_internal_policy_payload_rejects_invalid_shapes(payload: object) -> None:
+    with pytest.raises(ValidationError):
+        GatewayServiceCheck.model_validate(payload)
+
+
+def test_internal_policy_payload_accepts_only_canonical_subject_and_literal_service() -> None:
+    checked = GatewayServiceCheck.model_validate({"subject": CANONICAL_SUBJECT, "service_id": "api-v2"})
+    assert checked.subject == CANONICAL_SUBJECT
+    assert checked.service_id == "api-v2"
+
+
+def test_duplicate_json_keys_are_rejected() -> None:
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        _unique_json_object([("subject", CANONICAL_SUBJECT), ("subject", str(uuid4()))])
+
+
+@pytest.mark.asyncio
+async def test_live_identity_and_password_evidence_are_required(monkeypatch: pytest.MonkeyPatch) -> None:
+    row = _policy_row()
+    identity_id = UUID(CANONICAL_SUBJECT)
+    configuration = Settings.model_construct(kratos_admin_url="http://kratos.test", gateway_policy_token="x" * 40)
+
+    async def verified(*_args: object) -> KratosIdentityEvidence:
+        return KratosIdentityEvidence(identity_id, True, "policy-user@example.com", True, True)
+
+    monkeypatch.setattr(gateway_policy, "get_identity_evidence", verified)
+    allowed = await gateway_policy._decide_from_row(configuration, identity_id, row)
+    assert allowed.allowed
+
+    async def unverified(*_args: object) -> KratosIdentityEvidence:
+        return KratosIdentityEvidence(identity_id, True, "policy-user@example.com", False, True)
+
+    monkeypatch.setattr(gateway_policy, "get_identity_evidence", unverified)
+    denied = await gateway_policy._decide_from_row(configuration, identity_id, row)
+    assert denied.reason == "identity_unverified"
+
+    async def passwordless(*_args: object) -> KratosIdentityEvidence:
+        return KratosIdentityEvidence(identity_id, True, "policy-user@example.com", True, False)
+
+    monkeypatch.setattr(gateway_policy, "get_identity_evidence", passwordless)
+    denied = await gateway_policy._decide_from_row(configuration, identity_id, row)
+    assert denied.reason == "password_not_enrolled"
+
+
+@pytest.mark.asyncio
+async def test_service_check_fails_closed_when_policy_authority_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def slow_decision(*_args: object) -> gateway_policy.GatewayPolicyDecision:
+        await asyncio.sleep(POLICY_TEST_TIMEOUT_SECONDS * 4)
+        return gateway_policy.GatewayPolicyDecision(True, "allowed", 1, 1, 0)
+
+    monkeypatch.setattr(gateway_policy, "_decide", slow_decision)
+    monkeypatch.setattr(gateway_policy, "POLICY_DECISION_TIMEOUT_SECONDS", POLICY_TEST_TIMEOUT_SECONDS)
+    configuration = Settings.model_construct(kratos_admin_url="http://kratos.test", gateway_policy_token="x" * 40)
+    denied = await gateway_policy.check_service_access(
+        cast(AsyncSession, object()), configuration, UUID(CANONICAL_SUBJECT), "api"
+    )
+    assert not denied.allowed
+    assert denied.reason == "authority_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_policy_refuses_before_database_lookup() -> None:
+    configuration = Settings.model_construct(kratos_admin_url=None, gateway_policy_token=None)
+    denied = await gateway_policy.check_service_access(
+        cast(AsyncSession, object()), configuration, UUID(CANONICAL_SUBJECT), "api"
+    )
+    assert denied.reason == "policy_not_configured"
+
+
+@pytest.mark.asyncio
+async def test_internal_route_authenticates_before_policy_and_is_not_public_schema(
+    test_settings_factory: Callable[..., Settings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy_token = "a" * 40 + "bcdefghijk"
+    configuration = test_settings_factory(kratos_admin_url="http://kratos.test", gateway_policy_token=policy_token)
+    application = create_app(configuration)
+
+    async def fake_session() -> AsyncGenerator[AsyncSession]:
+        yield cast(AsyncSession, object())
+
+    application.dependency_overrides[get_session] = fake_session
+    checked: list[tuple[UUID, str]] = []
+
+    async def allowed(
+        _session: AsyncSession,
+        _configuration: Settings,
+        subject_id: UUID,
+        service_id: str,
+    ) -> gateway_policy.GatewayPolicyDecision:
+        checked.append((subject_id, service_id))
+        return gateway_policy.GatewayPolicyDecision(True, "allowed", 1, 1, 0)
+
+    monkeypatch.setattr(admin_api, "check_service_access", allowed)
+    assert "/_admin/internal/check-service" not in application.openapi()["paths"]
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
+        denied = await client.post(
+            "/_admin/internal/check-service",
+            json={"subject": CANONICAL_SUBJECT, "service_id": "api"},
+        )
+        duplicate = await client.post(
+            "/_admin/internal/check-service",
+            content=(
+                '{"subject":"'
+                + str(CANONICAL_SUBJECT)
+                + '","subject":"'
+                + str(CANONICAL_SUBJECT)
+                + '","service_id":"api"}'
+            ),
+            headers=[
+                ("content-type", "application/json"),
+                ("x-gateway-policy", policy_token),
+                ("x-gateway-policy", policy_token),
+            ],
+        )
+        accepted = await client.post(
+            "/_admin/internal/check-service",
+            json={"subject": CANONICAL_SUBJECT, "service_id": "api"},
+            headers={"x-gateway-policy": policy_token},
+        )
+
+        async def unavailable(
+            _session: AsyncSession,
+            _configuration: Settings,
+            _subject_id: UUID,
+            _service_id: str,
+        ) -> gateway_policy.GatewayPolicyDecision:
+            return gateway_policy.GatewayPolicyDecision(False, "authority_unavailable", 0, 0, 0)
+
+        monkeypatch.setattr(admin_api, "check_service_access", unavailable)
+        service_unavailable = await client.post(
+            "/_admin/internal/check-service",
+            json={"subject": CANONICAL_SUBJECT, "service_id": "api"},
+            headers={"x-gateway-policy": policy_token},
+        )
+
+    assert denied.status_code == 403
+    assert duplicate.status_code == 403
+    assert accepted.status_code == 200
+    assert accepted.json() == {"allowed": True}
+    assert service_unavailable.status_code == 503
+    assert checked == [(UUID(CANONICAL_SUBJECT), "api")]

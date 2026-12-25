@@ -10,7 +10,7 @@ data:
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: "http://<**>/health"
+        url: "http://<[^/]+>/health"
         methods:
           - GET
       authenticators:
@@ -24,7 +24,7 @@ data:
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: "http://<**>/ping"
+        url: "http://<[^/]+>/ping"
         methods:
           - GET
       authenticators:
@@ -38,7 +38,7 @@ data:
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: "http://<**>/docs<**>"
+        url: "http://<[^/]+>/docs<(/.*)?>"
         methods:
           - GET
       authenticators:
@@ -52,7 +52,7 @@ data:
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: "http://<**>/openapi.json"
+        url: "http://<[^/]+>/openapi.json"
         methods:
           - GET
       authenticators:
@@ -67,13 +67,15 @@ data:
     # External requests are blocked with 403 Forbidden
     - id: "admin:block-external"
       match:
-        url: "http://<**>/_admin/<**>"
+        url: "http://<[^/]+>/_admin<(/.*)?>"
         methods:
           - GET
           - POST
           - PUT
           - PATCH
           - DELETE
+          - OPTIONS
+          - HEAD
       authenticators:
         - handler: noop
       authorizer:
@@ -83,23 +85,75 @@ data:
       errors:
         - handler: json
 
-    # Protected endpoints (require authentication + JWT with org validation)
+    - id: "internal:block-metrics"
+      match:
+        url: "http://<[^/]+>/metrics<(/.*)?>"
+        methods:
+          - GET
+          - HEAD
+          - OPTIONS
+      authenticators:
+        - handler: noop
+      authorizer:
+        handler: deny
+      mutators:
+        - handler: noop
+      errors:
+        - handler: json
+
+    # Socket.IO polling and upgrade requests use the same service policy as HTTP.
+    - id: "authenticated:api-socket"
+      upstream:
+        url: "http://fastapi-template:8000"
+      match:
+        url: "http://<[^/]+>/ws/socket.io<(/.*)?>"
+        methods:
+          - GET
+          - POST
+      authenticators:
+        - handler: cookie_session
+      authorizer:
+        handler: remote_json
+        config:
+          payload: |
+            {
+              "subject": {{ printf "%q" .Subject }},
+              "service_id": "api"
+            }
+      mutators:
+        - handler: id_token
+        - handler: header
+      errors:
+        - handler: json
+
+    # Every other protected HTTP request checks the explicitly bound api service.
+    # Oathkeeper refuses a request that matches two rules, so this catch-all
+    # excludes every path that a rule above owns.
     - id: "authenticated:api"
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: "http://<**>/<**>"
+        url: 'http://<[^/]+>/<(?!(?:health$|ping$|openapi\.json$|(?:docs|metrics|_admin|ws/socket\.io)(?:/|$))).*>'
         methods:
           - GET
           - POST
           - PUT
           - PATCH
           - DELETE
+          - OPTIONS
+          - HEAD
       authenticators:
         - handler: cookie_session
       authorizer:
-        handler: remote_json  # Validate org membership via backend
+        handler: remote_json
+        config:
+          payload: |
+            {
+              "subject": {{ printf "%q" .Subject }},
+              "service_id": "api"
+            }
       mutators:
-        - handler: id_token  # Generate JWT with org_id claim
+        - handler: id_token
+        - handler: header
       errors:
         - handler: json

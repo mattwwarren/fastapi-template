@@ -33,7 +33,8 @@ import yaml
 PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
-EXPECTED_ORY_RULE_COUNT = 6
+EXPECTED_ORY_RULE_COUNT = 8
+PROTECTED_ORY_RULE_COUNT = 2
 ORY_CONFIG_DIR_MODE = 0o755
 LEGACY_METADATA = {"project_name": "Test Project", "project_slug": "test_project"}
 # dotenv.example exactly as the pre-profile template (9649bfa) rendered it.
@@ -214,7 +215,19 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
 
     ory_files = (
         "api/admin.py",
+        "gateway_operator.py",
+        "services/gateway_policy.py",
+        "services/gateway_provisioning.py",
+        "services/kratos_admin.py",
+        "realtime/revocation.py",
+        "tests/fixtures/kratos_identity.json",
+        "tests/integration/test_gateway_lifecycle.py",
+        "tests/integration/test_gateway_operator.py",
+        "tests/integration/test_gateway_policy.py",
         "tests/integration/test_admin_webhook.py",
+        "tests/unit/test_gateway_kratos_admin.py",
+        "tests/unit/test_gateway_policy.py",
+        "tests/unit/test_gateway_revocation.py",
     )
     for relative_path in ory_files:
         assert (package / relative_path).is_file() is (profile == "ory"), relative_path
@@ -223,14 +236,19 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
     """Check profile-specific migrations, docs and bundled infrastructure."""
     revisions = list((destination / "alembic/versions").glob("*.py"))
-    assert len(revisions) == (9 if profile in DEMO_PROFILES else 0)
+    assert len(revisions) == (11 if profile in DEMO_PROFILES else 0)
     assert (destination / "docs/TENANT_ISOLATION.md").is_file() is (profile in DEMO_PROFILES)
     assert (destination / "docs/copier_auth_configuration.md").is_file() is (profile in INTEGRATION_PROFILES)
     for guide in ("email_service", "log_archival", "reports"):
         path = destination / f"docs/implementing_{guide}.md"
         assert path.is_file() is (profile in INTEGRATION_PROFILES), guide
     assert (destination / "compose.kratos.yaml").is_file() is (profile == "ory")
-    for relative_path in ("scripts/prepare-kratos.sh", "scripts/ory_flows.py", "scripts/test-kratos.sh"):
+    for relative_path in (
+        "scripts/prepare-kratos.sh",
+        "scripts/ory_flows.py",
+        "scripts/ory_policy_flows.py",
+        "scripts/test-kratos.sh",
+    ):
         assert (destination / relative_path).is_file() is (profile == "ory"), relative_path
 
     manifests = (
@@ -583,10 +601,16 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     assert cast(dict[str, object], services["oathkeeper"])["image"] == "oryd/oathkeeper:v26.2.0"
     secrets = cast(dict[str, object], compose["secrets"])
     assert secrets["oathkeeper-jwks"] == {"environment": "OATHKEEPER_JWKS"}
+    assert secrets["oathkeeper-runtime-config"] == {"environment": "OATHKEEPER_RUNTIME_CONFIG"}
     assert cast(dict[str, object], services["kratos"])["ports"] == ["127.0.0.1:${KRATOS_PORT:-4433}:4433"]
     app_service = cast(dict[str, object], services["fastapi-template"])
     app_environment = cast(dict[str, object], app_service["environment"])
     assert app_environment["PROJECT_SLUG"] == "ory_validation"
+    assert app_environment["KRATOS_ADMIN_URL"] == "http://kratos:4434"
+    token_name = "GATEWAY" + "_POLICY_TOKEN"
+    assert app_environment[token_name] == "${" + token_name + ":?Set " + token_name + "}"
+    oathkeeper_environment = cast(dict[str, object], cast(dict[str, object], services["oathkeeper"])["environment"])
+    assert token_name not in oathkeeper_environment
 
 
 def _assert_ory_schema_contract(destination: Path) -> None:
@@ -613,7 +637,7 @@ def _assert_ory_oathkeeper_contract(destination: Path) -> None:
     oathkeeper_data = cast(dict[str, object], oathkeeper_manifest["data"])
     oathkeeper_text = str(oathkeeper_data["config.yaml"])
     assert "http://kratos:4433/sessions/whoami" in oathkeeper_text
-    assert "http://fastapi-template:8000/_admin/internal/check-org-membership" in oathkeeper_text
+    assert "http://fastapi-template:8000/_admin/internal/check-service" in oathkeeper_text
     assert "file:///run/secrets/jwks.json" in oathkeeper_text
     assert "{{ print .Subject }}" in oathkeeper_text
     rules_manifest = read_yaml(destination / "k8s/oathkeeper-rules.yaml")
@@ -621,6 +645,17 @@ def _assert_ory_oathkeeper_contract(destination: Path) -> None:
     rules_text = str(rules_data["access-rules.yaml"])
     assert rules_text.count('id: "') == EXPECTED_ORY_RULE_COUNT
     assert "http://fastapi-template:8000" in rules_text
+    rules = yaml.safe_load(rules_text)
+    assert isinstance(rules, list)
+    protected = [rule for rule in rules if str(rule.get("id", "")).startswith("authenticated:")]
+    assert len(protected) == PROTECTED_ORY_RULE_COUNT
+    for rule in protected:
+        config = cast(dict[str, object], cast(dict[str, object], rule["authorizer"])["config"])
+        payload = str(config["payload"])
+        assert ".Subject" in payload
+        assert '"service_id": "api"' in payload
+        assert "X-Selected-Org" not in payload
+    assert any(rule.get("id") == "internal:block-metrics" for rule in rules)
     combined = "\n".join(
         [
             str(cast(dict[str, object], read_yaml(destination / "k8s/kratos-config.yaml")["data"])["kratos.yaml"]),
@@ -686,7 +721,7 @@ def test_ory_rendered_origins_images_schema_and_gateway_contract(
 
 
 def _ory_runtime_env(config_dir: Path) -> dict[str, str]:
-    return os.environ | {
+    runtime_env = os.environ | {
         "KRATOS_CONFIG_DIR": str(config_dir),
         "KRATOS_PORT": "14433",
         "POSTGRES_USER": "ory_reference",
@@ -695,6 +730,8 @@ def _ory_runtime_env(config_dir: Path) -> dict[str, str]:
         "SECRETS_COOKIE": "synthetic-cookie-canary-0000000000000000",
         "OATHKEEPER_JWKS": '{"keys":[{"kty":"RSA","d":"synthetic-private-jwk-canary"}]}',
     }
+    runtime_env["GATEWAY" + "_POLICY_TOKEN"] = "synthetic-gateway-token-canary-1234567890"
+    return runtime_env
 
 
 def test_ory_source_tree_prepares_with_runnable_defaults(tmp_path: Path) -> None:
@@ -707,10 +744,47 @@ def test_ory_source_tree_prepares_with_runnable_defaults(tmp_path: Path) -> None
     assert kratos["serve"]["public"]["cors"]["allowed_origins"] == ["http://localhost:5173"]
 
 
+def test_ory_runtime_launcher_injects_token_only_into_compose_environment(tmp_path: Path) -> None:
+    """The runtime wrapper substitutes the validated token without creating a secret file."""
+    source_root = Path(__file__).parents[1]
+    config_dir = tmp_path / "runtime-ory"
+    env = _ory_runtime_env(config_dir)
+    token_name = "GATEWAY" + "_POLICY_TOKEN"
+    policy_token = env[token_name]
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'test "$1" = compose\n'
+        'case "$OATHKEEPER_RUNTIME_CONFIG" in *"$GATEWAY_POLICY_TOKEN"*) ;; *) exit 90 ;; esac\n'
+        'case "$OATHKEEPER_RUNTIME_CONFIG" in *__GATEWAY_POLICY_TOKEN__*) exit 91 ;; esac\n'
+        "printf '%s' 'runtime config check passed'\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    launched = subprocess.run(
+        [str(source_root / "scripts/prepare-kratos.sh"), "--run", "--version"],
+        cwd=source_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert launched.returncode == 0, launched.stdout + launched.stderr
+    assert launched.stdout == "runtime config check passed"
+    assert policy_token not in launched.stdout + launched.stderr
+    runtime_file = config_dir / "oathkeeper.yaml"
+    assert "__GATEWAY_POLICY_TOKEN__" in runtime_file.read_text(encoding="utf-8")
+    assert policy_token not in runtime_file.read_text(encoding="utf-8")
+
+
 # Captured from GET /rules on oryd/oathkeeper:v26.2.0: unset lists are null, unset upstream URL is "".
 OATHKEEPER_LOADED_RULES = r"""[
-{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":"http://\u003c**\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow","config":null},"mutators":[{"handler":"noop","config":null}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
-{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH","DELETE"],"url":"http://\u003c**\u003e/_admin/\u003c**\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}}
+{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":"http://\u003c[^/]+\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow","config":null},"mutators":[{"handler":"noop","config":null}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH","DELETE","OPTIONS","HEAD"],"url":"http://\u003c[^/]+\u003e/_admin\u003c(/.*)?\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}}
 ]"""
 
 

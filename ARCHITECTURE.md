@@ -267,6 +267,56 @@ The `/_admin` routers (webhooks for Kratos/Oathkeeper, internal lookups) are
 **not** protected in-app — they must be blocked at the edge (Traefik /
 Oathkeeper rules in `k8s/`).
 
+### Invite-only gateway service policy
+
+The Ory policy host owns service enrollment, invited subjects, private gateway
+roles, service-scoped denies, remote synchronization state, and attributed
+operator audit. `gateway_subject` is separate from `app_user` and tenant
+membership. The default `member` role grants access only to explicitly
+enrolled services. A service can require another exact role; a retained deny
+for one subject/service pair takes precedence. Public enrollment is disabled.
+
+Oathkeeper's `remote_json` calls `POST /_admin/internal/check-service` on
+every protected HTTP request and Socket.IO polling or upgrade. It sends the
+verified Kratos `.Subject` and a literal service ID from the matched rule.
+The internal token authenticates the caller; browser headers, query, path, and
+body do not select identity, role, or service. The evaluator reads current
+Postgres policy and live Kratos account evidence with a bounded deadline. A
+missing service, pending/disabled/unverified identity, incomplete policy,
+explicit deny, or unavailable authority denies. Service admission does not
+grant tenant membership. FastAPI still resolves application mappings and
+checks selected-organization membership before route or room access.
+
+Operator writes use individual authenticated Postgres logins, never the shared
+application or migration DSN. The policy service verifies `session_user`,
+`current_user`, server authentication evidence, role flags, and direct
+membership in `gateway_policy_operators` inside each mutation transaction.
+Every effective policy mutation, remote intent, attempt, supersession, and
+completion/failure adds an `activity_log` record in the same transaction.
+The record uses the shared `ActivityAction` vocabulary and resource row UUID;
+its details distinguish the executing operator from the original initiator.
+Audit failure rolls back before remote I/O.
+
+Kratos changes cross a revision-bound intent boundary. Local policy and audit
+commit before a remote request. Each intent stores expected subject revision,
+local state, identity binding, invitation generation, and a safe effect, never
+credentials or response bodies. Attempts claim under a fresh locked
+transaction, perform one bounded request without holding a database
+transaction, then re-lock and finalize only if that attempt and revision are
+still current. A timeout or late result leaves synchronization unresolved for
+an authenticated reconcile operation; it cannot overwrite a newer transition
+or release a lost recovery secret. Account admission stays closed until local
+and remote state converge.
+
+Each Ory Socket.IO replica renews the same `api` decision with a fresh session
+and rechecks the unchanged application mapping and tenant membership. Checks
+start every 20 seconds and a 45-second monotonic stale deadline bounds queue
+and task failures. A deny, revision change, policy error, or stale deadline
+evicts the local SID and leaves its rooms without relying on Redis. The
+reference server therefore closes idle sockets within 60 seconds of a policy
+change. Other long-lived upstreams must implement an equivalent timed local
+renewal on every replica or deny their upgrades and streams at ingress.
+
 <!-- COPIER:PROFILE-ORY-END -->
 `/metrics` is **not** protected in-app; block it at the edge.
 

@@ -1,0 +1,172 @@
+"""Per-replica Socket.IO policy renewal and local eviction."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import weakref
+from dataclasses import dataclass
+from uuid import UUID
+
+import socketio
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from fastapi_template.core.config import Settings
+from fastapi_template.services.gateway_policy import check_service_access
+from fastapi_template.services.identity_service import IdentityResolver
+
+LOGGER = logging.getLogger(__name__)
+SERVICE_ID = "api"
+RENEWAL_INTERVAL_SECONDS = 20.0
+MAX_STALE_SECONDS = 45.0
+POLICY_CHECK_TIMEOUT_SECONDS = 5.0
+CLEANUP_TIMEOUT_SECONDS = 5.0
+GRACEFUL_CLEANUP_TIMEOUT_SECONDS = 4.0
+MAX_CONCURRENT_RENEWALS = 128
+# Snapshots must be stamped with the clock the watcher measures staleness on.
+check_clock = time.monotonic
+
+
+@dataclass(frozen=True)
+class SocketPolicySnapshot:
+    """Only internal IDs and scoped policy revisions retained for one SID."""
+
+    subject_id: UUID
+    user_id: UUID
+    org_id: UUID
+    revisions: tuple[int, int, int]
+    successful_check_started: float
+
+
+class SocketRevocationWatcherClosedError(RuntimeError):
+    """Raised when a connection tries to register after application shutdown."""
+
+
+class SocketRevocationWatcher:
+    """Own renewal tasks for one Socket.IO server instance."""
+
+    def __init__(
+        self,
+        sio: socketio.AsyncServer,
+        session_maker: async_sessionmaker[AsyncSession],
+        configuration: Settings,
+    ) -> None:
+        self.sio = sio
+        self.session_maker = session_maker
+        self.configuration = configuration
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_RENEWALS)
+        self._closed = False
+
+    async def watch(self, sid: str, snapshot: SocketPolicySnapshot) -> None:
+        """Start a fresh checker, replacing any old registration for this SID."""
+        await self.unwatch(sid)
+        if self._closed:
+            message = "Socket.IO revocation watcher is closed"
+            raise SocketRevocationWatcherClosedError(message)
+        self._tasks[sid] = asyncio.create_task(self._run(sid, snapshot), name="socketio-policy-renewal")
+
+    async def unwatch(self, sid: str) -> None:
+        """Cancel a disconnected SID without awaiting the current checker itself."""
+        task = self._tasks.pop(sid, None)
+        if task is None or task is asyncio.current_task():
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def close(self) -> None:
+        """Drain every watcher before the application disposes its database engine."""
+        self._closed = True
+        tasks = list(self._tasks.values())
+        self._tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _still_authorized(self, snapshot: SocketPolicySnapshot) -> bool:
+        async with self._semaphore, self.session_maker() as session:
+            decision = await check_service_access(
+                session,
+                self.configuration,
+                snapshot.subject_id,
+                SERVICE_ID,
+            )
+            if not decision.allowed:
+                return False
+            if (
+                decision.subject_revision,
+                decision.service_revision,
+                decision.pair_revision,
+            ) != snapshot.revisions:
+                return False
+            resolver = IdentityResolver()
+            mapped_user = await resolver.resolve_kratos(
+                session,
+                str(snapshot.subject_id),
+                self.configuration.oathkeeper_issuer,
+            )
+            if mapped_user != snapshot.user_id:
+                return False
+            role = await resolver.membership_role(session, snapshot.user_id, snapshot.org_id)
+            return role is not None
+
+    async def _run(self, sid: str, snapshot: SocketPolicySnapshot) -> None:
+        last_success_started = snapshot.successful_check_started
+        next_start = last_success_started + RENEWAL_INTERVAL_SECONDS
+        while not self._closed:
+            delay = max(0.0, next_start - time.monotonic())
+            if delay:
+                await asyncio.sleep(delay)
+            check_started = time.monotonic()
+            stale_budget = last_success_started + MAX_STALE_SECONDS - check_started
+            if stale_budget <= 0:
+                await self._evict(sid, "renewal_expired", check_started - last_success_started)
+                return
+            try:
+                async with asyncio.timeout(min(POLICY_CHECK_TIMEOUT_SECONDS, stale_budget)):
+                    authorized = await self._still_authorized(snapshot)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await self._evict(sid, "authority_unavailable", time.monotonic() - last_success_started)
+                return
+            if not authorized:
+                await self._evict(sid, "policy_changed", time.monotonic() - last_success_started)
+                return
+            last_success_started = check_started
+            next_start = check_started + RENEWAL_INTERVAL_SECONDS
+
+    async def _evict(self, sid: str, reason: str, elapsed: float) -> None:
+        LOGGER.warning(
+            "socketio_policy_revoked",
+            extra={"reason": reason, "service_id": SERVICE_ID, "elapsed_ms": round(elapsed * 1000)},
+        )
+        deadline = asyncio.get_running_loop().time() + CLEANUP_TIMEOUT_SECONDS
+        try:
+            async with asyncio.timeout(GRACEFUL_CLEANUP_TIMEOUT_SECONDS):
+                for room in self.sio.rooms(sid, namespace="/"):
+                    if room != sid:
+                        await self.sio.leave_room(sid, room, namespace="/")
+                await self.sio.disconnect(sid, namespace="/")
+        except Exception:
+            engineio_sid = self.sio.manager.eio_sid_from_sid(sid, namespace="/")
+            remaining = deadline - asyncio.get_running_loop().time()
+            if engineio_sid is not None and remaining > 0:
+                try:
+                    async with asyncio.timeout(remaining):
+                        await self.sio.eio.disconnect(engineio_sid)
+                except Exception:
+                    LOGGER.warning(
+                        "socketio_policy_disconnect_failed",
+                        extra={"reason": "transport_close_failed", "service_id": SERVICE_ID},
+                    )
+        finally:
+            await self.unwatch(sid)
+
+
+# The watcher owned by each Ory-enabled Socket.IO server.
+revocation_watchers: weakref.WeakKeyDictionary[socketio.AsyncServer, SocketRevocationWatcher] = (
+    weakref.WeakKeyDictionary()
+)

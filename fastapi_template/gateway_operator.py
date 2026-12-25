@@ -1,0 +1,286 @@
+"""Private command-line entry point for authenticated gateway policy changes."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import sys
+from datetime import datetime
+from uuid import UUID
+
+from pydantic import EmailStr, TypeAdapter, ValidationError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
+from sqlmodel import col
+
+from fastapi_template.core.config import settings
+from fastapi_template.models.gateway_policy import GatewayRemoteIntent, GatewaySubject, GatewaySubjectState
+from fastapi_template.services import gateway_provisioning
+from fastapi_template.services.gateway_provisioning import GatewayOperationRejected
+from fastapi_template.services.kratos_admin import (
+    KratosAuthorityUnavailableError,
+    KratosIdentityEvidence,
+    get_identity_evidence,
+)
+
+SERVICE_SLUG_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+
+
+def _service(value: str) -> str:
+    if not SERVICE_SLUG_PATTERN.fullmatch(value):
+        msg = "service must be a lowercase literal slug"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
+def _role(value: str) -> str:
+    if not ROLE_PATTERN.fullmatch(value):
+        msg = "role must be a lowercase literal slug"
+        raise argparse.ArgumentTypeError(msg)
+    return value
+
+
+def _email(value: str) -> str:
+    try:
+        validated = TypeAdapter(EmailStr).validate_python(value)
+    except ValidationError as error:
+        msg = "email address is invalid"
+        raise argparse.ArgumentTypeError(msg) from error
+    return str(validated)
+
+
+def _timestamp(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        msg = "expiry must be an ISO-8601 timestamp"
+        raise argparse.ArgumentTypeError(msg) from error
+    if parsed.tzinfo is None:
+        msg = "expiry must include a timezone"
+        raise argparse.ArgumentTypeError(msg)
+    return parsed
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m fastapi_template.gateway_operator")
+    commands = parser.add_subparsers(dest="command", required=True)
+    enroll = commands.add_parser("enroll", help="enroll service with its intended required role")
+    enroll.add_argument("service", type=_service)
+    enroll.add_argument("--required-role", type=_role, default="member")
+    restrict = commands.add_parser("restrict", help="restrict an enrolled service to a role")
+    restrict.add_argument("service", type=_service)
+    restrict.add_argument("required_role", type=_role)
+    for name in ("grant-role", "remove-role"):
+        command = commands.add_parser(name)
+        command.add_argument("subject_id", type=UUID)
+        command.add_argument("role", type=_role)
+    for name in ("revoke", "restore"):
+        command = commands.add_parser(name)
+        command.add_argument("service", type=_service)
+        command.add_argument("subject_id", type=UUID)
+    invite = commands.add_parser("invite")
+    invite.add_argument("email", type=_email)
+    invite.add_argument("--role", type=_role, action="append", default=[])
+    invite.add_argument("--expires-at", type=_timestamp)
+    for name in ("activate", "deactivate", "reactivate", "recover", "reinvite"):
+        command = commands.add_parser(name)
+        command.add_argument("subject_id", type=UUID)
+    mapping = commands.add_parser("map-user")
+    mapping.add_argument("subject_id", type=UUID)
+    mapping.add_argument("--user-id", type=UUID)
+    for name in ("retry", "reconcile"):
+        command = commands.add_parser(name)
+        command.add_argument("intent_id", type=UUID)
+    return parser
+
+
+async def _subject_evidence(
+    maker: async_sessionmaker[AsyncSession],
+    subject_id: UUID,
+) -> KratosIdentityEvidence:
+    async with maker() as session, session.begin():
+        await gateway_provisioning.resolve_operator_id(session)
+        subject = await session.scalar(select(GatewaySubject).where(col(GatewaySubject.id) == subject_id))
+        if subject is None or subject.kratos_identity_id is None:
+            msg = "gateway identity is not bound"
+            raise GatewayOperationRejected(msg)
+        identity_id = subject.kratos_identity_id
+        email = subject.invited_email
+    return await get_identity_evidence(settings, identity_id, email)
+
+
+async def _session_mutation(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
+    evidence = await _subject_evidence(maker, args.subject_id) if args.command == "map-user" else None
+    async with maker() as session, session.begin():
+        if args.command == "enroll":
+            service = await gateway_provisioning.enroll_service(session, args.service, args.required_role)
+            return {"status": "enrolled", "service_id": service.service_id}
+        if args.command == "restrict":
+            service = await gateway_provisioning.restrict_service(session, args.service, args.required_role)
+            return {"status": "restricted", "service_id": service.service_id}
+        if args.command in {"grant-role", "remove-role"}:
+            subject = await gateway_provisioning.update_subject_role(
+                session, args.subject_id, args.role, grant=args.command == "grant-role"
+            )
+            return {"status": "updated", "subject_id": str(subject.id)}
+        if args.command in {"revoke", "restore"}:
+            await gateway_provisioning.set_subject_service_deny(
+                session, args.subject_id, args.service, denied=args.command == "revoke"
+            )
+            return {"status": args.command, "subject_id": str(args.subject_id), "service_id": args.service}
+        if args.command == "map-user":
+            if evidence is None:
+                msg = "verified identity evidence is unavailable"
+                raise GatewayOperationRejected(msg)
+            user = await gateway_provisioning.bind_user(session, args.subject_id, args.user_id, evidence)
+            return {"status": "mapped", "subject_id": str(args.subject_id), "user_id": str(user.id)}
+        msg = "unsupported database mutation"
+        raise GatewayOperationRejected(msg)
+
+
+async def _dispatch_all(
+    maker: async_sessionmaker[AsyncSession],
+    intents: list[GatewayRemoteIntent],
+) -> dict[str, str]:
+    result = {"status": "remote_sync_pending"}
+    for intent in intents:
+        if intent.id is None:
+            msg = "remote intent identifier was not assigned"
+            raise GatewayOperationRejected(msg)
+        result = await gateway_provisioning.dispatch_intent(maker, settings, intent.id)
+    return result
+
+
+async def _run_invite(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
+    async with maker() as session, session.begin():
+        invited_subject, intent = await gateway_provisioning.invite_subject(
+            session, args.email, roles=args.role or None, expires_at=args.expires_at
+        )
+        subject_id = invited_subject.id
+    if subject_id is None or intent.id is None:
+        msg = "gateway invitation identifiers were not assigned"
+        raise GatewayOperationRejected(msg)
+    await gateway_provisioning.dispatch_intent(maker, settings, intent.id)
+    async with maker() as session:
+        refreshed_subject = await session.scalar(select(GatewaySubject).where(col(GatewaySubject.id) == subject_id))
+        followup = await session.scalar(
+            select(GatewayRemoteIntent).where(
+                col(GatewayRemoteIntent.subject_id) == subject_id,
+                col(GatewayRemoteIntent.step) == "issue_recovery_code",
+            )
+        )
+    if (
+        refreshed_subject is None
+        or refreshed_subject.kratos_identity_id is None
+        or followup is None
+        or followup.id is None
+    ):
+        msg = "recovery delivery intent was not created"
+        raise GatewayOperationRejected(msg)
+    result = await gateway_provisioning.dispatch_intent(maker, settings, followup.id)
+    result.update({"subject_id": str(subject_id), "identity_id": str(refreshed_subject.kratos_identity_id)})
+    return result
+
+
+async def _run_transition(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
+    evidence = await _subject_evidence(maker, args.subject_id) if args.command in {"activate", "reactivate"} else None
+    async with maker() as session, session.begin():
+        if args.command == "activate":
+            if evidence is None:
+                msg = "identity evidence is unavailable"
+                raise GatewayOperationRejected(msg)
+            subject = await gateway_provisioning.activate_subject(session, args.subject_id, evidence)
+            return {"status": "active", "subject_id": str(subject.id)}
+        if args.command == "reactivate":
+            if evidence is None:
+                msg = "identity evidence is unavailable"
+                raise GatewayOperationRejected(msg)
+            intents = await gateway_provisioning.transition_subject(
+                session,
+                args.subject_id,
+                target=GatewaySubjectState.ACTIVE,
+                verified_evidence=evidence,
+            )
+        elif args.command == "deactivate":
+            intents = await gateway_provisioning.transition_subject(
+                session,
+                args.subject_id,
+                target=GatewaySubjectState.DISABLED,
+            )
+        else:
+            msg = "unsupported account transition"
+            raise GatewayOperationRejected(msg)
+    return await _dispatch_all(maker, intents)
+
+
+async def _run_recovery(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
+    issue = (
+        gateway_provisioning.reinvite_subject if args.command == "reinvite" else gateway_provisioning.recover_subject
+    )
+    async with maker() as session, session.begin():
+        intent = await issue(session, args.subject_id)
+    if intent.id is None:
+        msg = "recovery intent identifier was not assigned"
+        raise GatewayOperationRejected(msg)
+    return await gateway_provisioning.dispatch_intent(maker, settings, intent.id)
+
+
+async def _run_remote(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
+    if args.command == "retry":
+        return await gateway_provisioning.dispatch_intent(maker, settings, args.intent_id)
+    if args.command == "reconcile":
+        return await gateway_provisioning.reconcile_intent(maker, settings, args.intent_id)
+    msg = "unsupported remote command"
+    raise GatewayOperationRejected(msg)
+
+
+async def _execute(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
+    if args.command in {"enroll", "restrict", "grant-role", "remove-role", "revoke", "restore", "map-user"}:
+        return await _session_mutation(args, maker)
+    if args.command == "invite":
+        return await _run_invite(args, maker)
+    if args.command in {"activate", "deactivate", "reactivate"}:
+        return await _run_transition(args, maker)
+    if args.command in {"recover", "reinvite"}:
+        return await _run_recovery(args, maker)
+    if args.command in {"retry", "reconcile"}:
+        return await _run_remote(args, maker)
+    msg = "unsupported operator command"
+    raise GatewayOperationRejected(msg)
+
+
+async def _run(args: argparse.Namespace) -> dict[str, str]:
+    database_url = os.environ.get("GATEWAY_OPERATOR_DATABASE_URL")
+    if not database_url:
+        msg = "GATEWAY_OPERATOR_DATABASE_URL is required"
+        raise GatewayOperationRejected(msg)
+    engine = create_async_engine(database_url, hide_parameters=True, poolclass=NullPool, pool_pre_ping=True)
+    maker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    try:
+        return await _execute(args, maker)
+    finally:
+        await engine.dispose()
+
+
+def main() -> int:
+    """Run a command using only the authenticated database identity as actor."""
+    args = _parser().parse_args()
+    try:
+        result = asyncio.run(_run(args))
+    except (GatewayOperationRejected, KratosAuthorityUnavailableError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except Exception:
+        print("gateway operator operation failed", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

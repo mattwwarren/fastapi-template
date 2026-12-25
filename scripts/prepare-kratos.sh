@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+RUN_COMPOSE=false
+if [[ "${1:-}" == "--run" ]]; then
+  RUN_COMPOSE=true
+  shift
+  if [[ $# -eq 0 ]]; then
+    echo "Usage: scripts/prepare-kratos.sh --run <compose arguments>" >&2
+    exit 2
+  fi
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 KRATOS_CONFIG_DIR="${KRATOS_CONFIG_DIR:-$PROJECT_ROOT/build/kratos}"
@@ -21,12 +31,14 @@ fi
 mkdir -p "$KRATOS_CONFIG_DIR"
 chmod 755 "$KRATOS_CONFIG_DIR"
 export PROJECT_ROOT KRATOS_CONFIG_DIR
+export KRATOS_LAUNCH_MODE="$RUN_COMPOSE"
 
 uv run --no-project --with pyyaml python - <<'PY'
 import base64
 import json
 import os
 import re
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlparse
@@ -53,6 +65,10 @@ required_runtime_inputs = (
 missing_runtime_inputs = [name for name in required_runtime_inputs if not os.environ.get(name)]
 if missing_runtime_inputs:
     raise SystemExit(f"Missing required runtime input(s): {', '.join(missing_runtime_inputs)}")
+if os.environ.get("KRATOS_LAUNCH_MODE") == "true":
+    policy_token = os.environ.get("GATEWAY_POLICY_TOKEN", "")
+    if len(policy_token) < 32 or policy_token.strip().lower() in {"changeme", "replace-me", "secret", "token"}:
+        raise SystemExit("GATEWAY_POLICY_TOKEN must contain at least 32 non-placeholder characters")
 for name in ("POSTGRES_USER", "POSTGRES_PASSWORD"):
     if not re.fullmatch(r"[A-Za-z0-9._~-]+", os.environ[name]):
         raise SystemExit(f"{name} must use RFC 3986 unreserved characters for the generated DSN")
@@ -264,6 +280,8 @@ api = mapping(serve_config.get("api"), "Oathkeeper API configuration")
 if proxy.get("port") != 4455 or api.get("port") != 4456:
     raise SystemExit("Oathkeeper must expose its private proxy and API ports")
 access_rules_config = mapping(oathkeeper_config.get("access_rules"), "Oathkeeper access rules configuration")
+if access_rules_config.get("matching_strategy") != "regexp":
+    raise SystemExit("Oathkeeper access rules must use regexp matching to keep rules disjoint")
 if access_rules_config.get("repositories") != ["file:///etc/config/access-rules.yaml"]:
     raise SystemExit("Oathkeeper must load the mounted access-rules.yaml")
 authenticators = mapping(oathkeeper_config.get("authenticators"), "Oathkeeper authenticators")
@@ -274,8 +292,16 @@ if cookie_session_config.get("check_session_url") != "http://kratos:4433/session
 authorizers = mapping(oathkeeper_config.get("authorizers"), "Oathkeeper authorizers")
 remote = mapping(authorizers.get("remote_json"), "Oathkeeper remote_json authorizer")
 remote_config = mapping(remote.get("config"), "Oathkeeper remote_json config")
-if remote_config.get("remote") != "http://fastapi-template:8000/_admin/internal/check-org-membership":
-    raise SystemExit("Oathkeeper membership endpoint must target the private API service")
+if remote_config.get("remote") != "http://fastapi-template:8000/_admin/internal/check-service":
+    raise SystemExit("Oathkeeper policy endpoint must target the private API service")
+if remote_config.get("payload") != "{}":
+    raise SystemExit("Oathkeeper remote_json must retain its required empty global payload")
+remote_headers = mapping(remote_config.get("headers"), "Oathkeeper remote_json headers")
+policy_placeholder = "__GATEWAY_POLICY_TOKEN__"
+if remote_headers.get("X-Gateway-Policy") != policy_placeholder or oathkeeper_source.count(policy_placeholder) != 1:
+    raise SystemExit("Oathkeeper must use one runtime-only gateway policy token placeholder")
+if remote_config.get("forward_response_headers_to_upstream") != []:
+    raise SystemExit("Oathkeeper must not forward policy response headers")
 mutators = mapping(oathkeeper_config.get("mutators"), "Oathkeeper mutators")
 id_token = mapping(mutators.get("id_token"), "Oathkeeper id_token mutator")
 id_token_config = mapping(id_token.get("config"), "Oathkeeper id_token config")
@@ -298,7 +324,9 @@ expected_rule_ids = {
     "public:docs",
     "public:openapi",
     "admin:block-external",
+    "internal:block-metrics",
     "authenticated:api",
+    "authenticated:api-socket",
 }
 rule_ids = [rule.get("id") for rule in parsed_rules if isinstance(rule, Mapping)]
 if (
@@ -334,9 +362,36 @@ for rule in parsed_rules:
                 raise SystemExit(f"Oathkeeper rule refers to an unknown {name} handler")
             if mapping(configured[key], f"Oathkeeper {name} definition").get("enabled") is not True:
                 raise SystemExit(f"Oathkeeper {name} handler is disabled")
+protected_rules = {
+    "authenticated:api",
+    "authenticated:api-socket",
+}
+for rule in parsed_rules:
+    rule_map = mapping(rule, "Oathkeeper access rule")
+    if rule_map.get("id") not in protected_rules:
+        continue
+    authorizer = mapping(rule_map.get("authorizer"), "Oathkeeper policy authorizer")
+    config = mapping(authorizer.get("config"), "Oathkeeper rule policy config")
+    payload = config.get("payload")
+    if (
+        authorizer.get("handler") != "remote_json"
+        or not isinstance(payload, str)
+        or ".Subject" not in payload
+        or '"service_id": "api"' not in payload
+        or any(selector in payload for selector in ("X-Selected-Org", "X-User-ID", "X-Service-ID"))
+    ):
+        raise SystemExit("Protected Oathkeeper rules must bind verified subject to fixed api service")
+    if payload != mapping(
+        next(item for item in parsed_rules if item["id"] == "authenticated:api"),
+        "API Oathkeeper rule",
+    )["authorizer"]["config"]["payload"]:
+        raise SystemExit("Protected Oathkeeper rules must use one service policy payload")
 admin_rule = next(rule for rule in parsed_rules if rule["id"] == "admin:block-external")
 if mapping(admin_rule.get("authorizer"), "Oathkeeper admin authorizer").get("handler") != "deny":
     raise SystemExit("Oathkeeper administrative deny rule must stay enabled")
+metrics_rule = next(rule for rule in parsed_rules if rule["id"] == "internal:block-metrics")
+if mapping(metrics_rule.get("authorizer"), "Oathkeeper metrics authorizer").get("handler") != "deny":
+    raise SystemExit("Oathkeeper metrics deny rule must stay enabled")
 
 postgres_data = load_config_map(root / "k8s/postgres-init-configmap.yaml", "postgres-init")
 postgres_init = postgres_data.get("init.sql")
@@ -376,6 +431,15 @@ app_service = mapping(compose_services.get("fastapi-template"), "Compose applica
 app_environment = mapping(app_service.get("environment"), "Compose application environment")
 if app_environment.get("PROJECT_SLUG") != packages[0].name:
     raise SystemExit("Compose PROJECT_SLUG must name the application package")
+if app_environment.get("KRATOS_ADMIN_URL") != "http://kratos:4434":
+    raise SystemExit("Compose must configure the private Kratos admin origin")
+if app_environment.get("GATEWAY_POLICY_TOKEN") != "${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}":
+    raise SystemExit("Compose must pass the policy token only to the policy host")
+compose_secrets = mapping(mapping(compose_source, "Compose file").get("secrets"), "Compose secrets")
+if mapping(compose_secrets.get("oathkeeper-runtime-config"), "Oathkeeper runtime config secret").get(
+    "environment"
+) != "OATHKEEPER_RUNTIME_CONFIG":
+    raise SystemExit("Oathkeeper runtime config must be an environment-backed secret")
 
 write_output(config_dir / "kratos.yaml", yaml.safe_dump(kratos_config, sort_keys=False))
 write_output(config_dir / "kratos.json", json.dumps(kratos_config, indent=2) + "\n")
@@ -384,5 +448,24 @@ write_output(config_dir / "oathkeeper.yaml", oathkeeper_source, mode=0o644)
 write_output(config_dir / "access-rules.yaml", rules_source, mode=0o644)
 write_output(config_dir / "access-rules.json", json.dumps(parsed_rules, indent=2) + "\n")
 write_output(config_dir / "init.sql", postgres_init.rstrip() + "\n", mode=0o644)
-print(f"Prepared validated Ory configs in {config_dir}")
+status_stream = sys.stderr if os.environ.get("KRATOS_LAUNCH_MODE") == "true" else sys.stdout
+print(f"Prepared validated Ory configs in {config_dir}", file=status_stream)
 PY
+
+if [[ "$RUN_COMPOSE" == true ]]; then
+  export OATHKEEPER_RUNTIME_CONFIG
+  OATHKEEPER_RUNTIME_CONFIG="$(uv run --no-project --with pyyaml python - <<'PY'
+import os
+from pathlib import Path
+
+source = Path(os.environ["KRATOS_CONFIG_DIR"]) / "oathkeeper.yaml"
+placeholder = "__GATEWAY_POLICY_TOKEN__"
+configuration = source.read_text(encoding="utf-8")
+token = os.environ["GATEWAY_POLICY_TOKEN"]
+if configuration.count(placeholder) != 1:
+    raise SystemExit("Oathkeeper runtime token placeholder is missing or duplicated")
+print(configuration.replace(placeholder, token), end="")
+PY
+)"
+  exec docker compose -f "$PROJECT_ROOT/compose.kratos.yaml" "$@"
+fi

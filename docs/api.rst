@@ -13,6 +13,7 @@ change. Tests can create an app with test settings and attach their worker
 engine and session maker to that app's state.
 
 .. COPIER:PROFILE-INTEGRATION-BEGIN
+
 Public user creation and identity links
 ---------------------------------------
 
@@ -65,6 +66,7 @@ caller, create the first user in the database, then link it:
 .. COPIER:PROFILE-INTEGRATION-END
 
 .. COPIER:PROFILE-ORY-BEGIN
+
 Kratos registration webhook
 ---------------------------
 
@@ -73,9 +75,34 @@ The Ory Kratos registration workflow provisions linked users through
 restrict access to this internal callback; the FastAPI route does not authorize
 the webhook itself.
 
+Private service admission
+-------------------------
+
+``POST /_admin/internal/check-service`` is an Oathkeeper-only policy call and
+is excluded from OpenAPI. It requires exactly one ``X-Gateway-Policy`` header
+matching the configured runtime secret and accepts only a canonical ``subject``
+UUID plus a literal ``service_id`` slug. Duplicate JSON keys, extra fields,
+client identity headers, roles, and service selectors do not grant access.
+
+The policy host checks current Postgres policy and live Kratos identity
+evidence. It returns ``{"allowed": true}`` only for a verified, password-set,
+active invited identity enrolled in the requested service with the required
+role and no explicit deny. Denials return 403, malformed input returns 422, and
+missing or unavailable policy authority returns a sanitized 503. A policy
+allow does not resolve an application user or grant tenant membership; upstream
+FastAPI routes retain their normal mapping and tenant checks.
+
+Oathkeeper sends ``.Subject`` from its verified Kratos cookie session and a
+fixed service ID for the matched rule. It overwrites trusted identity headers,
+forwards no policy response headers, and does not include an organization in
+the minted claims. The private policy token is an environment-backed secret
+in the reference Compose launcher. Keep this route and the Kratos admin API
+off public ingress.
+
 .. COPIER:PROFILE-ORY-END
 
 .. COPIER:PROFILE-DEMO-BEGIN
+
 Tenant-scoped collection endpoints
 ----------------------------------
 

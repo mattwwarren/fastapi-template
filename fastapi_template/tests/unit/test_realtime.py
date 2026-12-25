@@ -43,6 +43,11 @@ from fastapi_template.realtime.contracts import (
 from fastapi_template.realtime.events import emit_to_org
 from fastapi_template.realtime.server import get_sio, init_sio
 
+# COPIER:PROFILE-ORY-BEGIN
+from fastapi_template.services.gateway_policy import GatewayPolicyDecision
+
+# COPIER:PROFILE-ORY-END
+
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric import rsa
 
@@ -68,6 +73,34 @@ def _configure_gateway_trust(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_settings, "oathkeeper_jwks_url", "https://oathkeeper.example/jwks.json")
     monkeypatch.setattr(app_settings, "oathkeeper_issuer", "https://oathkeeper.example/")
     monkeypatch.setattr(app_settings, "oathkeeper_audience", "fastapi-template")
+
+
+# COPIER:PROFILE-ORY-BEGIN
+@pytest.fixture(autouse=True)
+def _stub_gateway_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep socket handler unit tests isolated from database policy fixtures."""
+
+    class NoopWatcher:
+        def __init__(self, *_args: object) -> None:
+            pass
+
+        async def watch(self, *_args: object) -> None:
+            return None
+
+        async def unwatch(self, _sid: str) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    async def allow(*_args: object) -> GatewayPolicyDecision:
+        return GatewayPolicyDecision(True, "allowed", 1, 1, 0)
+
+    monkeypatch.setattr(server_mod, "SocketRevocationWatcher", NoopWatcher)
+    monkeypatch.setattr(server_mod, "check_service_access", allow)
+
+
+# COPIER:PROFILE-ORY-END
 
 
 # ---------------------------------------------------------------------------
@@ -619,6 +652,73 @@ class TestConnectHandler:
             and not hasattr(record, "subject")
             for record in caplog.records
         )
+
+    # COPIER:PROFILE-ORY-BEGIN
+    @pytest.mark.asyncio
+    async def test_gateway_policy_denial_has_no_socket_side_effects(
+        self,
+        gateway_signer: GatewayTokenSigner,
+        test_settings_factory: Callable[..., Settings],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        app_user_id = uuid4()
+        subject_id = uuid4()
+        org_id = uuid4()
+        session = MagicMock()
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=session)
+        context.__aexit__ = AsyncMock(return_value=None)
+        configuration = test_settings_factory(
+            oathkeeper_jwks_url=gateway_signer.jwks_url,
+            oathkeeper_issuer=gateway_signer.issuer,
+            oathkeeper_audience=gateway_signer.audience,
+        )
+        sio, handler = self._init_sio_and_get_connect_handler(
+            session_maker=MagicMock(return_value=context),
+            configuration=configuration,
+        )
+        sio.enter_room = AsyncMock()
+        sio.save_session = AsyncMock()
+        watcher = server_mod.get_revocation_watcher(sio)
+        assert watcher is not None
+        watch = AsyncMock()
+        monkeypatch.setattr(watcher, "watch", watch)
+
+        with (
+            patch(
+                "fastapi_template.core.auth.verify_gateway_token",
+                new_callable=AsyncMock,
+                return_value={"sub": str(subject_id), "iss": gateway_signer.issuer},
+            ),
+            patch(
+                "fastapi_template.realtime.server.IdentityResolver.resolve_kratos",
+                new_callable=AsyncMock,
+                return_value=app_user_id,
+            ),
+            patch(
+                "fastapi_template.realtime.server.IdentityResolver.membership_role",
+                new_callable=AsyncMock,
+                return_value=MembershipRole.MEMBER,
+            ),
+            patch(
+                "fastapi_template.realtime.server.check_service_access",
+                new_callable=AsyncMock,
+                return_value=GatewayPolicyDecision(False, "explicit_deny", 3, 2, 1),
+            ) as check_policy,
+        ):
+            result = await handler(
+                "denied-sid",
+                {"HTTP_AUTHORIZATION": "Bearer gateway-token"},
+                {"org_id": str(org_id)},
+            )
+
+        assert result is False
+        check_policy.assert_awaited_once_with(session, configuration, subject_id, "api")
+        watch.assert_not_awaited()
+        sio.enter_room.assert_not_awaited()
+        sio.save_session.assert_not_awaited()
+
+    # COPIER:PROFILE-ORY-END
 
     @pytest.mark.asyncio
     async def test_gateway_rejection_has_no_membership_or_socket_side_effects(

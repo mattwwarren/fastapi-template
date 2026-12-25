@@ -18,6 +18,19 @@ report_services() {
   # Not the array-length form: its brace-hash opens a Jinja comment when rendering.
   if [[ -n "${compose[*]-}" ]]; then
     "${compose[@]}" ps --all >&2 || true
+    local log_output
+    log_output="$("${compose[@]}" logs --tail=50 oathkeeper 2>&1 || true)"
+    printf '%s' "$log_output" | python3 -c '
+import os
+import sys
+
+output = sys.stdin.read()
+for name in ("GATEWAY_POLICY_TOKEN", "OATHKEEPER_JWKS", "POSTGRES_PASSWORD", "SECRETS_COOKIE", "SECRETS_CIPHER"):
+    secret = os.environ.get(name, "")
+    if secret:
+        output = output.replace(secret, "<redacted>")
+sys.stderr.write(output)
+'
   fi
 }
 
@@ -67,14 +80,29 @@ new_project() {
   export POSTGRES_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
   export SECRETS_COOKIE="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
   export SECRETS_CIPHER="$(python3 -c 'import secrets; print(secrets.token_hex(16), end="")')"
+  export GATEWAY_POLICY_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(36), end="")')"
   export TEST_LOGIN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
   export ORY_TEST_PREFIX="$(python3 -c 'import secrets; print(secrets.token_hex(5), end="")')"
   registration_prefix="$ORY_TEST_PREFIX"
   export OATHKEEPER_JWKS="$(uv run --project "$PROJECT_ROOT" python "$PROJECT_ROOT/scripts/ory_flows.py" jwks)"
-  compose=(docker compose --project-name "$project" --file "$PROJECT_ROOT/compose.kratos.yaml")
+  "$PROJECT_ROOT/scripts/prepare-kratos.sh"
+  export OATHKEEPER_RUNTIME_CONFIG
+  OATHKEEPER_RUNTIME_CONFIG="$(uv run --no-project --with pyyaml python - <<'PY'
+import os
+from pathlib import Path
+
+source = Path(os.environ["KRATOS_CONFIG_DIR"]) / "oathkeeper.yaml"
+placeholder = "__GATEWAY_POLICY_TOKEN__"
+configuration = source.read_text(encoding="utf-8")
+token = os.environ["GATEWAY_POLICY_TOKEN"]
+if configuration.count(placeholder) != 1:
+    raise SystemExit("Oathkeeper runtime token placeholder is missing or duplicated")
+print(configuration.replace(placeholder, token), end="")
+PY
+)"
+  compose=(docker compose -f "$PROJECT_ROOT/compose.kratos.yaml" --project-name "$project")
   compose_started=false
   compose_override=""
-  "$PROJECT_ROOT/scripts/prepare-kratos.sh"
 }
 
 write_registration_override() {
@@ -95,7 +123,9 @@ run_helper() {
   if [[ -n "$expected" ]]; then
     helper_command+=(-e "ORY_EXPECTED_IDENTITIES=$expected")
   fi
-  if [[ "$mode" == ready || "$mode" == oathkeeper-alive ]]; then
+  if [[ "$mode" == policy-contract ]]; then
+    "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_policy_flows.py
+  elif [[ "$mode" == ready || "$mode" == oathkeeper-alive || "$mode" == policy-fixture ]]; then
     "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_flows.py "$mode"
   else
     helper_command+=(--interactive)
@@ -190,7 +220,7 @@ assert_empty_rules_fail_gate() {
     return 1
   fi
   printf '[]\n' > "$rules_file"
-  if ! "${compose[@]}" up --detach --no-deps oathkeeper; then
+  if ! "${compose[@]}" up --detach --no-deps --force-recreate oathkeeper; then
     echo "Could not start Oathkeeper with the disposable empty rule set" >&2
     report_services
     printf '%s\n' "$original_rules" > "$rules_file"
@@ -222,7 +252,7 @@ assert_empty_rules_fail_gate() {
     return 1
   fi
   printf '%s\n' "$original_rules" > "$rules_file"
-  if ! "${compose[@]}" restart oathkeeper; then
+  if ! "${compose[@]}" up --detach --no-deps --force-recreate oathkeeper; then
     echo "Oathkeeper did not recover after restoring the validated access rules" >&2
     report_services
     return 1
@@ -324,6 +354,7 @@ canaries = [
     os.environ.get("POSTGRES_PASSWORD", ""),
     os.environ.get("SECRETS_COOKIE", ""),
     os.environ.get("SECRETS_CIPHER", ""),
+    os.environ.get("GATEWAY_POLICY_TOKEN", ""),
     os.environ.get("TEST_LOGIN_PASSWORD", ""),
     os.environ.get("OATHKEEPER_JWKS", ""),
 ]
@@ -357,6 +388,14 @@ if [[ "$shared_count" != 3 ]]; then
   echo "Shared Ory profile did not retain named, unnamed, and inactive identities" >&2
   exit 1
 fi
+policy_fixture="$(run_helper policy-fixture)"
+jq -e 'has("active") and has("inactive") and has("unverified")' <<< "$policy_fixture" >/dev/null || {
+  echo "Pinned Kratos policy fixture capture is incomplete" >&2
+  exit 1
+}
+printf 'Redacted pinned Kratos policy response shapes: %s\n' "$policy_fixture"
+policy_contract_result="$(run_helper policy-contract)"
+printf 'Pinned gateway policy contract: %s\n' "$policy_contract_result"
 shared_database_before="$(app_user_count)"
 compose_restart
 shared_restart="$(run_helper shared-restart "$shared_identities")"

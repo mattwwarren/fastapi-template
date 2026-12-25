@@ -7,11 +7,14 @@ These endpoints are called by internal services (Ory Oathkeeper, Kratos) and sho
 never be accessible from the public internet.
 """
 
+import hmac
+import json
+import re
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
-from pydantic import BaseModel, EmailStr
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from pydantic import BaseModel, ConfigDict, EmailStr, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
@@ -21,13 +24,104 @@ from fastapi_template.db.session import get_session
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
+
+# COPIER:PROFILE-ORY-BEGIN
+from fastapi_template.services.gateway_policy import check_service_access
 from fastapi_template.services.identity_service import IdentityResolver
+
+# COPIER:PROFILE-ORY-END
 
 # Internal endpoints (called by Ory Oathkeeper authorizer)
 router = APIRouter(prefix="/_admin/internal", tags=["admin-internal"])
 
 # Webhook endpoints (called by Ory Kratos)
 webhooks_router = APIRouter(prefix="/_admin/webhooks/kratos", tags=["admin-webhooks"])
+
+
+# COPIER:PROFILE-ORY-BEGIN
+SERVICE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+
+
+class GatewayServiceCheck(BaseModel):
+    """Strict internal Oathkeeper request shape."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    subject: str
+    service_id: str
+
+    @field_validator("subject")
+    @classmethod
+    def canonical_subject(cls, value: str) -> str:
+        try:
+            canonical = str(UUID(value))
+        except ValueError as error:
+            msg = "subject must be a canonical UUID"
+            raise ValueError(msg) from error
+        if value != canonical:
+            msg = "subject must be a canonical UUID"
+            raise ValueError(msg)
+        return value
+
+    @field_validator("service_id")
+    @classmethod
+    def valid_service_id(cls, value: str) -> str:
+        if not SERVICE_ID_PATTERN.fullmatch(value):
+            msg = "service_id must be a literal service slug"
+            raise ValueError(msg)
+        return value
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            msg = "duplicate JSON key"
+            raise ValueError(msg)
+        result[key] = value
+    return result
+
+
+@router.post("/check-service", include_in_schema=False)
+async def check_service(
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> dict[str, bool]:
+    """Evaluate live service policy for Oathkeeper's verified identity payload."""
+    configuration = request.app.state.settings
+    if not configuration.kratos_admin_url or not configuration.gateway_policy_token:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Policy authority unavailable")
+    values = request.headers.getlist("x-gateway-policy")
+    if len(values) != 1 or not hmac.compare_digest(values[0], configuration.gateway_policy_token):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Policy caller rejected")
+
+    try:
+        payload = json.loads(await request.body(), object_pairs_hook=_unique_json_object)
+        checked = GatewayServiceCheck.model_validate(payload)
+    except json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid policy request",
+        ) from None
+
+    try:
+        decision = await check_service_access(session, configuration, UUID(checked.subject), checked.service_id)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Policy authority unavailable",
+        ) from None
+    if not decision.allowed:
+        if decision.reason == "authority_unavailable":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Policy authority unavailable",
+            )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service access denied")
+    return {"allowed": True}
+
+
+# COPIER:PROFILE-ORY-END
 
 
 @router.get("/check-org-membership")

@@ -93,6 +93,7 @@ type RuleSignature = tuple[
     str | None,
     tuple[str, ...],
     tuple[str, ...],
+    str | None,
 ]
 
 
@@ -109,50 +110,66 @@ def handler_names(value: object, label: str) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _one_rule_signature(raw_rule: object, label: str) -> RuleSignature:
+    rule = object_value(raw_rule, f"{label} rule")
+    rule_id = rule.get("id")
+    if not isinstance(rule_id, str):
+        fail(f"{label} rule has no string ID")
+    match = object_value(rule.get("match"), f"{label} rule match")
+    match_url = match.get("url")
+    methods = match.get("methods")
+    if (
+        not isinstance(match_url, str)
+        or not isinstance(methods, list)
+        or not all(isinstance(method, str) for method in methods)
+    ):
+        fail(f"{label} rule match is malformed")
+    upstream_url = _rule_upstream_url(rule.get("upstream"), label)
+    authorizer_map = object_value(rule.get("authorizer"), f"{label} authorizer")
+    authorizer_name = authorizer_map.get("handler")
+    if authorizer_name is not None and not isinstance(authorizer_name, str):
+        fail(f"{label} rule authorizer is malformed")
+    policy_payload = _rule_policy_payload(authorizer_map.get("config"), label)
+    return (
+        rule_id,
+        upstream_url,
+        match_url,
+        tuple(methods),
+        handler_names(rule.get("authenticators") or [], f"{label} authenticators"),
+        authorizer_name,
+        handler_names(rule.get("mutators") or [], f"{label} mutators"),
+        handler_names(rule.get("errors") or [], f"{label} errors"),
+        policy_payload,
+    )
+
+
+def _rule_upstream_url(value: object, label: str) -> str | None:
+    if value is None:
+        return None
+    upstream = object_value(value, f"{label} rule upstream")
+    raw_url = upstream.get("url")
+    if not isinstance(raw_url, str):
+        fail(f"{label} rule upstream URL is malformed")
+    return raw_url or None
+
+
+def _rule_policy_payload(value: object, label: str) -> str | None:
+    if value is None:
+        return None
+    config = object_value(value, f"{label} rule authorizer config")
+    raw_payload = config.get("payload")
+    if raw_payload is None:
+        return None
+    if not isinstance(raw_payload, str):
+        fail(f"{label} remote authorizer payload is malformed")
+    return "\n".join(line.rstrip() for line in raw_payload.strip().splitlines())
+
+
 def rule_signature(value: object, label: str) -> list[RuleSignature]:
+    """Normalize routing and remote-policy payloads for live config comparison."""
     if not isinstance(value, list):
         fail(f"{label} rule inventory is not an array")
-    signatures: list[RuleSignature] = []
-    for raw_rule in value:
-        rule = object_value(raw_rule, f"{label} rule")
-        rule_id = rule.get("id")
-        if not isinstance(rule_id, str):
-            fail(f"{label} rule has no string ID")
-        match = object_value(rule.get("match"), f"{label} rule match")
-        match_url = match.get("url")
-        methods = match.get("methods")
-        if (
-            not isinstance(match_url, str)
-            or not isinstance(methods, list)
-            or not all(isinstance(method, str) for method in methods)
-        ):
-            fail(f"{label} rule match is malformed")
-        upstream = rule.get("upstream")
-        upstream_url: str | None = None
-        # Oathkeeper serializes unset rule parts as null lists and an empty upstream URL.
-        if upstream is not None:
-            upstream_map = object_value(upstream, f"{label} rule upstream")
-            raw_upstream_url = upstream_map.get("url")
-            if not isinstance(raw_upstream_url, str):
-                fail(f"{label} rule upstream URL is malformed")
-            upstream_url = raw_upstream_url or None
-        authorizer_map = object_value(rule.get("authorizer"), f"{label} authorizer")
-        authorizer_name = authorizer_map.get("handler")
-        if authorizer_name is not None and not isinstance(authorizer_name, str):
-            fail(f"{label} rule authorizer is malformed")
-        signatures.append(
-            (
-                rule_id,
-                upstream_url,
-                match_url,
-                tuple(methods),
-                handler_names(rule.get("authenticators") or [], f"{label} authenticators"),
-                authorizer_name,
-                handler_names(rule.get("mutators") or [], f"{label} mutators"),
-                handler_names(rule.get("errors") or [], f"{label} errors"),
-            )
-        )
-    return sorted(signatures)
+    return sorted(_one_rule_signature(rule, label) for rule in value)
 
 
 def configured_origins(kratos_config: Mapping[str, object]) -> list[str]:
@@ -753,6 +770,68 @@ def shared_restart(prefix: str) -> None:
         print(json.dumps({"identities": actual, "restart": "persisted"}))
 
 
+def _redact_identity_traits(identity: JsonObject, alias: str) -> None:
+    traits = identity.get("traits")
+    if isinstance(traits, dict):
+        traits["email"] = f"policy-{alias}@example.com"
+        name = traits.get("name")
+        if isinstance(name, dict):
+            traits["name"] = {key: "<redacted>" for key in name}
+
+
+def _redact_identity_addresses(identity: JsonObject, alias: str) -> None:
+    for address_key in ("verifiable_addresses", "recovery_addresses"):
+        addresses = identity.get(address_key)
+        if isinstance(addresses, list):
+            for address in addresses:
+                if isinstance(address, dict) and isinstance(address.get("value"), str):
+                    address["value"] = f"policy-{alias}@example.com"
+
+
+def _redact_identity_credentials(identity: JsonObject, alias: str) -> None:
+    credentials = identity.get("credentials")
+    if isinstance(credentials, dict):
+        for credential in credentials.values():
+            if isinstance(credential, dict):
+                identifiers = credential.get("identifiers")
+                if isinstance(identifiers, list):
+                    credential["identifiers"] = [f"policy-{alias}@example.com" for _ in identifiers]
+                config = credential.get("config")
+                if isinstance(config, dict):
+                    credential["config"] = {key: "<redacted>" for key in config}
+
+
+def redacted_identity(identity: Mapping[str, object], alias: str) -> JsonObject:
+    """Keep the pinned admin response shape while replacing identity values."""
+    redacted = json.loads(json.dumps(identity))
+    if not isinstance(redacted, dict):
+        fail("Kratos identity response is malformed")
+    _redact_identity_traits(redacted, alias)
+    _redact_identity_addresses(redacted, alias)
+    _redact_identity_credentials(redacted, alias)
+    redacted["id"] = f"00000000-0000-4000-8000-00000000000{alias}"
+    return redacted
+
+
+def capture_policy_fixture(prefix: str) -> None:
+    """Capture redacted responses from the pinned Kratos admin endpoint."""
+    aliases = {"active": "named", "unverified": "no-name", "inactive": "inactive"}
+    with api_client(KRATOS_ADMIN) as admin:
+        inventory = managed_snapshot(admin, prefix)
+        result: JsonObject = {}
+        for alias, suffix in aliases.items():
+            email = f"{prefix}-{suffix}@example.com"
+            summary = next((item for item in inventory if item.get("email") == email), None)
+            if summary is None or not isinstance(summary.get("id"), str):
+                fail("Pinned Kratos policy fixture identity is missing")
+            response = admin.get(f"/admin/identities/{summary['id']}", params={"include_credential": "password"})
+            if response.status_code != HTTP_OK:
+                fail("Pinned Kratos policy fixture lookup failed")
+            identity = object_value(json_response(response, "Kratos policy fixture"), "Kratos policy fixture")
+            result[alias] = redacted_identity(identity, str(len(result) + 1))
+    print(json.dumps(result, sort_keys=True))
+
+
 def registration_duplicate(prefix: str) -> None:
     run_password = password()
     with api_client(KRATOS_ADMIN) as admin:
@@ -893,6 +972,7 @@ def main() -> None:
             "oathkeeper-alive",
             "shared",
             "shared-restart",
+            "policy-fixture",
             "registration-duplicate",
             "registration",
             "registration-restart",
@@ -915,6 +995,8 @@ def main() -> None:
         shared_run(args.prefix)
     elif args.mode == "shared-restart":
         shared_restart(args.prefix)
+    elif args.mode == "policy-fixture":
+        capture_policy_fixture(args.prefix)
     elif args.mode == "registration-duplicate":
         registration_duplicate(args.prefix)
     elif args.mode == "registration":

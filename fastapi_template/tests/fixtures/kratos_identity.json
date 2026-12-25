@@ -1,0 +1,137 @@
+{
+  "active": {
+    "created_at": "2026-01-01T00:00:00Z",
+    "credentials": {
+      "password": {
+        "config": {"hashed_password": "<redacted>"},
+        "created_at": "2026-01-01T00:00:01Z",
+        "identifiers": ["gateway-active@example.invalid"],
+        "type": "password",
+        "updated_at": "2026-01-01T00:00:01Z",
+        "version": 0
+      }
+    },
+    "id": "00000000-0000-4000-8000-000000000001",
+    "metadata_admin": null,
+    "metadata_public": null,
+    "organization_id": null,
+    "recovery_addresses": [
+      {
+        "created_at": "2026-01-01T00:00:02Z",
+        "id": "00000000-0000-4000-8000-000000000101",
+        "updated_at": "2026-01-01T00:00:02Z",
+        "value": "gateway-active@example.invalid",
+        "via": "email"
+      }
+    ],
+    "schema_id": "default",
+    "schema_url": "http://localhost:4433/schemas/ZGVmYXVsdA",
+    "state": "active",
+    "state_changed_at": "2026-01-01T00:00:00Z",
+    "traits": {
+      "email": "gateway-active@example.invalid",
+      "name": {"first": "<redacted>", "last": "<redacted>"}
+    },
+    "updated_at": "2026-01-01T00:00:00Z",
+    "verifiable_addresses": [
+      {
+        "created_at": "2026-01-01T00:00:03Z",
+        "id": "00000000-0000-4000-8000-000000000102",
+        "status": "sent",
+        "updated_at": "2026-01-01T00:00:03Z",
+        "value": "gateway-active@example.invalid",
+        "verified": false,
+        "via": "email"
+      }
+    ]
+  },
+  "inactive": {
+    "created_at": "2026-01-01T00:00:00Z",
+    "credentials": {
+      "password": {
+        "config": {"hashed_password": "<redacted>"},
+        "created_at": "2026-01-01T00:00:01Z",
+        "identifiers": ["gateway-inactive@example.invalid"],
+        "type": "password",
+        "updated_at": "2026-01-01T00:00:01Z",
+        "version": 0
+      }
+    },
+    "id": "00000000-0000-4000-8000-000000000003",
+    "metadata_admin": null,
+    "metadata_public": null,
+    "organization_id": null,
+    "recovery_addresses": [
+      {
+        "created_at": "2026-01-01T00:00:02Z",
+        "id": "00000000-0000-4000-8000-000000000103",
+        "updated_at": "2026-01-01T00:00:02Z",
+        "value": "gateway-inactive@example.invalid",
+        "via": "email"
+      }
+    ],
+    "schema_id": "default",
+    "schema_url": "http://localhost:4433/schemas/ZGVmYXVsdA",
+    "state": "inactive",
+    "state_changed_at": "2026-01-01T00:00:00Z",
+    "traits": {
+      "email": "gateway-inactive@example.invalid",
+      "name": {"first": "<redacted>", "last": "<redacted>"}
+    },
+    "updated_at": "2026-01-01T00:00:00Z",
+    "verifiable_addresses": [
+      {
+        "created_at": "2026-01-01T00:00:03Z",
+        "id": "00000000-0000-4000-8000-000000000104",
+        "status": "pending",
+        "updated_at": "2026-01-01T00:00:03Z",
+        "value": "gateway-inactive@example.invalid",
+        "verified": false,
+        "via": "email"
+      }
+    ]
+  },
+  "unverified": {
+    "created_at": "2026-01-01T00:00:00Z",
+    "credentials": {
+      "password": {
+        "config": {"hashed_password": "<redacted>"},
+        "created_at": "2026-01-01T00:00:01Z",
+        "identifiers": ["gateway-unverified@example.invalid"],
+        "type": "password",
+        "updated_at": "2026-01-01T00:00:01Z",
+        "version": 0
+      }
+    },
+    "id": "00000000-0000-4000-8000-000000000002",
+    "metadata_admin": null,
+    "metadata_public": null,
+    "organization_id": null,
+    "recovery_addresses": [
+      {
+        "created_at": "2026-01-01T00:00:02Z",
+        "id": "00000000-0000-4000-8000-000000000105",
+        "updated_at": "2026-01-01T00:00:02Z",
+        "value": "gateway-unverified@example.invalid",
+        "via": "email"
+      }
+    ],
+    "schema_id": "default",
+    "schema_url": "http://localhost:4433/schemas/ZGVmYXVsdA",
+    "state": "active",
+    "state_changed_at": "2026-01-01T00:00:00Z",
+    "traits": {"email": "gateway-unverified@example.invalid"},
+    "updated_at": "2026-01-01T00:00:00Z",
+    "verifiable_addresses": [
+      {
+        "created_at": "2026-01-01T00:00:03Z",
+        "id": "00000000-0000-4000-8000-000000000106",
+        "status": "pending",
+        "updated_at": "2026-01-01T00:00:03Z",
+        "value": "gateway-unverified@example.invalid",
+        "verified": false,
+        "via": "email"
+      }
+    ]
+  }
+}

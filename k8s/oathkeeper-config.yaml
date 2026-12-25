@@ -12,7 +12,7 @@ data:
         port: 4456
 
     access_rules:
-      matching_strategy: glob
+      matching_strategy: regexp
       repositories:
         - file:///etc/config/access-rules.yaml
 
@@ -40,13 +40,11 @@ data:
       remote_json:
         enabled: true
         config:
-          remote: http://fastapi-template:8000/_admin/internal/check-org-membership
+          remote: http://fastapi-template:8000/_admin/internal/check-service
+          payload: "{}"
+          headers:
+            X-Gateway-Policy: "__GATEWAY_POLICY_TOKEN__"
           forward_response_headers_to_upstream: []
-          payload: |
-            {
-              "subject": "{{ print .Subject }}",
-              "org_id": "{{ print .MatchContext.Header.Get \"X-Selected-Org\" }}"
-            }
           retry:
             max_delay: 100ms
             give_up_after: 500ms
@@ -60,10 +58,10 @@ data:
           ttl: 300s
           claims: |
             {
-              "sub": "{{ print .Subject }}",
-              "email": "{{ print .Extra.identity.traits.email }}",
-              "org_id": "{{ print .MatchContext.Header.Get \"X-Selected-Org\" }}",
-              "name": "{{ print .Extra.identity.traits.name.first }} {{ print .Extra.identity.traits.name.last }}"
+              "aud": ["api"],
+              "sub": {{ printf "%q" .Subject }},
+              "email": {{ printf "%q" .Extra.identity.traits.email }},
+              "name": {{ with .Extra.identity.traits.name }}{{ if and .first .last }}{{ printf "%s %s" .first .last | toJson }}{{ else if .first }}{{ .first | toJson }}{{ else }}""{{ end }}{{ else }}""{{ end }}
             }
 
       header:
@@ -72,8 +70,10 @@ data:
           headers:
             X-User-ID: "{{ print .Subject }}"
             X-Email: "{{ print .Extra.identity.traits.email }}"
-            X-Name-First: "{{ print .Extra.identity.traits.name.first }}"
-            X-Name-Last: "{{ print .Extra.identity.traits.name.last }}"
+            X-Name-First: "{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}"
+            X-Name-Last: "{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}"
+            X-User-Role: ""
+            X-Service-ID: ""
 
       noop:
         enabled: true

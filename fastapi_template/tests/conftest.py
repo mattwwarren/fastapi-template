@@ -7,6 +7,11 @@ prevent data conflicts between parallel test runs.
 
 import asyncio
 import contextlib
+
+# COPIER:PROFILE-ORY-BEGIN
+import copy
+
+# COPIER:PROFILE-ORY-END
 import hashlib
 
 # COPIER:PROFILE-INTEGRATION-BEGIN
@@ -14,6 +19,11 @@ import json
 
 # COPIER:PROFILE-INTEGRATION-END
 import os
+
+# COPIER:PROFILE-ORY-BEGIN
+import secrets
+
+# COPIER:PROFILE-ORY-END
 import socket
 from collections.abc import (
     AsyncGenerator,
@@ -45,6 +55,9 @@ from typing import (
     Annotated,
     # COPIER:PROFILE-INTEGRATION-END
     Any,
+    # COPIER:PROFILE-ORY-BEGIN
+    cast,
+    # COPIER:PROFILE-ORY-END
 )
 
 # COPIER:PROFILE-DEMO-END
@@ -63,6 +76,10 @@ from uuid import (
 # COPIER:PROFILE-DEMO-END
 import filelock
 
+# COPIER:PROFILE-ORY-BEGIN
+import httpx
+
+# COPIER:PROFILE-ORY-END
 # COPIER:PROFILE-INTEGRATION-BEGIN
 import jwt
 import jwt.algorithms
@@ -97,7 +114,12 @@ from sqlalchemy import (
     select,
     # COPIER:PROFILE-DEMO-END
 )
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import (
+    Engine,
+    # COPIER:PROFILE-ORY-BEGIN
+    make_url,
+    # COPIER:PROFILE-ORY-END
+)
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -105,6 +127,11 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool
+
+# COPIER:PROFILE-DEMO-BEGIN
+from sqlalchemy.sql.selectable import FromClause, Join
+
+# COPIER:PROFILE-DEMO-END
 from sqlmodel import (
     SQLModel,
     # COPIER:PROFILE-DEMO-BEGIN
@@ -138,11 +165,27 @@ from fastapi_template.core.tenants import TenantContext
 # COPIER:PROFILE-DEMO-END
 from fastapi_template.main import create_app
 
+# COPIER:PROFILE-ORY-BEGIN
+from fastapi_template.models.gateway_policy import (
+    GatewayDeny,
+    GatewayService,
+    GatewaySubject,
+    GatewaySubjectState,
+    GatewaySyncStatus,
+)
+
+# COPIER:PROFILE-ORY-END
 # COPIER:PROFILE-DEMO-BEGIN
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.shared import CurrentUser
 from fastapi_template.models.user import ProviderIdentity, User, UserCreate, UserRead
+
+# COPIER:PROFILE-ORY-BEGIN
+from fastapi_template.services import gateway_policy as policy_service
+from fastapi_template.services import kratos_admin
+
+# COPIER:PROFILE-ORY-END
 from fastapi_template.services.user_service import create_user
 
 # COPIER:PROFILE-DEMO-END
@@ -339,13 +382,21 @@ def count_identity_queries(engine: AsyncEngine) -> Callable[[], contextlib.Abstr
     def measure() -> Iterator[dict[str, int]]:
         counts = {"kratos": 0, "provider": 0, "membership": 0}
 
+        def table_names(from_clause: FromClause) -> set[str]:
+            if isinstance(from_clause, Join):
+                return table_names(from_clause.left) | table_names(from_clause.right)
+            name: object = getattr(from_clause, "name", None)
+            return {name} if isinstance(name, str) else set()
+
         def before_cursor_execute(*event_args: object) -> None:
             execution_context = event_args[4]
             compiled = getattr(execution_context, "compiled", None)
             compiled_statement = getattr(compiled, "statement", None)
             if compiled_statement is None or not getattr(compiled_statement, "is_select", False):
                 return
-            tables = {table.name for table in compiled_statement.get_final_froms()}
+            tables: set[str] = set()
+            for from_clause in compiled_statement.get_final_froms():
+                tables.update(table_names(from_clause))
             predicate = str(compiled_statement.whereclause)
             if "app_user" in tables and "kratos_identity_id" in predicate:
                 counts["kratos"] += 1
@@ -1198,3 +1249,258 @@ async def client(
         yield client
 
     app.dependency_overrides.clear()
+
+
+# COPIER:PROFILE-ORY-BEGIN
+@dataclass(frozen=True)
+class GatewayPolicySeed:
+    """Committed policy rows for one identity/service integration case."""
+
+    subject_id: UUID
+    identity_id: UUID
+    service_row_id: UUID
+    service_id: str
+    email: str
+
+
+@dataclass(frozen=True)
+class GatewayPolicySeedOptions:
+    """Optional row values for a committed policy fixture seed."""
+
+    service_id: str = "api"
+    required_role: str = "member"
+    roles: tuple[str, ...] = ("member",)
+    denied: bool = False
+    state: GatewaySubjectState = GatewaySubjectState.ACTIVE
+    sync_status: GatewaySyncStatus = GatewaySyncStatus.RESOLVED
+    identity_id: UUID | None = None
+    email: str | None = None
+
+
+GatewayPolicyFactory = Callable[..., Awaitable[GatewayPolicySeed]]
+
+
+@pytest.fixture
+def gateway_policy_factory(session_maker: async_sessionmaker[AsyncSession]) -> GatewayPolicyFactory:
+    """Seed explicit subject/service policy without creating a tenant mapping."""
+
+    async def create(options: GatewayPolicySeedOptions | None = None) -> GatewayPolicySeed:
+        selected = options if options is not None else GatewayPolicySeedOptions()
+        selected_identity = selected.identity_id or uuid4()
+        selected_email = selected.email or f"gateway-{selected_identity.hex}@example.com"
+        async with session_maker() as session, session.begin():
+            service = await session.scalar(
+                select(GatewayService).where(col(GatewayService.service_id) == selected.service_id).with_for_update()
+            )
+            if service is None:
+                service = GatewayService(
+                    service_id=selected.service_id,
+                    required_role=selected.required_role,
+                    enabled=True,
+                )
+                session.add(service)
+                await session.flush()
+            subject = GatewaySubject(
+                kratos_identity_id=selected_identity,
+                invited_email=selected_email,
+                state=selected.state,
+                invitation_expires_at=datetime.now(UTC) + timedelta(days=1),
+                roles=list(selected.roles),
+                remote_sync_status=selected.sync_status,
+            )
+            session.add(subject)
+            await session.flush()
+            if subject.id is None or service.id is None:
+                message = "gateway test policy IDs were not assigned"
+                raise RuntimeError(message)
+            if selected.denied:
+                session.add(GatewayDeny(subject_id=subject.id, service_id=service.id, denied=True))
+            return GatewayPolicySeed(
+                subject.id,
+                selected_identity,
+                service.id,
+                selected.service_id,
+                selected_email,
+            )
+
+    return create
+
+
+@dataclass
+class KratosIdentityTransport:
+    """HTTPX transport backed by captured pinned Kratos identity response shapes."""
+
+    templates: dict[str, dict[str, object]]
+    identities: dict[str, dict[str, object]]
+    requests: list[tuple[str, str]]
+
+    def add_identity(
+        self,
+        identity_id: UUID,
+        email: str,
+        template_name: str = "active",
+        *,
+        email_verified: bool = False,
+    ) -> None:
+        identity = copy.deepcopy(self.templates[template_name])
+        identity["id"] = str(identity_id)
+        traits = identity.get("traits")
+        if isinstance(traits, dict):
+            traits["email"] = email
+        addresses = identity.get("verifiable_addresses")
+        if isinstance(addresses, list):
+            for address in addresses:
+                if isinstance(address, dict) and address.get("via") == "email":
+                    address["value"] = email
+                    address["verified"] = email_verified
+        self.identities[str(identity_id)] = identity
+
+    def complete_enrollment(self, identity_id: UUID) -> None:
+        """Do what the invitee does: set a password and verify the address."""
+        identity = self.identities[str(identity_id)]
+        credentials = cast(dict[str, dict[str, object]], identity["credentials"])
+        credentials["password"]["config"] = {"hashed_password": "synthetic-hash"}
+        for address in cast(list[dict[str, object]], identity["verifiable_addresses"]):
+            address["verified"] = True
+
+    async def _create(self, request: httpx.Request) -> httpx.Response:
+        payload = json.loads((await request.aread()).decode("utf-8"))
+        identity_id = uuid4()
+        self.add_identity(identity_id, payload["traits"]["email"], "unverified")
+        # Kratos derives password identifiers from the schema, with no hash yet.
+        credentials = cast(dict[str, dict[str, object]], self.identities[str(identity_id)]["credentials"])
+        credentials["password"]["config"] = {}
+        return httpx.Response(201, json={"id": str(identity_id)})
+
+    async def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path == "/admin/identities":
+            return await self._create(request)
+        if request.method == "POST" and request.url.path == "/admin/recovery/code":
+            return httpx.Response(
+                200,
+                json={
+                    "recovery_code": "synthetic-recovery-code-canary",
+                    "recovery_link": "http://localhost:5173/recovery?flow=synthetic",
+                },
+            )
+        identity_key = request.url.path.removeprefix("/admin/identities/").removesuffix("/sessions")
+        identity = self.identities.get(identity_key)
+        if identity is None:
+            return httpx.Response(404, json={"error": {"id": "not_found"}})
+        return await self._existing(request, identity)
+
+    async def _existing(self, request: httpx.Request, identity: dict[str, object]) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        if request.method == "PATCH":
+            payload = json.loads((await request.aread()).decode("utf-8"))
+            # Kratos accepts only a JSON Patch document here.
+            if not isinstance(payload, list):
+                return httpx.Response(400, json={"error": {"id": "bad_request"}})
+            identity["state"] = payload[0]["value"]
+        visible = copy.deepcopy(identity)
+        if request.url.params.get("include_credential") != "password":
+            cast(dict[str, dict[str, object]], visible["credentials"])["password"].pop("config", None)
+        return httpx.Response(200, json=visible)
+
+    @contextlib.asynccontextmanager
+    async def client(self, timeout: float = 3.0) -> AsyncGenerator[httpx.AsyncClient]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(self.handle), timeout=timeout) as client:
+            yield client
+
+
+@pytest.fixture
+def kratos_identity_transport(monkeypatch: pytest.MonkeyPatch) -> KratosIdentityTransport:
+    """Patch the real private HTTP boundary with captured identity responses."""
+    fixture_path = Path(__file__).parent / "fixtures/kratos_identity.json"
+    captured = json.loads(fixture_path.read_text(encoding="utf-8"))
+    templates = cast(dict[str, dict[str, object]], captured)
+    transport = KratosIdentityTransport(templates=templates, identities={}, requests=[])
+    monkeypatch.setattr(kratos_admin, "http_client", transport.client)
+    return transport
+
+
+@pytest.fixture
+def gateway_policy_deadlines(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Allow deterministic short policy deadlines for timeout and outage tests."""
+
+    def set_deadline(seconds: float) -> None:
+        monkeypatch.setattr(policy_service, "POLICY_DECISION_TIMEOUT_SECONDS", seconds)
+
+    return set_deadline
+
+
+@dataclass(frozen=True)
+class GatewayOperatorSessions:
+    """Three isolated connections: operator A, operator B, and an untrusted login."""
+
+    operator_a: async_sessionmaker[AsyncSession]
+    operator_b: async_sessionmaker[AsyncSession]
+    unauthorized: async_sessionmaker[AsyncSession]
+    logins: tuple[str, str, str]
+
+
+@pytest.fixture
+async def gateway_operator_sessions(
+    database_url: str,
+) -> AsyncGenerator[GatewayOperatorSessions]:
+    """Provision worker-owned SCRAM logins for authenticated audit attribution."""
+    async_url = make_url(database_url)
+    admin_url = async_url.set(drivername="postgresql")
+    admin_dsn = admin_url.render_as_string(hide_password=False)
+    group_name = "gateway_policy_operators"
+    logins: tuple[str, str, str] = (
+        f"gateway_op_{uuid4().hex}",
+        f"gateway_op_{uuid4().hex}",
+        f"gateway_op_{uuid4().hex}",
+    )
+    passwords = tuple(secrets.token_urlsafe(32) for _ in logins)
+    database_name = admin_url.database
+    if database_name is None:
+        message = "test database name is unavailable"
+        raise RuntimeError(message)
+    engines = []
+    makers: list[async_sessionmaker[AsyncSession]] = []
+    with psycopg.connect(admin_dsn, autocommit=True) as connection:
+        connection.execute(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gateway_policy_operators') "
+            "THEN CREATE ROLE gateway_policy_operators NOLOGIN; END IF; END $$"
+        )
+        for index, (login, password) in enumerate(zip(logins, passwords, strict=True)):
+            connection.execute(
+                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(login), sql.Literal(password))
+            )
+            connection.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                    sql.Identifier(database_name), sql.Identifier(login)
+                )
+            )
+            connection.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(login)))
+            connection.execute(
+                sql.SQL(
+                    "GRANT SELECT, INSERT, UPDATE ON TABLE activity_log, app_user, gateway_subject, "
+                    "gateway_service, gateway_deny, gateway_remote_intent TO {}"
+                ).format(sql.Identifier(login))
+            )
+            if index < 2:
+                connection.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(group_name), sql.Identifier(login)))
+    for login, password in zip(logins, passwords, strict=True):
+        operator_url = async_url.set(username=login, password=password)
+        engine = create_async_engine(operator_url, poolclass=NullPool, hide_parameters=True)
+        engines.append(engine)
+        makers.append(async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession))
+    yield GatewayOperatorSessions(makers[0], makers[1], makers[2], logins)
+    for engine in engines:
+        await engine.dispose()
+    with psycopg.connect(admin_dsn, autocommit=True) as connection:
+        for login in logins:
+            if login in logins[:2]:
+                connection.execute(
+                    sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(group_name), sql.Identifier(login))
+                )
+            connection.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(login)))
+            connection.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
+
+
+# COPIER:PROFILE-ORY-END

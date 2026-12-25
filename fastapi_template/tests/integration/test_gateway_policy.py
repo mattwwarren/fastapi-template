@@ -1,0 +1,207 @@
+"""PostgreSQL-backed service-admission policy checks."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Callable
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from fastapi_template.api.admin import check_service
+from fastapi_template.core.config import Settings
+from fastapi_template.db.session import get_session
+from fastapi_template.models.gateway_policy import (
+    GatewayDeny,
+    GatewayService,
+    GatewaySubject,
+    GatewaySubjectState,
+    GatewaySyncStatus,
+)
+from fastapi_template.services import gateway_policy
+from fastapi_template.services.gateway_policy import check_service_access
+from fastapi_template.services.kratos_admin import KratosIdentityEvidence
+from fastapi_template.tests.conftest import (
+    GatewayPolicyFactory,
+    GatewayPolicySeed,
+    GatewayPolicySeedOptions,
+    KratosIdentityTransport,
+)
+
+
+def _configuration(factory: Callable[..., Settings]) -> Settings:
+    return factory(
+        kratos_admin_url="http://kratos.test",
+        gateway_policy_token="policy-test-token-3e62113f-8bca-4fc0-9fe4",
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_default_member_and_scoped_deny_do_not_require_tenant_mapping(
+    session_maker: async_sessionmaker[AsyncSession],
+    gateway_policy_factory: GatewayPolicyFactory,
+    kratos_identity_transport: KratosIdentityTransport,
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    seed = await gateway_policy_factory(GatewayPolicySeedOptions(service_id="api"))
+    kratos_identity_transport.add_identity(seed.identity_id, seed.email, "active", email_verified=True)
+    configuration = _configuration(test_settings_factory)
+
+    async with session_maker() as session, session.begin():
+        control = GatewayService(service_id="reports", required_role="member", enabled=True)
+        session.add(control)
+        await session.flush()
+        assert control.id is not None
+        session.add(GatewayDeny(subject_id=seed.subject_id, service_id=control.id, denied=True))
+
+    async with session_maker() as session:
+        api_access = await check_service_access(session, configuration, seed.identity_id, "api")
+        reports_access = await check_service_access(session, configuration, seed.identity_id, "reports")
+        unknown_service = await check_service_access(session, configuration, seed.identity_id, "missing")
+
+    assert api_access.allowed
+    assert not reports_access.allowed
+    assert reports_access.reason == "explicit_deny"
+    assert not unknown_service.allowed
+    assert unknown_service.reason == "missing_policy"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_service_role_restriction_and_live_identity_fail_closed(
+    session_maker: async_sessionmaker[AsyncSession],
+    gateway_policy_factory: GatewayPolicyFactory,
+    kratos_identity_transport: KratosIdentityTransport,
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    seed = await gateway_policy_factory(GatewayPolicySeedOptions(service_id="staff", required_role="operator"))
+    kratos_identity_transport.add_identity(seed.identity_id, seed.email, "active", email_verified=True)
+    configuration = _configuration(test_settings_factory)
+    async with session_maker() as session:
+        missing_role = await check_service_access(session, configuration, seed.identity_id, "staff")
+    assert not missing_role.allowed
+    assert missing_role.reason == "role_required"
+
+    async with session_maker() as session, session.begin():
+        subject = await session.get(GatewaySubject, seed.subject_id)
+        assert subject is not None
+        subject.roles = ["member", "operator"]
+    async with session_maker() as session:
+        allowed = await check_service_access(session, configuration, seed.identity_id, "staff")
+    assert allowed.allowed
+
+    kratos_identity_transport.identities[str(seed.identity_id)]["state"] = "inactive"
+    async with session_maker() as session:
+        inactive = await check_service_access(session, configuration, seed.identity_id, "staff")
+    assert not inactive.allowed
+    assert inactive.reason == "identity_inactive"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_expired_pending_and_unresolved_subjects_are_denied_before_identity_lookup(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_settings_factory: Callable[..., Settings],
+    kratos_identity_transport: KratosIdentityTransport,
+) -> None:
+    identity_id = uuid4()
+    subject_id = uuid4()
+    email = f"pending-{identity_id.hex}@example.com"
+    async with session_maker() as session, session.begin():
+        service = GatewayService(service_id="pending-check", required_role="member", enabled=True)
+        session.add(service)
+        subject = GatewaySubject(
+            id=subject_id,
+            kratos_identity_id=identity_id,
+            invited_email=email,
+            state=GatewaySubjectState.PENDING,
+            invitation_expires_at=datetime.now(UTC) - timedelta(seconds=1),
+            roles=["member"],
+            remote_sync_status=GatewaySyncStatus.PENDING,
+        )
+        session.add(subject)
+        await session.flush()
+
+    configuration = _configuration(test_settings_factory)
+    async with session_maker() as session:
+        decision = await check_service_access(session, configuration, identity_id, "pending-check")
+    assert not decision.allowed
+    assert decision.reason == "subject_inactive"
+    assert not kratos_identity_transport.requests
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_internal_service_route_requires_private_header_and_strict_body(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_settings_factory: Callable[..., Settings],
+    kratos_identity_transport: KratosIdentityTransport,
+    gateway_policy_factory: GatewayPolicyFactory,
+) -> None:
+    seed = await gateway_policy_factory(GatewayPolicySeedOptions(service_id="api"))
+    kratos_identity_transport.add_identity(seed.identity_id, seed.email, "active", email_verified=True)
+    application = FastAPI()
+    configuration = _configuration(test_settings_factory)
+    application.state.settings = configuration
+    policy_token = configuration.gateway_policy_token
+    assert policy_token is not None
+
+    async def get_session_override() -> AsyncGenerator[AsyncSession]:
+        async with session_maker() as session:
+            yield session
+
+    application.dependency_overrides[get_session] = get_session_override
+    application.add_api_route("/_admin/internal/check-service", check_service, methods=["POST"])
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
+        spoofed = await client.post(
+            "/_admin/internal/check-service",
+            json={"subject": str(seed.identity_id), "service_id": "api"},
+            headers={"X-User-ID": str(seed.identity_id)},
+        )
+        extra = await client.post(
+            "/_admin/internal/check-service",
+            json={"subject": str(seed.identity_id), "service_id": "api", "role": "member"},
+            headers={"X-Gateway-Policy": policy_token},
+        )
+        accepted = await client.post(
+            "/_admin/internal/check-service",
+            json={"subject": str(seed.identity_id), "service_id": "api"},
+            headers={"X-Gateway-Policy": policy_token},
+        )
+
+    assert spoofed.status_code == 403
+    assert extra.status_code == 422
+    assert accepted.status_code == 200
+    assert accepted.json() == {"allowed": True}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_policy_authority_timeout_fails_closed(
+    session_maker: async_sessionmaker[AsyncSession],
+    gateway_policy_factory: GatewayPolicyFactory,
+    kratos_identity_transport: KratosIdentityTransport,
+    gateway_policy_deadlines: Callable[[float], None],
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    seed: GatewayPolicySeed = await gateway_policy_factory(GatewayPolicySeedOptions(service_id="api"))
+    kratos_identity_transport.add_identity(seed.identity_id, seed.email, "active")
+    gateway_policy_deadlines(0.01)
+
+    async def delayed(*_args: object) -> KratosIdentityEvidence:
+        await asyncio.sleep(0.05)
+        return KratosIdentityEvidence(seed.identity_id, True, seed.email, True, True)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(gateway_policy, "get_identity_evidence", delayed)
+        async with session_maker() as session:
+            decision = await check_service_access(
+                session, _configuration(test_settings_factory), seed.identity_id, "api"
+            )
+    assert not decision.allowed
+    assert decision.reason == "authority_unavailable"
