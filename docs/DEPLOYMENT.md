@@ -232,6 +232,9 @@ services:
       - AUTH_PROVIDER_TYPE=${AUTH_PROVIDER_TYPE}
       - AUTH_PROVIDER_URL=${AUTH_PROVIDER_URL}
       - AUTH_PROVIDER_ISSUER=${AUTH_PROVIDER_ISSUER}
+      - AUTH_PROVIDER_AUDIENCE
+      - KEYCLOAK_CLIENT_ID
+      - KEYCLOAK_CLIENT_SECRET
 <!-- COPIER:PROFILE-INTEGRATION-END -->
       - JWT_PUBLIC_KEY=${JWT_PUBLIC_KEY}
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS}
@@ -254,6 +257,10 @@ services:
           cpus: '0.5'
           memory: 512M
 ```
+
+Leave unused provider variables unset. Set `KEYCLOAK_CLIENT_ID` and
+`KEYCLOAK_CLIENT_SECRET` together from deployment configuration when using
+Keycloak.
 
 ### 3. Deploy
 

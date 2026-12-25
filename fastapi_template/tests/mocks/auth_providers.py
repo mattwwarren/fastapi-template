@@ -26,20 +26,17 @@ Usage:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
-
-from fastapi_template.core.config import Settings
+from pydantic import SecretStr
 
 
 @pytest.fixture
-def mock_ory_provider(
-    _test_settings_factory: Callable[..., Settings],
-) -> Generator[dict[str, Any]]:
+def mock_ory_provider() -> Generator[dict[str, Any]]:
     """Mock Ory authentication provider.
 
     Patches Ory endpoint to return valid tokens without network requests.
@@ -83,13 +80,15 @@ def mock_ory_provider(
     with patch("fastapi_template.core.auth.settings") as mock_settings:
         mock_settings.auth_provider_type = "ory"
         mock_settings.auth_provider_url = "https://test-ory.example.com"
+        mock_settings.auth_provider_audience = None
+        mock_settings.jwt_public_key = None
+        mock_settings.keycloak_client_id = None
+        mock_settings.keycloak_client_secret = None
         yield fixture_data
 
 
 @pytest.fixture
-def mock_auth0_provider(
-    _test_settings_factory: Callable[..., Settings],
-) -> Generator[dict[str, Any]]:
+def mock_auth0_provider() -> Generator[dict[str, Any]]:
     """Mock Auth0 authentication provider.
 
     Patches Auth0 endpoints to return valid tokens without Auth0 credentials.
@@ -136,13 +135,15 @@ def mock_auth0_provider(
     with patch("fastapi_template.core.auth.settings") as mock_settings:
         mock_settings.auth_provider_type = "auth0"
         mock_settings.auth_provider_url = "https://test.auth0.com"
+        mock_settings.auth_provider_audience = None
+        mock_settings.jwt_public_key = None
+        mock_settings.keycloak_client_id = None
+        mock_settings.keycloak_client_secret = None
         yield fixture_data
 
 
 @pytest.fixture
-def mock_keycloak_provider(
-    _test_settings_factory: Callable[..., Settings],
-) -> Generator[dict[str, Any]]:
+def mock_keycloak_provider() -> Generator[dict[str, Any]]:
     """Mock Keycloak authentication provider.
 
     Patches Keycloak endpoints for token validation without Keycloak server.
@@ -182,13 +183,15 @@ def mock_keycloak_provider(
     with patch("fastapi_template.core.auth.settings") as mock_settings:
         mock_settings.auth_provider_type = "keycloak"
         mock_settings.auth_provider_url = provider_url
+        mock_settings.auth_provider_audience = None
+        mock_settings.jwt_public_key = None
+        mock_settings.keycloak_client_id = "unit-test-client"
+        mock_settings.keycloak_client_secret = SecretStr("unit-test-secret")
         yield fixture_data
 
 
 @pytest.fixture
-def mock_cognito_provider(
-    _test_settings_factory: Callable[..., Settings],
-) -> Generator[dict[str, Any]]:
+def mock_cognito_provider() -> Generator[dict[str, Any]]:
     """Mock AWS Cognito authentication provider.
 
     Patches Cognito endpoints for testing without AWS credentials.
@@ -223,4 +226,8 @@ def mock_cognito_provider(
     with patch("fastapi_template.core.auth.settings") as mock_settings:
         mock_settings.auth_provider_type = "cognito"
         mock_settings.auth_provider_url = provider_url
+        mock_settings.auth_provider_audience = None
+        mock_settings.jwt_public_key = None
+        mock_settings.keycloak_client_id = None
+        mock_settings.keycloak_client_secret = None
         yield fixture_data
