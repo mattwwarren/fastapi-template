@@ -1,9 +1,9 @@
 """User CRUD endpoints and membership expansion."""
 
-from typing import Annotated, cast
+from typing import cast
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fastapi_pagination import Page, create_page
 from fastapi_pagination.ext.sqlalchemy import apaginate
 from sqlalchemy import text
@@ -197,11 +197,10 @@ async def delete_user_endpoint(
 
 @router.get("/debug/headers")
 async def debug_headers(
-    x_user_id: Annotated[str | None, Header()] = None,
-    x_email: Annotated[str | None, Header()] = None,
+    current_user: CurrentUserFromHeaders,
 ) -> dict[str, str | None]:
     """Debug endpoint to verify Oathkeeper headers."""
     return {
-        "x_user_id": x_user_id,
-        "x_email": x_email,
+        "x_user_id": current_user.subject,
+        "x_email": current_user.email,
     }

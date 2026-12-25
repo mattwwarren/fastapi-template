@@ -398,33 +398,33 @@ class TestSQLInjectionAdvanced:
             },
         )
 
-        if create_response.status_code == HTTPStatus.CREATED:
-            user_id = create_response.json()["id"]
+        assert create_response.status_code == HTTPStatus.CREATED
+        user_id = create_response.json()["id"]
 
-            membership_response = await client.post(
-                "/memberships",
-                json={
-                    "user_id": user_id,
-                    "organization_id": client.headers["X-Selected-Org"],
-                },
-            )
-            assert membership_response.status_code == HTTPStatus.CREATED
+        membership_response = await client.post(
+            "/memberships",
+            json={
+                "user_id": user_id,
+                "organization_id": client.headers["X-Selected-Org"],
+            },
+        )
+        assert membership_response.status_code == HTTPStatus.CREATED
 
-            # Second, retrieve the user (this could trigger second-order injection)
-            get_response = await client.get(f"/users/{user_id}")
-            assert get_response.status_code == HTTPStatus.OK
-            retrieved_user = get_response.json()
-            # Payload should be returned as literal string
-            assert retrieved_user["name"] == payload
+        # Second, retrieve the user (this could trigger second-order injection)
+        get_response = await client.get(f"/users/{user_id}")
+        assert get_response.status_code == HTTPStatus.OK
+        retrieved_user = get_response.json()
+        # Payload should be returned as literal string
+        assert retrieved_user["name"] == payload
 
-            # Third, list users (aggregate query that includes this user)
-            list_response = await client.get("/users")
-            assert list_response.status_code == HTTPStatus.OK
-            # Response should be valid JSON, not a database error
-            data = list_response.json()
-            assert "items" in data
-            assert isinstance(data["items"], list)
-            assert user_id in {item["id"] for item in data["items"]}
+        # Third, list users (aggregate query that includes this user)
+        list_response = await client.get("/users")
+        assert list_response.status_code == HTTPStatus.OK
+        # Response should be valid JSON, not a database error
+        data = list_response.json()
+        assert "items" in data
+        assert isinstance(data["items"], list)
+        assert user_id in {item["id"] for item in data["items"]}
 
 
 # COPIER:PROFILE-INTEGRATION-END
