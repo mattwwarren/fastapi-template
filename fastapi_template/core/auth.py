@@ -68,6 +68,7 @@ LOGGER = logging.getLogger(__name__)
 # Constants
 AUTHORIZATION_HEADER = "Authorization"
 BEARER_PREFIX = "Bearer "
+TRUSTED_HEADER_SOURCE = "trusted_headers"
 TOKEN_EXPIRY_LEEWAY_SECONDS = 10
 SUCCESSFUL_HTTP_STATUS = 200
 JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour cache for JWKS
@@ -191,6 +192,22 @@ def _auth_logging_context() -> dict[str, str | None]:
     """Keep verification records to request correlation, without ambient identity."""
     request_id = get_logging_context().get("request_id")
     return {"request_id": request_id} if request_id is not None else {}
+
+
+def _log_access_refusal(
+    reason: str,
+    *,
+    auth_source: str,
+    user_id: UUID | None = None,
+    organization_id: UUID | None = None,
+) -> None:
+    """Record an identity or membership refusal without external identity values."""
+    details: dict[str, str | None] = {**_auth_logging_context(), "reason": reason, "auth_source": auth_source}
+    if user_id is not None:
+        details["user_id"] = str(user_id)
+    if organization_id is not None:
+        details["organization_id"] = str(organization_id)
+    LOGGER.warning("access_refused", extra=details)
 
 
 async def _verify_token_local(token: str, configuration: Settings | None = None) -> dict[str, Any] | None:
@@ -1074,8 +1091,9 @@ async def _resolve_middleware_identity(
         else:
             user_id = await resolver.resolve_provider(session, identity.issuer, identity.subject)
         if user_id is None:
+            _log_access_refusal("unknown_identity", auth_source=identity.auth_source)
             msg = "Unknown user identity"
-            raise TokenValidationError(msg)
+            raise TokenValidationError(msg, reason="unknown_identity")
 
         current_user = CurrentUser(
             id=user_id,
@@ -1087,6 +1105,12 @@ async def _resolve_middleware_identity(
         if current_user.organization_id is not None:
             role = await resolver.membership_role(session, user_id, current_user.organization_id)
             if role is None:
+                _log_access_refusal(
+                    "not_member",
+                    auth_source=identity.auth_source,
+                    user_id=user_id,
+                    organization_id=current_user.organization_id,
+                )
                 return None
             await _record_organization_selection(
                 request,
@@ -1198,12 +1222,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     content={"detail": "User does not have access to this organization"},
                 )
         except TokenValidationError as err:
-            context = _auth_logging_context()
-            if gateway_mode:
-                context["validation_reason"] = "invalid_principal"
-            else:
-                context["error"] = str(err)
-            LOGGER.warning("token_validation_failed", extra=context)
+            # An unmapped identity is already recorded where it was resolved.
+            if err.reason != "unknown_identity":
+                context = _auth_logging_context()
+                if gateway_mode:
+                    context["validation_reason"] = "invalid_principal"
+                else:
+                    context["error"] = str(err)
+                LOGGER.warning("token_validation_failed", extra=context)
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={"detail": str(err)},
@@ -1368,6 +1394,12 @@ async def get_user_from_headers(
         and getattr(request.state, "identity_namespace", None) == "kratos"
         and middleware_user.subject != str(subject_id)
     ):
+        _log_access_refusal(
+            "identity_mismatch",
+            auth_source=TRUSTED_HEADER_SOURCE,
+            user_id=middleware_user.id,
+            organization_id=middleware_user.organization_id,
+        )
         msg = "Authentication identities do not resolve to the same user"
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
     resolver = getattr(request.state, "identity_resolver", None)
@@ -1376,21 +1408,40 @@ async def get_user_from_headers(
         request.state.identity_resolver = resolver
     user_id = await resolver.resolve_kratos(session, str(subject_id), issuer)
     if user_id is None:
+        _log_access_refusal("unknown_identity", auth_source=TRUSTED_HEADER_SOURCE)
         msg = "Unknown user identity"
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
 
     if middleware_user is not None and middleware_user.id != user_id:
+        _log_access_refusal(
+            "identity_mismatch",
+            auth_source=TRUSTED_HEADER_SOURCE,
+            user_id=middleware_user.id,
+            organization_id=middleware_user.organization_id,
+        )
         msg = "Authentication identities do not resolve to the same user"
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
 
     middleware_org = middleware_user.organization_id if middleware_user is not None else None
     if selected_org_id is not None and middleware_org is not None and selected_org_id != middleware_org:
+        _log_access_refusal(
+            "conflicting_org",
+            auth_source=TRUSTED_HEADER_SOURCE,
+            user_id=user_id,
+            organization_id=selected_org_id,
+        )
         msg = "Conflicting organization selections"
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
     organization_id = selected_org_id or middleware_org
     if organization_id is not None:
         role = await resolver.membership_role(session, user_id, organization_id)
         if role is None:
+            _log_access_refusal(
+                "not_member",
+                auth_source=TRUSTED_HEADER_SOURCE,
+                user_id=user_id,
+                organization_id=organization_id,
+            )
             msg = "User is not a member of the selected organization"
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
         source = (

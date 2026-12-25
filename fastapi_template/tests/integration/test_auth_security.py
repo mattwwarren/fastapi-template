@@ -1150,6 +1150,23 @@ class TestGatewayJWTValidation:
                 nonmember_response = await http.get("/principal", headers={"Authorization": "Bearer direct-token"})
         assert nonmember_response.status_code == HTTPStatus.FORBIDDEN
         assert _selection_events(caplog) == []
+        assert _refusals(caplog) == [
+            {
+                "reason": "not_member",
+                "auth_source": str(AuthProviderType.ORY),
+                "user_id": str(user.id),
+                "organization_id": nonmember_claims["org_id"],
+            }
+        ]
+
+        caplog.clear()
+        unmapped_claims = {**claims, "sub": "unmapped-direct-subject"}
+        with patch.object(auth_module, "verify_token", new=AsyncMock(return_value=unmapped_claims)):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+                unmapped_response = await http.get("/principal", headers={"Authorization": "Bearer direct-token"})
+        assert unmapped_response.status_code == HTTPStatus.UNAUTHORIZED
+        assert _refusals(caplog) == [{"reason": "unknown_identity", "auth_source": str(AuthProviderType.ORY)}]
+        assert not [record for record in caplog.records if record.message == "token_validation_failed"]
 
     @pytest.mark.asyncio
     async def test_header_dependency_resolves_kratos_identity_before_membership(
@@ -1325,6 +1342,14 @@ def _selection_events(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecor
     return [record for record in caplog.records if record.message == "organization_selected"]
 
 
+def _refusals(caplog: pytest.LogCaptureFixture) -> list[dict[str, str | None]]:
+    """Return the identifying fields of each refusal record, checking its level."""
+    records = [record for record in caplog.records if record.message == "access_refused"]
+    assert all(record.levelno == logging.WARNING for record in records)
+    keys = ("reason", "auth_source", "user_id", "organization_id", "subject", "issuer", "email", "token", "error")
+    return [{key: record.__dict__[key] for key in keys if key in record.__dict__} for record in records]
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_optional_header_dependency_preserves_strict_credentials(
@@ -1485,6 +1510,7 @@ async def test_optional_header_dependency_reuses_membership_and_audit_path(
         )
         assert unknown.status_code == HTTPStatus.UNAUTHORIZED
         assert _selection_events(caplog) == []
+        assert _refusals(caplog) == [{"reason": "unknown_identity", "auth_source": "trusted_headers"}]
 
         caplog.clear()
         other_tenant = await http.get(
@@ -1493,6 +1519,14 @@ async def test_optional_header_dependency_reuses_membership_and_audit_path(
         )
         assert other_tenant.status_code == HTTPStatus.FORBIDDEN
         assert _selection_events(caplog) == []
+        assert _refusals(caplog) == [
+            {
+                "reason": "not_member",
+                "auth_source": "trusted_headers",
+                "user_id": str(first_user.id),
+                "organization_id": str(second_org.id),
+            }
+        ]
 
 
 @pytest.mark.integration
@@ -1628,12 +1662,21 @@ async def test_combined_direct_and_kratos_paths_share_request_resolver_and_selec
     assert getattr(selections[0], "user_id", None) == str(user.id)
 
     caplog.clear()
-    conflicting_headers = {**headers, "X-Selected-Org": str(uuid4())}
+    other_organization = str(uuid4())
+    conflicting_headers = {**headers, "X-Selected-Org": other_organization}
     with patch.object(auth_module, "verify_token", new=AsyncMock(return_value=claims)):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
             conflict = await http.get("/combined", headers=conflicting_headers)
     assert conflict.status_code == HTTPStatus.FORBIDDEN
     assert handled == ["combined"]
+    assert _refusals(caplog) == [
+        {
+            "reason": "conflicting_org",
+            "auth_source": "trusted_headers",
+            "user_id": str(user.id),
+            "organization_id": other_organization,
+        }
+    ]
 
 
 @pytest.mark.integration
@@ -1722,6 +1765,26 @@ def _middleware_app(session_maker: async_sessionmaker[AsyncSession]) -> tuple[Fa
 async def _get_protected(middleware_app: FastAPI, token: str) -> Response:
     async with AsyncClient(transport=ASGITransport(app=middleware_app), base_url="http://test") as http:
         return await http.get("/protected", headers={"Authorization": f"Bearer {token}"})
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_unmapped_gateway_identity_is_recorded_as_unknown_identity(
+    session_maker: async_sessionmaker[AsyncSession],
+    gateway_signer: GatewayTokenSigner,
+    mock_http_client_factory: MockHTTPClientFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    middleware_app, handled = _middleware_app(session_maker)
+    mock_client = mock_http_client_factory(get_response=gateway_signer.public_jwks)
+    token = gateway_signer.sign(subject=uuid4(), claims={"email": VALID_USER_EMAIL})
+
+    with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+        response = await _get_protected(middleware_app, token)
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert handled == []
+    assert _refusals(caplog) == [{"reason": "unknown_identity", "auth_source": "gateway"}]
 
 
 @pytest.mark.integration

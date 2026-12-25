@@ -182,6 +182,14 @@ the deployed identity and membership checks; otherwise disable affected access,
 disconnect sockets, and verify authorization before restoring traffic. Schema
 downgrade drops provider links and loses that mapping data.
 
+Also check direct-provider tokens before rollout. An `org_id` or
+`organization_id` claim must be absent or hold an application Organization
+UUID, and both must agree when both are present. Any other value now fails
+authentication: HTTP 401, or a refused Socket.IO connection. Auth0
+Organizations issues `org_id` values such as `org_...`, which are rejected;
+stop sending that claim or map it to the application Organization UUID in the
+provider before deploying.
+
 ## Test Configuration
 
 Test mocks are available for each auth provider:

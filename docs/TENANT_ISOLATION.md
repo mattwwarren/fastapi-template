@@ -554,6 +554,13 @@ async def test_middleware_prevents_cross_tenant_access(client: AsyncClient):
    rollback build must preserve the deployed identity and membership checks.
    If it cannot, disable affected HTTP and socket access, disconnect sockets,
    and verify authorization before restoring traffic.
+6. Before deploying, check direct-provider tokens. An `org_id` or
+   `organization_id` claim must be absent or hold an application Organization
+   UUID, and both must agree when both are present. Any other value now fails
+   authentication: HTTP 401, or a refused Socket.IO connection. Auth0
+   Organizations issues `org_id` values such as `org_...`, which are rejected;
+   stop sending that claim or map it to the application Organization UUID in
+   the provider.
 
 Downgrading the provider identity table removes its rows and loses direct
 provider mappings. Do not downgrade while any deployed version relies on those
