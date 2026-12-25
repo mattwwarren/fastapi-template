@@ -30,7 +30,7 @@ The health router uses the shared database session dependency:
 
 ```python
 async def health(session: SessionDep) -> dict[str, str]:
-    return {"status": "healthy"}
+    return {"status": "ok"}
 ```
 
 - `SessionDep` - async database session (from `db/session.py`)
@@ -47,6 +47,17 @@ Use `TenantDep` on demo routes that read tenant-scoped resources.
 ```python
 async def read_current_user(current_user: CurrentUserFromHeaders) -> CurrentUser:
     return current_user
+```
+
+The user list endpoint combines authentication with pagination:
+
+```python
+@router.get("", response_model=Page[UserRead])
+async def list_users_endpoint(
+    session: SessionDep,
+    params: ParamsDep,
+    current_user: CurrentUserFromHeaders,
+) -> Page[UserRead]:
 ```
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 
