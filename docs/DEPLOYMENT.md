@@ -274,6 +274,16 @@ To roll back, restore the previous application image, Oathkeeper configuration,
 access rules and audience together, never one of them alone. The added tables
 can stay; leave the migrations applied.
 
+Do not run the previous image's migration step. It does not contain the
+``157a00000001`` and ``157a00000002`` revisions, so ``alembic upgrade head``
+fails with ``Can't locate revision identified by '157a00000002'``, and an
+application that waits for that step does not start. In Kubernetes, leave out
+the migration Job or init container. With Compose, keep Postgres and Kratos
+running and start only the previous application and gateway, without their
+dependencies, using the previous release's launch command:
+``up --detach --no-deps fastapi-template oathkeeper``. Do not try to downgrade
+with the previous image either; it cannot resolve the newer revision.
+
 ``adopt`` enrolls exactly the identity you name and makes it active at once.
 It refuses an identity that is inactive, has no verified email address or no
 password hash, or whose identity or address already has a gateway subject. It
