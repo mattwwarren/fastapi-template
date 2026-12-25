@@ -431,6 +431,21 @@ def _assert_neutral_constraint(destination: Path, profile: str) -> None:
         assert "app_user" not in models, f"{profile}: test_project/models/CLAUDE.md: app_user"
 
 
+def _assert_quickstart_services_step(destination: Path, profile: str) -> None:
+    """Check that only profiles shipping services are told to write them."""
+    quickstart = (destination / "QUICKSTART.md").read_text(encoding="utf-8")
+    term = "test_project/services/"
+    assert (term in quickstart) is (profile in DEMO_PROFILES), f"{profile}: QUICKSTART.md: {term}"
+
+
+def _assert_quickstart_metrics_spacing(destination: Path, profile: str) -> None:
+    """Check that the latency note is its own paragraph, with a single blank line before it."""
+    quickstart = (destination / "QUICKSTART.md").read_text(encoding="utf-8")
+    blank_lines = re.search(r"\n(\n*)HTTP request latency", quickstart)
+    assert blank_lines, f"{profile}: QUICKSTART.md: HTTP request latency"
+    assert len(blank_lines[1]) == 1, f"{profile}: QUICKSTART.md: {len(blank_lines[1])} blank lines before latency"
+
+
 def _assert_profile_documentation(destination: Path, profile: str) -> None:
     """Check conditional package references and retained rendered guidance."""
     api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
@@ -499,6 +514,8 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_minimal_api_sections(destination, profile)
     _assert_tenant_scoped_pagination(destination, profile)
     _assert_neutral_constraint(destination, profile)
+    _assert_quickstart_services_step(destination, profile)
+    _assert_quickstart_metrics_spacing(destination, profile)
 
     rendered_docs = (
         "CLAUDE.md",

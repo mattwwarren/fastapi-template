@@ -218,6 +218,7 @@ Demo profiles also register:
 - Uploaded file size in bytes: `document_upload_size_bytes`
 - Database query duration in seconds: `database_query_duration_seconds`
 <!-- COPIER:PROFILE-DEMO-END -->
+
 HTTP request latency requires optional OpenTelemetry instrumentation; it is not
 registered by the default application metrics.
 
@@ -463,6 +464,11 @@ Your FastAPI application is ready. Start building!
 
 1. Create your first endpoint in `fastapi_template/api/`
 2. Add your data models in `fastapi_template/models/`
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 3. Implement business logic in `fastapi_template/services/`
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+3. Keep business logic in its own modules, outside the route handlers
+<!-- COPIER:PROFILE-MINIMAL-END -->
 4. Write tests in `fastapi_template/tests/`
 5. Deploy with confidence knowing tests pass and code is clean
