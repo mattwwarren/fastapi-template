@@ -638,11 +638,12 @@ links.
 3. **Add TenantDep to all endpoints** that access tenant-scoped data
 
 4. **Update service layer** to use `add_tenant_filter()`
-
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
 5. **Enable middleware** in main.py
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
 5. **Keep shared mode on** with `PUBLIC_SINGLE_TENANT=true`
 <!-- COPIER:PROFILE-STANDALONE-END -->
 

@@ -332,8 +332,8 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
   queries (batch functions for lists), not ORM eager-loading.
 
 ## Cross-cutting subsystems
-
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
+
 - **Observability** — ECS JSON logging configured solely by
   `core/logging.yaml`; ContextVar-based request context; Prometheus metrics
   as a mounted ASGI app at `/metrics` with custom business metrics
@@ -342,6 +342,7 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
   ship in `k8s/` / `docs/`.
 <!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+
 - **Observability** — ECS JSON logging configured solely by
   `core/logging.yaml`; ContextVar-based request context; Prometheus metrics
   as a mounted ASGI app at `/metrics` with no business metrics, designed to
@@ -602,14 +603,16 @@ infrastructure**, not mocks of our own code:
 ## Invariants (the short list)
 
 See also §7 Principles and §8 Anti-patterns below for the reasoning behind these invariants and additional guidance not captured as hard rules.
-
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
 1. Async-only, end to end — API, DB (psycopg 3, async), HTTP client, cache.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
 1. Async-only, end to end — API, DB (psycopg 3, async), cache.
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+
 1. Async-only, end to end — API, DB (psycopg 3, async).
 <!-- COPIER:PROFILE-MINIMAL-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->

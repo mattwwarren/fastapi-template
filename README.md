@@ -429,12 +429,13 @@ ordering by `created_at`.
 - `/metrics` exports Prometheus metrics (intended for internal networking only).
 
 ## Tests
-
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
+
 Tests use `pytest-docker` to launch Postgres (`tests/docker-compose.yml`) and
 `pytest-alembic` to ensure schema drift is caught.
 <!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+
 Tests use `pytest-docker` to launch Postgres (`tests/docker-compose.yml`).
 <!-- COPIER:PROFILE-MINIMAL-END -->
 

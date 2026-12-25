@@ -1,9 +1,10 @@
 # Testing External Services
-
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
 Guide for testing code that integrates with external services (auth providers, cloud storage, payment processors, etc.) without requiring live credentials or active infrastructure.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
 Guide for testing code that integrates with external services (cloud storage, payment processors, etc.) without requiring live credentials or active infrastructure.
 <!-- COPIER:PROFILE-STANDALONE-END -->
 
