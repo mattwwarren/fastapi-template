@@ -999,6 +999,36 @@ def test_grafana_dashboard_matches_exported_metrics() -> None:
         )
 
 
+def _assert_profile_compose_provider_environment(destination: Path, profile: str) -> None:
+    deployment_doc = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    compose_example = re.search(
+        r"### 2\. Create docker-compose\.prod\.yml\s+```yaml\s+(.*?)\s+```",
+        deployment_doc,
+        re.DOTALL,
+    )
+    assert compose_example is not None
+    compose = yaml.safe_load(compose_example.group(1))
+    assert isinstance(compose, dict)
+    services = cast(dict[str, object], compose["services"])
+    api = cast(dict[str, object], services["api"])
+    environment = cast(list[object], api["environment"])
+    provider_variables = (
+        "AUTH_PROVIDER_AUDIENCE",
+        "KEYCLOAK_CLIENT_ID",
+        "KEYCLOAK_CLIENT_SECRET",
+    )
+    keys = [str(entry).split("=", 1)[0] for entry in environment]
+    if profile in INTEGRATION_PROFILES:
+        for variable in provider_variables:
+            assert keys.count(variable) == 1
+            assert variable in environment
+    else:
+        for variable in provider_variables:
+            assert variable not in keys
+        for variable in ("KEYCLOAK_CLIENT_ID", "KEYCLOAK_CLIENT_SECRET"):
+            assert variable not in deployment_doc
+
+
 @pytest.mark.parametrize("profile", PROFILES)
 def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     profile: str,
@@ -1045,6 +1075,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_support_files(destination, profile)
     _assert_profile_dependencies(destination, profile)
     _assert_profile_dotenv_sections(destination, profile)
+    _assert_profile_compose_provider_environment(destination, profile)
     _assert_profile_gateway_trust(destination, profile)
     _assert_profile_runtime_source(package, profile)
     _assert_profile_postgres_references(destination, profile)
