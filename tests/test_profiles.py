@@ -527,6 +527,15 @@ def _assert_configuration_reference(destination: Path, profile: str) -> None:
     assert LEGACY_DELETION_RST in text, f"{where}: legacy selection warning"
     for term in ("Updating from Template", "<../GETTING-STARTED.md#updating-from-template>"):
         assert term in text, f"{where}: {term}"
+    # Only the integration profiles ship provider sign-in and a gateway token verifier.
+    for term in (
+        "Authentication Settings",
+        "OATHKEEPER_JWKS_URL",
+        "OATHKEEPER_ISSUER",
+        "OATHKEEPER_AUDIENCE",
+        "gateway JWT verification",
+    ):
+        assert (term in text) is (profile in INTEGRATION_PROFILES), f"{where}: {term}"
 
 
 def _assert_profile_documentation(destination: Path, profile: str) -> None:
@@ -599,7 +608,6 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     assert "debug: bool = False" not in getting_started, f"{profile}: GETTING-STARTED.md: debug: bool = False"
     _assert_project_tree(destination / "test_project", profile, project_tree)
     _assert_guide_example_names(destination / "test_project", profile)
-    _assert_configuration_reference(destination, profile)
     _assert_offload_guidance(destination, profile)
     _assert_minimal_api_sections(destination, profile)
     _assert_tenant_scoped_pagination(destination, profile)
@@ -1906,6 +1914,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_readme_claims(destination, profile)
     _assert_schema_and_test_claims(destination, profile)
     _assert_profile_documentation(destination, profile)
+    _assert_configuration_reference(destination, profile)
     _assert_profile_production_guidance(destination, profile)
     _assert_gateway_identity_header_guidance(destination, profile)
     _assert_ory_cors_guidance(destination, profile)

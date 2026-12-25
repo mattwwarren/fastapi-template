@@ -87,9 +87,9 @@ for local development.
 
    .. COPIER:PROFILE-DEMO-BEGIN
 
-   .. rubric:: Authentication Settings
-
    .. COPIER:PROFILE-INTEGRATION-BEGIN
+
+   .. rubric:: Authentication Settings
 
    - ``AUTH_PROVIDER_TYPE`` - Auth provider (``none``, ``ory``, ``auth0``, ``keycloak``, ``cognito``)
    - ``AUTH_PROVIDER_URL`` - Provider base URL or Keycloak realm URL
@@ -106,16 +106,12 @@ for local development.
    ``JWT_PUBLIC_KEY`` or Cognito JWKS; JWT rejection is final and cannot fall
    through to provider introspection.
 
-   .. COPIER:PROFILE-INTEGRATION-END
-
    - ``OATHKEEPER_JWKS_URL`` - Public JWKS endpoint for gateway-signed JWTs
    - ``OATHKEEPER_ISSUER`` - Expected issuer for gateway JWTs
    - ``OATHKEEPER_AUDIENCE`` - Expected audience for gateway JWTs
 
    Configure all three Oathkeeper settings together. They enable gateway JWT
    verification.
-
-   .. COPIER:PROFILE-INTEGRATION-BEGIN
 
    ``OATHKEEPER_AUDIENCE`` is separate from ``AUTH_PROVIDER_AUDIENCE`` and
    applies only to gateway-signed tokens.
