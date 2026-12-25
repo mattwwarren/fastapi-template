@@ -180,15 +180,29 @@ protected store:
 ```
 
 When an operator leaves, or a login may be compromised, revoke its group
-membership and disable the login:
+membership, disable the login and end its open sessions:
 
 ```sql
 REVOKE gateway_policy_operators FROM gateway_op_<32_lowercase_uuid_hex>;
 ALTER ROLE gateway_op_<32_lowercase_uuid_hex> NOLOGIN;
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+  WHERE usename = 'gateway_op_<32_lowercase_uuid_hex>';
 ```
 
-Membership is checked in every transaction, so the next command from that login
-is refused. Do not drop and recreate the name or give it to another person:
+The CLI checks membership in every transaction, so its next command from that
+login is refused. That check does not limit direct SQL: the login holds its own
+table grants, and ``NOLOGIN`` blocks only new connections, so the open sessions
+must be ended. If the login may be compromised, also revoke those grants, then
+review the ``gateway_subject``, ``gateway_service``, ``gateway_deny``,
+``gateway_remote_intent`` and ``app_user`` rows, because changes made with
+direct SQL have no audit row:
+
+```sql
+REVOKE ALL ON ALL TABLES IN SCHEMA public
+  FROM gateway_op_<32_lowercase_uuid_hex>;
+```
+
+Do not drop and recreate the name or give it to another person:
 audit rows identify the operator by it. Work that operator started keeps them
 as ``initiated_by``; another operator can ``retry`` or ``reconcile`` it.
 
