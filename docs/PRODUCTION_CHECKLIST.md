@@ -160,8 +160,8 @@ Pre-deployment verification checklist for fastapi_template. Complete all items b
 
 ### Test Suite
 
-- [ ] **All tests passing**: `pytest` reports 100% pass rate
-- [ ] **Coverage acceptable**: Minimum 80% code coverage
+- [ ] **All tests passing**: `uv run pytest` exits successfully
+- [ ] **Coverage acceptable**: Minimum 90% code coverage on the full test run
 - [ ] **Security tests pass**: All security-specific tests green
 
 ### Load Testing
@@ -188,10 +188,10 @@ uv run ruff check .              # Expected: 0 violations
 uv run mypy .                    # Expected: 0 errors; pyproject.toml enables strict mode
 
 # Test suite
-uv run pytest -v                 # Expected: 152/152 passing
+uv run pytest                    # Full suite; enforces the 90% coverage floor
 
-# Security tests specifically
-uv run pytest -v -k "security or sql_injection or xss or auth"
+# Focused security check; this subset does not measure project-wide coverage
+uv run pytest -v -k "security or sql_injection or xss or auth" --no-cov
 
 # Configuration validation
 python -c "from fastapi_template.core.config import settings; print(settings.validate())"
