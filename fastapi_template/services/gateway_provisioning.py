@@ -1342,7 +1342,7 @@ async def _claim_remote_intent(
             raise GatewayOperationRejected(msg)
         intent, subject = locked
         if intent.status == GatewayIntentStatus.COMPLETED:
-            return {"status": "completed", "intent_id": str(intent_id)}
+            return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(intent_id)}
         if intent.status in {GatewayIntentStatus.FAILED, GatewayIntentStatus.SUPERSEDED}:
             msg = "gateway intent is not dispatchable"
             raise GatewayOperationRejected(msg)
@@ -1371,7 +1371,7 @@ async def _claim_remote_intent(
                     intended_state=intent.intended_remote_state,
                 ),
             )
-            return {"status": "uncertain", "intent_id": str(intent_id)}
+            return {"status": GatewayIntentStatus.UNCERTAIN, "intent_id": str(intent_id)}
         if intent.status == GatewayIntentStatus.UNCERTAIN:
             msg = "uncertain remote attempt requires reconciliation"
             raise GatewayOperationRejected(msg)
@@ -1400,7 +1400,7 @@ async def _claim_remote_intent(
                     intended_state=intent.intended_remote_state,
                 ),
             )
-            return {"status": "superseded", "intent_id": str(intent_id)}
+            return {"status": GatewayIntentStatus.SUPERSEDED, "intent_id": str(intent_id)}
         await _require_prerequisites(session, intent)
         attempt_id = uuid4()
         intent.status = GatewayIntentStatus.IN_FLIGHT
@@ -1564,7 +1564,7 @@ async def _record_late_result(
             intended_state=intent.intended_remote_state,
         ),
     )
-    outcome = {"status": "uncertain", "intent_id": str(attempt.intent_id)}
+    outcome = {"status": GatewayIntentStatus.UNCERTAIN, "intent_id": str(attempt.intent_id)}
     if attempt.step == GatewayIntentStep.SET_IDENTITY_STATE:
         corrections = await _correct_divergence(
             session, subject, _stale_spec(intent, actor), attempt.intended_remote_state
@@ -1654,7 +1654,7 @@ async def _record_remote_success(
         "gateway_operator_operation_completed",
         extra={"intent_id": str(attempt.intent_id), "operation": attempt.step},
     )
-    return {"status": "completed", "intent_id": str(attempt.intent_id), **result}
+    return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(attempt.intent_id), **result}
 
 
 def _stale_spec(intent: GatewayRemoteIntent, operator_id: str) -> RemoteIntentSpec:
@@ -1722,7 +1722,7 @@ async def _supersede_reconciled(
             intended_state=intent.intended_remote_state,
         ),
     )
-    outcome = {"status": "superseded", "intent_id": str(intent_id)}
+    outcome = {"status": GatewayIntentStatus.SUPERSEDED, "intent_id": str(intent_id)}
     if intent.step != GatewayIntentStep.SET_IDENTITY_STATE:
         return outcome
     observed = GatewayRemoteState.ACTIVE if observed_active else GatewayRemoteState.INACTIVE
@@ -1743,7 +1743,7 @@ async def reconcile_intent(
     """Resolve a remote state attempt from fresh Kratos evidence before retry."""
     intent, subject = await _read_intent_and_subject(session_maker, intent_id)
     if intent.status == GatewayIntentStatus.COMPLETED:
-        return {"status": "completed", "intent_id": str(intent_id)}
+        return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(intent_id)}
     if not _needs_reconciliation(intent):
         msg = "only an uncertain or abandoned remote attempt can be reconciled"
         raise GatewayOperationRejected(msg)
@@ -1799,7 +1799,7 @@ async def reconcile_intent(
             )
             if not await _has_unresolved_work(session, current_subject):
                 current_subject.remote_sync_status = GatewaySyncStatus.RESOLVED
-            return {"status": "completed", "intent_id": str(intent_id)}
+            return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(intent_id)}
         current.status = GatewayIntentStatus.PENDING
         current.safe_outcome = "remote_state_requires_current_retry"
         current_subject.remote_sync_status = GatewaySyncStatus.PENDING

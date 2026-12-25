@@ -178,7 +178,7 @@ async def _dispatch_all(
                 raise
             msg = f"{error}; intents still pending, retry in this order: {not_run}"
             raise type(error)(msg) from error
-        if result["status"] != "completed":
+        if result["status"] != GatewayIntentStatus.COMPLETED:
             # Later steps may already be superseded; report this answer, not their refusal.
             not_run = await _pending_intents(maker, intents[0].subject_id)
             return {**result, "not_run_intent_ids": not_run} if not_run else result
