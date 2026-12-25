@@ -70,12 +70,52 @@ over the values in `kratos.yaml`:
   `no-reply@example.invalid`.
 - `DSN`, `SECRETS_COOKIE` and `SECRETS_CIPHER`: from your secret manager.
 
-Kratos serves plain HTTP inside the network; terminate TLS at your ingress or
-reverse proxy. UI URLs and allowed origins come from the `cors_origins` answer.
-The Oathkeeper config and rules address `kratos:4433` and
-`fastapi-template:8000`, which are Compose service names: edit those ConfigMap
-values to match your Services. Mount the private JWKS from a secret at
+Kratos serves plain HTTP inside the network; terminate browser-facing TLS at
+your ingress or reverse proxy. UI URLs and allowed origins come from the
+`cors_origins` answer. For a deployment, edit the ConfigMap data before running
+`./scripts/prepare-kratos.sh` without `--reference`:
+
+- In `k8s/kratos-config.yaml`, set `data.kratos.yaml.serve.public.base_url` to
+  the public Kratos HTTPS origin and `data.kratos.yaml.serve.admin.base_url` to
+  the private admin service. For example:
+  `https://identity.example.org/` and `https://kratos-admin.auth.svc:9444`.
+- In `k8s/oathkeeper-config.yaml`, set
+  `data.config.yaml.authenticators.cookie_session.config.check_session_url`
+  to the private Kratos service, retaining `/sessions/whoami`, such as
+  `http://identity.auth.svc:8443/sessions/whoami`. Set
+  `data.config.yaml.authorizers.remote_json.config.remote` to the private app
+  service and retain `/_admin/internal/check-org-membership`, such as
+  `http://api.apps.svc:8080/_admin/internal/check-org-membership`.
+- In `k8s/oathkeeper-rules.yaml`, set `data.access-rules.yaml[].upstream.url`
+  on every public and protected rule to the private app origin, such as
+  `http://api.apps.svc:8080`. The administrative deny rule has no upstream.
+- In `k8s/kratos-config.yaml`, set the registration hook at
+  `data.kratos.yaml.selfservice.flows.registration.after.password.hooks` to
+  `POST` `/_admin/webhooks/kratos/registration` on the private app service,
+  such as `https://api.apps.svc:8443/_admin/webhooks/kratos/registration`.
+- Replace the Mailpit courier with a credential-free SMTP relay URI that uses
+  TLS, for example `smtp://smtp.auth.svc:587` for STARTTLS or
+  `smtps://smtp.auth.svc:465` for implicit TLS. Keep relay credentials in the
+  runtime secret input; do not disable STARTTLS outside the local Mailpit URI.
+
+The preparation check rejects malformed URLs, unexpected callback paths,
+public/admin/metrics route coverage, and identity-header bypasses. It checks
+configuration only; it does not prove that private routes, DNS, certificates,
+or TLS work in the deployed network. Verify those from the Oathkeeper and
+Kratos network boundary. Keep the deployed Oathkeeper issuer and audience
+aligned with the FastAPI verifier, and mount the private JWKS from a secret at
 `/run/secrets/jwks.json`.
+
+For an existing Ory project, changing `CORS_ALLOWED_ORIGINS` in `.env` updates
+FastAPI where that environment is loaded and the Socket.IO fallback. It does
+not update the Kratos browser allowlist in `k8s/kratos-config.yaml`: keep
+`serve.public.cors.allowed_origins` and `selfservice.allowed_return_urls`
+aligned. When the first origin changes, also update
+`selfservice.default_browser_return_url`, the `error`, `settings`, `recovery`,
+`verification`, `login`, and `registration` `ui_url` values, and the logout
+`default_browser_return_url`. Run preparation again and roll out the updated
+Kratos ConfigMap. These destinations are separate from the isolated Compose
+reference stack; never point `scripts/test-kratos.sh` at deployed services.
 
 Before an existing deployment migration:
 

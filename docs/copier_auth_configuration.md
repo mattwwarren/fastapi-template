@@ -97,6 +97,12 @@ Socket.IO uses this allowlist unless `SOCKETIO_CORS_ORIGINS` is set. The
 [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract) documents shared ports,
 OpenAPI export order, and realtime auth and event schemas.
 
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+For existing Ory projects, the app setting updates FastAPI and the Socket.IO
+fallback, not the Kratos browser allowlist. Update Kratos origins and return
+URLs in `k8s/kratos-config.yaml` separately.
+<!-- COPIER:PROFILE-ORY-END -->
+
 ## Core Configuration
 
 The settings are defined in `fastapi_template/core/config.py`:

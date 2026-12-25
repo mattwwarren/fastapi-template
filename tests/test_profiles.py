@@ -23,7 +23,7 @@ import subprocess
 import sys
 import textwrap
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import NamedTuple, cast
 
@@ -34,6 +34,7 @@ PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
 EXPECTED_ORY_RULE_COUNT = 6
+EXPECTED_CUSTOM_ORY_RULE_COUNT = 7
 ORY_CONFIG_DIR_MODE = 0o755
 LEGACY_METADATA = {"project_name": "Test Project", "project_slug": "test_project"}
 # dotenv.example exactly as the pre-profile template (9649bfa) rendered it.
@@ -368,6 +369,48 @@ def _assert_gateway_identity_header_guidance(destination: Path, profile: str) ->
         assert ("cannot verify network topology" in normalized) is integration, relative_path
 
 
+def _assert_ory_cors_guidance(destination: Path, profile: str) -> None:
+    """Keep separate Kratos browser allowlist guidance in Ory output only."""
+    paths = (
+        "README.md",
+        "CONFIGURATION-GUIDE.md",
+        "GETTING-STARTED.md",
+        "ARCHITECTURE.md",
+        "docs/DEPLOYMENT.md",
+        "docs/configuration.rst",
+        "docs/copier_auth_configuration.md",
+    )
+    phrase = "Kratos browser allowlist"
+    rendered = {
+        relative_path: (destination / relative_path).read_text(encoding="utf-8")
+        for relative_path in paths
+        if (destination / relative_path).is_file()
+    }
+    if profile != "ory":
+        assert all(phrase not in contents for contents in rendered.values())
+        return
+    assert set(rendered) == set(paths)
+    assert all(phrase in contents for contents in rendered.values())
+    deployment = rendered["docs/DEPLOYMENT.md"]
+    required = (
+        "serve.public.base_url",
+        "serve.admin.base_url",
+        "authenticators.cookie_session.config.check_session_url",
+        "authorizers.remote_json.config.remote",
+        "access-rules.yaml",
+        "/_admin/webhooks/kratos/registration",
+        "/_admin/internal/check-org-membership",
+        "identity.auth.svc:8443/sessions/whoami",
+        "api.apps.svc:8080",
+        "issuer",
+        "audience",
+    )
+    assert all(value in deployment for value in required)
+    assert "./scripts/prepare-kratos.sh --reference" in rendered["README.md"]
+    harness = (destination / "scripts/test-kratos.sh").read_text(encoding="utf-8")
+    assert '"$PROJECT_ROOT/scripts/prepare-kratos.sh" --reference' in harness
+
+
 def _assert_profile_guide_metrics(destination: Path, profile: str) -> None:
     """Check that the guides list custom metrics only where core/metrics.py defines them."""
     demo_metrics = {
@@ -518,6 +561,12 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
     ]
     assert integration_step["env"] == {"GENERATED_TEMPLATE_EXPECTED": "1"}
 
+    (ory_stack_step,) = [
+        step for step in steps if step.get("name") == "Validate generated Ory stack and registration flows"
+    ]
+    assert ory_stack_step["if"] == "matrix.name == 'auth-ory'"
+    assert "./scripts/test-kratos.sh" in str(ory_stack_step["run"])
+
 
 TOCTREE_ENTRIES = (
     "../QUICKSTART",
@@ -600,6 +649,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_readme_endpoints(destination, profile)
     _assert_profile_readme_claims(destination, profile)
     _assert_gateway_identity_header_guidance(destination, profile)
+    _assert_ory_cors_guidance(destination, profile)
     _assert_profile_guide_metrics(destination, profile)
     _assert_profile_guide_imports(destination, profile)
     _assert_profile_summary(result, profile)
@@ -614,6 +664,7 @@ def _generated_kratos_config(destination: Path) -> dict[str, object]:
 
 
 def _assert_ory_browser_contract(destination: Path, origins: list[str]) -> None:
+    """Check Copier-rendered shipped defaults, before custom deployment edits."""
     kratos = _generated_kratos_config(destination)
     serve = cast(dict[str, object], kratos["serve"])
     public = cast(dict[str, object], serve["public"])
@@ -870,6 +921,7 @@ def test_ory_rule_comparison_matches_the_served_rule_shape() -> None:
 
 
 def _ory_prepare_project(template_path: Path, tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
+    """Render a fresh Ory project; tests/conftest.py has no shared prep fixture."""
     destination = tmp_path / "ory-prepare"
     result = copy_project(template_path, destination, profile="ory")
     assert_copy_succeeded(result, "ory")
@@ -882,14 +934,78 @@ def _ory_prepare_project(template_path: Path, tmp_path: Path) -> tuple[Path, Pat
     return destination, config_dir, _ory_runtime_env(config_dir)
 
 
-def _run_ory_prepare(destination: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _run_ory_prepare(
+    destination: Path,
+    env: dict[str, str],
+    *args: str,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [str(destination / "scripts/prepare-kratos.sh")],
+        [str(destination / "scripts/prepare-kratos.sh"), *args],
         cwd=destination,
         env=env,
         capture_output=True,
         text=True,
         check=False,
+    )
+
+
+def _edit_ory_embedded_yaml(
+    destination: Path,
+    relative_path: str,
+    data_key: str,
+    edit: Callable[[dict[str, object]], None],
+) -> None:
+    path = destination / relative_path
+    manifest = read_yaml(path)
+    data = cast(dict[str, object], manifest["data"])
+    config = yaml.safe_load(str(data[data_key]))
+    assert isinstance(config, dict)
+    typed_config = cast(dict[str, object], config)
+    edit(typed_config)
+    data[data_key] = yaml.safe_dump(typed_config, sort_keys=False)
+    path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+
+
+def _edit_ory_access_rules(destination: Path, edit: Callable[[list[object]], None]) -> None:
+    path = destination / "k8s/oathkeeper-rules.yaml"
+    manifest = read_yaml(path)
+    data = cast(dict[str, object], manifest["data"])
+    rules = yaml.safe_load(str(data["access-rules.yaml"]))
+    assert isinstance(rules, list)
+    typed_rules = cast(list[object], rules)
+    edit(typed_rules)
+    data["access-rules.yaml"] = yaml.safe_dump(typed_rules, sort_keys=False)
+    path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+
+
+def _nested_value(root: object, path: tuple[str | int, ...]) -> object:
+    value = root
+    for part in path:
+        value = cast(list[object], value)[part] if isinstance(part, int) else cast(dict[str, object], value)[part]
+    return value
+
+
+def _set_nested_value(root: dict[str, object], path: tuple[str | int, ...], value: object) -> None:
+    parent = _nested_value(root, path[:-1])
+    part = path[-1]
+    if isinstance(part, int):
+        cast(list[object], parent)[part] = value
+    else:
+        cast(dict[str, object], parent)[part] = value
+
+
+def _set_ory_embedded_value(
+    destination: Path,
+    relative_path: str,
+    data_key: str,
+    path: tuple[str | int, ...],
+    value: object,
+) -> None:
+    _edit_ory_embedded_yaml(
+        destination,
+        relative_path,
+        data_key,
+        lambda config: _set_nested_value(config, path, value),
     )
 
 
@@ -923,6 +1039,17 @@ def test_ory_preparation_is_deterministic_and_rejects_unsafe_paths(
     serve = cast(dict[str, object], kratos_config["serve"])
     public = cast(dict[str, object], serve["public"])
     assert public["base_url"] == "http://localhost:14433/"
+    assert (
+        _nested_value(kratos_config, ("selfservice", "methods", "password", "config", "haveibeenpwned_enabled"))
+        is False
+    )
+    assert (
+        _nested_value(
+            json.loads(first_artifacts["kratos.json"]),
+            ("selfservice", "methods", "password", "config", "haveibeenpwned_enabled"),
+        )
+        is False
+    )
     assert legacy_kratos_env.read_text(encoding="utf-8") == "existing kratos value stays untouched\n"
     assert legacy_app_env.read_text(encoding="utf-8") == "existing app value stays untouched\n"
     artifact_contents = b"".join(first_artifacts.values()).decode()
@@ -988,7 +1115,7 @@ def _mutate_kratos_config(destination: Path, case: str) -> None:
     path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
 
 
-def _mutate_preparation_input(destination: Path, case: str) -> None:
+def _mutate_malformed_preparation_input(destination: Path, case: str) -> None:
     if case == "invalid-yaml":
         (destination / "k8s/kratos-config.yaml").write_text("kind: ConfigMap\ndata: [", encoding="utf-8")
     elif case == "invalid-json":
@@ -1003,7 +1130,7 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         data = cast(dict[str, object], manifest["data"])
         data["access-rules.yaml"] = "- id: [invalid\n"
         path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
-    elif case == "untrusted-public-headers":
+    else:
         path = destination / "k8s/oathkeeper-rules.yaml"
         manifest = read_yaml(path)
         data = cast(dict[str, object], manifest["data"])
@@ -1013,6 +1140,200 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         public["mutators"][0]["config"]["headers"]["X-User-ID"] = "caller-value"
         data["access-rules.yaml"] = yaml.safe_dump(rules, sort_keys=False)
         path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+
+
+def _mutate_service_preparation_input(destination: Path, case: str) -> None:
+    kratos = ("k8s/kratos-config.yaml", "kratos.yaml")
+    oathkeeper = ("k8s/oathkeeper-config.yaml", "config.yaml")
+    paths = {
+        "webhook-url": (
+            kratos,
+            ("selfservice", "flows", "registration", "after", "password", "hooks", 0, "config", "url"),
+        ),
+        "webhook-method": (
+            kratos,
+            ("selfservice", "flows", "registration", "after", "password", "hooks", 0, "config", "method"),
+        ),
+        "session-url": (oathkeeper, ("authenticators", "cookie_session", "config", "check_session_url")),
+        "membership-url": (oathkeeper, ("authorizers", "remote_json", "config", "remote")),
+        "smtp-uri": (kratos, ("courier", "smtp", "connection_uri")),
+        "public-base": (kratos, ("serve", "public", "base_url")),
+        "admin-base": (kratos, ("serve", "admin", "base_url")),
+        "cookie-same-site": (kratos, ("session", "cookie", "same_site")),
+        "cookie-domain": (kratos, ("session", "cookie", "domain")),
+        "password-method": (kratos, ("selfservice", "methods", "password")),
+    }
+    edits = {
+        "wrong-webhook-path": ("webhook-url", "http://fastapi-template:8000/_admin/webhooks/kratos/other"),
+        "wrong-webhook-method": ("webhook-method", "PUT"),
+        "credentialed-webhook": (
+            "webhook-url",
+            "https://operator:do-not-print@api.apps.svc:8443/_admin/webhooks/kratos/registration",
+        ),
+        "reference-webhook": ("webhook-url", "https://api.apps.svc:8443/_admin/webhooks/kratos/registration"),
+        "wrong-session-path": ("session-url", "http://kratos:4433/sessions/other"),
+        "malformed-session-url": (
+            "session-url",
+            "https://operator:do-not-print@identity.auth.svc:8443/sessions/whoami",
+        ),
+        "invalid-session-port": ("session-url", "http://identity.auth.svc:65536/sessions/whoami"),
+        "reference-session": ("session-url", "http://identity.auth.svc:8443/sessions/whoami"),
+        "wrong-membership-path": ("membership-url", "http://fastapi-template:8000/_admin/internal/other"),
+        "reference-membership": ("membership-url", "http://api.apps.svc:8080/_admin/internal/check-org-membership"),
+        "reference-courier": ("smtp-uri", "smtp://relay.apps.svc:587"),
+        "insecure-remote-smtp": ("smtp-uri", "smtp://relay.apps.svc:25/?disable_starttls=true"),
+        "reference-public-base": ("public-base", "https://identity.example.org/"),
+        "reference-admin-base": ("admin-base", "https://kratos-admin.auth.svc:9444"),
+        "invalid-public-base": ("public-base", "http://operator:do-not-print@localhost:65536/"),
+        "strict-cookie": ("cookie-same-site", "Strict"),
+        "cookie-domain": ("cookie-domain", "example.org"),
+        "password-enabled": ("password-method", {"enabled": True, "config": {"haveibeenpwned_enabled": True}}),
+    }
+    field, value = edits[case]
+    (manifest, data_key), path = paths[field]
+    _set_ory_embedded_value(destination, manifest, data_key, path, value)
+
+
+def _edit_ory_rule_upstream(rule: dict[str, object], url: str, case: str) -> None:
+    if case in {"reference-upstream", "bad-upstream"} and "upstream" in rule:
+        cast(dict[str, object], rule["upstream"])["url"] = (
+            "http://api.apps.svc:8080" if case == "reference-upstream" else "http://bad host:8080"
+        )
+    elif case == "admin-upstream" and "_admin" in url:
+        rule["upstream"] = {"url": "http://api.apps.svc:8080"}
+
+
+def _edit_ory_rule_match(match: dict[str, object], url: str, case: str) -> None:
+    if case == "broad-public-match" and url.endswith("/health"):
+        match["url"] = "http://<[^/]+>/.*"
+    elif case == "broad-protected-match" and "users|organizations" in url:
+        match["url"] = "http://<[^/]+>/<.*>"
+    elif case in {"missing-coverage", "metrics-prefix", "overlapping-prefix"} and "users|organizations" in url:
+        suffixes = {
+            "missing-coverage": "users|organizations|memberships|documents|realtime|ws|redoc",
+            "metrics-prefix": "users|organizations|memberships|documents|realtime|ws|redoc|healthz|metrics",
+            "overlapping-prefix": "users|users|organizations|memberships|documents|realtime|ws|redoc|healthz",
+        }
+        match["url"] = f"http://<[^/]+>/<((?:{suffixes[case]})(?:/.*)?)>"
+
+
+def _edit_ory_rule_authentication(rule: dict[str, object], url: str, case: str) -> None:
+    if case == "bypassed-membership" and "users|organizations" in url:
+        cast(dict[str, object], rule["authorizer"])["handler"] = "allow"
+    elif case == "reordered-mutators" and "users|organizations" in url:
+        cast(list[object], rule["mutators"]).reverse()
+    elif case == "unsafe-protected-headers" and "users|organizations" in url:
+        header_mutator = cast(dict[str, object], cast(list[object], rule["mutators"])[1])
+        header_config = cast(dict[str, object], header_mutator["config"])
+        headers = cast(dict[str, object], header_config["headers"])
+        headers["X-Email"] = "caller-value"
+    elif case == "per-rule-override" and "users|organizations" in url:
+        cast(list[object], rule["authenticators"])[0] = {"handler": "cookie_session", "config": {}}
+
+
+def _edit_ory_access_rules_for_case(rules: list[object], case: str) -> None:
+    typed = [cast(dict[str, object], rule) for rule in rules]
+    if case == "duplicate-id":
+        typed[-1]["id"] = typed[0]["id"]
+    elif case == "blank-id":
+        typed[0]["id"] = " "
+    else:
+        for rule in typed:
+            match = cast(dict[str, object], rule["match"])
+            url = str(match["url"])
+            _edit_ory_rule_upstream(rule, url, case)
+            _edit_ory_rule_match(match, url, case)
+            _edit_ory_rule_authentication(rule, url, case)
+
+
+def _mutate_rule_preparation_input(destination: Path, case: str) -> None:
+    def edit_rules(rules: list[object]) -> None:
+        _edit_ory_access_rules_for_case(rules, case)
+
+    _edit_ory_access_rules(destination, edit_rules)
+
+
+def _mutate_origin_preparation_input(destination: Path, case: str) -> None:
+    edits = {
+        "wildcard-secondary-origin": (
+            ("serve", "public", "cors", "allowed_origins"),
+            ["http://localhost:5173", "https://*.example.org"],
+        ),
+        "malformed-secondary-origin": (
+            ("serve", "public", "cors", "allowed_origins"),
+            ["http://localhost:5173", "https://bad_host.example.org"],
+        ),
+        "divergent-returns": (("selfservice", "allowed_return_urls"), ["https://other.example.org"]),
+        "stale-ui": (("selfservice", "flows", "login", "ui_url"), "http://old.example.org/login"),
+        "stale-logout": (
+            ("selfservice", "flows", "logout", "after", "default_browser_return_url"),
+            "http://old.example.org/login",
+        ),
+    }
+    path, value = edits[case]
+    _set_ory_embedded_value(destination, "k8s/kratos-config.yaml", "kratos.yaml", path, value)
+
+
+def _mutate_handler_preparation_input(destination: Path, case: str) -> None:
+    path, value = (
+        (("mutators", "id_token", "config", "jwks_url"), "file:///tmp/jwks.json")
+        if case == "invalid-jwks-mount"
+        else (("authenticators", "cookie_session", "enabled"), False)
+    )
+    _set_ory_embedded_value(destination, "k8s/oathkeeper-config.yaml", "config.yaml", path, value)
+
+
+def _mutate_preparation_input(destination: Path, case: str) -> None:
+    if case in {"invalid-yaml", "invalid-json", "invalid-rules", "untrusted-public-headers"}:
+        _mutate_malformed_preparation_input(destination, case)
+    elif case in {
+        "wrong-webhook-path",
+        "wrong-webhook-method",
+        "credentialed-webhook",
+        "reference-webhook",
+        "wrong-session-path",
+        "malformed-session-url",
+        "invalid-session-port",
+        "reference-session",
+        "wrong-membership-path",
+        "reference-membership",
+        "reference-courier",
+        "insecure-remote-smtp",
+        "reference-public-base",
+        "reference-admin-base",
+        "invalid-public-base",
+        "strict-cookie",
+        "cookie-domain",
+        "password-enabled",
+    }:
+        _mutate_service_preparation_input(destination, case)
+    elif case in {
+        "reference-upstream",
+        "bad-upstream",
+        "admin-upstream",
+        "broad-public-match",
+        "broad-protected-match",
+        "missing-coverage",
+        "metrics-prefix",
+        "overlapping-prefix",
+        "duplicate-id",
+        "blank-id",
+        "bypassed-membership",
+        "reordered-mutators",
+        "unsafe-protected-headers",
+        "per-rule-override",
+    }:
+        _mutate_rule_preparation_input(destination, case)
+    elif case in {
+        "wildcard-secondary-origin",
+        "malformed-secondary-origin",
+        "divergent-returns",
+        "stale-ui",
+        "stale-logout",
+    }:
+        _mutate_origin_preparation_input(destination, case)
+    elif case in {"invalid-jwks-mount", "disabled-handler"}:
+        _mutate_handler_preparation_input(destination, case)
     elif case == "gateway-trust-disabled":
         path = destination / "compose.kratos.yaml"
         compose = read_yaml(path)
@@ -1054,6 +1375,254 @@ def test_ory_preparation_rejects_malformed_inputs(case: str, template_path: Path
     failed = _run_ory_prepare(destination, env)
     assert failed.returncode != 0, case
     assert not (config_dir / "kratos.json").exists()
+
+
+def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
+    template_path: Path, tmp_path: Path
+) -> None:
+    """Preserve safe service addresses, cookie settings, and reordered route groups."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    assert _generated_kratos_config(destination)["version"] == "v26.2.0"
+    origins = ["https://app.example.org", "https://admin.example.org"]
+
+    def edit_kratos(config: dict[str, object]) -> None:
+        updates = {
+            ("serve", "public", "base_url"): "https://identity.example.org/",
+            ("serve", "admin", "base_url"): "https://kratos-admin.auth.svc:9444",
+            ("serve", "public", "cors", "allowed_origins"): origins,
+            ("selfservice", "allowed_return_urls"): origins,
+            ("selfservice", "default_browser_return_url"): f"{origins[0]}/",
+            ("selfservice", "flows", "logout", "after", "default_browser_return_url"): f"{origins[0]}/login",
+            (
+                "selfservice",
+                "flows",
+                "registration",
+                "after",
+                "password",
+                "hooks",
+                0,
+                "config",
+                "url",
+            ): "https://api.apps.svc:8443/_admin/webhooks/kratos/registration",
+            ("session", "cookie", "same_site"): "Strict",
+            ("courier", "smtp", "connection_uri"): "smtp://relay.example.net:587",
+        }
+        for path, value in updates.items():
+            _set_nested_value(config, path, value)
+        for name in ("error", "settings", "recovery", "verification", "login", "registration"):
+            _set_nested_value(config, ("selfservice", "flows", name, "ui_url"), f"{origins[0]}/{name}")
+
+    _edit_ory_embedded_yaml(destination, "k8s/kratos-config.yaml", "kratos.yaml", edit_kratos)
+
+    def edit_oathkeeper(config: dict[str, object]) -> None:
+        _set_nested_value(
+            config,
+            ("authenticators", "cookie_session", "config", "check_session_url"),
+            "http://identity.auth.svc:8443/sessions/whoami",
+        )
+        _set_nested_value(
+            config,
+            ("authorizers", "remote_json", "config", "remote"),
+            "http://api.apps.svc:8080/_admin/internal/check-org-membership",
+        )
+
+    _edit_ory_embedded_yaml(destination, "k8s/oathkeeper-config.yaml", "config.yaml", edit_oathkeeper)
+
+    def edit_rules(rules: list[object]) -> None:
+        original = [cast(dict[str, object], rule) for rule in rules]
+        protected = next(rule for rule in original if "users|organizations" in str(rule["match"]))
+        match = cast(dict[str, object], protected["match"])
+        groups = (
+            ("users|organizations|memberships|documents", "custom-primary-routes"),
+            ("realtime|ws|redoc|healthz|reports", "custom-realtime-routes"),
+        )
+        split_rules = [
+            {**protected, "id": name, "match": {**match, "url": f"http://<[^/]+>/<((?:{prefixes})(?:/.*)?)>"}}
+            for prefixes, name in groups
+        ]
+        reordered = [rule for rule in original if rule is not protected] + split_rules
+        for index, rule in enumerate(reordered):
+            rule["id"] = f"custom-rule-{index}"
+            if "upstream" in rule:
+                cast(dict[str, object], rule["upstream"])["url"] = "http://api.apps.svc:8080"
+        rules[:] = list(reversed(reordered))
+
+    _edit_ory_access_rules(destination, edit_rules)
+    prepared = _run_ory_prepare(destination, env)
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    artifacts = {name: (config_dir / name).read_bytes() for name in ORY_ARTIFACT_NAMES}
+    kratos = yaml.safe_load(artifacts["kratos.yaml"])
+    assert kratos == json.loads(artifacts["kratos.json"])
+    assert _nested_value(kratos, ("serve", "public", "base_url")) == "https://identity.example.org/"
+    assert _nested_value(kratos, ("serve", "admin", "base_url")) == "https://kratos-admin.auth.svc:9444"
+    assert _nested_value(kratos, ("serve", "public", "cors", "allowed_origins")) == origins
+    assert _nested_value(kratos, ("selfservice", "allowed_return_urls")) == origins
+    assert (
+        _nested_value(
+            kratos,
+            ("selfservice", "flows", "registration", "after", "password", "hooks", 0, "config", "url"),
+        )
+        == "https://api.apps.svc:8443/_admin/webhooks/kratos/registration"
+    )
+    assert _nested_value(kratos, ("session", "cookie", "same_site")) == "Strict"
+    assert _nested_value(kratos, ("courier", "smtp", "connection_uri")) == "smtp://relay.example.net:587"
+    assert _nested_value(kratos, ("selfservice", "methods", "password", "config")) == {}
+    oathkeeper = yaml.safe_load(artifacts["oathkeeper.yaml"])
+    assert _nested_value(oathkeeper, ("authenticators", "cookie_session", "config", "check_session_url")) == (
+        "http://identity.auth.svc:8443/sessions/whoami"
+    )
+    assert _nested_value(oathkeeper, ("authorizers", "remote_json", "config", "remote")) == (
+        "http://api.apps.svc:8080/_admin/internal/check-org-membership"
+    )
+    rules = yaml.safe_load(artifacts["access-rules.yaml"])
+    assert rules == json.loads(artifacts["access-rules.json"])
+    assert len(rules) == EXPECTED_CUSTOM_ORY_RULE_COUNT
+    assert {rule["id"] for rule in rules} == {f"custom-rule-{i}" for i in range(EXPECTED_CUSTOM_ORY_RULE_COUNT)}
+    assert all(
+        cast(dict[str, object], rule["upstream"])["url"] == "http://api.apps.svc:8080"
+        for rule in rules
+        if "upstream" in rule
+    )
+    assert _run_ory_prepare(destination, env).returncode == 0
+    assert artifacts == {name: (config_dir / name).read_bytes() for name in ORY_ARTIFACT_NAMES}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "credentialed-webhook",
+        "wrong-webhook-path",
+        "wrong-webhook-method",
+        "wrong-session-path",
+        "malformed-session-url",
+        "invalid-session-port",
+        "wrong-membership-path",
+        "invalid-public-base",
+        "bad-upstream",
+        "disabled-handler",
+        "duplicate-id",
+        "blank-id",
+        "missing-coverage",
+        "broad-public-match",
+        "broad-protected-match",
+        "admin-upstream",
+        "metrics-prefix",
+        "overlapping-prefix",
+        "bypassed-membership",
+        "reordered-mutators",
+        "unsafe-protected-headers",
+        "per-rule-override",
+        "invalid-jwks-mount",
+        "insecure-remote-smtp",
+        "cookie-domain",
+        "wildcard-secondary-origin",
+        "malformed-secondary-origin",
+        "divergent-returns",
+        "stale-ui",
+        "stale-logout",
+    ],
+)
+def test_ory_preparation_rejects_unsafe_service_and_gateway_edits(
+    case: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Reject unsafe edits before writing any prepared artifact or leaking input values."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, case)
+    existing_names = {path.name for path in config_dir.iterdir()}
+    failed = _run_ory_prepare(destination, env)
+    diagnostic = failed.stdout + failed.stderr
+    assert failed.returncode != 0, case
+    assert diagnostic.strip(), case
+    assert "do-not-print" not in diagnostic, case
+    assert {path.name for path in config_dir.iterdir()} == existing_names, case
+
+
+def test_ory_reference_preparation_keeps_only_the_local_stack(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """The reference mode keeps its loopback and Compose destinations isolated."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    prepared = _run_ory_prepare(destination, env, "--reference")
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    kratos_yaml = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
+    kratos_json = json.loads((config_dir / "kratos.json").read_text(encoding="utf-8"))
+    assert kratos_yaml == kratos_json
+    assert kratos_yaml["serve"]["public"]["base_url"] == "http://localhost:14433/"
+    assert kratos_yaml["serve"]["admin"]["base_url"] == "http://kratos:4434"
+    assert kratos_yaml["selfservice"]["methods"]["password"]["config"]["haveibeenpwned_enabled"] is False
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "reference-courier",
+        "reference-webhook",
+        "reference-session",
+        "reference-membership",
+        "reference-upstream",
+        "reference-public-base",
+        "reference-admin-base",
+        "strict-cookie",
+    ],
+)
+def test_ory_reference_preparation_rejects_custom_destinations(
+    case: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Reject each deployment destination separately in the isolated harness."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, case)
+    failed = _run_ory_prepare(destination, env, "--reference")
+    assert failed.returncode != 0, case
+    assert not (config_dir / "kratos.json").exists()
+
+
+def test_ory_password_check_override_tracks_reference_inputs_only(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Keep an explicit password-check setting in both prepared formats."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, "password-enabled")
+    prepared = _run_ory_prepare(destination, env)
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    for config in (
+        yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8")),
+        json.loads((config_dir / "kratos.json").read_text(encoding="utf-8")),
+    ):
+        assert (
+            _nested_value(config, ("selfservice", "methods", "password", "config", "haveibeenpwned_enabled")) is True
+        )
+
+
+def test_ory_app_cors_edits_do_not_change_prepared_kratos_allowlists(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """An app-only .env change leaves the source Kratos browser lists untouched."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    before = _run_ory_prepare(destination, env)
+    assert before.returncode == 0, before.stdout + before.stderr
+    first = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
+    dotenv = destination / ".env"
+    dotenv_text = dotenv.read_text(encoding="utf-8")
+    assert "CORS_ALLOWED_ORIGINS=http://localhost:5173" in dotenv_text
+    dotenv.write_text(
+        dotenv_text.replace(
+            "CORS_ALLOWED_ORIGINS=http://localhost:5173",
+            "CORS_ALLOWED_ORIGINS=https://app.example.org",
+        ),
+        encoding="utf-8",
+    )
+    after = _run_ory_prepare(destination, env)
+    assert after.returncode == 0, after.stdout + after.stderr
+    second = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
+    assert first["serve"]["public"]["cors"]["allowed_origins"] == second["serve"]["public"]["cors"]["allowed_origins"]
+    assert first["selfservice"]["allowed_return_urls"] == second["selfservice"]["allowed_return_urls"]
 
 
 @pytest.mark.parametrize(
