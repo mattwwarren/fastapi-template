@@ -316,6 +316,11 @@ keeps earlier recovery codes valid, a new code is refused until the recorded
 lifetime of every earlier one has passed. Account admission stays closed until local
 and remote state converge.
 
+One precondition guards every restoration of access: the newest session
+revocation any command recorded must be completed. Re-enabling an identity,
+issuing a recovery code and marking a subject admissible all check it, rather
+than each command checking the operations it knows about.
+
 Each Ory Socket.IO replica renews the same `api` decision with a fresh session
 and rechecks the unchanged application mapping and tenant membership. Checks
 start every 20 seconds and a 45-second monotonic stale deadline bounds queue

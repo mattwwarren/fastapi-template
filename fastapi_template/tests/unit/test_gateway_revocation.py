@@ -16,6 +16,7 @@ from fastapi_template.realtime.revocation import (
     SocketRevocationWatcher,
     SocketRevocationWatcherClosedError,
 )
+from fastapi_template.services.gateway_policy import GatewayPolicyDecision
 
 SHORT_SECONDS = 0.01
 
@@ -48,8 +49,8 @@ async def _until_evicted(server: MagicMock) -> None:
 async def test_stale_success_evicts_without_another_check(monkeypatch: pytest.MonkeyPatch) -> None:
     server = _server()
     watcher = _watcher(server)
-    check = AsyncMock(return_value=True)
-    monkeypatch.setattr(watcher, "_still_authorized", check)
+    check = AsyncMock(return_value=None)
+    monkeypatch.setattr(watcher, "_revocation_reason", check)
 
     await watcher.watch("sid", _snapshot(time.monotonic() - revocation.MAX_STALE_SECONDS))
     await _until_evicted(server)
@@ -65,13 +66,13 @@ async def test_unprovable_policy_evicts(monkeypatch: pytest.MonkeyPatch, failure
     server = _server()
     watcher = _watcher(server)
 
-    async def check(_snapshot: SocketPolicySnapshot) -> bool:
+    async def check(_snapshot: SocketPolicySnapshot) -> str | None:
         if failure is not None:
             raise failure
         await asyncio.Event().wait()
-        return True
+        return None
 
-    monkeypatch.setattr(watcher, "_still_authorized", check)
+    monkeypatch.setattr(watcher, "_revocation_reason", check)
     monkeypatch.setattr(revocation, "RENEWAL_INTERVAL_SECONDS", SHORT_SECONDS)
     monkeypatch.setattr(revocation, "POLICY_CHECK_TIMEOUT_SECONDS", SHORT_SECONDS)
 
@@ -95,6 +96,28 @@ async def test_failed_room_cleanup_still_closes_the_transport(transport_fails: b
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "logged"), [("authority_unavailable", "authority_unavailable"), ("explicit_deny", "policy_changed")]
+)
+async def test_eviction_names_an_outage_apart_from_a_policy_change(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, refusal: str, logged: str
+) -> None:
+    server = _server()
+    watcher = SocketRevocationWatcher(server, MagicMock(), Settings.model_construct(db_pool_size=1, db_max_overflow=0))
+    decision = GatewayPolicyDecision(False, refusal, 0, 0, 0)
+    monkeypatch.setattr(revocation, "check_service_access", AsyncMock(return_value=decision))
+    monkeypatch.setattr(revocation, "RENEWAL_INTERVAL_SECONDS", SHORT_SECONDS)
+
+    await watcher.watch("sid", _snapshot(time.monotonic()))
+    await _until_evicted(server)
+    await watcher.close()
+
+    assert [record.__dict__["reason"] for record in caplog.records if record.msg == "socketio_policy_revoked"] == [
+        logged
+    ]
+
+
+@pytest.mark.asyncio
 async def test_closed_watcher_refuses_new_sockets() -> None:
     watcher = _watcher(_server())
     await watcher.close()
@@ -113,15 +136,15 @@ async def test_queued_renewals_are_not_charged_the_check_timeout(monkeypatch: py
     checked: set[object] = set()
     running: list[int] = [0, 0]
 
-    async def slow_but_healthy(snapshot: SocketPolicySnapshot) -> bool:
+    async def slow_but_healthy(snapshot: SocketPolicySnapshot) -> str | None:
         running[0] += 1
         running[1] = max(running)
         await asyncio.sleep(0.1)
         running[0] -= 1
         checked.add(snapshot.subject_id)
-        return True
+        return None
 
-    monkeypatch.setattr(watcher, "_still_authorized", slow_but_healthy)
+    monkeypatch.setattr(watcher, "_revocation_reason", slow_but_healthy)
     due = time.monotonic() - revocation.RENEWAL_INTERVAL_SECONDS
     for index in range(10):
         await watcher.watch(f"sid-{index}", _snapshot(due))
@@ -141,8 +164,8 @@ async def test_a_renewal_that_never_gets_a_slot_expires(monkeypatch: pytest.Monk
     monkeypatch.setattr(revocation, "MAX_CONCURRENT_RENEWALS", 0)
     server = _server()
     watcher = _watcher(server)
-    check = AsyncMock(return_value=True)
-    monkeypatch.setattr(watcher, "_still_authorized", check)
+    check = AsyncMock(return_value=None)
+    monkeypatch.setattr(watcher, "_revocation_reason", check)
 
     await watcher.watch("sid", _snapshot(time.monotonic() - revocation.MAX_STALE_SECONDS + 0.05))
     await _until_evicted(server)

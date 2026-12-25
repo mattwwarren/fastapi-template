@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -925,16 +926,125 @@ async def test_reactivate_waits_for_the_recovery_session_revocation(
     if revoke.step != "revoke_sessions":
         revoke, issue = issue, revoke
     assert issue.status == GatewayIntentStatus.PENDING
-    with pytest.raises(GatewayOperationRejectedError, match="before a recovery code is issued"):
+    with pytest.raises(GatewayOperationRejectedError, match="before access is restored"):
         await operator.run("retry", issue.id)
-    with pytest.raises(GatewayOperationRejectedError, match="not revoked yet"):
-        await operator.run("reactivate", subject_id)
-
     operator.transport.fail_session_revocation = False
     assert (await operator.run("reconcile", revoke.id))["status"] == "completed"
     assert (await operator.run("retry", issue.id))["recovery_code"]
     await operator.run("reactivate", subject_id)
     assert await operator.admitted(subject_id, configuration) == "allowed"
+
+
+@pytest.mark.parametrize("failed_step", ["revoke_sessions", "set_identity_state"])
+async def test_reactivate_never_revives_sessions_a_failed_deactivation_left_alive(
+    operator: Operator, configuration: Settings, monkeypatch: pytest.MonkeyPatch, failed_step: str
+) -> None:
+    subject_id = await operator.active_subject()
+    identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
+    operator.transport.live_sessions.add(identity_id)
+    if failed_step == "revoke_sessions":
+        operator.transport.fail_session_revocation = True
+        with pytest.raises(GatewayOperationRejectedError, match="reconcile the durable intent"):
+            await operator.run("deactivate", subject_id)
+    else:
+        await _fail_state_change(operator, monkeypatch, "deactivate", subject_id)
+        operator.transport.fail_session_revocation = True
+
+    # Revocation still fails, so reactivation must not admit the account.
+    with contextlib.suppress(GatewayOperationRejectedError):
+        await operator.run("reactivate", subject_id)
+    assert await operator.admitted(subject_id, configuration) != "allowed"
+    assert identity_id in operator.transport.live_sessions
+
+    operator.transport.fail_session_revocation = False
+    for intent_id in [key for key in await operator.run("reconcile") if key != "status"]:
+        with contextlib.suppress(GatewayOperationRejectedError):
+            await operator.run("reconcile", intent_id)
+    await operator.run("reactivate", subject_id)
+    assert await operator.admitted(subject_id, configuration) == "allowed"
+    assert identity_id not in operator.transport.live_sessions
+
+
+async def test_reactivate_revokes_before_it_restores_an_unrevoked_recovery(
+    operator: Operator, configuration: Settings
+) -> None:
+    subject_id = await operator.active_subject()
+    identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
+    operator.transport.live_sessions.add(identity_id)
+    await operator.expire_codes(subject_id)
+    operator.transport.fail_session_revocation = True
+    for command in ("recover", "reactivate"):
+        with pytest.raises(GatewayOperationRejectedError, match="reconcile the durable intent"):
+            await operator.run(command, subject_id)
+    assert await operator.admitted(subject_id, configuration) != "allowed"
+
+    operator.transport.fail_session_revocation = False
+    operator.transport.requests.clear()
+    await operator.run("deactivate", subject_id)
+    await operator.run("reactivate", subject_id)
+    assert await operator.admitted(subject_id, configuration) == "allowed"
+    assert identity_id not in operator.transport.live_sessions
+
+
+async def test_an_unanswered_code_request_is_retired_once_its_code_has_expired(operator: Operator) -> None:
+    subject_id = await operator.active_subject()
+    await operator.expire_codes(subject_id)
+    async with operator.maker() as session, session.begin():
+        revoke, issue = await gateway_provisioning.recover_subject(session, UUID(subject_id))
+    await operator.run("retry", revoke.id)
+    claim = await _claim(operator, issue)
+    await gateway_provisioning._record_remote_failure(operator.maker, claim)
+    operator.transport.requests.clear()
+
+    with pytest.raises(GatewayOperationRejectedError, match=r"after \d{4}-.* to retire it"):
+        await operator.run("reconcile", issue.id)
+    await operator.expire_codes(subject_id)
+    assert (await operator.run("reconcile", issue.id))["status"] == "superseded"
+
+    assert operator.transport.requests == []
+    assert await operator.run("reconcile") == {"status": "listed"}
+    [audit] = [row for row in await _audit_rows(operator, str(issue.id)) if row.details["phase"] == "superseded"]
+    assert audit.details["outcome"] == "unanswered_code_expired"
+
+
+async def test_cancel_finishes_after_the_orphan_was_already_deleted(
+    operator: Operator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await operator.run("enroll", "api")
+    leftover = uuid4()
+    operator.transport.add_identity(leftover, "leftover@example.com", "unverified")
+    cast(dict[str, dict[str, object]], operator.transport.identities[str(leftover)]["credentials"])["password"][
+        "config"
+    ] = {}
+    subject_id = await _stuck_invitation(operator, "leftover@example.com")
+    delete = kratos_admin.delete_identity
+
+    async def answer_lost(selected: Settings, identity_id: UUID) -> None:
+        await delete(selected, identity_id)
+        msg = "lost"
+        raise KratosAuthorityUnavailableError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(gateway_operator, "delete_identity", answer_lost)
+        with pytest.raises(KratosAuthorityUnavailableError):
+            await operator.run("cancel", subject_id, "--delete-orphan", leftover)
+    assert str(leftover) not in operator.transport.identities
+
+    # Only the identity this invitation's deletion was recorded for is accepted as gone.
+    with pytest.raises(GatewayOperationRejectedError, match="no earlier deletion"):
+        await operator.run("cancel", subject_id, "--delete-orphan", uuid4())
+    result = await operator.run("cancel", subject_id, "--delete-orphan", leftover)
+
+    assert result["deleted_identity_id"] == str(leftover)
+    assert await operator.run("reconcile") == {"status": "listed"}
+
+
+async def test_a_changed_email_is_a_refusal_not_an_outage(operator: Operator, configuration: Settings) -> None:
+    subject_id = await operator.active_subject()
+    identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
+    cast(dict[str, str], operator.transport.identities[identity_id]["traits"])["email"] = "moved@example.com"
+
+    assert await operator.admitted(subject_id, configuration) == "identity_email_mismatch"
 
 
 async def test_enroll_never_changes_an_enrolled_service(operator: Operator, configuration: Settings) -> None:
@@ -1099,6 +1209,14 @@ async def _claim(operator: Operator, intent: GatewayRemoteIntent) -> gateway_pro
     return claim
 
 
+async def _reenable(operator: Operator, subject_id: str) -> None:
+    """Reactivate over a deactivation that never revoked: revocation runs first."""
+    queued = await _queue(operator, subject_id, GatewaySubjectState.ACTIVE)
+    assert [intent.step for intent in queued] == ["revoke_sessions", "set_identity_state"]
+    for intent in queued:
+        await operator.run("retry", intent.id)
+
+
 async def test_late_disable_after_reactivation_queues_a_correction(
     operator: Operator, configuration: Settings
 ) -> None:
@@ -1106,8 +1224,7 @@ async def test_late_disable_after_reactivation_queues_a_correction(
     identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
     disable = (await _queue(operator, subject_id, GatewaySubjectState.DISABLED))[0]
     claim = await _claim(operator, disable)
-    [enable] = await _queue(operator, subject_id, GatewaySubjectState.ACTIVE)
-    await operator.run("retry", enable.id)
+    await _reenable(operator, subject_id)
     # The delayed disable now lands in Kratos and answers.
     operator.transport.identities[identity_id]["state"] = "inactive"
     result = await gateway_provisioning._record_remote_success(operator.maker, claim, {})
@@ -1154,8 +1271,7 @@ async def test_reconciling_a_stale_disable_converges_after_reactivation(
     disable = (await _queue(operator, subject_id, GatewaySubjectState.DISABLED))[0]
     claim = await _claim(operator, disable)
     await gateway_provisioning._record_remote_failure(operator.maker, claim)
-    [enable] = await _queue(operator, subject_id, GatewaySubjectState.ACTIVE)
-    await operator.run("retry", enable.id)
+    await _reenable(operator, subject_id)
     if landed:
         operator.transport.identities[identity_id]["state"] = "inactive"
 
@@ -1376,8 +1492,9 @@ async def test_a_reactivation_during_deactivation_reports_the_corrections(
 
     intents = {str(intent.id): intent for intent in await operator.intents(subject_id)}
     assert result["status"] == "uncertain"
-    assert intents[result["corrective_intent_ids"]].intended_remote_state == "active"
-    # The queued revocation was superseded, so only the correction is left to run.
+    corrections = [intents[item] for item in result["corrective_intent_ids"].split(",")]
+    assert [item.intended_remote_state for item in corrections] == ["sessions_revoked", "active"]
+    # Everything queued earlier was superseded, so only the correction is left to run.
     assert result["not_run_intent_ids"] == result["corrective_intent_ids"]
 
 

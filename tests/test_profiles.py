@@ -222,6 +222,7 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         "services/kratos_admin.py",
         "realtime/revocation.py",
         "tests/fixtures/kratos_identity.json",
+        "tests/integration/test_gateway_invariant.py",
         "tests/integration/test_gateway_lifecycle.py",
         "tests/integration/test_gateway_operator.py",
         "tests/integration/test_gateway_policy.py",

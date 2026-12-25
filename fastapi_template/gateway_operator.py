@@ -35,6 +35,7 @@ from fastapi_template.services.gateway_provisioning import GatewayOperationRejec
 from fastapi_template.services.kratos_admin import (
     KratosAuthorityUnavailableError,
     KratosIdentityEvidence,
+    KratosIdentityNotFoundError,
     delete_identity,
     get_identity_evidence,
 )
@@ -308,17 +309,29 @@ async def _run_adopt(args: argparse.Namespace, maker: async_sessionmaker[AsyncSe
     return {"status": "active", "subject_id": str(subject.id), "identity_id": str(evidence.identity_id)}
 
 
+async def _delete_orphan(maker: async_sessionmaker[AsyncSession], subject_id: UUID, identity_id: UUID) -> None:
+    """Delete the leftover identity, or confirm an earlier run already did."""
+    async with maker() as session, session.begin():
+        await gateway_provisioning.resolve_operator_id(session)
+    try:
+        evidence = await get_identity_evidence(settings, identity_id, None)
+    except KratosIdentityNotFoundError:
+        async with maker() as session, session.begin():
+            await gateway_provisioning.require_recorded_orphan_deletion(
+                session, subject_id, identity_id, reference_key=settings.gateway_audit_reference_key
+            )
+        return
+    async with maker() as session, session.begin():
+        await gateway_provisioning.authorize_orphan_deletion(
+            session, subject_id, evidence, reference_key=settings.gateway_audit_reference_key
+        )
+    await delete_identity(settings, identity_id)
+
+
 async def _run_cancel(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
     result = {"status": "cancelled", "subject_id": str(args.subject_id)}
     if args.delete_orphan is not None:
-        async with maker() as session, session.begin():
-            await gateway_provisioning.resolve_operator_id(session)
-        evidence = await get_identity_evidence(settings, args.delete_orphan, None)
-        async with maker() as session, session.begin():
-            await gateway_provisioning.authorize_orphan_deletion(
-                session, args.subject_id, evidence, reference_key=settings.gateway_audit_reference_key
-            )
-        await delete_identity(settings, args.delete_orphan)
+        await _delete_orphan(maker, args.subject_id, args.delete_orphan)
         result["deleted_identity_id"] = str(args.delete_orphan)
     async with maker() as session, session.begin():
         await gateway_provisioning.cancel_invitation(

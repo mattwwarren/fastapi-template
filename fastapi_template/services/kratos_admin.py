@@ -30,6 +30,14 @@ class KratosAuthorityUnavailableError(RuntimeError):
     """Kratos did not provide usable authoritative evidence."""
 
 
+class KratosIdentityEmailMismatchError(KratosAuthorityUnavailableError):
+    """Kratos answered, and the identity no longer holds the invited address."""
+
+
+class KratosIdentityNotFoundError(KratosAuthorityUnavailableError):
+    """Kratos answered that no identity has the requested ID."""
+
+
 KratosAuthorityUnavailable = KratosAuthorityUnavailableError
 
 
@@ -74,7 +82,7 @@ def _identity_evidence(payload: object, expected_id: UUID, expected_email: str |
     email_key = raw_email.strip().casefold()
     if expected_email is not None and email_key != expected_email.strip().casefold():
         msg = "Kratos identity email did not match the invited address"
-        raise KratosAuthorityUnavailableError(msg)
+        raise KratosIdentityEmailMismatchError(msg)
     addresses = payload.get("verifiable_addresses")
     verified = isinstance(addresses, list) and any(
         isinstance(address, dict)
@@ -117,6 +125,9 @@ async def get_identity_evidence(
                 _admin_url(configuration, f"{IDENTITIES_PATH}/{identity_id}"),
                 params={"include_credential": "password"},
             )
+            if response.status_code == httpx.codes.NOT_FOUND:
+                msg = "Kratos identity was not found"
+                raise KratosIdentityNotFoundError(msg)
             response.raise_for_status()
             payload: object = response.json()
     except (httpx.HTTPError, ValueError) as error:

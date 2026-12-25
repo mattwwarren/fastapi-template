@@ -39,7 +39,7 @@ from collections.abc import (
 )
 
 # COPIER:PROFILE-INTEGRATION-BEGIN
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 # COPIER:PROFILE-INTEGRATION-END
@@ -1336,6 +1336,8 @@ class KratosIdentityTransport:
     fail_session_revocation: bool = False
     # Kratos v26.2.0 answers 404 when an identity has no session rows to delete.
     sessionless: bool = False
+    # Identities still holding a session created before the last revocation.
+    live_sessions: set[str] = field(default_factory=set)
 
     def add_identity(
         self,
@@ -1404,6 +1406,8 @@ class KratosIdentityTransport:
                 return httpx.Response(404, json={"error": {"id": "not_found"}})
             if request.url.path.endswith("/sessions") and self.fail_session_revocation:
                 return httpx.Response(503, json={"error": {"id": "unavailable"}})
+            if request.url.path.endswith("/sessions"):
+                self.live_sessions.discard(str(identity["id"]))
             if not request.url.path.endswith("/sessions"):
                 del self.identities[str(identity["id"])]
             return httpx.Response(204)

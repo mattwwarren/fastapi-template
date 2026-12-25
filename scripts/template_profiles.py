@@ -149,6 +149,7 @@ def _conditionalize_paths(root: Path) -> None:
             "services/gateway_provisioning.py",
             "realtime/revocation.py",
             "tests/fixtures/kratos_identity.json",
+            "tests/integration/test_gateway_invariant.py",
             "tests/integration/test_gateway_lifecycle.py",
             "tests/integration/test_gateway_operator.py",
             "tests/integration/test_gateway_tenant_isolation.py",

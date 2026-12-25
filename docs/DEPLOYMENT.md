@@ -258,7 +258,13 @@ ones, so they switch together:
 
 While the old application is still serving:
 
-1. Take backups, then apply the migrations. They only add tables.
+1. Take backups, then apply the migrations. They only add tables, so the
+   running application keeps serving. **Its migration step does not:** from now
+   until the switch, the old release's ``alembic upgrade head`` fails with
+   ``Can't locate revision``, so an old instance that has to run it again does
+   not start. Before applying them, remove the migration Job, init container or
+   ``app-migrate`` dependency from the old release, and do not redeploy or
+   scale it in a way that reruns that step.
 2. Create the operator logins.
 3. Run the following steps from a one-off operator job on the **new** image.
    It needs no gateway traffic. Start with ``enroll api``.
@@ -427,7 +433,9 @@ Look the identity up on the admin API
   ``cancel <subject-uuid> --delete-orphan <identity-uuid>``. This deletes the
   identity only when its address matches the invitation, it has no password
   hash, verified address or other sign-in method, and no subject or
-  application user is linked to it.
+  application user is linked to it. If the command stops after Kratos deleted
+  the identity, run it again: it finishes the cancel when the audit trail shows
+  that this deletion was already authorized for this invitation.
 
 Bootstrap service access and the first operator with an authenticated personal
 login. The invite command creates a pending subject and a passwordless Kratos
@@ -471,6 +479,12 @@ identity creation is itself unresolved (see ``cancel`` above). ``recover`` is
 for an account that has been activated before. It denies access, revokes the
 account's sessions and then issues a code; the account stays denied until
 ``reactivate`` succeeds.
+
+**No access is restored while a session revocation is outstanding.** If the
+revocation that ``deactivate`` or ``recover`` queued did not complete,
+``reactivate`` revokes the sessions first and only then re-enables the identity.
+A recovery code is not issued, and the account is not admitted, until a
+revocation has completed.
 
 Kratos does not revoke an earlier recovery code when it issues another, so
 ``reinvite`` and ``recover`` are refused until every earlier code for that
@@ -555,7 +569,10 @@ Each line names the subject, step, status, the revision the work was recorded
 for, the subject's current revision and ``initiated_by``; the audit query above
 shows which operator executed each attempt. Then read their audit trail. Use the private ``retry <intent-uuid>`` only for a still-current
 pending intent. For an uncertain state change use ``reconcile <intent-uuid>``;
-it reads current Kratos evidence and retries only a current safe effect. When a
+it reads current Kratos evidence and retries only a current safe effect. An
+unanswered recovery code request is never replayed: once any code it may have
+made has expired, ``reconcile <intent-uuid>`` retires it, and before then the
+error names the time. When a
 late or earlier call left Kratos in the wrong state, the result lists
 ``corrective_intent_ids``; run ``retry`` for each, and the account stays denied
 until they succeed. Running ``deactivate`` again resumes outstanding work and

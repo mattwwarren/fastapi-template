@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from pydantic import EmailStr, TypeAdapter, ValidationError
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
@@ -273,6 +273,18 @@ def _record_id(record: GatewaySubject | GatewayService | GatewayDeny | GatewayRe
         msg = "record id missing after flush"
         raise RuntimeError(msg)
     return record.id
+
+
+def _step_rank(step: str, intended_remote_state: str) -> int:
+    """Dispatch order: disable, then revoke sessions, and only then restore access."""
+    if step == GatewayIntentStep.SET_IDENTITY_STATE:
+        return 2 if intended_remote_state == GatewayRemoteState.ACTIVE else 0
+    ranks: dict[str, int] = {GatewayIntentStep.CREATE_IDENTITY: 0, GatewayIntentStep.REVOKE_SESSIONS: 1}
+    return ranks.get(step, 3)
+
+
+def _intent_rank(intent: GatewayRemoteIntent) -> int:
+    return _step_rank(intent.step, intent.intended_remote_state)
 
 
 def _log_unresolved(intent_id: UUID, reason: str) -> None:
@@ -782,6 +794,36 @@ async def authorize_orphan_deletion(
     )
 
 
+async def require_recorded_orphan_deletion(
+    session: AsyncSession,
+    subject_id: UUID,
+    identity_id: UUID,
+    *,
+    reference_key: str | None,
+) -> None:
+    """Allow finishing a cancel whose identity deletion already reached Kratos.
+
+    The identity is gone, so only the audit row that authorized deleting exactly
+    this identity for this invitation can vouch for it.
+    """
+    await resolve_operator_id(session)
+    await _unresolved_creation(session, subject_id)
+    recorded = await session.scalar(
+        select(col(ActivityLog.id))
+        .where(
+            col(ActivityLog.resource_type) == "gateway_subject",
+            col(ActivityLog.resource_id) == subject_id,
+            col(ActivityLog.details)["operation"].as_string() == "delete_orphan_identity",
+            col(ActivityLog.details)["identity_reference"].as_string()
+            == _keyed_reference(reference_key, str(identity_id)),
+        )
+        .limit(1)
+    )
+    if recorded is None:
+        msg = "identity was not found and no earlier deletion of it is recorded for this invitation"
+        raise GatewayOperationRejected(msg)
+
+
 def require_reference_key(reference_key: str | None) -> str:
     """Return a usable audit reference key or refuse."""
     if reference_key is None or len(reference_key) < MIN_REFERENCE_KEY_LENGTH:
@@ -844,29 +886,16 @@ async def _current_state_work(
         if target == GatewaySubjectState.DISABLED
         else GatewayIntentOperation.REACTIVATE
     )
-    effects = (
-        (GatewayRemoteState.INACTIVE, GatewayRemoteState.SESSIONS_REVOKED)
-        if target == GatewaySubjectState.DISABLED
-        else (GatewayRemoteState.ACTIVE,)
-    )
     intents = await session.scalars(
-        select(GatewayRemoteIntent)
-        .where(
+        select(GatewayRemoteIntent).where(
             col(GatewayRemoteIntent.subject_id) == subject.id,
             col(GatewayRemoteIntent.expected_subject_revision) == subject.revision,
+            col(GatewayRemoteIntent.expected_local_state) == target,
             col(GatewayRemoteIntent.status) != GatewayIntentStatus.SUPERSEDED,
-            or_(
-                col(GatewayRemoteIntent.operation) == operation,
-                and_(
-                    col(GatewayRemoteIntent.operation) == GatewayIntentOperation.CORRECT,
-                    col(GatewayRemoteIntent.intended_remote_state).in_(effects),
-                ),
-            ),
+            col(GatewayRemoteIntent.operation).in_([operation, GatewayIntentOperation.CORRECT]),
         )
-        # "set_identity_state" sorts after "revoke_sessions": state goes first.
-        .order_by(col(GatewayRemoteIntent.step).desc())
     )
-    return list(intents)
+    return sorted(intents, key=_intent_rank)
 
 
 def _outstanding(intents: list[GatewayRemoteIntent]) -> list[GatewayRemoteIntent]:
@@ -879,41 +908,56 @@ def _outstanding(intents: list[GatewayRemoteIntent]) -> list[GatewayRemoteIntent
     return unfinished
 
 
-async def _recovery_revocation_outstanding(session: AsyncSession, subject_id: UUID) -> bool:
-    """Whether sessions from before the latest recovery may still be alive."""
-    recovered_at = await session.scalar(
-        select(func.max(col(GatewayRemoteIntent.expected_subject_revision))).where(
-            col(GatewayRemoteIntent.subject_id) == subject_id,
-            col(GatewayRemoteIntent.operation) == GatewayIntentOperation.RECOVER,
-            col(GatewayRemoteIntent.step) == GatewayIntentStep.REVOKE_SESSIONS,
-        )
+async def _revocation_outstanding(session: AsyncSession, subject_id: UUID) -> bool:
+    """Whether a required session revocation has not completed.
+
+    Every command that disables or recovers an account records a revocation, so
+    the newest one recorded is required, whatever became of its intent. Only a
+    completed revocation at that revision or a later one satisfies it. Access is
+    never restored while this is true.
+    """
+    revocations = (
+        col(GatewayRemoteIntent.subject_id) == subject_id,
+        col(GatewayRemoteIntent.step) == GatewayIntentStep.REVOKE_SESSIONS,
     )
-    if recovered_at is None:
+    required = await session.scalar(
+        select(func.max(col(GatewayRemoteIntent.expected_subject_revision))).where(*revocations)
+    )
+    if required is None:
         return False
-    revoked = await session.scalar(
+    completed = await session.scalar(
         select(col(GatewayRemoteIntent.id))
         .where(
-            col(GatewayRemoteIntent.subject_id) == subject_id,
-            col(GatewayRemoteIntent.step) == GatewayIntentStep.REVOKE_SESSIONS,
+            *revocations,
             col(GatewayRemoteIntent.status) == GatewayIntentStatus.COMPLETED,
-            col(GatewayRemoteIntent.expected_subject_revision) >= recovered_at,
+            col(GatewayRemoteIntent.expected_subject_revision) >= required,
         )
         .limit(1)
     )
-    return revoked is None
+    return completed is None
 
 
 async def _queue_state_change(
     session: AsyncSession, subject: GatewaySubject, spec: RemoteIntentSpec
 ) -> list[GatewayRemoteIntent]:
-    """Queue the identity state step, plus session revocation when disabling."""
-    intents = [await _new_intent(session, subject, spec)]
-    if spec.intended_remote_state == GatewayRemoteState.INACTIVE:
-        revoke = replace(
-            spec, step=GatewayIntentStep.REVOKE_SESSIONS, intended_remote_state=GatewayRemoteState.SESSIONS_REVOKED
+    """Queue the identity state step with any session revocation it needs, in dispatch order.
+
+    A disable always revokes. A re-enable revokes first when an earlier
+    revocation has not completed, which this new step then satisfies.
+    """
+    steps = [spec]
+    if spec.intended_remote_state == GatewayRemoteState.INACTIVE or await _revocation_outstanding(
+        session, _record_id(subject)
+    ):
+        steps.append(
+            replace(
+                spec,
+                step=GatewayIntentStep.REVOKE_SESSIONS,
+                intended_remote_state=GatewayRemoteState.SESSIONS_REVOKED,
+            )
         )
-        intents.append(await _new_intent(session, subject, revoke))
-    return intents
+    steps.sort(key=lambda item: _step_rank(item.step, item.intended_remote_state))
+    return [await _new_intent(session, subject, item) for item in steps]
 
 
 async def _correct_divergence(
@@ -983,9 +1027,6 @@ async def transition_subject(
     ):
         msg = "reactivation requires current verified Kratos evidence"
         raise GatewayOperationRejected(msg)
-    if target == GatewaySubjectState.ACTIVE and await _recovery_revocation_outstanding(session, subject_id):
-        msg = "sessions from before recovery are not revoked yet; run recover or reconcile its revoke_sessions intent"
-        raise GatewayOperationRejected(msg)
     if subject.state == target:
         # Recovery also disables a subject, without touching Kratos. A deactivation
         # must still reach Kratos then, so only recorded work is resumed.
@@ -999,7 +1040,8 @@ async def transition_subject(
             and verified_evidence.active
             and subject.remote_sync_status == GatewaySyncStatus.RESOLVED
         )
-        if converged or (target == GatewaySubjectState.DISABLED and recorded):
+        disabled = target == GatewaySubjectState.DISABLED and bool(recorded)
+        if converged or (disabled and not await _revocation_outstanding(session, subject_id)):
             return []
     subject.state = target
     subject.revision += 1
@@ -1091,16 +1133,7 @@ async def _refuse_early_reissue(session: AsyncSession, subject_id: UUID) -> None
         )
     )
     now = datetime.now(UTC)
-    bounds = []
-    for metadata in attempts:
-        recorded = metadata.get(CODE_REDEEMABLE_UNTIL)
-        # An attempt without a recorded bound is treated as issued just now.
-        bounds.append(
-            datetime.fromisoformat(recorded)
-            if isinstance(recorded, str)
-            else now + RECOVERY_CODE_LIFETIME + RECOVERY_CODE_MARGIN
-        )
-    until = max(bounds, default=now)
+    until = max((_code_redeemable_until(metadata, now) for metadata in attempts), default=now)
     if until > now:
         retry_at = (until + timedelta(seconds=1)).isoformat(timespec="seconds")
         msg = (
@@ -1108,6 +1141,14 @@ async def _refuse_early_reissue(session: AsyncSession, subject_id: UUID) -> None
             "To cut off access before then, use deactivate"
         )
         raise GatewayOperationRejected(msg)
+
+
+def _code_redeemable_until(metadata: Mapping[str, object], now: datetime) -> datetime:
+    """An attempt without a recorded bound is treated as issued just now."""
+    recorded = metadata.get(CODE_REDEEMABLE_UNTIL)
+    if isinstance(recorded, str):
+        return datetime.fromisoformat(recorded)
+    return now + RECOVERY_CODE_LIFETIME + RECOVERY_CODE_MARGIN
 
 
 def _record_code_bound(intent: GatewayRemoteIntent) -> None:
@@ -1276,8 +1317,8 @@ async def pending_intent_ids(session_maker: async_sessionmaker[AsyncSession], su
     """Undispatched work at the subject's current revision, in the order to retry it."""
     async with session_maker() as session, session.begin():
         await resolve_operator_id(session)
-        intent_ids = await session.scalars(
-            select(col(GatewayRemoteIntent.id))
+        intents = await session.scalars(
+            select(GatewayRemoteIntent)
             .join(
                 GatewaySubject,
                 and_(
@@ -1289,10 +1330,8 @@ async def pending_intent_ids(session_maker: async_sessionmaker[AsyncSession], su
                 col(GatewayRemoteIntent.subject_id) == subject_id,
                 col(GatewayRemoteIntent.status) == GatewayIntentStatus.PENDING,
             )
-            # Descending: state change, then session revocation, then the recovery code.
-            .order_by(col(GatewayRemoteIntent.step).desc())
         )
-        return [intent_id for intent_id in intent_ids if intent_id is not None]
+        return [_record_id(intent) for intent in sorted(intents, key=_intent_rank)]
 
 
 async def dispatch_intent(
@@ -1329,16 +1368,15 @@ async def dispatch_intent(
 
 async def _require_prerequisites(session: AsyncSession, intent: GatewayRemoteIntent) -> None:
     """Refuse a step whose earlier steps have not completed."""
-    recovery = intent.operation == GatewayIntentOperation.RECOVER
-    if (
-        recovery
-        and intent.step == GatewayIntentStep.ISSUE_RECOVERY_CODE
-        and await _recovery_revocation_outstanding(session, intent.subject_id)
-    ):
-        msg = "session revocation must complete before a recovery code is issued"
+    restores_access = (
+        intent.step == GatewayIntentStep.ISSUE_RECOVERY_CODE
+        or intent.intended_remote_state == GatewayRemoteState.ACTIVE
+    )
+    if restores_access and await _revocation_outstanding(session, intent.subject_id):
+        msg = "session revocation must complete before access is restored"
         raise GatewayOperationRejected(msg)
     # Recovery revokes sessions on an identity that stays active in Kratos.
-    if recovery or intent.step != GatewayIntentStep.REVOKE_SESSIONS:
+    if intent.operation == GatewayIntentOperation.RECOVER or intent.step != GatewayIntentStep.REVOKE_SESSIONS:
         return
     # Only the newest state change counts: an earlier deactivation that
     # was since reversed says nothing about the identity today.
@@ -1353,10 +1391,10 @@ async def _require_prerequisites(session: AsyncSession, intent: GatewayRemoteInt
         .order_by(col(GatewayRemoteIntent.expected_subject_revision).desc())
         .limit(1)
     )
-    if (
-        latest_state is None
-        or latest_state.status != GatewayIntentStatus.COMPLETED
-        or latest_state.intended_remote_state != GatewayRemoteState.INACTIVE
+    # A re-enable revokes before it activates; a disable revokes after it deactivates.
+    if latest_state is None or (
+        latest_state.intended_remote_state == GatewayRemoteState.INACTIVE
+        and latest_state.status != GatewayIntentStatus.COMPLETED
     ):
         msg = "identity state update must complete before session revocation"
         raise GatewayOperationRejected(msg)
@@ -1602,7 +1640,11 @@ async def _has_unresolved_work(session: AsyncSession, subject: GatewaySubject) -
         )
         .limit(1)
     )
-    return unresolved is not None or bool(await _stale_state_attempts(session, subject))
+    return (
+        unresolved is not None
+        or bool(await _stale_state_attempts(session, subject))
+        or await _revocation_outstanding(session, _record_id(subject))
+    )
 
 
 async def _record_late_result(
@@ -1881,6 +1923,55 @@ async def _apply_reconciliation(
     return None
 
 
+async def _retire_code_request(session_maker: async_sessionmaker[AsyncSession], intent_id: UUID) -> dict[str, str]:
+    """Close an unanswered code request once no code it made can still be redeemed.
+
+    Nothing is replayed and no secret is released.
+    """
+    async with session_maker() as session, session.begin():
+        operator_id = await resolve_operator_id(session)
+        locked = await _locked_intent_and_subject(session, intent_id)
+        if locked is None:
+            msg = "gateway intent or subject disappeared"
+            raise GatewayOperationRejected(msg)
+        intent, _subject = locked
+        if not _needs_reconciliation(intent):
+            msg = "gateway intent changed during reconciliation"
+            raise GatewayOperationRejected(msg)
+        now = datetime.now(UTC)
+        until = _code_redeemable_until(intent.reconciliation_metadata, now)
+        if until > now:
+            _log_unresolved(intent_id, "manual_evidence_required")
+            retry_at = (until + timedelta(seconds=1)).isoformat(timespec="seconds")
+            msg = (
+                "this uncertain step needs manual Kratos evidence and cannot be replayed; "
+                f"reconcile it again after {retry_at} to retire it"
+            )
+            raise GatewayOperationRejected(msg)
+        intent.status = GatewayIntentStatus.SUPERSEDED
+        intent.safe_outcome = "unanswered_code_expired"
+        _audit(
+            session,
+            AuditEvent(
+                action=ActivityAction.UPDATE,
+                resource_type="gateway_remote_intent",
+                record_id=intent_id,
+                subject_id=intent.subject_id,
+                operator_id=operator_id,
+                initiated_by=intent.initiated_by,
+                operation=intent.operation,
+                phase="superseded",
+                outcome="unanswered_code_expired",
+                attempt_id=intent.attempt_id,
+                attempt_number=intent.attempt_number,
+                expected_revision=intent.expected_subject_revision,
+                intended_state=intent.intended_remote_state,
+            ),
+        )
+    _log_superseded(intent_id, "unanswered_code_expired")
+    return {"status": GatewayIntentStatus.SUPERSEDED, "intent_id": str(intent_id)}
+
+
 async def reconcile_intent(
     session_maker: async_sessionmaker[AsyncSession],
     configuration: Settings,
@@ -1893,14 +1984,15 @@ async def reconcile_intent(
     if not _needs_reconciliation(intent):
         msg = "only an uncertain or abandoned remote attempt can be reconciled"
         raise GatewayOperationRejected(msg)
-    if (
-        intent.step in {GatewayIntentStep.CREATE_IDENTITY, GatewayIntentStep.ISSUE_RECOVERY_CODE}
-        or intent.identity_binding is None
-    ):
+    if intent.step == GatewayIntentStep.ISSUE_RECOVERY_CODE:
+        return await _retire_code_request(session_maker, intent_id)
+    if intent.step == GatewayIntentStep.CREATE_IDENTITY or intent.identity_binding is None:
         _log_unresolved(intent_id, "manual_evidence_required")
         msg = "this uncertain step needs manual Kratos evidence and cannot be replayed"
         raise GatewayOperationRejected(msg)
-    expected_email = _bound_email(intent.intended_remote_state, subject.invited_email)
+    # An obsolete attempt is only retired, so a changed address must not block that.
+    current = subject.revision == intent.expected_subject_revision
+    expected_email = _bound_email(intent.intended_remote_state, subject.invited_email) if current else None
     try:
         evidence = await kratos_admin.get_identity_evidence(configuration, intent.identity_binding, expected_email)
     except Exception:

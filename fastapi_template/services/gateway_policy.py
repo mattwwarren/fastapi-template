@@ -24,7 +24,7 @@ from fastapi_template.models.gateway_policy import (
     GatewaySubjectState,
     GatewaySyncStatus,
 )
-from fastapi_template.services.kratos_admin import get_identity_evidence
+from fastapi_template.services.kratos_admin import KratosIdentityEmailMismatchError, get_identity_evidence
 
 LOGGER = logging.getLogger(__name__)
 # The service this application itself is enrolled as.
@@ -113,7 +113,11 @@ async def _decide_from_row(
     pair_revision = deny.revision if deny is not None else 0
     if refusal is not None:
         return refusal
-    evidence = await get_identity_evidence(configuration, subject_id, subject.invited_email)
+    try:
+        evidence = await get_identity_evidence(configuration, subject_id, subject.invited_email)
+    except KratosIdentityEmailMismatchError:
+        # A definitive answer about the account, not an outage of the authority.
+        return _refused("identity_email_mismatch", subject_revision, service_revision, pair_revision)
     if not evidence.active:
         return _refused("identity_inactive", subject_revision, service_revision, pair_revision)
     if not evidence.email_verified:

@@ -115,7 +115,8 @@ class SocketRevocationWatcher:
         self._expiries.add(eviction)
         eviction.add_done_callback(self._expiries.discard)
 
-    async def _still_authorized(self, snapshot: SocketPolicySnapshot) -> bool:
+    async def _revocation_reason(self, snapshot: SocketPolicySnapshot) -> str | None:
+        """Why this socket must be evicted, or None while it is still authorized."""
         async with self.session_maker() as session:
             decision = await check_service_access(
                 session,
@@ -123,14 +124,16 @@ class SocketRevocationWatcher:
                 snapshot.subject_id,
                 API_SERVICE_ID,
             )
+            if decision.reason == "authority_unavailable":
+                return "authority_unavailable"
             if not decision.allowed:
-                return False
+                return "policy_changed"
             if (
                 decision.subject_revision,
                 decision.service_revision,
                 decision.pair_revision,
             ) != snapshot.revisions:
-                return False
+                return "policy_changed"
             resolver = IdentityResolver()
             mapped_user = await resolver.resolve_kratos(
                 session,
@@ -138,9 +141,9 @@ class SocketRevocationWatcher:
                 self.configuration.oathkeeper_issuer,
             )
             if mapped_user != snapshot.user_id:
-                return False
+                return "policy_changed"
             role = await resolver.membership_role(session, snapshot.user_id, snapshot.org_id)
-            return role is not None
+            return None if role is not None else "policy_changed"
 
     async def _acquire_slot(self, expires_at: float) -> bool:
         """Wait for a renewal slot no longer than the last success stays fresh."""
@@ -166,7 +169,7 @@ class SocketRevocationWatcher:
             check_started = time.monotonic()
             try:
                 async with asyncio.timeout(min(POLICY_CHECK_TIMEOUT_SECONDS, expires_at - check_started)):
-                    authorized = await self._still_authorized(snapshot)
+                    reason = await self._revocation_reason(snapshot)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -174,8 +177,8 @@ class SocketRevocationWatcher:
                 return
             finally:
                 self._semaphore.release()
-            if not authorized:
-                await self._evict(sid, "policy_changed", time.monotonic() - last_success_started)
+            if reason is not None:
+                await self._evict(sid, reason, time.monotonic() - last_success_started)
                 return
             last_success_started = check_started
             self._arm(sid, check_started)

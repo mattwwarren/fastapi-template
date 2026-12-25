@@ -608,9 +608,15 @@ async def _change_gateway_policy(
     assert user_a.kratos_identity_id is not None
     subject_id = await _gateway_subject_record_id(case, user_a.kratos_identity_id)
     if revocation == "authority_outage":
+        lost_identity = user_a.kratos_identity_id
 
-        async def authority_unavailable(*_args: object) -> KratosIdentityEvidence:
-            raise KratosAuthorityUnavailableError
+        async def authority_unavailable(
+            configuration: Settings, identity_id: UUID, expected_email: str | None
+        ) -> KratosIdentityEvidence:
+            # Only the revoked subject loses its authority, so the control stays timing-independent.
+            if identity_id == lost_identity:
+                raise KratosAuthorityUnavailableError
+            return await get_identity_evidence(configuration, identity_id, expected_email)
 
         monkeypatch.setattr(gateway_policy, "get_identity_evidence", authority_unavailable)
         return asyncio.get_running_loop().time()
@@ -1932,7 +1938,8 @@ class TestGatewayRealtime:
                     User(email="relinked@example.com", name="Relinked", kratos_identity_id=user_a.kratos_identity_id)
                 )
 
-        assert await watcher._still_authorized(snapshot) is (change in {"none", "other_service_deny"})
+        expected = None if change in {"none", "other_service_deny"} else "policy_changed"
+        assert await watcher._revocation_reason(snapshot) == expected
 
     @pytest.mark.usefixtures("gateway_jwks_http")
     @pytest.mark.asyncio

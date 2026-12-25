@@ -18,6 +18,7 @@ Usage:
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from functools import cache
 
 import httpx
 
@@ -26,6 +27,10 @@ from fastapi_template.core.config import settings
 # HTTP status codes
 HTTP_OK = 200
 HTTP_ACCEPTED = 202
+
+
+# Loading the CA bundle costs milliseconds of event-loop time, so do it once.
+_ssl_context = cache(httpx.create_ssl_context)
 
 
 @asynccontextmanager
@@ -59,6 +64,7 @@ async def http_client(timeout: float = 30.0) -> AsyncGenerator[httpx.AsyncClient
     """
     async with httpx.AsyncClient(
         timeout=timeout,
+        verify=_ssl_context(),
         headers={"User-Agent": f"fastapi_template/{settings.environment}"},
     ) as client:
         yield client
