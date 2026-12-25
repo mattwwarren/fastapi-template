@@ -178,8 +178,10 @@ after a private gateway replaces caller-supplied `X-User-ID` and `X-Email`.
 Oathkeeper clears these headers on public routes, denies `/_admin`, and checks
 the session-derived subject plus any `X-Selected-Org` selector before proxying
 protected paths. An absent or empty selector means no organization authority.
-The check covers identity and selection only: `GET /users` and
-`GET /users/{id}` return every user to any signed-in caller.
+The check covers identity and selection only; the API scopes user reads itself.
+`GET /users` and `GET /users/{id}` expose only the caller, plus the members of
+the selected organization when there is one. A hidden user returns 404. This
+holds even when `ENFORCE_TENANT_ISOLATION` is false.
 
 Deploy the sanitizing gateway before setting the app trust flag. Roll back by
 turning the flag off before reverting gateway rules. The callback has no

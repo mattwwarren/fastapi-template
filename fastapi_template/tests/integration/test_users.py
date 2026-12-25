@@ -5,6 +5,7 @@ Tests cover CRUD operations, validation, relationships, and error handling.
 
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
@@ -12,7 +13,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
@@ -20,11 +21,12 @@ from fastapi_template.api.users import router as users_router
 from fastapi_template.core.config import settings
 from fastapi_template.db.session import get_session
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
+from fastapi_template.models.membership import Membership
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User, UserCreate, UserRead
+from fastapi_template.services.user_service import list_organizations_for_users
 
 # Test constants
-NUM_TEST_USERS = 3
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
 
 
@@ -42,6 +44,58 @@ def _real_identity_app(session_maker: async_sessionmaker[AsyncSession]) -> FastA
     return application
 
 
+async def _seed_user_read_scope(
+    session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+) -> tuple[Organization, Organization, Organization, User, User, User, User]:
+    org_b, b_only_user = await tenant_factory(
+        "User List Organization B",
+        "B Only User",
+        "b-only@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    assert org_b.id is not None
+    org_a, caller = await tenant_factory(
+        "User List Organization A",
+        "Mapped Caller",
+        "mapped-caller@example.com",
+        kratos_identity_id=uuid4(),
+        additional_organization_ids=[org_b.id],
+    )
+    assert org_a.id is not None
+    org_c, peer = await tenant_factory(
+        "User List Private Organization C",
+        "A Peer With Private C",
+        "a-peer@example.com",
+        kratos_identity_id=uuid4(),
+        additional_organization_ids=[org_a.id],
+    )
+    _org_d, outsider = await tenant_factory(
+        "User List Outsider Organization",
+        "Outsider",
+        "outsider@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    assert org_b.id is not None
+    assert org_c.id is not None
+    assert caller.id is not None
+    assert caller.kratos_identity_id is not None
+    assert b_only_user.id is not None
+    assert peer.id is not None
+    assert outsider.id is not None
+
+    async with session_maker() as seed_session:
+        base_created_at = datetime(2020, 1, 1, tzinfo=UTC)
+        for offset, user in enumerate((b_only_user, caller, peer, outsider)):
+            await seed_session.execute(
+                update(User)
+                .where(col(User.id) == user.id)
+                .values(created_at=base_created_at + timedelta(seconds=offset))
+            )
+        await seed_session.commit()
+    return org_a, org_b, org_c, caller, b_only_user, peer, outsider
+
+
 class TestUserCRUD:
     """Test basic user CRUD operations."""
 
@@ -49,9 +103,7 @@ class TestUserCRUD:
     async def test_create_user_success(self, client: AsyncClient, caplog: pytest.LogCaptureFixture) -> None:
         """Create a user with valid data.
 
-        Note: POST /users auto-creates a membership to the current tenant's
-        organization (the default test org). This is expected behavior for
-        the API - users are automatically added to the org they're created in.
+        User creation does not create an organization membership.
         """
         caplog.set_level(logging.INFO, logger="fastapi_template.core.background_tasks")
         response = await client.post(
@@ -65,9 +117,7 @@ class TestUserCRUD:
         user = response.json()
         assert user["name"] == "Jane Doe"
         assert user["email"] == "jane@example.com"
-        # User is auto-added to the current tenant's org (default test org)
-        # so they will have at least 1 organization membership
-        assert isinstance(user["organizations"], list)
+        assert user["organizations"] == []
         assert "id" in user
         assert "created_at" in user
         assert "updated_at" in user
@@ -95,25 +145,39 @@ class TestUserCRUD:
         assert response2.status_code in (HTTPStatus.BAD_REQUEST, HTTPStatus.CONFLICT)
 
     @pytest.mark.asyncio
-    async def test_read_user(self, client: AsyncClient) -> None:
-        """Get a single user by ID."""
-        # Create user
-        create_response = await client.post(
-            "/users",
-            json={
-                "name": "John Smith",
-                "email": "john@example.com",
-            },
+    async def test_read_user(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        """Read mapped caller by application ID, with separate identity header."""
+        organization, user = await tenant_factory(
+            "User Read Organization",
+            "John Smith",
+            "john@example.com",
+            kratos_identity_id=uuid4(),
         )
-        user_id = create_response.json()["id"]
+        assert organization.id is not None
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+        assert user.id != user.kratos_identity_id
+        user_id = user.id
+        identity_id = user.kratos_identity_id
+        organization_id = organization.id
 
-        # Read user
-        get_response = await client.get(f"/users/{user_id}")
+        app = _real_identity_app(session_maker)
+        headers = {
+            "X-User-ID": str(identity_id),
+            "X-Email": str(user.email),
+        }
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            get_response = await http.get(f"/users/{user_id}", headers=headers)
         assert get_response.status_code == HTTPStatus.OK
-        user = get_response.json()
-        assert user["id"] == user_id
-        assert user["name"] == "John Smith"
-        assert user["email"] == "john@example.com"
+        response_user = get_response.json()
+        assert response_user["id"] == str(user_id)
+        assert response_user["name"] == "John Smith"
+        assert response_user["email"] == "john@example.com"
+        assert [item["id"] for item in response_user["organizations"]] == [str(organization_id)]
 
     @pytest.mark.asyncio
     async def test_self_ownership_uses_mapped_application_id_with_and_without_selection(
@@ -300,7 +364,7 @@ class TestUserCRUD:
         assert len(update_activities) == 1
 
     @pytest.mark.asyncio
-    async def test_delete_user(self, client: AsyncClient) -> None:
+    async def test_delete_user(self, client: AsyncClient, session_maker: async_sessionmaker[AsyncSession]) -> None:
         """Delete a user."""
         # Create user
         create_response = await client.post(
@@ -319,36 +383,133 @@ class TestUserCRUD:
         )
         assert delete_response.status_code == HTTPStatus.NO_CONTENT
 
-        # Verify deleted
-        get_response = await client.get(f"/users/{user_id}")
-        assert get_response.status_code == HTTPStatus.NOT_FOUND
+        async with session_maker() as verification_session:
+            deleted_user = await verification_session.get(User, UUID(user_id))
+        assert deleted_user is None
 
     @pytest.mark.asyncio
-    async def test_list_users(self, client: AsyncClient) -> None:
-        """List users with pagination."""
-        # Create multiple users
-        for i in range(NUM_TEST_USERS):
-            await client.post(
-                "/users",
-                json={
-                    "name": f"User {i}",
-                    "email": f"user{i}@example.com",
-                },
-            )
+    async def test_list_users(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        """Scope list totals, page boundaries, and selected organization expansion."""
+        org_a, org_b, _org_c, caller, b_only_user, peer, _outsider = await _seed_user_read_scope(
+            session_maker,
+            tenant_factory,
+        )
 
-        # List users
-        # Note: Total will include the default fixture user plus test users
-        list_response = await client.get("/users")
-        assert list_response.status_code == HTTPStatus.OK
-        data = list_response.json()
-        # Should see at least NUM_TEST_USERS (plus fixture user)
-        assert data["total"] >= NUM_TEST_USERS
-        assert len(data["items"]) >= NUM_TEST_USERS
-        assert data["page"] == 1
-        # Verify test users are in the response
-        test_user_names = {f"User {i}" for i in range(NUM_TEST_USERS)}
-        response_names = {item["name"] for item in data["items"]}
-        assert test_user_names.issubset(response_names)
+        app = _real_identity_app(session_maker)
+        headers = {
+            "X-User-ID": str(caller.kratos_identity_id),
+            "X-Email": str(caller.email),
+        }
+        headers_a = {**headers, "X-Selected-Org": str(org_a.id)}
+        headers_b = {**headers, "X-Selected-Org": str(org_b.id)}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            unselected_list = await http.get("/users", headers=headers)
+            unselected_self = await http.get(f"/users/{caller.id}", headers=headers)
+            selected_a_list = await http.get("/users", headers=headers_a)
+            selected_a_self = await http.get(f"/users/{caller.id}", headers=headers_a)
+            selected_a_peer = await http.get(f"/users/{peer.id}", headers=headers_a)
+            selected_a_page_1 = await http.get("/users?page=1&size=1", headers=headers_a)
+            selected_a_page_2 = await http.get("/users?page=2&size=1", headers=headers_a)
+            selected_a_page_3 = await http.get("/users?page=3&size=1", headers=headers_a)
+            selected_b_list = await http.get("/users", headers=headers_b)
+            selected_b_peer = await http.get(f"/users/{b_only_user.id}", headers=headers_b)
+
+        assert unselected_list.status_code == HTTPStatus.OK
+        unselected_data = unselected_list.json()
+        assert unselected_data["total"] == 1
+        assert [item["id"] for item in unselected_data["items"]] == [str(caller.id)]
+        assert {item["id"] for item in unselected_data["items"][0]["organizations"]} == {
+            str(org_a.id),
+            str(org_b.id),
+        }
+        assert unselected_self.status_code == HTTPStatus.OK
+        assert unselected_self.json()["id"] == str(caller.id)
+        assert {item["id"] for item in unselected_self.json()["organizations"]} == {
+            str(org_a.id),
+            str(org_b.id),
+        }
+
+        assert selected_a_list.status_code == HTTPStatus.OK
+        selected_a_data = selected_a_list.json()
+        assert selected_a_data["total"] == 2
+        assert {item["id"] for item in selected_a_data["items"]} == {str(caller.id), str(peer.id)}
+        assert all(
+            [organization["id"] for organization in item["organizations"]] == [str(org_a.id)]
+            for item in selected_a_data["items"]
+        )
+        assert selected_a_self.status_code == HTTPStatus.OK
+        assert [item["id"] for item in selected_a_self.json()["organizations"]] == [str(org_a.id)]
+        assert selected_a_peer.status_code == HTTPStatus.OK
+        assert [item["id"] for item in selected_a_peer.json()["organizations"]] == [str(org_a.id)]
+        assert selected_a_page_1.json()["total"] == 2
+        assert [item["id"] for item in selected_a_page_1.json()["items"]] == [str(caller.id)]
+        assert selected_a_page_2.json()["total"] == 2
+        assert [item["id"] for item in selected_a_page_2.json()["items"]] == [str(peer.id)]
+        assert selected_a_page_3.json()["total"] == 2
+        assert selected_a_page_3.json()["items"] == []
+
+        assert selected_b_list.status_code == HTTPStatus.OK
+        selected_b_data = selected_b_list.json()
+        assert selected_b_data["total"] == 2
+        assert {item["id"] for item in selected_b_data["items"]} == {str(caller.id), str(b_only_user.id)}
+        assert all(
+            [organization["id"] for organization in item["organizations"]] == [str(org_b.id)]
+            for item in selected_b_data["items"]
+        )
+        assert selected_b_peer.status_code == HTTPStatus.OK
+        assert [item["id"] for item in selected_b_peer.json()["organizations"]] == [str(org_b.id)]
+
+    @pytest.mark.asyncio
+    async def test_user_read_scope_errors(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        """Hide unauthorized, outside-org, absent, and unmapped user reads consistently."""
+        org_a, _org_b, org_c, caller, b_only_user, peer, outsider = await _seed_user_read_scope(
+            session_maker,
+            tenant_factory,
+        )
+        assert caller.id is not None
+        assert caller.kratos_identity_id is not None
+        assert b_only_user.id is not None
+        assert peer.id is not None
+        assert outsider.id is not None
+        assert org_a.id is not None
+        assert org_c.id is not None
+        headers = {
+            "X-User-ID": str(caller.kratos_identity_id),
+            "X-Email": str(caller.email),
+        }
+        headers_a = {**headers, "X-Selected-Org": str(org_a.id)}
+        headers_c = {**headers, "X-Selected-Org": str(org_c.id)}
+        unknown_user_id = uuid4()
+        unmapped_headers = {"X-User-ID": str(uuid4()), "X-Email": "unmapped@example.com"}
+
+        app = _real_identity_app(session_maker)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            unselected_peer = await http.get(f"/users/{peer.id}", headers=headers)
+            hidden_responses = [
+                await http.get(f"/users/{b_only_user.id}", headers=headers_a),
+                await http.get(f"/users/{outsider.id}", headers=headers_a),
+                await http.get(f"/users/{unknown_user_id}", headers=headers_a),
+            ]
+            selected_c_list = await http.get("/users", headers=headers_c)
+            selected_c_detail = await http.get(f"/users/{caller.id}", headers=headers_c)
+            unmapped_list = await http.get("/users", headers=unmapped_headers)
+            unmapped_detail = await http.get(f"/users/{caller.id}", headers=unmapped_headers)
+
+        assert unselected_peer.status_code == HTTPStatus.NOT_FOUND
+        assert [response.status_code for response in hidden_responses] == [HTTPStatus.NOT_FOUND] * 3
+        assert [response.json() for response in hidden_responses] == [hidden_responses[0].json()] * 3
+        assert selected_c_list.status_code == HTTPStatus.FORBIDDEN
+        assert selected_c_detail.status_code == HTTPStatus.FORBIDDEN
+        assert unmapped_list.status_code == HTTPStatus.UNAUTHORIZED
+        assert unmapped_detail.status_code == HTTPStatus.UNAUTHORIZED
 
     @pytest.mark.asyncio
     async def test_debug_headers_requires_app_local_trust_and_returns_resolved_identity(
@@ -640,75 +801,152 @@ class TestUserOrganizationRelationship:
     """Test user-organization relationship expansion."""
 
     @pytest.mark.asyncio
-    async def test_user_shows_organizations(self, client: AsyncClient) -> None:
-        """User should show organizations after membership is created.
-
-        Note: POST /users auto-creates a membership to the default test org,
-        and POST /organizations auto-creates OWNER membership for the current
-        user. So the user will have at least 2 orgs after these operations.
-        """
-        # Create user (auto-creates membership to default test org)
-        user_response = await client.post(
-            "/users",
-            json={
-                "name": "Test User",
-                "email": "user@example.com",
-            },
+    async def test_user_shows_organizations(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        """Show all own organizations without selection and only selected one with it."""
+        org_a, user = await tenant_factory(
+            "Expansion Organization A",
+            "Expansion Caller",
+            "expansion-caller@example.com",
+            kratos_identity_id=uuid4(),
         )
-        user_id = user_response.json()["id"]
-        initial_org_count = len(user_response.json()["organizations"])
-
-        # Create organization
-        org_response = await client.post(
-            "/organizations",
-            json={"name": "Test Org"},
+        org_b, _other_user = await tenant_factory(
+            "Expansion Organization B",
+            "Expansion Org B Member",
+            "expansion-b-member@example.com",
         )
-        org_id = org_response.json()["id"]
+        assert org_a.id is not None
+        assert org_b.id is not None
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
 
-        # Create membership
-        await client.post(
-            "/memberships",
-            json={
-                "user_id": user_id,
-                "organization_id": org_id,
-            },
-        )
+        async with session_maker() as seed_session:
+            seed_session.add(Membership(user_id=user.id, organization_id=org_b.id))
+            await seed_session.commit()
 
-        # Get user and verify organizations
-        get_response = await client.get(f"/users/{user_id}")
-        assert get_response.status_code == HTTPStatus.OK
-        user = get_response.json()
-        assert "organizations" in user
-        assert isinstance(user["organizations"], list)
-        # User now has one more org than before (the new "Test Org")
-        assert len(user["organizations"]) == initial_org_count + 1
-        # Verify the new org is in the list
-        org_ids = [org["id"] for org in user["organizations"]]
-        assert org_id in org_ids
-        # Verify we can find the specific org with correct name
-        test_org = next(org for org in user["organizations"] if org["id"] == org_id)
-        assert test_org["name"] == "Test Org"
+        app = _real_identity_app(session_maker)
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": str(user.email)}
+        selected_headers = {**headers, "X-Selected-Org": str(org_a.id)}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            unselected_response = await http.get(f"/users/{user.id}", headers=headers)
+            selected_response = await http.get(f"/users/{user.id}", headers=selected_headers)
+
+        assert unselected_response.status_code == HTTPStatus.OK
+        assert {item["id"] for item in unselected_response.json()["organizations"]} == {
+            str(org_a.id),
+            str(org_b.id),
+        }
+        assert selected_response.status_code == HTTPStatus.OK
+        assert [item["id"] for item in selected_response.json()["organizations"]] == [str(org_a.id)]
 
     @pytest.mark.asyncio
-    async def test_user_has_no_organizations(self, client: AsyncClient) -> None:
-        """User created via API is auto-added to current tenant's org.
+    async def test_user_has_no_organizations(
+        self,
+        session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Mapped user without memberships remains visible to self with empty orgs."""
+        identity_id = uuid4()
+        user = User(name="Lonely User", email="lonely@example.com", kratos_identity_id=identity_id)
+        session.add(user)
+        await session.flush()
+        assert user.id is not None
+        user_id = user.id
+        await session.commit()
 
-        Note: POST /users auto-creates a membership to the current tenant's
-        organization (the default test org). This is expected behavior.
-        To test a user with no organizations, you would create directly in DB.
-        """
-        response = await client.post(
-            "/users",
-            json={
-                "name": "Lonely User",
-                "email": "lonely@example.com",
-            },
+        app = _real_identity_app(session_maker)
+        headers = {"X-User-ID": str(identity_id), "X-Email": "lonely@example.com"}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            list_response = await http.get("/users", headers=headers)
+            detail_response = await http.get(f"/users/{user_id}", headers=headers)
+
+        assert list_response.status_code == HTTPStatus.OK
+        assert list_response.json()["total"] == 1
+        assert [item["id"] for item in list_response.json()["items"]] == [str(user_id)]
+        assert list_response.json()["items"][0]["organizations"] == []
+        assert detail_response.status_code == HTTPStatus.OK
+        assert detail_response.json()["id"] == str(user_id)
+        assert detail_response.json()["organizations"] == []
+
+    @pytest.mark.asyncio
+    async def test_user_expansion_uses_same_snapshot_as_page(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        org_a, caller = await tenant_factory(
+            "User Snapshot Organization A",
+            "Snapshot Caller",
+            "snapshot-caller@example.com",
+            kratos_identity_id=uuid4(),
         )
-        assert response.status_code == HTTPStatus.CREATED
-        user = response.json()
-        # User is auto-added to current tenant's org via API
-        # so they have at least 1 organization membership
-        assert isinstance(user["organizations"], list)
+        assert org_a.id is not None
+        _org_b, peer = await tenant_factory(
+            "User Snapshot Organization B",
+            "Snapshot Peer",
+            "snapshot-peer@example.com",
+            kratos_identity_id=uuid4(),
+            additional_organization_ids=[org_a.id],
+        )
+        assert caller.id is not None
+        assert caller.kratos_identity_id is not None
+        assert peer.id is not None
+        headers = {
+            "X-User-ID": str(caller.kratos_identity_id),
+            "X-Email": str(caller.email),
+            "X-Selected-Org": str(org_a.id),
+        }
+        real_list_organizations = list_organizations_for_users
+        expansion_reached = False
+
+        async def revoke_then_expand(
+            request_session: AsyncSession,
+            user_ids: list[UUID],
+            *,
+            organization_id: UUID | None = None,
+        ) -> dict[UUID, list[Organization]]:
+            nonlocal expansion_reached
+            expansion_reached = True
+            assert peer.id in user_ids
+            async with session_maker() as writer:
+                await writer.execute(
+                    delete(Membership).where(
+                        col(Membership.user_id) == peer.id,
+                        col(Membership.organization_id) == org_a.id,
+                    )
+                )
+                await writer.commit()
+            return await real_list_organizations(
+                request_session,
+                user_ids,
+                organization_id=organization_id,
+            )
+
+        app = _real_identity_app(session_maker)
+        with monkeypatch.context() as patch:
+            patch.setattr("fastapi_template.api.users.list_organizations_for_users", revoke_then_expand)
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+                in_flight_response = await http.get("/users", headers=headers)
+
+        assert expansion_reached
+        assert in_flight_response.status_code == HTTPStatus.OK
+        in_flight = in_flight_response.json()
+        assert in_flight["total"] == 2
+        in_flight_by_id = {item["id"]: item for item in in_flight["items"]}
+        assert set(in_flight_by_id) == {str(caller.id), str(peer.id)}
+        assert [item["id"] for item in in_flight_by_id[str(peer.id)]["organizations"]] == [str(org_a.id)]
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            next_list_response = await http.get("/users", headers=headers)
+            revoked_detail_response = await http.get(f"/users/{peer.id}", headers=headers)
+        assert next_list_response.status_code == HTTPStatus.OK
+        assert next_list_response.json()["total"] == 1
+        assert {item["id"] for item in next_list_response.json()["items"]} == {str(caller.id)}
+        assert revoked_detail_response.status_code == HTTPStatus.NOT_FOUND
 
     @pytest.mark.asyncio
     async def test_delete_user_cascades_memberships(self, client: AsyncClient) -> None:
