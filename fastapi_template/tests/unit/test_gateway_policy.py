@@ -219,7 +219,9 @@ async def test_internal_route_authenticates_before_policy_and_is_not_public_sche
             "/_admin/internal/check-service",
             json={"subject": CANONICAL_SUBJECT, "service_id": "api"},
         )
-        body = f'{{"subject":"{CANONICAL_SUBJECT}","subject":"{CANONICAL_SUBJECT}","service_id":"api"}}'
+        # Doubled braces would be read as template syntax when the project is rendered.
+        subject_pair = f'"subject":"{CANONICAL_SUBJECT}"'
+        body = "{" + f'{subject_pair},{subject_pair},"service_id":"api"' + "}"
         json_type = ("content-type", "application/json")
         duplicate_key = await client.post(
             "/_admin/internal/check-service",
