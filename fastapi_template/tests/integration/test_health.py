@@ -7,10 +7,43 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient
+from slowapi import Limiter
+from slowapi.util import get_remote_address
 from sqlalchemy.exc import DatabaseError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fastapi_template.db.session import get_session
+
+
+@pytest.mark.asyncio
+async def test_default_rate_limit_only_covers_direct_routes(
+    client: AsyncClient,
+    app: FastAPI,
+) -> None:
+    """Characterize default-limit coverage for direct, included, and mounted routes."""
+    app.state.limiter = Limiter(
+        key_func=get_remote_address,
+        default_limits=["1/minute"],
+        storage_uri="memory://",
+    )
+
+    docs_responses = [await client.get("/docs") for _ in range(2)]
+    assert [response.status_code for response in docs_responses] == [
+        HTTPStatus.OK,
+        HTTPStatus.TOO_MANY_REQUESTS,
+    ]
+
+    for path in ("/health", "/ping", "/healthz", "/metrics/"):
+        responses = [await client.get(path) for _ in range(2)]
+        assert [response.status_code for response in responses] == [
+            HTTPStatus.OK,
+            HTTPStatus.OK,
+        ]
+        if path == "/health":
+            assert [response.json() for response in responses] == [
+                {"status": "ok"},
+                {"status": "ok"},
+            ]
 
 
 @pytest.fixture

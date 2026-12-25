@@ -30,7 +30,7 @@ Pre-deployment verification checklist for fastapi_template. Complete all items b
 
 - [ ] **TLS/SSL enabled**: All traffic uses HTTPS
 - [ ] **CORS restricted**: `CORS_ALLOWED_ORIGINS` contains only production domains (no `*` or `localhost`)
-- [ ] **Rate limiting active**: SlowAPI middleware configured with appropriate limits
+- [ ] **Rate limiting verified**: Verify enforcement on each intended public route; `AsyncRateLimitMiddleware` registration alone does not cover included-router or mounted-app routes with the locked FastAPI and SlowAPI versions. Arrange edge enforcement where needed.
 - [ ] **No debug endpoints exposed**: `/docs` and `/openapi.json` disabled or protected in production
 - [ ] **Health endpoints unauthenticated**: `/health`, `/metrics` accessible for monitoring
 

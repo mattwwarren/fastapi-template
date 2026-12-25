@@ -155,12 +155,21 @@ Verified request flow for the active stack:
    `request_id` (and post-auth `user_id`/`org_id`) in ContextVars so every
    log line in the request — including in services — carries the context via
    `get_logging_context()`
-2. **SlowAPIMiddleware** — per-IP rate limiting (current limits: see the
-   `Limiter` config in `main.py`). Storage backend follows the `REDIS_URL`
-   convention: set → Redis-backed, shared across replicas/workers; unset →
-   in-process memory (per-worker only), with a startup warning. Redis outages
-   use slowapi's in-process fallback with the same default limits after the
-   configured socket timeouts expire.
+2. **AsyncRateLimitMiddleware** — SlowAPI default limits of 100 requests per
+   minute and 2,000 per hour, keyed by remote address and URL path. With the
+   locked FastAPI 0.141.1 and SlowAPI 0.1.10 versions, middleware handler
+   lookup only resolves matching top-level routes that expose an `endpoint`.
+   The directly registered `/openapi.json`, `/docs`, `/docs/oauth2-redirect`,
+   and `/redoc` routes receive the defaults. Routes added through included API
+   and admin routers, and mounted ASGI applications such as `/metrics` and
+   `/ws`, are skipped by this default lookup. Explicit SlowAPI route
+   decorators still apply their own declared limits. Verify enforcement on
+   intended public routes and arrange edge enforcement where needed.
+
+   Storage follows the `REDIS_URL` convention: set → Redis-backed, shared
+   across replicas/workers; unset → in-process memory (per-worker only), with
+   a startup warning. Redis outages use SlowAPI's in-process fallback with
+   the same default limits after the configured socket timeouts expire.
 3. **CORSMiddleware** — explicit method/header lists, configured origins
 4. Route handler, with dependencies injected
 
