@@ -22,6 +22,9 @@ from collections.abc import (
     # COPIER:PROFILE-DEMO-END
     Callable,
     Generator,
+    # COPIER:PROFILE-DEMO-BEGIN
+    Iterator,
+    # COPIER:PROFILE-DEMO-END
     Sequence,
 )
 
@@ -90,6 +93,7 @@ from pytest_docker.plugin import DockerComposeExecutor, Services
 from sqlalchemy import (
     create_engine,
     # COPIER:PROFILE-DEMO-BEGIN
+    event,
     select,
     # COPIER:PROFILE-DEMO-END
 )
@@ -138,7 +142,7 @@ from fastapi_template.main import create_app
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.shared import CurrentUser
-from fastapi_template.models.user import User, UserCreate, UserRead
+from fastapi_template.models.user import ProviderIdentity, User, UserCreate, UserRead
 from fastapi_template.services.user_service import create_user
 
 # COPIER:PROFILE-DEMO-END
@@ -310,6 +314,53 @@ def tenant_factory(
         return organization, user
 
     return create_tenant
+
+
+@pytest.fixture
+def provider_identity_factory(
+    session: AsyncSession,
+) -> Callable[[UUID, str, str], Awaitable[ProviderIdentity]]:
+    """Opt in to exact external-identity links for integration tests."""
+
+    async def create_provider_identity(user_id: UUID, issuer: str, subject: str) -> ProviderIdentity:
+        identity = ProviderIdentity(user_id=user_id, issuer=issuer, subject=subject)
+        session.add(identity)
+        await session.commit()
+        return identity
+
+    return create_provider_identity
+
+
+@pytest.fixture
+def count_identity_queries(engine: AsyncEngine) -> Callable[[], contextlib.AbstractContextManager[dict[str, int]]]:
+    """Count identity and membership SELECTs inside isolated measurement scopes."""
+
+    @contextlib.contextmanager
+    def measure() -> Iterator[dict[str, int]]:
+        counts = {"kratos": 0, "provider": 0, "membership": 0}
+
+        def before_cursor_execute(*event_args: object) -> None:
+            execution_context = event_args[4]
+            compiled = getattr(execution_context, "compiled", None)
+            compiled_statement = getattr(compiled, "statement", None)
+            if compiled_statement is None or not getattr(compiled_statement, "is_select", False):
+                return
+            tables = {table.name for table in compiled_statement.get_final_froms()}
+            predicate = str(compiled_statement.whereclause)
+            if "app_user" in tables and "kratos_identity_id" in predicate:
+                counts["kratos"] += 1
+            elif "provider_identity" in tables and "issuer" in predicate and "subject" in predicate:
+                counts["provider"] += 1
+            elif "membership" in tables and "user_id" in predicate and "organization_id" in predicate:
+                counts["membership"] += 1
+
+        event.listen(engine.sync_engine, "before_cursor_execute", before_cursor_execute)
+        try:
+            yield counts
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", before_cursor_execute)
+
+    return measure
 
 
 @pytest.fixture
@@ -790,6 +841,8 @@ class TestAuthMiddleware(BaseHTTPMiddleware):
             # Test-specified user
             test_user = CurrentUser(
                 id=UUID(user_id_header),
+                subject=user_id_header,
+                issuer=None,
                 email="test@example.com",
                 organization_id=UUID(org_id_header),
             )
@@ -797,6 +850,8 @@ class TestAuthMiddleware(BaseHTTPMiddleware):
             # Default fallback test user
             test_user = CurrentUser(
                 id=UUID("00000000-0000-0000-0000-000000000001"),
+                subject="00000000-0000-0000-0000-000000000001",
+                issuer=None,
                 email="testuser@example.com",
                 organization_id=UUID("00000000-0000-0000-0000-000000000000"),
             )
@@ -858,7 +913,13 @@ def _install_test_auth(application: FastAPI) -> None:
         parsed_headers: Annotated[tuple[UUID, str, UUID | None], Depends(_parse_user_headers)],
     ) -> CurrentUser:
         user_id, email, organization_id = parsed_headers
-        return CurrentUser(id=user_id, email=email, organization_id=organization_id)
+        return CurrentUser(
+            id=user_id,
+            subject=str(user_id),
+            issuer=None,
+            email=email,
+            organization_id=organization_id,
+        )
 
     application.dependency_overrides[get_user_from_headers] = get_user_from_headers_test_override
     # The real middleware would reset request.state.user after the test identity is set.

@@ -29,6 +29,7 @@ from fastapi_template.api.realtime_schemas import get_realtime_event_catalog
 from fastapi_template.core.config import Settings
 from fastapi_template.core.config import settings as app_settings
 from fastapi_template.main import create_app
+from fastapi_template.models.membership import MembershipRole
 from fastapi_template.realtime.contracts import (
     TASK_COMPLETED,
     TASK_FAILED,
@@ -307,13 +308,14 @@ class TestConnectHandler:
         self,
         mock_settings: MagicMock,
         session_maker: object | None = None,
+        configuration: Settings | None = None,
     ) -> tuple[socketio.AsyncServer, _ConnectHandler]:
         """Helper: init server and extract the connect handler."""
         mock_settings.redis_url = None
         mock_settings.socketio_cors_origins = None
         mock_settings.cors_allowed_origins = ["http://localhost:3000"]
 
-        sio, _ = init_sio(cast(async_sessionmaker[AsyncSession] | None, session_maker))
+        sio, _ = init_sio(cast(async_sessionmaker[AsyncSession] | None, session_maker), configuration)
         # The connect handler is registered on the sio instance's handlers
         connect_handler = sio.handlers["/"]["connect"]
         return sio, connect_handler
@@ -370,13 +372,26 @@ class TestConnectHandler:
             auth_provider_issuer="https://injected.test/",
             jwt_public_key=injected_public_key,
         )
-        sio, _ = init_sio(configuration=configuration)
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=MagicMock())
+        context.__aexit__ = AsyncMock(return_value=None)
+        session_maker = MagicMock(return_value=context)
+        sio, _ = init_sio(cast(async_sessionmaker[AsyncSession], session_maker), configuration)
         handler = sio.handlers["/"]["connect"]
         sio.enter_room = AsyncMock()
         sio.save_session = AsyncMock()
 
         def token(key: rsa.RSAPrivateKey, issuer: str) -> str:
-            return jwt.encode({"sub": str(uuid4()), "org_id": str(uuid4()), "iss": issuer}, key, algorithm="RS256")
+            return jwt.encode(
+                {
+                    "sub": str(uuid4()),
+                    "email": "provider@example.com",
+                    "org_id": str(uuid4()),
+                    "iss": issuer,
+                },
+                key,
+                algorithm="RS256",
+            )
 
         global_token = token(global_key, "https://global.test/")
         assert await handler("global-sid", {}, {"token": global_token}) is False
@@ -384,7 +399,19 @@ class TestConnectHandler:
         sio.save_session.assert_not_awaited()
 
         injected_token = token(injected_key, "https://injected.test/")
-        assert await handler("injected-sid", {}, {"token": injected_token}) is True
+        with (
+            patch(
+                "fastapi_template.realtime.server.IdentityResolver.resolve_provider",
+                new_callable=AsyncMock,
+                return_value=uuid4(),
+            ),
+            patch(
+                "fastapi_template.realtime.server.IdentityResolver.membership_role",
+                new_callable=AsyncMock,
+                return_value=MembershipRole.MEMBER,
+            ),
+        ):
+            assert await handler("injected-sid", {}, {"token": injected_token}) is True
         sio.save_session.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -416,14 +443,14 @@ class TestConnectHandler:
                 return_value=gateway_signer.public_jwks,
             ),
             patch(
-                "fastapi_template.services.user_service.get_user_by_kratos_identity_id",
+                "fastapi_template.realtime.server.IdentityResolver.resolve_kratos",
                 new_callable=AsyncMock,
-                return_value=MagicMock(id=uuid4()),
+                return_value=uuid4(),
             ),
             patch(
-                "fastapi_template.core.auth.authorize_selected_organization",
+                "fastapi_template.realtime.server.IdentityResolver.membership_role",
                 new_callable=AsyncMock,
-                return_value=True,
+                return_value=MembershipRole.MEMBER,
             ),
         ):
             global_token = gateway_signer.sign()
@@ -463,18 +490,41 @@ class TestConnectHandler:
         assert result is False
 
     @pytest.mark.asyncio
-    async def test_connect_with_valid_token_accepted(self) -> None:
+    async def test_connect_with_valid_mapped_token_is_accepted(
+        self, test_settings_factory: Callable[..., Settings]
+    ) -> None:
         """Connection with valid JWT token is accepted and enters org room."""
-        sio, handler = self._init_sio_and_get_connect_handler()
+        configuration = test_settings_factory(auth_provider_type="ory", auth_provider_issuer="https://direct.test/")
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=MagicMock())
+        context.__aexit__ = AsyncMock(return_value=None)
+        session_maker = MagicMock(return_value=context)
+        sio, handler = self._init_sio_and_get_connect_handler(
+            session_maker=session_maker,
+            configuration=configuration,
+        )
 
         org_id = str(uuid4())
         user_id = str(uuid4())
-        claims = {"sub": user_id, "org_id": org_id}
+        claims = {
+            "sub": "opaque-subject",
+            "iss": "https://direct.test/",
+            "email": "user@example.com",
+            "org_id": org_id,
+        }
 
-        with patch(
-            "fastapi_template.core.auth.verify_token",
-            new_callable=AsyncMock,
-            return_value=claims,
+        with (
+            patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims),
+            patch(
+                "fastapi_template.realtime.server.IdentityResolver.resolve_provider",
+                new_callable=AsyncMock,
+                return_value=UUID(user_id),
+            ),
+            patch(
+                "fastapi_template.realtime.server.IdentityResolver.membership_role",
+                new_callable=AsyncMock,
+                return_value=MembershipRole.MEMBER,
+            ),
         ):
             # Mock enter_room and save_session since they require actual sio internals
             sio.enter_room = AsyncMock()
@@ -485,12 +535,17 @@ class TestConnectHandler:
         # Verify enter_room was called with the correct org room
         sio.enter_room.assert_called_once_with("test-sid", f"org:{org_id}")
         # Verify session was saved with correct data
-        sio.save_session.assert_called_once_with("test-sid", {"user_id": user_id, "org_id": org_id})
+        sio.save_session.assert_called_once_with(
+            "test-sid",
+            {"user_id": user_id, "subject": "opaque-subject", "issuer": "https://direct.test/", "org_id": org_id},
+        )
 
     @pytest.mark.asyncio
     async def test_gateway_header_wins_and_authorizes_explicit_selection(
         self,
         caplog: pytest.LogCaptureFixture,
+        gateway_signer: GatewayTokenSigner,
+        test_settings_factory: Callable[..., Settings],
     ) -> None:
         caplog.set_level(logging.INFO)
         app_user_id = uuid4()
@@ -501,27 +556,38 @@ class TestConnectHandler:
         context.__aenter__ = AsyncMock(return_value=session)
         context.__aexit__ = AsyncMock(return_value=None)
         session_maker = MagicMock(return_value=context)
-        sio, handler = self._init_sio_and_get_connect_handler(session_maker=session_maker)
+        configuration = test_settings_factory(
+            oathkeeper_jwks_url=gateway_signer.jwks_url,
+            oathkeeper_issuer=gateway_signer.issuer,
+            oathkeeper_audience=gateway_signer.audience,
+        )
+        sio, handler = self._init_sio_and_get_connect_handler(
+            session_maker=session_maker,
+            configuration=configuration,
+        )
         sio.enter_room = AsyncMock()
         sio.save_session = AsyncMock()
-        user = MagicMock(id=app_user_id)
-
         with (
             patch(
                 "fastapi_template.core.auth.verify_gateway_token",
                 new_callable=AsyncMock,
-                return_value={"sub": str(subject), "org_id": str(uuid4())},
+                return_value={
+                    "sub": str(subject),
+                    "email": "user@example.com",
+                    "iss": gateway_signer.issuer,
+                    "org_id": str(uuid4()),
+                },
             ) as gateway_verify,
             patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock) as direct_verify,
             patch(
-                "fastapi_template.services.user_service.get_user_by_kratos_identity_id",
+                "fastapi_template.realtime.server.IdentityResolver.resolve_kratos",
                 new_callable=AsyncMock,
-                return_value=user,
+                return_value=app_user_id,
             ) as resolve_identity,
             patch(
-                "fastapi_template.core.auth.authorize_selected_organization",
+                "fastapi_template.realtime.server.IdentityResolver.membership_role",
                 new_callable=AsyncMock,
-                return_value=True,
+                return_value=MembershipRole.MEMBER,
             ) as authorize,
         ):
             result = await handler(
@@ -531,26 +597,26 @@ class TestConnectHandler:
             )
 
         assert result is True
-        gateway_verify.assert_awaited_once_with("gateway-token")
+        gateway_verify.assert_awaited_once_with("gateway-token", configuration)
         direct_verify.assert_not_awaited()
-        resolve_identity.assert_awaited_once_with(session, subject)
-        authorize.assert_awaited_once_with(
-            session,
-            app_user_id,
-            selected_org_id,
-            source="socketio.auth.org_id",
-        )
+        resolve_identity.assert_awaited_once_with(session, str(subject), gateway_signer.issuer)
+        authorize.assert_awaited_once_with(session, app_user_id, selected_org_id)
         sio.enter_room.assert_awaited_once_with("gateway-sid", f"org:{selected_org_id}")
         sio.save_session.assert_awaited_once_with(
             "gateway-sid",
-            {"user_id": str(subject), "org_id": str(selected_org_id)},
+            {
+                "user_id": str(app_user_id),
+                "subject": str(subject),
+                "issuer": gateway_signer.issuer,
+                "org_id": str(selected_org_id),
+            },
         )
         assert any(
             record.message == "socketio_connected"
             and getattr(record, "auth_source", None) == "gateway"
-            and getattr(record, "subject", None) == str(subject)
             and getattr(record, "user_id", None) == str(app_user_id)
             and getattr(record, "org_id", None) == str(selected_org_id)
+            and not hasattr(record, "subject")
             for record in caplog.records
         )
 
@@ -569,7 +635,7 @@ class TestConnectHandler:
             patch("fastapi_template.core.auth.verify_gateway_token", new_callable=AsyncMock) as gateway_verify,
             patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock) as direct_verify,
             patch(
-                "fastapi_template.services.user_service.get_user_by_kratos_identity_id",
+                "fastapi_template.realtime.server.IdentityResolver.resolve_kratos",
                 new_callable=AsyncMock,
             ) as resolve_identity,
         ):
@@ -652,7 +718,7 @@ class TestConnectHandler:
         with patch(
             "fastapi_template.core.auth.verify_gateway_token",
             new_callable=AsyncMock,
-            return_value={"sub": str(uuid4())},
+            return_value={"sub": str(uuid4()), "email": "user@example.com"},
         ) as gateway_verify:
             for selector in invalid_selectors:
                 assert await handler("gateway-sid", {"HTTP_AUTHORIZATION": "Bearer gateway-token"}, selector) is False
@@ -679,10 +745,10 @@ class TestConnectHandler:
             patch(
                 "fastapi_template.core.auth.verify_gateway_token",
                 new_callable=AsyncMock,
-                return_value={"sub": str(subject)},
+                return_value={"sub": str(subject), "email": "user@example.com"},
             ),
             patch(
-                "fastapi_template.services.user_service.get_user_by_kratos_identity_id",
+                "fastapi_template.realtime.server.IdentityResolver.resolve_kratos",
                 new_callable=AsyncMock,
                 return_value=None,
             ) as identity_lookup,
@@ -704,7 +770,7 @@ class TestConnectHandler:
         with patch(
             "fastapi_template.core.auth.verify_gateway_token",
             new_callable=AsyncMock,
-            return_value={"sub": str(subject)},
+            return_value={"sub": str(subject), "email": "user@example.com"},
         ):
             assert (
                 await broken_handler(
@@ -741,17 +807,17 @@ class TestConnectHandler:
             patch(
                 "fastapi_template.core.auth.verify_gateway_token",
                 new_callable=AsyncMock,
-                return_value={"sub": str(subject)},
+                return_value={"sub": str(subject), "email": "user@example.com"},
             ),
             patch(
-                "fastapi_template.services.user_service.get_user_by_kratos_identity_id",
+                "fastapi_template.realtime.server.IdentityResolver.resolve_kratos",
                 new_callable=AsyncMock,
-                return_value=MagicMock(id=user_id),
+                return_value=user_id,
             ),
             patch(
-                "fastapi_template.core.auth.authorize_selected_organization",
+                "fastapi_template.realtime.server.IdentityResolver.membership_role",
                 new_callable=AsyncMock,
-                return_value=False,
+                return_value=None,
             ),
         ):
             result = await handler(
@@ -766,22 +832,46 @@ class TestConnectHandler:
         sio.save_session.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_direct_token_without_org_keeps_session_without_room(self, caplog: pytest.LogCaptureFixture) -> None:
+    async def test_direct_token_without_org_keeps_session_without_room(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
         caplog.set_level(logging.INFO)
-        sio, handler = self._init_sio_and_get_connect_handler()
+        configuration = test_settings_factory(auth_provider_type="ory", auth_provider_issuer="https://direct.test/")
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=MagicMock())
+        context.__aexit__ = AsyncMock(return_value=None)
+        session_maker = MagicMock(return_value=context)
+        sio, handler = self._init_sio_and_get_connect_handler(
+            session_maker=session_maker,
+            configuration=configuration,
+        )
         sio.enter_room = AsyncMock()
         sio.save_session = AsyncMock()
-        claims = {"sub": str(uuid4())}
-        with patch(
-            "fastapi_template.core.auth.verify_token",
-            new_callable=AsyncMock,
-            return_value=claims,
+        claims = {"sub": "opaque-subject", "iss": "https://direct.test/", "email": "user@example.com"}
+        app_user_id = uuid4()
+        with (
+            patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims),
+            patch(
+                "fastapi_template.realtime.server.IdentityResolver.resolve_provider",
+                new_callable=AsyncMock,
+                return_value=app_user_id,
+            ),
         ):
             result = await handler("direct-sid", {}, {"token": "direct-token", "org_id": str(uuid4())})
 
         assert result is True
         sio.enter_room.assert_not_awaited()
-        sio.save_session.assert_awaited_once_with("direct-sid", {"user_id": claims["sub"], "org_id": None})
+        sio.save_session.assert_awaited_once_with(
+            "direct-sid",
+            {
+                "user_id": str(app_user_id),
+                "subject": claims["sub"],
+                "issuer": claims["iss"],
+                "org_id": None,
+            },
+        )
         direct_event = next(record for record in caplog.records if record.message == "socketio_connected")
         assert getattr(direct_event, "org_id", None) is None
         assert not hasattr(direct_event, "room")
@@ -828,8 +918,7 @@ def _gateway_fields(reason: str | None, **known: str) -> dict[str, str]:
     return fields
 
 
-_VERIFIED = {"subject": str(_SUBJECT)}
-_SELECTED = {**_VERIFIED, "org_id": str(_ORG_ID)}
+_SELECTED = {"org_id": str(_ORG_ID)}
 _RESOLVED = {**_SELECTED, "user_id": str(_APP_USER_ID)}
 
 _ATTEMPTS = {
@@ -853,12 +942,12 @@ _ATTEMPTS = {
     ),
     "missing-org-id": _Attempt(
         logging.WARNING,
-        _gateway_fields("missing_org_id", **_VERIFIED),
+        _gateway_fields("missing_org_id"),
         auth={"token": _PAYLOAD_SECRET, "note": _RAW_AUTH_SECRET},
     ),
     "invalid-org-id": _Attempt(
         logging.WARNING,
-        _gateway_fields("invalid_org_id", **_VERIFIED),
+        _gateway_fields("invalid_org_id"),
         auth={"org_id": _RAW_AUTH_SECRET},
     ),
     "unknown-identity": _Attempt(
@@ -879,12 +968,47 @@ _ATTEMPTS = {
         identity="error",
         queries=True,
     ),
+    "membership-database-error": _Attempt(
+        logging.ERROR,
+        _gateway_fields("database_error", **_RESOLVED),
+        identity="membership-error",
+        queries=True,
+    ),
     "direct-accepted": _Attempt(
         logging.INFO,
-        {"sid": "log-sid", "org_id": str(_ORG_ID), "room": f"org:{_ORG_ID}"},
+        {
+            "sid": "log-sid",
+            "auth_source": "ory",
+            "user_id": str(_APP_USER_ID),
+            "org_id": str(_ORG_ID),
+            "room": f"org:{_ORG_ID}",
+        },
         header=None,
         auth={"token": _PAYLOAD_SECRET, "note": _RAW_AUTH_SECRET},
         event="socketio_connected",
+        queries=True,
+    ),
+    "direct-database-error": _Attempt(
+        logging.ERROR,
+        {"sid": "log-sid", "auth_source": "ory", "org_id": str(_ORG_ID), "reason": "database_error"},
+        header=None,
+        auth={"token": _PAYLOAD_SECRET, "note": _RAW_AUTH_SECRET},
+        identity="error",
+        queries=True,
+    ),
+    "direct-membership-database-error": _Attempt(
+        logging.ERROR,
+        {
+            "sid": "log-sid",
+            "auth_source": "ory",
+            "user_id": str(_APP_USER_ID),
+            "org_id": str(_ORG_ID),
+            "reason": "database_error",
+        },
+        header=None,
+        auth={"token": _PAYLOAD_SECRET, "note": _RAW_AUTH_SECRET},
+        identity="membership-error",
+        queries=True,
     ),
     "direct-no-auth": _Attempt(
         logging.WARNING,
@@ -915,6 +1039,14 @@ def _assert_no_secrets(records: list[logging.LogRecord]) -> None:
             assert secret not in rendered, f"{record.message} leaked {secret!r}"
 
 
+def _assert_refusal_left_no_state(sio: socketio.AsyncServer, terminal: logging.LogRecord) -> None:
+    """A refused attempt saves no session, joins no room and attaches no traceback."""
+    assert terminal.exc_info is None
+    if terminal.message == "socketio_connect_rejected":
+        cast(AsyncMock, sio.save_session).assert_not_awaited()
+        cast(AsyncMock, sio.enter_room).assert_not_awaited()
+
+
 class TestConnectLogging:
     """Structured records emitted by the production connect handler."""
 
@@ -924,6 +1056,7 @@ class TestConnectLogging:
         self,
         name: str,
         caplog: pytest.LogCaptureFixture,
+        test_settings_factory: Callable[..., Settings],
     ) -> None:
         attempt = _ATTEMPTS[name]
         caplog.set_level(logging.DEBUG, logger="fastapi_template")
@@ -931,33 +1064,58 @@ class TestConnectLogging:
         context.__aenter__ = AsyncMock(return_value=MagicMock())
         context.__aexit__ = AsyncMock(return_value=None)
         session_maker = MagicMock(return_value=context)
-        sio, handler = TestConnectHandler()._init_sio_and_get_connect_handler(session_maker=session_maker)
+        configuration = test_settings_factory(
+            auth_provider_type="ory",
+            auth_provider_issuer="https://provider.test/",
+            oathkeeper_jwks_url=app_settings.oathkeeper_jwks_url,
+            oathkeeper_issuer=app_settings.oathkeeper_issuer,
+            oathkeeper_audience=app_settings.oathkeeper_audience,
+        )
+        sio, handler = TestConnectHandler()._init_sio_and_get_connect_handler(
+            session_maker=session_maker,
+            configuration=configuration,
+        )
         sio.enter_room = AsyncMock()
         sio.save_session = AsyncMock()
         environ = {"HTTP_COOKIE": _COOKIE_SECRET}
         if attempt.header is not None:
             environ["HTTP_AUTHORIZATION"] = attempt.header
-        lookup = AsyncMock(return_value=MagicMock(id=_APP_USER_ID))
+        kratos_lookup = AsyncMock(return_value=_APP_USER_ID)
+        provider_lookup = AsyncMock(return_value=_APP_USER_ID)
+        membership_lookup = AsyncMock(return_value=MembershipRole.MEMBER if attempt.member else None)
         if attempt.identity == "unknown":
-            lookup.return_value = None
+            kratos_lookup.return_value = None
+            provider_lookup.return_value = None
         elif attempt.identity == "error":
-            lookup.side_effect = RuntimeError(_EXCEPTION_SECRET)
+            kratos_lookup.side_effect = RuntimeError(_EXCEPTION_SECRET)
+            provider_lookup.side_effect = RuntimeError(_EXCEPTION_SECRET)
+        elif attempt.identity == "membership-error":
+            membership_lookup.side_effect = RuntimeError(_EXCEPTION_SECRET)
 
         with (
             patch(
                 "fastapi_template.core.auth.verify_gateway_token",
                 new_callable=AsyncMock,
-                return_value={"sub": str(_SUBJECT)} if attempt.verified else None,
+                return_value={"sub": str(_SUBJECT), "email": "user@example.com"} if attempt.verified else None,
             ),
             patch(
                 "fastapi_template.core.auth.verify_token",
                 new_callable=AsyncMock,
-                return_value={"sub": str(_SUBJECT), "org_id": str(_ORG_ID)} if attempt.verified else None,
+                return_value={
+                    "sub": "opaque-provider-subject",
+                    "iss": "https://provider.test/",
+                    "email": "user@example.com",
+                    "org_id": str(_ORG_ID),
+                }
+                if attempt.verified
+                else None,
             ),
-            patch("fastapi_template.services.user_service.get_user_by_kratos_identity_id", lookup),
+            patch("fastapi_template.realtime.server.IdentityResolver.resolve_kratos", kratos_lookup),
+            patch("fastapi_template.realtime.server.IdentityResolver.resolve_provider", provider_lookup),
             patch(
-                "fastapi_template.core.auth.is_user_member", new_callable=AsyncMock, return_value=attempt.member
-            ) as membership_check,
+                "fastapi_template.realtime.server.IdentityResolver.membership_role",
+                membership_lookup,
+            ),
             patch(
                 "fastapi_template.services.membership_service.create_membership", new_callable=AsyncMock
             ) as create_membership,
@@ -970,11 +1128,13 @@ class TestConnectLogging:
         fields = {key: value for key, value in terminal[0].__dict__.items() if key not in _STANDARD_RECORD_FIELDS}
         assert fields == attempt.fields
         _assert_no_secrets(caplog.records)
+        _assert_refusal_left_no_state(sio, terminal[0])
         create_membership.assert_not_awaited()
         if not attempt.queries:
             session_maker.assert_not_called()
-            lookup.assert_not_awaited()
-            membership_check.assert_not_awaited()
+            kratos_lookup.assert_not_awaited()
+            provider_lookup.assert_not_awaited()
+            membership_lookup.assert_not_awaited()
 
         selections = [record for record in caplog.records if record.message == "organization_selected"]
         if name == "gateway-accepted":
@@ -983,8 +1143,50 @@ class TestConnectLogging:
             ]
             assert selections[0].__dict__["user_id"] == str(_APP_USER_ID)
             assert selections[0].__dict__["organization_id"] == str(_ORG_ID)
+        elif name == "direct-accepted":
+            assert [(record.levelno, record.__dict__["source"]) for record in selections] == [
+                (logging.DEBUG, "direct-token")
+            ]
+            assert selections[0].__dict__["user_id"] == str(_APP_USER_ID)
+            assert selections[0].__dict__["organization_id"] == str(_ORG_ID)
         else:
             assert selections == []
+
+    @pytest.mark.asyncio
+    async def test_direct_connect_without_a_session_maker_is_refused(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="fastapi_template")
+        configuration = test_settings_factory(
+            auth_provider_type="ory",
+            auth_provider_issuer="https://provider.test/",
+            oathkeeper_jwks_url=None,
+            oathkeeper_issuer=None,
+            oathkeeper_audience=None,
+        )
+        sio, handler = TestConnectHandler()._init_sio_and_get_connect_handler(
+            session_maker=None,
+            configuration=configuration,
+        )
+        sio.enter_room = AsyncMock()
+        sio.save_session = AsyncMock()
+        claims = {"sub": "opaque-provider-subject", "iss": "https://provider.test/", "org_id": str(_ORG_ID)}
+
+        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
+            accepted = await handler("log-sid", {}, {"token": _PAYLOAD_SECRET})
+
+        assert accepted is False
+        sio.enter_room.assert_not_awaited()
+        sio.save_session.assert_not_awaited()
+        terminal = [record for record in caplog.records if record.message in _TERMINAL_EVENTS]
+        assert [(record.message, record.levelno) for record in terminal] == [
+            ("socketio_connect_rejected", logging.ERROR)
+        ]
+        fields = {key: value for key, value in terminal[0].__dict__.items() if key not in _STANDARD_RECORD_FIELDS}
+        assert fields == {"sid": "log-sid", "auth_source": "ory", "org_id": str(_ORG_ID), "reason": "database_error"}
+        _assert_no_secrets(caplog.records)
 
     @pytest.mark.asyncio
     async def test_rejected_gateway_token_is_not_logged_by_the_real_verifier(

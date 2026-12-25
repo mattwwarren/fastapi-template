@@ -30,7 +30,7 @@ from fastapi_template.main import create_app
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
-from fastapi_template.models.user import User
+from fastapi_template.models.user import ProviderIdentity, User
 from fastapi_template.services.single_tenant import (
     SHARED_ACTOR_EMAIL,
     SHARED_ACTOR_NAME,
@@ -201,6 +201,48 @@ async def test_real_app_provisions_and_serves_one_shared_workspace(
         if "single-tenant mode with shared default actor" in record.getMessage()
     ]
     assert len(startup_messages) == 2
+
+
+async def test_reserved_actor_provider_link_fails_public_app_startup(
+    public_test_context: PublicTestContext,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with session_maker.begin() as session:
+        identity = await provision_single_tenant_identity(session)
+        session.add(
+            ProviderIdentity(
+                user_id=identity.user_id,
+                issuer="https://direct.example/",
+                subject="reserved-actor-subject",
+            )
+        )
+
+    app = _build_public_app(_configure_context(public_test_context), public_test_context.storage_path)
+    with pytest.raises(SingleTenantInvariantError):
+        async with app.router.lifespan_context(app):
+            pytest.fail("Startup accepted a provider link on the reserved shared actor")
+
+
+async def test_reserved_actor_provider_link_fails_request_revalidation(
+    public_test_context: PublicTestContext,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    app = _build_public_app(_configure_context(public_test_context), public_test_context.storage_path)
+    async with app.router.lifespan_context(app):
+        identity = app.state.single_tenant_identity
+        assert isinstance(identity, SingleTenantIdentity)
+        async with session_maker.begin() as session:
+            session.add(
+                ProviderIdentity(
+                    user_id=identity.user_id,
+                    issuer="https://direct.example/",
+                    subject="reserved-actor-subject",
+                )
+            )
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/organizations")
+        assert response.status_code == HTTPStatus.FORBIDDEN
 
 
 def _configure_context(context: PublicTestContext, **overrides: bool | str | None) -> Settings:

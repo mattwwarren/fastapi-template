@@ -245,7 +245,14 @@ Each layer is fail-closed:
   provider-agnostic via configuration. The Ory gateway variant has two
   separate backend contracts: HTTP `CurrentUserFromHeaders` consumes
   Oathkeeper identity headers, while the optional `AuthMiddleware` validates
-  bearer JWTs. Header dependencies are not JWT middleware.
+  bearer JWTs. Both resolve the verified external identity to an application
+  `User.id` before constructing `CurrentUser`. Kratos UUIDs use
+  `app_user.kratos_identity_id`; direct provider subjects use an exact
+  `(issuer, subject)` row in `provider_identity`. `CurrentUser.id`, ownership,
+  membership and `user_id` audit fields always use the application UUID.
+  `CurrentUser.subject` and `CurrentUser.issuer` preserve the external identity
+  separately. Unmapped identities return 401; a mapped nonmember returns 403.
+  One request-scoped resolver caches only UUID and membership-role results.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 - **Tenant isolation** (`core/tenants.py`) — deny by default: endpoints
   opt into tenant context via `TenantDep`; services apply
@@ -374,11 +381,15 @@ even when `AUTH_PROVIDER_TYPE=none`; partial settings fail configuration
 validation.
 
 For HTTP, `CurrentUserFromHeaders` receives the trusted Kratos identity UUID
-from `X-User-ID`. Only when `X-Selected-Org` is present does it resolve that
-identity to the application `User.id` (401 if unmapped) and check database
-membership; the principal's `id` is then `User.id`. Without a selection there is
-no lookup and `id` stays the `X-User-ID` value. This dependency remains distinct
-from `AuthMiddleware`, which is opt-in and does not activate globally.
+from `X-User-ID` and resolves it on every credentialed request, including when
+no organization is selected. An unmapped identity returns 401. A selected
+organization is checked against membership by application `User.id`; a
+nonmember receives 403. When both a bearer principal and trusted headers are
+present, each identity is resolved independently and their application IDs
+must agree. Conflicting organization selections are rejected. The optional
+header dependency returns anonymous only when all three identity headers are
+absent. It remains distinct from `AuthMiddleware`, which is opt-in and does
+not activate globally.
 
 Ory is the first-party authentication path for the self-hosted stack. The
 browser keeps its Kratos session cookie; Oathkeeper's `authenticated:api` rule
@@ -402,14 +413,18 @@ cannot replace the Socket.IO payload. If a gateway header is present, it wins;
 invalid gateway credentials never fall back to a payload token.
 
 Direct non-browser clients may continue using `auth.token` through the
-configured provider verifier. Their room remains based on the verified
-token's `org_id`; a client payload override is ignored. A valid direct token
-without an organization is accepted without joining a tenant room.
+configured provider verifier. FastAPI maps the exact verified issuer and
+subject pair to an application user. Their room uses only the verified token's
+`org_id` or `organization_id`; a client payload override is ignored. A valid
+direct token without an organization is accepted without joining a tenant
+room. Both connection paths authorize before saving session data or joining a
+room.
 
-The Socket.IO saved session's `user_id` is the verified Kratos subject. The
-membership check and gateway connection audit's `user_id` are the resolved
-application user UUID. React's `SocketProvider` must pass the selected
-organization from `getSelectedOrganization()` in the handshake auth payload.
+The Socket.IO saved session stores application UUID as `user_id`, and stores
+external `subject` and `issuer` in separate fields. It stores canonical
+`org_id` or null. Routine authentication and rejection logs omit raw external
+subjects. React's `SocketProvider` must pass the selected organization from
+`getSelectedOrganization()` in the handshake auth payload.
 <!-- COPIER:MAINTAINER-BEGIN -->
 That browser change belongs to the companion react-template ticket. Live
 Oathkeeper proxy upgrade forwarding and deployed signing metadata belong to

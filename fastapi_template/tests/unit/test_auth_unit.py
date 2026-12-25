@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import base64
 import json
-import logging
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -29,7 +28,7 @@ from fastapi_template.core.auth import (
     TokenValidationError,
     _decode_jwt_with_key,
     _extract_token_kid,
-    _extract_user_from_claims,
+    _extract_verified_identity,
     _fetch_jwks_for_cognito,
     _find_public_key_in_jwks,
     _verify_token_local,
@@ -37,7 +36,6 @@ from fastapi_template.core.auth import (
     _verify_token_remote_cognito,
     _verify_token_remote_keycloak,
     _verify_token_remote_ory,
-    authorize_selected_organization,
     clear_jwks_cache,
     get_current_user,
     get_current_user_optional,
@@ -45,6 +43,7 @@ from fastapi_template.core.auth import (
     verify_gateway_token,
     verify_token,
 )
+from fastapi_template.core.config import Settings
 from fastapi_template.models.shared import CurrentUser
 
 if TYPE_CHECKING:
@@ -631,7 +630,7 @@ class TestVerifyToken:
 
 
 class TestExtractUserFromClaims:
-    """Tests for _extract_user_from_claims function."""
+    """Tests verified identity parsing before application-user resolution."""
 
     def test_uses_preferred_username_as_email(self) -> None:
         """Should use preferred_username when email is missing."""
@@ -639,18 +638,42 @@ class TestExtractUserFromClaims:
             "sub": VALID_USER_ID,
             "preferred_username": "user@example.com",
         }
-        user = _extract_user_from_claims(claims)
-        assert user.email == "user@example.com"
+        identity = _extract_verified_identity(
+            claims,
+            configuration=Settings.model_construct(auth_provider_type="ory", auth_provider_issuer="issuer"),
+            gateway_mode=False,
+        )
+        assert identity.email == "user@example.com"
 
-    def test_handles_invalid_org_id_format(self) -> None:
-        """Should handle and log invalid organization_id format."""
+    def test_rejects_invalid_org_id_format(self) -> None:
+        """A supplied malformed organization selector cannot become no selection."""
         claims: dict[str, Any] = {
             "sub": VALID_USER_ID,
             "email": VALID_EMAIL,
             "org_id": "not-a-valid-uuid",
         }
-        user = _extract_user_from_claims(claims)
-        assert user.organization_id is None
+        with pytest.raises(TokenValidationError, match="organization ID"):
+            _extract_verified_identity(
+                claims,
+                configuration=Settings.model_construct(auth_provider_type="ory", auth_provider_issuer="issuer"),
+                gateway_mode=False,
+            )
+
+    def test_rejects_conflicting_organization_claims(self) -> None:
+        """Two claims naming different organizations select neither."""
+        claims: dict[str, Any] = {
+            "sub": VALID_USER_ID,
+            "email": VALID_EMAIL,
+            "org_id": VALID_ORG_ID,
+            "organization_id": str(uuid4()),
+        }
+        with pytest.raises(TokenValidationError) as error:
+            _extract_verified_identity(
+                claims,
+                configuration=Settings.model_construct(auth_provider_type="ory", auth_provider_issuer="issuer"),
+                gateway_mode=False,
+            )
+        assert error.value.reason == "conflicting_org_id"
 
     def test_extracts_organization_id_claim(self) -> None:
         """Should extract organization_id from claims."""
@@ -659,8 +682,12 @@ class TestExtractUserFromClaims:
             "email": VALID_EMAIL,
             "organization_id": VALID_ORG_ID,
         }
-        user = _extract_user_from_claims(claims)
-        assert str(user.organization_id) == VALID_ORG_ID
+        identity = _extract_verified_identity(
+            claims,
+            configuration=Settings.model_construct(auth_provider_type="ory", auth_provider_issuer="issuer"),
+            gateway_mode=False,
+        )
+        assert str(identity.organization_id) == VALID_ORG_ID
 
     def test_handles_malformed_email_format(self) -> None:
         """Document current behavior: accepts any string as email.
@@ -673,9 +700,12 @@ class TestExtractUserFromClaims:
             "sub": VALID_USER_ID,
             "email": "not-a-valid-email",
         }
-        user = _extract_user_from_claims(claims)
-        # Current behavior: accepts invalid email format
-        assert user.email == "not-a-valid-email"
+        identity = _extract_verified_identity(
+            claims,
+            configuration=Settings.model_construct(auth_provider_type="ory", auth_provider_issuer="issuer"),
+            gateway_mode=False,
+        )
+        assert identity.email == "not-a-valid-email"
 
     def test_rejects_empty_email_string(self) -> None:
         """Should reject empty string email as missing email."""
@@ -684,7 +714,11 @@ class TestExtractUserFromClaims:
             "email": "",
         }
         with pytest.raises(TokenValidationError, match="Missing email claim"):
-            _extract_user_from_claims(claims)
+            _extract_verified_identity(
+                claims,
+                configuration=Settings.model_construct(auth_provider_type="ory", auth_provider_issuer="issuer"),
+                gateway_mode=False,
+            )
 
     def test_prefers_email_over_preferred_username(self) -> None:
         """Should use email claim when both email and preferred_username exist."""
@@ -693,8 +727,12 @@ class TestExtractUserFromClaims:
             "email": "primary@example.com",
             "preferred_username": "fallback@example.com",
         }
-        user = _extract_user_from_claims(claims)
-        assert user.email == "primary@example.com"
+        identity = _extract_verified_identity(
+            claims,
+            configuration=Settings.model_construct(auth_provider_type="ory", auth_provider_issuer="issuer"),
+            gateway_mode=False,
+        )
+        assert identity.email == "primary@example.com"
 
 
 class TestAuthMiddleware:
@@ -749,7 +787,7 @@ class TestGetCurrentUser:
 
     def test_returns_user_from_request_state(self) -> None:
         """Should return user from request.state."""
-        mock_user = CurrentUser(id=uuid4(), email=VALID_EMAIL)
+        mock_user = CurrentUser(id=uuid4(), subject="subject", email=VALID_EMAIL)
         mock_request = MagicMock()
         mock_request.state.user = mock_user
 
@@ -772,7 +810,7 @@ class TestGetCurrentUserOptional:
 
     def test_returns_user_when_authenticated(self) -> None:
         """Should return user when authenticated."""
-        mock_user = CurrentUser(id=uuid4(), email=VALID_EMAIL)
+        mock_user = CurrentUser(id=uuid4(), subject="subject", email=VALID_EMAIL)
         mock_request = MagicMock()
         mock_request.state.user = mock_user
 
@@ -972,33 +1010,3 @@ class TestGatewayTokenVerification:
         assert getattr(fetch, "reason", None) == "http_status_error"
         assert getattr(fetch, "status_code", None) == 503
         assert response.text not in str(fetch.__dict__)
-
-    async def test_membership_helper_uses_existing_membership_query_and_audits_success(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        caplog.set_level(logging.DEBUG)
-        user_id = uuid4()
-        organization_id = uuid4()
-        with patch("fastapi_template.core.auth.is_user_member", new=AsyncMock(return_value=True)) as member_check:
-            assert await authorize_selected_organization(
-                MagicMock(),
-                user_id,
-                organization_id,
-                source="socketio.auth.org_id",
-            )
-        member_check.assert_awaited_once()
-        event = next(record for record in caplog.records if record.message == "organization_selected")
-        assert getattr(event, "user_id", None) == str(user_id)
-        assert getattr(event, "organization_id", None) == str(organization_id)
-        assert getattr(event, "source", None) == "socketio.auth.org_id"
-
-        caplog.clear()
-        with patch("fastapi_template.core.auth.is_user_member", new=AsyncMock(return_value=False)):
-            assert not await authorize_selected_organization(
-                MagicMock(),
-                user_id,
-                organization_id,
-                source="X-Selected-Org",
-            )
-        assert not any(record.message == "organization_selected" for record in caplog.records)

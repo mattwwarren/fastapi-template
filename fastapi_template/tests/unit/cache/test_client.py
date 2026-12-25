@@ -916,7 +916,7 @@ class TestCacheSetPiiEnforcement:
         redis_mock.set.assert_not_called()
 
     async def test_real_current_user_model_raises_via_cache_set(self, redis_mock: AsyncMock) -> None:
-        current_user = CurrentUser(id=uuid4(), email="pii@example.com")
+        current_user = CurrentUser(id=uuid4(), subject="subject", email="pii@example.com")
 
         with pytest.raises(CachePiiViolationError, match="CurrentUser"):
             await cache_set(redis_mock, "user", "1", current_user)

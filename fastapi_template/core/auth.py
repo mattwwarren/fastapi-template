@@ -61,14 +61,14 @@ from fastapi_template.core.http_client import http_client
 from fastapi_template.core.logging import get_logging_context
 from fastapi_template.db.session import get_session
 from fastapi_template.models.shared import CurrentUser
-from fastapi_template.services.membership_service import is_user_member
-from fastapi_template.services.user_service import get_user_by_kratos_identity_id
+from fastapi_template.services.identity_service import IdentityResolver
 
 LOGGER = logging.getLogger(__name__)
 
 # Constants
 AUTHORIZATION_HEADER = "Authorization"
 BEARER_PREFIX = "Bearer "
+TRUSTED_HEADER_SOURCE = "trusted_headers"
 TOKEN_EXPIRY_LEEWAY_SECONDS = 10
 SUCCESSFUL_HTTP_STATUS = 200
 JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour cache for JWKS
@@ -107,8 +107,28 @@ class GatewayTokenFailure(StrEnum):
     INVALID_SUBJECT = "invalid_subject"
 
 
+class IdentityNamespace(StrEnum):
+    """Which identity mapping a verified subject belongs to."""
+
+    KRATOS = "kratos"
+    DIRECT = "provider"
+
+
+class RefusalReason(StrEnum):
+    """Why a verified identity was refused access."""
+
+    UNKNOWN_IDENTITY = "unknown_identity"
+    IDENTITY_MISMATCH = "identity_mismatch"
+    NOT_MEMBER = "not_member"
+    CONFLICTING_ORG = "conflicting_org"
+
+
 class TokenValidationError(Exception):
     """Raised when token validation fails."""
+
+    def __init__(self, message: str, *, reason: str = "invalid_identity") -> None:
+        self.reason = reason
+        super().__init__(message)
 
 
 class JWKSFetchResult(BaseModel):
@@ -136,6 +156,18 @@ class JWTDecodePolicy:
     audience: str | None = None
     required_claims: tuple[str, ...] = ()
     gateway_mode: bool = False
+
+
+@dataclass(frozen=True)
+class _VerifiedIdentity:
+    """Provider claims after verification, before app-user resolution."""
+
+    subject: str
+    issuer: str | None
+    email: str | None
+    organization_id: UUID | None
+    namespace: IdentityNamespace
+    auth_source: str
 
 
 class GatewayVerificationError(ValueError):
@@ -172,6 +204,28 @@ def _extract_bearer_token(authorization_header: str | None) -> str | None:
     return authorization_header[len(BEARER_PREFIX) :].strip()
 
 
+def _auth_logging_context() -> dict[str, str | None]:
+    """Keep verification records to request correlation, without ambient identity."""
+    request_id = get_logging_context().get("request_id")
+    return {"request_id": request_id} if request_id is not None else {}
+
+
+def _log_access_refusal(
+    reason: RefusalReason,
+    *,
+    auth_source: str,
+    user_id: UUID | None = None,
+    organization_id: UUID | None = None,
+) -> None:
+    """Record an identity or membership refusal without external identity values."""
+    details: dict[str, str | None] = {**_auth_logging_context(), "reason": reason, "auth_source": auth_source}
+    if user_id is not None:
+        details["user_id"] = str(user_id)
+    if organization_id is not None:
+        details["organization_id"] = str(organization_id)
+    LOGGER.warning("access_refused", extra=details)
+
+
 async def _verify_token_local(token: str, configuration: Settings | None = None) -> dict[str, Any] | None:
     """Verify JWT token using local public key validation (RS256).
 
@@ -188,7 +242,7 @@ async def _verify_token_local(token: str, configuration: Settings | None = None)
     Example:
         claims = await _verify_token_local(token)
         if claims:
-            user_id = claims["sub"]
+            subject = claims["sub"]
     """
     selected = configuration if configuration is not None else settings
     if selected.auth_provider_type == AuthProviderType.NONE:
@@ -230,8 +284,8 @@ async def _verify_token_local(token: str, configuration: Settings | None = None)
         return None
 
     # Log successful validation
-    context = get_logging_context()
-    context.update({"validation_method": "local", "subject": decoded.get("sub")})
+    context = _auth_logging_context()
+    context.update({"validation_method": "local"})
     LOGGER.info("token_validated", extra=context)
     return decoded
 
@@ -376,8 +430,8 @@ async def _verify_token_remote_ory(
                 LOGGER.info("token_not_active", extra=context)
                 return None
 
-            context = get_logging_context()
-            context.update({"validation_method": "ory", "subject": data.get("sub")})
+            context = _auth_logging_context()
+            context.update({"validation_method": "ory"})
             LOGGER.info("token_validated", extra=context)
             return data
     except httpx.RequestError:
@@ -439,8 +493,8 @@ async def _verify_token_remote_auth0(
                 return None
 
             data: dict[str, Any] = response.json()
-            context = get_logging_context()
-            context.update({"validation_method": "auth0", "subject": data.get("sub")})
+            context = _auth_logging_context()
+            context.update({"validation_method": "auth0"})
             LOGGER.info("token_validated", extra=context)
             return data
     except httpx.RequestError:
@@ -508,8 +562,8 @@ async def _verify_token_remote_keycloak(
                 LOGGER.info("token_not_active", extra=context)
                 return None
 
-            context = get_logging_context()
-            context.update({"validation_method": "keycloak", "subject": data.get("sub")})
+            context = _auth_logging_context()
+            context.update({"validation_method": "keycloak"})
             LOGGER.info("token_validated", extra=context)
             return data
     except httpx.RequestError:
@@ -682,8 +736,8 @@ def _decode_jwt_with_key(
     else:
         if policy and policy.gateway_mode:
             return decoded
-        context = get_logging_context()
-        context.update({"validation_method": "cognito_jwks", "subject": decoded.get("sub")})
+        context = _auth_logging_context()
+        context.update({"validation_method": "cognito_jwks"})
         LOGGER.info("token_validated", extra=context)
         return decoded
 
@@ -757,9 +811,8 @@ def _log_gateway_rejection(reason: str) -> None:
     )
 
 
-def _gateway_logging_context() -> dict[str, str]:
-    request_id = get_logging_context().get("request_id")
-    return {"request_id": request_id} if request_id is not None else {}
+def _gateway_logging_context() -> dict[str, str | None]:
+    return _auth_logging_context()
 
 
 def _gateway_trust_config(configuration: Settings | None = None) -> tuple[str, str, str]:
@@ -886,7 +939,7 @@ async def verify_gateway_token(
     context = _gateway_logging_context()
     LOGGER.info(
         "token_validated",
-        extra={**context, "validation_method": "oathkeeper_jwks", "subject": claims["sub"]},
+        extra={**context, "validation_method": "oathkeeper_jwks"},
     )
     return claims
 
@@ -914,7 +967,7 @@ async def verify_token(token: str, configuration: Settings | None = None) -> dic
         if not claims:
             raise HTTPException(status_code=401, detail="Invalid token")
 
-        user_id = claims["sub"]
+        subject = claims["sub"]
         email = claims.get("email")
     """
     selected = configuration if configuration is not None else settings
@@ -953,57 +1006,148 @@ async def verify_token(token: str, configuration: Settings | None = None) -> dic
     return None
 
 
-def _extract_user_from_claims(
+def _extract_provider_organization(claims: dict[str, Any]) -> UUID | None:
+    """Validate and return a direct provider's selected organization claim."""
+    organization_values = [
+        claims[key] for key in ("org_id", "organization_id") if key in claims and claims[key] is not None
+    ]
+    parsed_organizations: list[UUID] = []
+    for organization_value in organization_values:
+        if not isinstance(organization_value, str) or not organization_value.strip():
+            msg = "Invalid organization ID format in token"
+            raise TokenValidationError(msg, reason="invalid_org_id")
+        try:
+            parsed_organizations.append(UUID(organization_value))
+        except ValueError as err:
+            msg = "Invalid organization ID format in token"
+            raise TokenValidationError(msg, reason="invalid_org_id") from err
+    if len(set(parsed_organizations)) > 1:
+        msg = "Conflicting organization IDs in token"
+        raise TokenValidationError(msg, reason="conflicting_org_id")
+    return parsed_organizations[0] if parsed_organizations else None
+
+
+def _extract_verified_identity(
     claims: dict[str, Any],
     *,
-    include_organization: bool = True,
-) -> CurrentUser:
-    """Extract CurrentUser from JWT claims.
-
-    Maps standard JWT claims and custom claims to CurrentUser model.
-    Handles different claim formats from various auth providers.
-
-    Args:
-        claims: Decoded JWT claims
-
-    Returns:
-        CurrentUser instance
-
-    Raises:
-        TokenValidationError: If required claims are missing or invalid
-    """
-    # Standard 'sub' claim for user ID
-    user_id_str = claims.get("sub")
-    if not user_id_str:
-        msg = "Missing 'sub' claim in token"
+    configuration: Settings,
+    gateway_mode: bool,
+    require_email: bool = True,
+) -> _VerifiedIdentity:
+    """Validate identity claims without treating an external subject as app ID."""
+    subject_value = claims.get("sub")
+    if not isinstance(subject_value, str) or not subject_value.strip():
+        msg = "Missing or invalid 'sub' claim in token"
         raise TokenValidationError(msg)
 
-    try:
-        user_id = UUID(user_id_str)
-    except (ValueError, TypeError) as err:
-        msg = "Invalid user ID format in 'sub' claim"
-        raise TokenValidationError(msg) from err
+    issuer: str | None
+    if gateway_mode:
+        try:
+            subject = str(UUID(subject_value))
+        except ValueError as err:
+            msg = "Invalid gateway identity format in 'sub' claim"
+            raise TokenValidationError(msg) from err
+        issuer = configuration.oathkeeper_issuer
+        auth_source = "gateway"
+        namespace = IdentityNamespace.KRATOS
+        organization_id = None
+    else:
+        subject = subject_value
+        expected_issuer = configuration.auth_provider_issuer
+        if not isinstance(expected_issuer, str) or not expected_issuer.strip():
+            msg = "Authentication provider issuer is not configured"
+            raise TokenValidationError(msg)
+        if "iss" in claims:
+            issuer_value = claims["iss"]
+            if not isinstance(issuer_value, str) or not issuer_value.strip() or issuer_value != expected_issuer:
+                msg = "Invalid token issuer"
+                raise TokenValidationError(msg)
+            issuer = issuer_value
+        else:
+            issuer = expected_issuer
+        auth_source = str(configuration.auth_provider_type)
+        namespace = IdentityNamespace.DIRECT
 
-    # Email claim (standard or custom)
-    email = claims.get("email") or claims.get("preferred_username")
-    if not email:
+        organization_id = _extract_provider_organization(claims)
+
+    email_value = claims.get("email") or claims.get("preferred_username")
+    if require_email and (not isinstance(email_value, str) or not email_value.strip()):
         msg = "Missing email claim in token"
         raise TokenValidationError(msg)
 
-    # Organization/tenant ID (custom claim)
-    org_id: UUID | None = None
-    org_id_str = claims.get("org_id") or claims.get("organization_id") if include_organization else None
-    if org_id_str:
-        try:
-            org_id = UUID(org_id_str)
-        except ValueError, TypeError:
-            context = get_logging_context()
-            LOGGER.warning(
-                "invalid_organization_id_format",
-                extra={**context, "org_id_str": org_id_str},
+    return _VerifiedIdentity(
+        subject=subject,
+        issuer=issuer,
+        email=email_value if isinstance(email_value, str) and email_value.strip() else None,
+        organization_id=organization_id,
+        namespace=namespace,
+        auth_source=auth_source,
+    )
+
+
+async def _resolve_middleware_identity(
+    request: Request,
+    claims: dict[str, Any],
+    *,
+    configuration: Settings,
+    gateway_mode: bool,
+) -> CurrentUser | None:
+    """Resolve claims and publish the authorized application user to request state."""
+    identity = _extract_verified_identity(claims, configuration=configuration, gateway_mode=gateway_mode)
+    if identity.email is None:
+        msg = "Missing email claim in token"
+        raise TokenValidationError(msg)
+
+    resolver: IdentityResolver = request.state.identity_resolver
+    async with request.app.state.async_session_maker() as session:
+        if identity.namespace == IdentityNamespace.KRATOS:
+            user_id = await resolver.resolve_kratos(session, identity.subject, identity.issuer)
+        elif identity.issuer is None:
+            user_id = None
+        else:
+            user_id = await resolver.resolve_provider(session, identity.issuer, identity.subject)
+        if user_id is None:
+            _log_access_refusal(RefusalReason.UNKNOWN_IDENTITY, auth_source=identity.auth_source)
+            msg = "Unknown user identity"
+            raise TokenValidationError(msg, reason=RefusalReason.UNKNOWN_IDENTITY)
+
+        current_user = CurrentUser(
+            id=user_id,
+            subject=identity.subject,
+            issuer=identity.issuer,
+            email=identity.email,
+            organization_id=identity.organization_id,
+        )
+        if current_user.organization_id is not None:
+            role = await resolver.membership_role(session, user_id, current_user.organization_id)
+            if role is None:
+                _log_access_refusal(
+                    RefusalReason.NOT_MEMBER,
+                    auth_source=identity.auth_source,
+                    user_id=user_id,
+                    organization_id=current_user.organization_id,
+                )
+                return None
+            await _record_organization_selection(
+                request,
+                user_id,
+                current_user.organization_id,
+                identity.auth_source,
             )
 
-    return CurrentUser(id=user_id, email=email, organization_id=org_id)
+    request.state.user = current_user
+    request.state.auth_source = identity.auth_source
+    request.state.identity_namespace = identity.namespace
+    LOGGER.debug(
+        "user_authenticated",
+        extra={
+            **_auth_logging_context(),
+            "user_id": str(current_user.id),
+            "auth_source": identity.auth_source,
+            "organization_id": (str(current_user.organization_id) if current_user.organization_id else None),
+        },
+    )
+    return current_user
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -1040,6 +1184,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
         Returns:
             Response from downstream middleware/endpoint
         """
+        request.state.identity_resolver = IdentityResolver()
+        request.state.user = None
+
         # Extract Authorization header
         auth_header = request.headers.get(AUTHORIZATION_HEADER)
         token = _extract_bearer_token(auth_header)
@@ -1048,13 +1195,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
         injected = injected_settings(request, self.configuration)
         configuration = injected if injected is not None else settings
         gateway_mode = gateway_trust_configured(configuration)
-        if configuration.auth_provider_type == AuthProviderType.NONE and not gateway_mode:
-            request.state.user = None
-            return await call_next(request)
-
         # Exempt routes are shared with tenant isolation, with per-layer access.
-        if is_exempt_path(request.url.path, layer="auth"):
-            request.state.user = None
+        if (configuration.auth_provider_type == AuthProviderType.NONE and not gateway_mode) or is_exempt_path(
+            request.url.path, layer="auth"
+        ):
             return await call_next(request)
 
         # Validate token
@@ -1080,37 +1224,28 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 content={"detail": msg},
             )
 
-        # Extract user from claims
+        # Resolve verified external identity to an application user before publishing it.
         try:
-            current_user = _extract_user_from_claims(claims, include_organization=not gateway_mode)
-            request.state.user = current_user
-
-            # Log authentication success with user context
-            context = _gateway_logging_context() if gateway_mode else get_logging_context()
-            if gateway_mode:
-                LOGGER.debug(
-                    "user_authenticated",
-                    extra={**context, "subject": str(current_user.id)},
-                )
-            else:
-                LOGGER.debug(
-                    "user_authenticated",
-                    extra={
-                        **context,
-                        "user_id": str(current_user.id),
-                        "email": current_user.email,
-                        "organization_id": (
-                            str(current_user.organization_id) if current_user.organization_id else None
-                        ),
-                    },
+            current_user = await _resolve_middleware_identity(
+                request,
+                claims,
+                configuration=configuration,
+                gateway_mode=gateway_mode,
+            )
+            if current_user is None:
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"detail": "User does not have access to this organization"},
                 )
         except TokenValidationError as err:
-            context = _gateway_logging_context() if gateway_mode else get_logging_context()
-            if gateway_mode:
-                context["validation_reason"] = "invalid_principal"
-            else:
-                context["error"] = str(err)
-            LOGGER.warning("token_validation_failed", extra=context)
+            # An unmapped identity is already recorded where it was resolved.
+            if err.reason != RefusalReason.UNKNOWN_IDENTITY:
+                context = _auth_logging_context()
+                if gateway_mode:
+                    context["validation_reason"] = "invalid_principal"
+                else:
+                    context["error"] = str(err)
+                LOGGER.warning("token_validation_failed", extra=context)
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={"detail": str(err)},
@@ -1228,6 +1363,7 @@ def _parse_user_headers(
 
 
 async def get_user_from_headers(
+    request: Request,
     parsed_headers: Annotated[tuple[UUID, str, UUID | None], Depends(_parse_user_headers)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> CurrentUser:
@@ -1253,46 +1389,95 @@ async def get_user_from_headers(
         session: Database session for membership validation
 
     Returns:
-        CurrentUser instance with id, email, and organization_id. With an
-        organization selected, id is the application User.id; without one it is
-        the X-User-ID value and no database lookup happens.
+        CurrentUser with application user ID and the external subject and issuer
+        preserved separately.
 
     Raises:
-        HTTPException: 401 if an organization is selected by an unknown identity,
-            403 if user is not a member of selected organization
+        HTTPException: 401 if the identity is unmapped, 403 if the user is not
+            a member of a selected organization or selectors conflict
     """
-    user_id, email, organization_id = parsed_headers
-
-    # Validate organization membership if org is selected
-    if organization_id is not None:
-        # Membership rows reference the application user, not the Kratos identity.
-        user = await get_user_by_kratos_identity_id(session, user_id)
-        if user is None or user.id is None:
-            msg = "Unknown user identity"
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
-        user_id = user.id
-
-        is_member = await authorize_selected_organization(
-            session,
-            user_id,
-            organization_id,
-            source="X-Selected-Org",
+    subject_id, email, selected_org_id = parsed_headers
+    middleware_user: CurrentUser | None = getattr(request.state, "user", None)
+    injected = injected_settings(request, None)
+    configuration = injected if injected is not None else settings
+    if getattr(request.state, "identity_namespace", None) == IdentityNamespace.KRATOS and middleware_user is not None:
+        issuer = middleware_user.issuer
+    else:
+        issuer = configuration.oathkeeper_issuer if gateway_trust_configured(configuration) else None
+    # Disagreeing Kratos credentials are refused before any lookup.
+    if (
+        middleware_user is not None
+        and getattr(request.state, "identity_namespace", None) == IdentityNamespace.KRATOS
+        and middleware_user.subject != str(subject_id)
+    ):
+        _log_access_refusal(
+            RefusalReason.IDENTITY_MISMATCH,
+            auth_source=TRUSTED_HEADER_SOURCE,
+            user_id=middleware_user.id,
+            organization_id=middleware_user.organization_id,
         )
-        if not is_member:
-            msg = "User is not a member of the selected organization"
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=msg,
-            )
+        msg = "Authentication identities do not resolve to the same user"
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
+    resolver = getattr(request.state, "identity_resolver", None)
+    if not isinstance(resolver, IdentityResolver):
+        resolver = IdentityResolver()
+        request.state.identity_resolver = resolver
+    user_id = await resolver.resolve_kratos(session, str(subject_id), issuer)
+    if user_id is None:
+        _log_access_refusal(RefusalReason.UNKNOWN_IDENTITY, auth_source=TRUSTED_HEADER_SOURCE)
+        msg = "Unknown user identity"
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
 
+    if middleware_user is not None and middleware_user.id != user_id:
+        _log_access_refusal(
+            RefusalReason.IDENTITY_MISMATCH,
+            auth_source=TRUSTED_HEADER_SOURCE,
+            user_id=middleware_user.id,
+            organization_id=middleware_user.organization_id,
+        )
+        msg = "Authentication identities do not resolve to the same user"
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
+
+    middleware_org = middleware_user.organization_id if middleware_user is not None else None
+    if selected_org_id is not None and middleware_org is not None and selected_org_id != middleware_org:
+        _log_access_refusal(
+            RefusalReason.CONFLICTING_ORG,
+            auth_source=TRUSTED_HEADER_SOURCE,
+            user_id=user_id,
+            organization_id=selected_org_id,
+        )
+        msg = "Conflicting organization selections"
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
+    organization_id = selected_org_id or middleware_org
+    if organization_id is not None:
+        role = await resolver.membership_role(session, user_id, organization_id)
+        if role is None:
+            _log_access_refusal(
+                RefusalReason.NOT_MEMBER,
+                auth_source=TRUSTED_HEADER_SOURCE,
+                user_id=user_id,
+                organization_id=organization_id,
+            )
+            msg = "User is not a member of the selected organization"
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=msg)
+        source = (
+            getattr(request.state, "auth_source", "X-Selected-Org") if middleware_org is not None else "X-Selected-Org"
+        )
+        await _record_organization_selection(request, user_id, organization_id, source)
+
+    if middleware_user is not None:
+        return middleware_user.model_copy(update={"organization_id": organization_id})
     return CurrentUser(
         id=user_id,
+        subject=str(subject_id),
+        issuer=issuer,
         email=email,
         organization_id=organization_id,
     )
 
 
 async def get_user_from_headers_optional(
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
     x_user_id: Annotated[str | None, Header()] = None,
     x_email: Annotated[str | None, Header()] = None,
@@ -1308,28 +1493,25 @@ async def get_user_from_headers_optional(
         return None
 
     parsed_headers = _parse_user_headers(x_user_id, x_email, x_selected_org)
-    return await get_user_from_headers(parsed_headers, session)
+    return await get_user_from_headers(request, parsed_headers, session)
 
 
-async def authorize_selected_organization(
-    session: AsyncSession,
+async def _record_organization_selection(
+    request: Request,
     user_id: UUID,
     organization_id: UUID,
-    *,
     source: str,
-) -> bool:
-    """Check membership for a selected organization and audit successful selection."""
-    is_member = await is_user_member(session, user_id, organization_id)
-    if is_member:
+) -> None:
+    """Emit at most one successful selection event per request and organization."""
+    selected: set[tuple[UUID, UUID]] = getattr(request.state, "audited_selections", set())
+    key = (user_id, organization_id)
+    if key not in selected:
         LOGGER.debug(
             "organization_selected",
-            extra={
-                "user_id": str(user_id),
-                "organization_id": str(organization_id),
-                "source": source,
-            },
+            extra={"user_id": str(user_id), "organization_id": str(organization_id), "source": source},
         )
-    return is_member
+        selected.add(key)
+        request.state.audited_selections = selected
 
 
 # Type alias for dependency injection

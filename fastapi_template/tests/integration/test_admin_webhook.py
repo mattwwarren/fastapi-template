@@ -13,6 +13,7 @@ disabled by default in this template (see ``main.py``), so no 401 currently
 occurs regardless.
 """
 
+from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from uuid import UUID, uuid4
 
@@ -108,3 +109,54 @@ class TestKratosRegistrationWebhook:
             (await session.execute(select(Membership).where(col(Membership.user_id) == users[0].id))).scalars().all()
         )
         assert len(memberships) == 1
+
+
+@pytest.mark.asyncio
+async def test_internal_membership_check_resolves_kratos_identity(
+    client: AsyncClient,
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+) -> None:
+    organization, member = await tenant_factory(
+        "Admin Webhook Organization",
+        "Admin Webhook Member",
+        "admin-member@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    _other_organization, nonmember = await tenant_factory(
+        "Admin Other Organization",
+        "Admin Webhook Nonmember",
+        "admin-nonmember@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    assert organization.id is not None
+    assert member.kratos_identity_id is not None
+    assert nonmember.kratos_identity_id is not None
+
+    member_response = await client.get(
+        "/_admin/internal/check-org-membership",
+        headers={
+            "X-User-ID": str(member.kratos_identity_id),
+            "X-Selected-Org": str(organization.id),
+        },
+    )
+    unknown_response = await client.get(
+        "/_admin/internal/check-org-membership",
+        headers={"X-User-ID": str(uuid4()), "X-Selected-Org": str(organization.id)},
+    )
+    malformed_response = await client.get(
+        "/_admin/internal/check-org-membership",
+        headers={"X-User-ID": "malformed", "X-Selected-Org": str(organization.id)},
+    )
+    nonmember_response = await client.get(
+        "/_admin/internal/check-org-membership",
+        headers={
+            "X-User-ID": str(nonmember.kratos_identity_id),
+            "X-Selected-Org": str(organization.id),
+        },
+    )
+
+    assert member_response.status_code == HTTPStatus.OK
+    assert member_response.json() == {"allowed": True}
+    assert unknown_response.status_code == HTTPStatus.UNAUTHORIZED
+    assert malformed_response.status_code == HTTPStatus.BAD_REQUEST
+    assert nonmember_response.status_code == HTTPStatus.FORBIDDEN

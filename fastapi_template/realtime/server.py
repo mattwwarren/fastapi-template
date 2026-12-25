@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from fastapi_template.core import auth as auth_core
 from fastapi_template.core.config import Settings, gateway_trust_configured, settings
-from fastapi_template.services import user_service
+from fastapi_template.services.identity_service import IdentityResolver
 
 LOGGER = logging.getLogger(__name__)
 
@@ -25,7 +25,6 @@ ASGI_HEADER_PART_COUNT = 2
 
 @dataclass(frozen=True)
 class GatewayRejectionContext:
-    subject: str | None = None
     user_id: UUID | None = None
     org_id: UUID | None = None
 
@@ -129,8 +128,6 @@ def _log_gateway_rejection(
     database_error: bool = False,
 ) -> None:
     details: dict[str, Any] = {"sid": sid, "auth_source": "gateway", "reason": reason}
-    if identity is not None and identity.subject is not None:
-        details["subject"] = identity.subject
     if identity is not None and identity.user_id is not None:
         details["user_id"] = str(identity.user_id)
     if identity is not None and identity.org_id is not None:
@@ -141,66 +138,86 @@ def _log_gateway_rejection(
         LOGGER.warning("socketio_connect_rejected", extra=details)
 
 
-def _parse_gateway_organization(sid: str, auth_payload: dict[str, Any] | None, subject: str) -> UUID | None:
+def _parse_gateway_organization(sid: str, auth_payload: dict[str, Any] | None) -> UUID | None:
     if not isinstance(auth_payload, dict) or "org_id" not in auth_payload:
-        _log_gateway_rejection(sid, "missing_org_id", identity=GatewayRejectionContext(subject=subject))
+        _log_gateway_rejection(sid, "missing_org_id")
         return None
     requested_org = auth_payload["org_id"]
     if not isinstance(requested_org, str) or not requested_org.strip():
-        _log_gateway_rejection(sid, "invalid_org_id", identity=GatewayRejectionContext(subject=subject))
+        _log_gateway_rejection(sid, "invalid_org_id")
         return None
     try:
         return UUID(requested_org)
     except ValueError:
-        _log_gateway_rejection(sid, "invalid_org_id", identity=GatewayRejectionContext(subject=subject))
+        _log_gateway_rejection(sid, "invalid_org_id")
         return None
 
 
-async def _resolve_gateway_user_id(
+async def _verify_gateway_identity(
     sid: str,
-    session_maker: async_sessionmaker[AsyncSession] | None,
-    subject: str,
-    org_id: UUID,
-) -> UUID | None:
-    user_id: UUID | None = None
-    if session_maker is None:
-        _log_gateway_rejection(
-            sid,
-            "database_error",
-            identity=GatewayRejectionContext(subject=subject, org_id=org_id),
-            database_error=True,
-        )
+    token: str,
+    auth_payload: dict[str, Any] | None,
+    context: _ConnectionContext,
+) -> tuple[auth_core._VerifiedIdentity, UUID] | None:
+    configuration = context.configuration
+    if configuration is None:
+        claims = await auth_core.verify_gateway_token(token)
+    else:
+        claims = await auth_core.verify_gateway_token(token, configuration)
+    if claims is None:
+        _log_gateway_rejection(sid, "invalid_token")
         return None
     try:
-        async with session_maker() as session:
-            user = await user_service.get_user_by_kratos_identity_id(session, UUID(subject))
-            if user is None or user.id is None:
+        identity = auth_core._extract_verified_identity(
+            claims,
+            configuration=configuration if configuration is not None else settings,
+            gateway_mode=True,
+            require_email=False,
+        )
+    except auth_core.TokenValidationError:
+        _log_gateway_rejection(sid, "invalid_identity")
+        return None
+    org_id = _parse_gateway_organization(sid, auth_payload)
+    if org_id is None:
+        return None
+    return identity, org_id
+
+
+async def _resolve_gateway_user(
+    sid: str,
+    identity: auth_core._VerifiedIdentity,
+    org_id: UUID,
+    context: _ConnectionContext,
+) -> UUID | None:
+    if context.session_maker is None:
+        _log_gateway_rejection(
+            sid, "database_error", identity=GatewayRejectionContext(org_id=org_id), database_error=True
+        )
+        return None
+    resolver = IdentityResolver()
+    user_id: UUID | None = None
+    try:
+        async with context.session_maker() as session:
+            user_id = await resolver.resolve_kratos(session, identity.subject, identity.issuer)
+            if user_id is None:
                 _log_gateway_rejection(
-                    sid,
-                    "unknown_identity",
-                    identity=GatewayRejectionContext(subject=subject, org_id=org_id),
+                    sid, auth_core.RefusalReason.UNKNOWN_IDENTITY, identity=GatewayRejectionContext(org_id=org_id)
                 )
                 return None
-            user_id = user.id
-            is_member = await auth_core.authorize_selected_organization(
-                session,
-                user_id,
-                org_id,
-                source="socketio.auth.org_id",
-            )
+            role = await resolver.membership_role(session, user_id, org_id)
+            if role is None:
+                _log_gateway_rejection(
+                    sid,
+                    auth_core.RefusalReason.NOT_MEMBER,
+                    identity=GatewayRejectionContext(user_id=user_id, org_id=org_id),
+                )
+                return None
     except Exception:
         _log_gateway_rejection(
             sid,
             "database_error",
-            identity=GatewayRejectionContext(subject=subject, user_id=user_id, org_id=org_id),
+            identity=GatewayRejectionContext(user_id=user_id, org_id=org_id),
             database_error=True,
-        )
-        return None
-    if not is_member:
-        _log_gateway_rejection(
-            sid,
-            "not_member",
-            identity=GatewayRejectionContext(subject=subject, user_id=user_id, org_id=org_id),
         )
         return None
     return user_id
@@ -213,31 +230,29 @@ async def _connect_gateway(
     auth_payload: dict[str, Any] | None,
     context: _ConnectionContext,
 ) -> bool:
-    configuration = context.configuration
-    if configuration is None:
-        claims = await auth_core.verify_gateway_token(token)
-    else:
-        claims = await auth_core.verify_gateway_token(token, configuration)
-    if claims is None:
-        _log_gateway_rejection(sid, "invalid_token")
+    verified = await _verify_gateway_identity(sid, token, auth_payload, context)
+    if verified is None:
         return False
-    subject = claims["sub"]
-    org_id = _parse_gateway_organization(sid, auth_payload, subject)
-    if org_id is None:
-        return False
-    user_id = await _resolve_gateway_user_id(sid, context.session_maker, subject, org_id)
+    identity, org_id = verified
+    user_id = await _resolve_gateway_user(sid, identity, org_id, context)
     if user_id is None:
         return False
 
     room = f"org:{org_id}"
+    LOGGER.debug(
+        "organization_selected",
+        extra={"user_id": str(user_id), "organization_id": str(org_id), "source": "socketio.auth.org_id"},
+    )
     await sio.enter_room(sid, room)
-    await sio.save_session(sid, {"user_id": subject, "org_id": str(org_id)})
+    await sio.save_session(
+        sid,
+        {"user_id": str(user_id), "subject": identity.subject, "issuer": identity.issuer, "org_id": str(org_id)},
+    )
     LOGGER.info(
         "socketio_connected",
         extra={
             "sid": sid,
             "auth_source": "gateway",
-            "subject": subject,
             "user_id": str(user_id),
             "org_id": str(org_id),
             "room": room,
@@ -246,33 +261,142 @@ async def _connect_gateway(
     return True
 
 
-async def _connect_direct(
+async def _verify_direct_identity(
     sid: str,
-    sio: socketio.AsyncServer,
     auth_payload: dict[str, Any] | None,
-    configuration: Settings | None = None,
-) -> bool:
+    context: _ConnectionContext,
+) -> auth_core._VerifiedIdentity | None:
     if not isinstance(auth_payload, dict):
         LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": "no_auth"})
-        return False
+        return None
     token = auth_payload.get("token")
     if not isinstance(token, str) or not token:
         LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": "no_token"})
-        return False
+        return None
+    configuration = context.configuration
     if configuration is None:
         claims = await auth_core.verify_token(token)
     else:
         claims = await auth_core.verify_token(token, configuration)
     if claims is None:
         LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": "invalid_token"})
+        return None
+
+    selected = configuration if configuration is not None else settings
+    try:
+        identity = auth_core._extract_verified_identity(
+            claims,
+            configuration=selected,
+            gateway_mode=False,
+            require_email=False,
+        )
+    except auth_core.TokenValidationError as err:
+        LOGGER.warning(
+            "socketio_connect_rejected",
+            extra={"sid": sid, "auth_source": str(selected.auth_provider_type), "reason": err.reason},
+        )
+        return None
+    return identity
+
+
+def _log_direct_database_error(
+    sid: str,
+    auth_source: str,
+    *,
+    user_id: UUID | None = None,
+    org_id: UUID | None = None,
+) -> None:
+    details: dict[str, str] = {"sid": sid, "auth_source": auth_source, "reason": "database_error"}
+    if user_id is not None:
+        details["user_id"] = str(user_id)
+    if org_id is not None:
+        details["org_id"] = str(org_id)
+    LOGGER.error("socketio_connect_rejected", extra=details)
+
+
+async def _resolve_direct_user(
+    sid: str,
+    identity: auth_core._VerifiedIdentity,
+    token_org_id: UUID | None,
+    context: _ConnectionContext,
+) -> UUID | None:
+    if context.session_maker is None:
+        _log_direct_database_error(sid, identity.auth_source, org_id=token_org_id)
+        return None
+    resolver = IdentityResolver()
+    user_id: UUID | None = None
+    try:
+        async with context.session_maker() as session:
+            if identity.issuer is not None:
+                user_id = await resolver.resolve_provider(session, identity.issuer, identity.subject)
+            if user_id is None:
+                LOGGER.warning(
+                    "socketio_connect_rejected",
+                    extra={
+                        "sid": sid,
+                        "auth_source": identity.auth_source,
+                        "reason": auth_core.RefusalReason.UNKNOWN_IDENTITY,
+                    },
+                )
+                return None
+            if token_org_id is not None:
+                role = await resolver.membership_role(session, user_id, token_org_id)
+                if role is None:
+                    LOGGER.warning(
+                        "socketio_connect_rejected",
+                        extra={
+                            "sid": sid,
+                            "auth_source": identity.auth_source,
+                            "user_id": str(user_id),
+                            "org_id": str(token_org_id),
+                            "reason": auth_core.RefusalReason.NOT_MEMBER,
+                        },
+                    )
+                    return None
+    except Exception:
+        _log_direct_database_error(sid, identity.auth_source, user_id=user_id, org_id=token_org_id)
+        return None
+    return user_id
+
+
+async def _connect_direct(
+    sid: str,
+    sio: socketio.AsyncServer,
+    auth_payload: dict[str, Any] | None,
+    context: _ConnectionContext,
+) -> bool:
+    identity = await _verify_direct_identity(sid, auth_payload, context)
+    if identity is None:
+        return False
+    # Only the verified token selects a direct room; a payload org_id is ignored.
+    token_org_id = identity.organization_id
+    user_id = await _resolve_direct_user(sid, identity, token_org_id, context)
+    if user_id is None:
         return False
 
-    org_id = claims.get("org_id")
-    room = f"org:{org_id}" if org_id else None
+    room = f"org:{token_org_id}" if token_org_id is not None else None
     if room is not None:
         await sio.enter_room(sid, room)
-    await sio.save_session(sid, {"user_id": claims.get("sub"), "org_id": org_id})
-    event: dict[str, Any] = {"sid": sid, "org_id": org_id}
+        LOGGER.debug(
+            "organization_selected",
+            extra={
+                "user_id": str(user_id),
+                "organization_id": str(token_org_id),
+                "source": "direct-token",
+            },
+        )
+    await sio.save_session(
+        sid,
+        {
+            "user_id": str(user_id),
+            "subject": identity.subject,
+            "issuer": identity.issuer,
+            "org_id": str(token_org_id) if token_org_id is not None else None,
+        },
+    )
+    event: dict[str, Any] = {"sid": sid, "user_id": str(user_id), "auth_source": identity.auth_source}
+    if token_org_id is not None:
+        event["org_id"] = str(token_org_id)
     if room is not None:
         event["room"] = room
     LOGGER.info("socketio_connected", extra=event)
@@ -302,7 +426,7 @@ def _register_handlers(
                     _log_gateway_rejection(sid, "invalid_authorization")
                     return False
                 return await _connect_gateway(sid, sio, token, auth, context)
-        return await _connect_direct(sid, sio, auth, configuration)
+        return await _connect_direct(sid, sio, auth, context)
 
     @sio.event  # type: ignore[untyped-decorator]  # python-socketio ships no py.typed marker; AsyncServer.event() has no upstream type annotations
     async def disconnect(sid: str) -> None:
