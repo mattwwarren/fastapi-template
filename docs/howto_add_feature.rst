@@ -35,7 +35,9 @@ Checklist for adding a new resource:
 6. Add tests
    - Add CRUD tests under ``fastapi_template/tests/``. The repo-root
      ``tests/docker-compose.yml`` provides Postgres.
+.. COPIER:PROFILE-DEMO-BEGIN
    - Ensure pytest-alembic drift checks still pass.
+.. COPIER:PROFILE-DEMO-END
 
 7. Update docs
    - Add endpoints to ``README.md`` and docs if needed.

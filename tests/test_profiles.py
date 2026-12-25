@@ -589,6 +589,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_deployment_settings(destination, profile)
     _assert_testing_guide(destination, profile)
     _assert_services_references(destination, profile)
+    _assert_shipped_test_claims(destination, profile)
 
     rendered_docs = (
         "TESTING_GUIDE.md",
@@ -672,6 +673,19 @@ def _assert_services_references(destination: Path, profile: str) -> None:
     ):
         found = re.search(r"(?<![\w-])services/", (destination / name).read_text(encoding="utf-8"))
         assert bool(found) is (profile in DEMO_PROFILES), f"{profile}: {name}: services/"
+
+
+def _assert_shipped_test_claims(destination: Path, profile: str) -> None:
+    """Check that the architecture and how-to guides claim only checks this profile ships."""
+    demo = profile in DEMO_PROFILES
+    guide = (destination / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    for term in ("log_activity_decorator", "test_migrations.py", "pytest-alembic` guards"):
+        assert (term in guide) is demo, f"{profile}: ARCHITECTURE.md: {term}"
+    named = set(re.findall(r"test_project/tests/[\w/]+\.py", guide))
+    missing = sorted(name for name in named if not (destination / name).is_file())
+    assert not missing, f"{profile}: ARCHITECTURE.md: test files not in the project {missing}"
+    howto = (destination / "docs/howto_add_feature.rst").read_text(encoding="utf-8")
+    assert ("pytest-alembic drift" in howto) is demo, f"{profile}: docs/howto_add_feature.rst: pytest-alembic drift"
 
 
 def _package_names(package: Path) -> set[str]:

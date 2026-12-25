@@ -65,11 +65,19 @@ Postgres 18 (psycopg 3, async)
 The dependency direction is strictly downward. Two rules carry most of the
 weight:
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 1. **Request code owns the transaction.** Services call `session.flush()` so
    IDs and constraint errors surface early. Undecorated endpoints commit once;
    endpoints with `log_activity_decorator` rely on the wrapper to stage activity
    and commit once after the handler returns. `db/session.py:get_session` does
    not commit on success and rolls back and re-raises on exceptions.
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+1. **Request code owns the transaction.** Call `session.flush()` when IDs and
+   constraint errors must surface early. Endpoints commit once.
+   `db/session.py:get_session` does not commit on success and rolls back and
+   re-raises on exceptions.
+<!-- COPIER:PROFILE-MINIMAL-END -->
 2. **No business logic in `api/`.** Routers translate HTTP ↔ domain calls
    (including mapping `IntegrityError` to 409, validation to 422) and nothing
    else.
@@ -517,7 +525,9 @@ infrastructure**, not mocks of our own code:
 - `pytest-docker` starts Postgres from the repo-root `tests/docker-compose.yml`
   (a separate top-level directory from `fastapi_template/tests/`);
   migrations run via Alembic before tests.
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - `pytest-alembic` guards against model/migration drift.
+<!-- COPIER:PROFILE-DEMO-END -->
 - pytest-xdist compatibility comes from the lifespan/`app.state` design:
   each worker's fixtures swap the engine/session maker to a worker-specific
   database.
@@ -605,7 +615,12 @@ See also §7 Principles and §8 Anti-patterns below for the reasoning behind the
 ## 8. Anti-patterns
 
 1. **Adding a second Postgres driver or synchronous database access to application code.** Do not reintroduce another Postgres driver or use synchronous database access in the application; the request path uses psycopg through SQLAlchemy's async engine. Tests may use synchronous psycopg for database setup and Alembic. (Mirrors Principle 1; relates to Invariant 1.)
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 2. **Hand-editing `alembic/versions/*.py`.** Enforced by `.claude/settings.json` deny rules; a hand-edited migration can pass locally while silently diverging from `SQLModel.metadata`, which `pytest-alembic` and `fastapi_template/tests/integration/test_migrations.py` exist to catch. (Mirrors Principle 2; extends Invariant 4.)
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+2. **Hand-editing `alembic/versions/*.py`.** Enforced by `.claude/settings.json` deny rules; a hand-edited migration can pass locally while silently diverging from `SQLModel.metadata`. (Mirrors Principle 2; extends Invariant 4.)
+<!-- COPIER:PROFILE-MINIMAL-END -->
 3. **Bumping a dependency ceiling without a tracking issue or expiry condition.** State the reason and the issue that removes it — see Principle 3's ruff-ceiling history (#49/#50/#60) for the pattern. (Mirrors Principle 3.)
 <!-- COPIER:MAINTAINER-BEGIN -->
 4. **Hand-editing the generated `copier` branch or `.templatized/` output.** Both are build artifacts; direct edits are silently overwritten on the next publish and mask real drift instead of surfacing it through `validate-template.yml`. (Mirrors Principle 4.)
