@@ -12,8 +12,8 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
 from fastapi_template import gateway_operator
@@ -27,6 +27,8 @@ from fastapi_template.models.gateway_policy import (
     GatewaySubjectState,
     GatewaySyncStatus,
 )
+from fastapi_template.models.membership import Membership
+from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 from fastapi_template.services import gateway_provisioning, kratos_admin
 from fastapi_template.services.gateway_policy import check_service_access
@@ -1125,3 +1127,31 @@ async def test_an_unauthorized_login_never_reaches_kratos(
         await operator.run(*(names.get(value, value) for value in argv))
 
     assert operator.transport.requests == []
+
+
+async def _tenant_counts(session_maker: async_sessionmaker[AsyncSession]) -> tuple[int, int]:
+    async with session_maker() as session:
+        organizations = await session.scalar(select(func.count()).select_from(Organization))
+        memberships = await session.scalar(select(func.count()).select_from(Membership))
+    assert organizations is not None
+    assert memberships is not None
+    return organizations, memberships
+
+
+async def test_provisioning_never_grants_a_tenant(
+    operator: Operator, session_maker: async_sessionmaker[AsyncSession]
+) -> None:
+    before = await _tenant_counts(session_maker)
+    await operator.run("enroll", "api")
+    invited = await operator.run("invite", "no-tenant@example.com")
+    assert await _tenant_counts(session_maker) == before
+    operator.transport.complete_enrollment(UUID(invited["identity_id"]))
+    await operator.run("activate", invited["subject_id"])
+    assert await _tenant_counts(session_maker) == before
+    await operator.run("map-user", invited["subject_id"])
+    assert await _tenant_counts(session_maker) == before
+
+    adopted = await operator.run("adopt", _existing_user(operator))
+    await operator.run("map-user", adopted["subject_id"])
+
+    assert await _tenant_counts(session_maker) == before
