@@ -510,6 +510,12 @@ See the
 [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract) for the shared port and auth
 contracts.
 
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+For existing Ory projects, this updates FastAPI and the Socket.IO fallback,
+not the Kratos browser allowlist. Update Kratos origins and return URLs in
+`k8s/kratos-config.yaml` too; see `docs/DEPLOYMENT.md` for the full procedure.
+<!-- COPIER:PROFILE-ORY-END -->
+
 ---
 
 ## Example Configurations

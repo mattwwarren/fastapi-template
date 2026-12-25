@@ -42,6 +42,10 @@ async def default_auth_user_in_org() -> None:
 
 def _build_probe_app(configuration: Settings) -> FastAPI:
     """Build a fresh application and add one tracing probe route."""
+    # This probe skips schema setup, so it must not provision the shared actor.
+    # COPIER:PUBLIC-BEGIN
+    configuration = configuration.model_copy(update={"public_single_tenant": False})
+    # COPIER:PUBLIC-END
     probe_app = create_app(configuration)
 
     @probe_app.get(PROBE_PATH)
@@ -53,6 +57,9 @@ def _build_probe_app(configuration: Settings) -> FastAPI:
 
 async def _assert_lifespan_runs_without_tracing(app: FastAPI) -> None:
     async with lifespan(app):
+        # COPIER:PUBLIC-BEGIN
+        assert getattr(app.state, "single_tenant_identity", None) is None
+        # COPIER:PUBLIC-END
         assert app.state.tracer_provider is None
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:

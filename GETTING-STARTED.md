@@ -81,6 +81,12 @@ list for multiple origins. Socket.IO inherits this list unless
 `SOCKETIO_CORS_ORIGINS` is set. See the [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract)
 for shared ports, OpenAPI generation order, and realtime event behavior.
 
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+For existing Ory projects, changing this value updates FastAPI and the
+Socket.IO fallback, not the Kratos browser allowlist. Update Kratos origins and
+return URLs in `k8s/kratos-config.yaml` separately.
+<!-- COPIER:PROFILE-ORY-END -->
+
 ### Initial Setup
 
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->

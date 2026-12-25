@@ -74,7 +74,7 @@ new_project() {
   compose=(docker compose --project-name "$project" --file "$PROJECT_ROOT/compose.kratos.yaml")
   compose_started=false
   compose_override=""
-  "$PROJECT_ROOT/scripts/prepare-kratos.sh"
+  "$PROJECT_ROOT/scripts/prepare-kratos.sh" --reference
 }
 
 write_registration_override() {

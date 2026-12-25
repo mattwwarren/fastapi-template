@@ -26,6 +26,10 @@ checks. Run ``uv sync --dev`` before building the generated Compose project.
 For deployment inputs, migration rehearsal, backup, and restore guidance, see
 the Ory section in ``DEPLOYMENT.md``.
 
+For existing Ory projects, changing ``CORS_ALLOWED_ORIGINS`` updates FastAPI
+and the Socket.IO fallback, not the Kratos browser allowlist. Update Kratos
+origins and return URLs in ``k8s/kratos-config.yaml`` separately.
+
 .. COPIER:PROFILE-ORY-END
 
 Uvicorn Proxy Trust
