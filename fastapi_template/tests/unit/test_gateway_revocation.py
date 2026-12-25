@@ -103,12 +103,52 @@ async def test_closed_watcher_refuses_new_sockets() -> None:
         await watcher.watch("sid", _snapshot(time.monotonic()))
 
 
-def test_renewal_concurrency_is_bounded_by_the_connection_pool() -> None:
-    small = Settings.model_construct(db_pool_size=2, db_max_overflow=3)
-    large = Settings.model_construct(db_pool_size=500, db_max_overflow=0)
+@pytest.mark.asyncio
+async def test_queued_renewals_are_not_charged_the_check_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ten due sockets through two slots take far longer than one check may."""
+    monkeypatch.setattr(revocation, "MAX_CONCURRENT_RENEWALS", 2)
+    monkeypatch.setattr(revocation, "POLICY_CHECK_TIMEOUT_SECONDS", 0.3)
+    server = _server()
+    watcher = SocketRevocationWatcher(server, MagicMock(), Settings.model_construct(db_pool_size=1, db_max_overflow=0))
+    checked: set[object] = set()
+    running: list[int] = [0, 0]
 
-    assert SocketRevocationWatcher(_server(), MagicMock(), small).renewal_limit == 5
-    assert SocketRevocationWatcher(_server(), MagicMock(), large).renewal_limit == revocation.MAX_CONCURRENT_RENEWALS
+    async def slow_but_healthy(snapshot: SocketPolicySnapshot) -> bool:
+        running[0] += 1
+        running[1] = max(running)
+        await asyncio.sleep(0.1)
+        running[0] -= 1
+        checked.add(snapshot.subject_id)
+        return True
+
+    monkeypatch.setattr(watcher, "_still_authorized", slow_but_healthy)
+    due = time.monotonic() - revocation.RENEWAL_INTERVAL_SECONDS
+    for index in range(10):
+        await watcher.watch(f"sid-{index}", _snapshot(due))
+
+    async with asyncio.timeout(3.0):
+        while len(checked) < 10:
+            await asyncio.sleep(SHORT_SECONDS)
+    await watcher.close()
+
+    server.disconnect.assert_not_awaited()
+    # The pool size does not cap how many checks wait on Kratos at once.
+    assert running[1] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_renewal_that_never_gets_a_slot_expires(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(revocation, "MAX_CONCURRENT_RENEWALS", 0)
+    server = _server()
+    watcher = _watcher(server)
+    check = AsyncMock(return_value=True)
+    monkeypatch.setattr(watcher, "_still_authorized", check)
+
+    await watcher.watch("sid", _snapshot(time.monotonic() - revocation.MAX_STALE_SECONDS + 0.05))
+    await _until_evicted(server)
+    await watcher.close()
+
+    check.assert_not_awaited()
 
 
 @pytest.mark.asyncio

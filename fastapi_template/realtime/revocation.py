@@ -55,10 +55,9 @@ class SocketRevocationWatcher:
         self.session_maker = session_maker
         self.configuration = configuration
         self._tasks: dict[str, asyncio.Task[None]] = {}
-        # Renewals never ask for more connections at once than the pool can lend.
-        pool_capacity = configuration.db_pool_size + configuration.db_max_overflow
-        self.renewal_limit = max(1, min(MAX_CONCURRENT_RENEWALS, pool_capacity))
-        self._semaphore = asyncio.Semaphore(self.renewal_limit)
+        # Not sized from the DB pool: a check releases its connection for the Kratos
+        # call, and the pool itself queues the short database phases.
+        self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_RENEWALS)
         self._closed = False
 
     async def watch(self, sid: str, snapshot: SocketPolicySnapshot) -> None:
@@ -88,7 +87,7 @@ class SocketRevocationWatcher:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _still_authorized(self, snapshot: SocketPolicySnapshot) -> bool:
-        async with self._semaphore, self.session_maker() as session:
+        async with self.session_maker() as session:
             decision = await check_service_access(
                 session,
                 self.configuration,
@@ -114,6 +113,15 @@ class SocketRevocationWatcher:
             role = await resolver.membership_role(session, snapshot.user_id, snapshot.org_id)
             return role is not None
 
+    async def _acquire_slot(self, expires_at: float) -> bool:
+        """Wait for a renewal slot no longer than the last success stays fresh."""
+        try:
+            async with asyncio.timeout(expires_at - time.monotonic()):
+                await self._semaphore.acquire()
+        except TimeoutError:
+            return False
+        return True
+
     async def _run(self, sid: str, snapshot: SocketPolicySnapshot) -> None:
         last_success_started = snapshot.successful_check_started
         next_start = last_success_started + RENEWAL_INTERVAL_SECONDS
@@ -121,19 +129,22 @@ class SocketRevocationWatcher:
             delay = max(0.0, next_start - time.monotonic())
             if delay:
                 await asyncio.sleep(delay)
-            check_started = time.monotonic()
-            stale_budget = last_success_started + MAX_STALE_SECONDS - check_started
-            if stale_budget <= 0:
-                await self._evict(sid, "renewal_expired", check_started - last_success_started)
+            expires_at = last_success_started + MAX_STALE_SECONDS
+            if expires_at <= time.monotonic() or not await self._acquire_slot(expires_at):
+                await self._evict(sid, "renewal_expired", time.monotonic() - last_success_started)
                 return
+            # Queueing spends only the stale budget; the check timeout starts with the check.
+            check_started = time.monotonic()
             try:
-                async with asyncio.timeout(min(POLICY_CHECK_TIMEOUT_SECONDS, stale_budget)):
+                async with asyncio.timeout(min(POLICY_CHECK_TIMEOUT_SECONDS, expires_at - check_started)):
                     authorized = await self._still_authorized(snapshot)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 await self._evict(sid, "authority_unavailable", time.monotonic() - last_success_started)
                 return
+            finally:
+                self._semaphore.release()
             if not authorized:
                 await self._evict(sid, "policy_changed", time.monotonic() - last_success_started)
                 return
