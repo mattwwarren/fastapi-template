@@ -136,7 +136,7 @@ groups:
       - alert: SlowDatabaseQueries
         expr: |
           histogram_quantile(0.95,
-            sum(rate(db_query_duration_seconds_bucket[5m])) by (le)
+            sum(rate(database_query_duration_seconds_bucket[5m])) by (le)
           ) > 0.5
         for: 5m
         labels:

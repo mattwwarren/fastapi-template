@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import ast
 import base64
+import copy
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +38,8 @@ INTEGRATION_PROFILES = {"external", "ory"}
 EXPECTED_ORY_RULE_COUNT = 6
 EXPECTED_CUSTOM_ORY_RULE_COUNT = 7
 ORY_CONFIG_DIR_MODE = 0o755
+GRAFANA_SERVICE_STATUS_PANEL_ID = 2
+GRAFANA_DATABASE_QUERY_PANEL_ID = 13
 LEGACY_METADATA = {"project_name": "Test Project", "project_slug": "test_project"}
 # dotenv.example exactly as the pre-profile template (9649bfa) rendered it.
 PRE_PROFILE_DOTENV = Path(__file__).parent / "fixtures/pre_profile_dotenv.txt"
@@ -438,6 +442,257 @@ def _assert_profile_guide_metrics(destination: Path, profile: str) -> None:
             assert (metric in guide) is (profile in DEMO_PROFILES), f"{name}: {metric}"
 
 
+def _exported_metric_names(package: Path, expect_database_histogram: bool) -> set[str]:
+    """Read exact sample names from one isolated profile's metrics endpoint."""
+    source = textwrap.dedent(
+        """
+        import asyncio
+        import importlib.util
+        import sys
+
+        spec = importlib.util.spec_from_file_location("profile_metrics", sys.argv[1])
+        assert spec is not None and spec.loader is not None
+        metrics = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(metrics)
+        histogram = getattr(metrics, "database_query_duration_seconds", None)
+        expected_histogram = sys.argv[2] == "true"
+        assert (histogram is not None) is expected_histogram
+        if expected_histogram:
+            histogram.labels(query_type="select").observe(0.05)
+
+        async def main():
+            status = None
+            body_parts = []
+
+            async def receive():
+                return {"type": "http.request", "body": b""}
+
+            async def send(message):
+                nonlocal status
+                if message["type"] == "http.response.start":
+                    status = message.get("status")
+                elif message["type"] == "http.response.body":
+                    body = message.get("body", b"")
+                    if body:
+                        body_parts.append(body)
+
+            scope = {
+                "type": "http",
+                "method": "GET",
+                "path": "/metrics",
+                "query_string": b"",
+                "headers": [],
+            }
+            await metrics.metrics_app(scope, receive, send)
+            assert status == 200, status
+            body = b"".join(body_parts).decode("utf-8")
+            names = {
+                line.split("{", 1)[0].split(None, 1)[0]
+                for line in body.splitlines()
+                if line and not line.startswith("#")
+            }
+            assert names
+            print("\\n".join(sorted(names)))
+
+        asyncio.run(main())
+        """
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            source,
+            str(package / "core/metrics.py"),
+            str(expect_database_histogram).lower(),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return set(result.stdout.splitlines())
+
+
+def _walk_dashboard_panels(value: object) -> list[dict[str, object]]:
+    """Return every dashboard panel, including panels nested in rows."""
+    assert isinstance(value, list)
+    result: list[dict[str, object]] = []
+    for panel_value in value:
+        assert isinstance(panel_value, dict)
+        panel = cast(dict[str, object], panel_value)
+        result.append(panel)
+        if "panels" in panel:
+            result.extend(_walk_dashboard_panels(panel["panels"]))
+    return result
+
+
+def _grafana_panels_by_id(
+    dashboard: dict[str, object],
+    profile: str,
+    is_demo: bool,
+) -> dict[int, dict[str, object]]:
+    """Validate dashboard panel identity and return panels keyed by ID."""
+    assert dashboard.get("uid") == "fastapi-template"
+    panel_values = dashboard.get("panels")
+    panels = _walk_dashboard_panels(panel_values)
+    panels_by_id: dict[int, dict[str, object]] = {}
+    for panel in panels:
+        panel_id = panel.get("id")
+        assert isinstance(panel_id, int), f"{profile} panel has invalid id {panel_id!r}"
+        assert panel_id not in panels_by_id, f"{profile} has duplicate panel id {panel_id}"
+        panels_by_id[panel_id] = panel
+
+    expected_ids = (
+        {1, GRAFANA_SERVICE_STATUS_PANEL_ID, GRAFANA_DATABASE_QUERY_PANEL_ID}
+        if is_demo
+        else {
+            1,
+            GRAFANA_SERVICE_STATUS_PANEL_ID,
+        }
+    )
+    assert set(panels_by_id) == expected_ids, f"{profile} panel IDs: {set(panels_by_id)}"
+    assert panels_by_id[1].get("title") == "Overview"
+    assert panels_by_id[1].get("type") == "row"
+    assert panels_by_id[GRAFANA_SERVICE_STATUS_PANEL_ID].get("title") == "Service Status"
+    assert panels_by_id[GRAFANA_SERVICE_STATUS_PANEL_ID].get("type") == "stat"
+    if is_demo:
+        assert panels_by_id[GRAFANA_DATABASE_QUERY_PANEL_ID].get("title") == "Database Query Time"
+        assert panels_by_id[GRAFANA_DATABASE_QUERY_PANEL_ID].get("type") == "timeseries"
+
+    return panels_by_id
+
+
+def _assert_grafana_dashboard_targets(
+    panels_by_id: dict[int, dict[str, object]],
+    profile: str,
+    is_demo: bool,
+    metric_names: set[str],
+) -> None:
+    """Check panel query expressions against one profile's exporter."""
+    database_bucket = "database_query_duration_seconds_bucket"
+    assert (database_bucket in metric_names) is is_demo, f"{profile}: database histogram export does not match profile"
+    expected_expressions = {
+        GRAFANA_SERVICE_STATUS_PANEL_ID: 'up{job="$job"}',
+        GRAFANA_DATABASE_QUERY_PANEL_ID: (
+            'histogram_quantile(0.95, sum(rate(database_query_duration_seconds_bucket{job="$job"}[5m])) by (le))'
+        ),
+    }
+    expected_datasource = {"type": "prometheus", "uid": "${datasource}"}
+    for panel_id, panel in panels_by_id.items():
+        if panel.get("type") == "row":
+            assert panel.get("targets", []) in (None, []), f"{profile} panel {panel_id} has row targets"
+            continue
+        assert panel.get("datasource") == expected_datasource, f"{profile} panel {panel_id} datasource"
+        targets = panel.get("targets")
+        assert isinstance(targets, list), f"{profile} panel {panel_id} targets must be a list"
+        for target_value in targets:
+            assert isinstance(target_value, dict), f"{profile} panel {panel_id} has invalid target"
+            target = cast(dict[str, object], target_value)
+            expression = target.get("expr")
+            context = f"{profile} panel {panel_id} refId {target.get('refId')} expression {expression!r}"
+            assert target.get("refId") == "A", context
+            assert expression == expected_expressions.get(panel_id), context
+            assert isinstance(expression, str), context
+            assert target.get("datasource") == expected_datasource, context
+            if panel_id == GRAFANA_DATABASE_QUERY_PANEL_ID:
+                assert target.get("legendFormat") == "P95 Query Time", context
+                metric_match = re.search(r"rate\(([A-Za-z_:][A-Za-z0-9_:]*)\{", expression)
+                assert metric_match is not None, context
+                assert metric_match.group(1) in metric_names, context
+        target_summary = ", ".join(
+            f"refId {target.get('refId')} expression {target.get('expr')!r}"
+            for target in targets
+            if isinstance(target, dict)
+        )
+        assert len(targets) == 1, (
+            f"{profile} panel {panel_id} expected one target A, found {len(targets)}: {target_summary}"
+        )
+
+
+def _assert_grafana_database_panel_units(panels_by_id: dict[int, dict[str, object]], is_demo: bool) -> None:
+    """Check the database query panel reports durations in seconds."""
+    if is_demo:
+        field_config = panels_by_id[GRAFANA_DATABASE_QUERY_PANEL_ID].get("fieldConfig")
+        assert isinstance(field_config, dict)
+        defaults = field_config.get("defaults")
+        assert isinstance(defaults, dict)
+        assert defaults.get("unit") == "s"
+
+
+def _assert_grafana_dashboard_variables(dashboard: dict[str, object], expected_job: str) -> None:
+    """Check the dashboard datasource and job variables."""
+    templating = dashboard.get("templating")
+    assert isinstance(templating, dict)
+    variable_values = templating.get("list")
+    assert isinstance(variable_values, list)
+    variables = [cast(dict[str, object], value) for value in variable_values if isinstance(value, dict)]
+    datasource_variables = [variable for variable in variables if variable.get("name") == "datasource"]
+    job_variables = [variable for variable in variables if variable.get("name") == "job"]
+    assert len(datasource_variables) == 1
+    assert datasource_variables[0].get("type") == "datasource"
+    assert datasource_variables[0].get("query") == "prometheus"
+    assert len(job_variables) == 1
+    job_variable = job_variables[0]
+    current = job_variable.get("current")
+    assert isinstance(current, dict)
+    assert current.get("text") == expected_job
+    assert current.get("value") == expected_job
+    assert job_variable.get("definition") == "label_values(up, job)"
+    query = job_variable.get("query")
+    assert isinstance(query, dict)
+    assert query.get("query") == "label_values(up, job)"
+    datasource = job_variable.get("datasource")
+    assert isinstance(datasource, dict)
+    assert datasource.get("type") == "prometheus"
+    assert datasource.get("uid") == "${datasource}"
+
+
+def _assert_grafana_dashboard_document(
+    dashboard: dict[str, object],
+    profile: str,
+    is_demo: bool,
+    expected_job: str,
+    metric_names: set[str],
+) -> None:
+    """Check dashboard panels and variables against one profile's exporter."""
+    panels_by_id = _grafana_panels_by_id(dashboard, profile, is_demo)
+    _assert_grafana_dashboard_targets(panels_by_id, profile, is_demo, metric_names)
+    _assert_grafana_database_panel_units(panels_by_id, is_demo)
+    _assert_grafana_dashboard_variables(dashboard, expected_job)
+
+
+def _assert_grafana_dashboard(
+    destination: Path,
+    package: Path,
+    profile: str,
+    is_demo: bool,
+    expected_job: str,
+) -> set[str]:
+    """Check one source or rendered dashboard against its own metrics export."""
+    metric_names = _exported_metric_names(package, is_demo)
+    dashboard_value = json.loads((destination / "k8s/grafana-dashboard.json").read_text(encoding="utf-8"))
+    assert isinstance(dashboard_value, dict)
+    _assert_grafana_dashboard_document(
+        cast(dict[str, object], dashboard_value),
+        profile,
+        is_demo,
+        expected_job,
+        metric_names,
+    )
+    return metric_names
+
+
+def _assert_slow_database_alert(root: Path, metric_names: set[str]) -> None:
+    """Keep the documented slow-query alert aligned with the exporter."""
+    alert_rules = (root / "docs/alerting_rules.md").read_text(encoding="utf-8")
+    assert "- alert: SlowDatabaseQueries" in alert_rules
+    alert_example = alert_rules.split("- alert: SlowDatabaseQueries", 1)[1].split("\n      - alert:", 1)[0]
+    expected_bucket = "database_query_duration_seconds_bucket"
+    assert f"sum(rate({expected_bucket}[5m])) by (le)" in alert_example
+    assert "db_query_duration_seconds_bucket" not in alert_example
+    assert expected_bucket in metric_names
+
+
 def _assert_profile_guide_imports(destination: Path, profile: str) -> None:
     """Check that no guide tells a profile to import a module it omits."""
     if profile in INTEGRATION_PROFILES:
@@ -626,6 +881,53 @@ def test_source_toctrees_list_every_entry(tmp_path: Path) -> None:
     assert "isn't included in any toctree" not in build.stderr, build.stderr
 
 
+def test_grafana_dashboard_matches_exported_metrics() -> None:
+    """Keep the source dashboard, alert example and exporter in sync."""
+    root = Path(__file__).resolve().parents[1]
+    package = root / "fastapi_template"
+    metric_names = _assert_grafana_dashboard(
+        root,
+        package,
+        "source",
+        True,
+        "{{ project_slug }}",
+    )
+    _assert_slow_database_alert(root, metric_names)
+
+    dashboard_value = json.loads((root / "k8s/grafana-dashboard.json").read_text(encoding="utf-8"))
+    assert isinstance(dashboard_value, dict)
+    dashboard = cast(dict[str, object], dashboard_value)
+    stale_bucket_dashboard = copy.deepcopy(dashboard)
+    stale_panels = cast(list[dict[str, object]], stale_bucket_dashboard["panels"])
+    database_panel = next(panel for panel in stale_panels if panel.get("id") == GRAFANA_DATABASE_QUERY_PANEL_ID)
+    database_targets = cast(list[dict[str, object]], database_panel["targets"])
+    database_targets[0]["expr"] = (
+        'histogram_quantile(0.95, sum(rate(db_query_duration_seconds_bucket{job="$job"}[5m])) by (le))'
+    )
+    with pytest.raises(AssertionError, match=r"source panel 13 refId A"):
+        _assert_grafana_dashboard_document(
+            stale_bucket_dashboard,
+            "source",
+            True,
+            "{{ project_slug }}",
+            metric_names,
+        )
+
+    extra_target_dashboard = copy.deepcopy(dashboard)
+    extra_panels = cast(list[dict[str, object]], extra_target_dashboard["panels"])
+    service_panel = next(panel for panel in extra_panels if panel.get("id") == GRAFANA_SERVICE_STATUS_PANEL_ID)
+    service_targets = cast(list[object], service_panel["targets"])
+    service_targets.append({"expr": "unregistered_metric", "refId": "B"})
+    with pytest.raises(AssertionError, match=r"source panel 2 refId B expression 'unregistered_metric'"):
+        _assert_grafana_dashboard_document(
+            extra_target_dashboard,
+            "source",
+            True,
+            "{{ project_slug }}",
+            metric_names,
+        )
+
+
 @pytest.mark.parametrize("profile", PROFILES)
 def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     profile: str,
@@ -642,6 +944,13 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     assert_copy_succeeded(result, profile)
 
     package = destination / "test_project"
+    _assert_grafana_dashboard(
+        destination,
+        package,
+        profile,
+        profile in DEMO_PROFILES,
+        "test_project",
+    )
     _assert_profile_package_files(package, profile)
     _assert_profile_support_files(destination, profile)
     _assert_profile_dependencies(destination, profile)
