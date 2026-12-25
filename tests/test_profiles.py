@@ -319,6 +319,9 @@ def _assert_profile_dotenv_sections(destination: Path, profile: str) -> None:
     assert ("TRUST_GATEWAY_IDENTITY_HEADERS=false" in dotenv) is (profile in INTEGRATION_PROFILES)
     assert ("# File Uploads" in dotenv) is (profile in DEMO_PROFILES)
     assert ("# Tenant Isolation" in dotenv) is (profile in DEMO_PROFILES)
+    # kubectl --from-env-file keeps an inline comment as part of the value.
+    inline = [line for line in dotenv.splitlines() if re.match(r"\s*[^#\s][^=]*=.*\s#", line)]
+    assert not inline, f"{profile}: dotenv.example: inline comments {inline}"
 
 
 def _yaml_values(node: object, key: str, location: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], object]]:
