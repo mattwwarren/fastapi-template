@@ -597,6 +597,8 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_alert_rules(destination, profile)
     _assert_deployment_metrics(destination, profile)
     _assert_provider_auth_guides(destination, profile)
+    _assert_absent_code_guidance(destination, profile)
+    _assert_guide_file_references(destination, profile)
 
     rendered_docs = (
         "TESTING_GUIDE.md",
@@ -607,6 +609,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
         "docs/PRODUCTION_CHECKLIST.md",
         "docs/alerting_rules.md",
         "docs/metrics.rst",
+        "docs/resilience_patterns.md",
         "docs/DEPLOYMENT.md",
         "test_project/api/CLAUDE.md",
         "test_project/core/CLAUDE.md",
@@ -773,6 +776,44 @@ def test_source_rst_markers_do_not_swallow_content() -> None:
             if len(following) - len(following.lstrip()) > len(line) - len(line.lstrip()):
                 problems.append(f"{where}: comment absorbs the indented text after it")
     assert not problems, "\n".join(problems)
+
+
+def _assert_absent_code_guidance(destination: Path, profile: str) -> None:
+    """Check that shared guides mention profile code only where it ships."""
+    demo = profile in DEMO_PROFILES
+    for name, term, expected in (
+        ("docs/resilience_patterns.md", "core/auth.py", profile in INTEGRATION_PROFILES),
+        ("docs/resilience_patterns.md", "core/storage.py", demo),
+        ("docs/troubleshooting.rst", "Membership role", demo),
+        ("CLAUDE.md", "Service layer for business logic", demo),
+    ):
+        text = (destination / name).read_text(encoding="utf-8")
+        assert (term in text) is expected, f"{profile}: {name}: {term}"
+
+
+def _rendered_guides(destination: Path) -> list[Path]:
+    """List every Markdown and reStructuredText file in a rendered project."""
+    return sorted([*destination.rglob("*.md"), *destination.rglob("*.rst")])
+
+
+def _assert_guide_file_references(destination: Path, profile: str) -> None:
+    """Check that guides leak no markers and link or copy only files that exist."""
+    problems: list[str] = []
+    for path in _rendered_guides(destination):
+        name = path.relative_to(destination).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if re.search(r"COPIER:PROFILE-[A-Z]+-(BEGIN|END)", text) and not name.startswith(".claude/"):
+            problems.append(f"{name}: leaked profile marker")
+        for missing in (".env.example", "k8s/postgres-secret.yaml"):
+            if missing in text and not name.startswith(".claude/"):
+                problems.append(f"{name}: {missing}")
+        if name.startswith(".claude/"):
+            continue
+        prose = re.sub(r"(?ms)^[ \t]*```.*?^[ \t]*```", "", text)
+        for link in re.findall(r"\]\((?!https?:|mailto:|#)([^)#\s]+)", prose):
+            if not (path.parent / link).exists():
+                problems.append(f"{name}: broken link {link}")
+    assert not problems, f"{profile}: " + "\n".join(problems)
 
 
 def _alert_names(guide: Path) -> tuple[str, list[str]]:

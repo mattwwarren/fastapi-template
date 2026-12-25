@@ -403,7 +403,7 @@ Before deploying to production, verify all items:
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 - **Activity Logging**: [docs/activity_logging.md](docs/activity_logging.md)
 <!-- COPIER:PROFILE-DEMO-END -->
-- **Deployment Guide**: [docs/deployment.md](docs/deployment.md)
+- **Deployment Guide**: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 - **Testing Guide**: [TESTING_GUIDE.md](TESTING_GUIDE.md)
 
 ---

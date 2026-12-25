@@ -259,7 +259,7 @@ services:
 
 ```bash
 # Create .env file with production values
-cp .env.example .env.prod
+cp dotenv.example .env.prod
 # Edit .env.prod with your production values
 
 # Deploy
@@ -415,7 +415,7 @@ spec:
 
 ```bash
 # Apply database manifests (if using in-cluster postgres)
-kubectl apply -f k8s/postgres-secret.yaml -n fastapi_template
+./scripts/ensure-db-secret.sh fastapi_template
 kubectl apply -f k8s/postgres-service.yaml -n fastapi_template
 kubectl apply -f k8s/postgres-statefulset.yaml -n fastapi_template
 
@@ -474,7 +474,7 @@ uv sync --frozen
 ### 2. Configure Environment
 
 ```bash
-cp .env.example .env
+cp dotenv.example .env
 # Edit .env with production values
 ```
 

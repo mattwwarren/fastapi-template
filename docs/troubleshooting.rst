@@ -76,6 +76,8 @@ Logging level mismatch
   Set ``LOG_LEVEL`` in the service environment and restart the app. Uvicorn
   reads it when loading the shipped ``<project_package>/core/logging.yaml``.
 
+.. COPIER:PROFILE-DEMO-BEGIN
+
 Membership role enum errors in existing projects
 ------------------------------------------------
 Projects generated before this fix may have stored ``OWNER``, ``ADMIN`` or
@@ -89,3 +91,5 @@ Alembic, then start the fixed application:
    UPDATE membership SET role = lower(role) WHERE role IN ('OWNER','ADMIN','MEMBER');
 
 Freshly generated projects do not need this repair.
+
+.. COPIER:PROFILE-DEMO-END

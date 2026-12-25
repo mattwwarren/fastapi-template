@@ -277,7 +277,12 @@ For production instance creation:
 - Index analysis before recommending new indexes
 
 ### API Patterns
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - Service layer for business logic
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+- Business logic in its own modules
+<!-- COPIER:PROFILE-MINIMAL-END -->
 - API layer only handles HTTP concerns
 - Proper error handling and status codes
 - Request/response validation with Pydantic

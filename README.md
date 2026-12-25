@@ -141,7 +141,7 @@ the clone, return to your project and apply the update with
 
 ```bash
 uv sync --dev
-cp .env.example .env
+cp dotenv.example .env
 uv run alembic upgrade head
 uv run uvicorn fastapi_template.main:app --reload --log-config fastapi_template/core/logging.yaml
 ```
@@ -282,7 +282,7 @@ devspace run k3d-down
 
 ## Configuration
 
-Configuration is driven by environment variables (see `.env.example`).
+Configuration is driven by environment variables (see `dotenv.example`).
 Key values:
 
 - `DATABASE_URL`: async SQLAlchemy URL, e.g. `postgresql+psycopg://app:app@localhost:5432/app`
@@ -560,5 +560,5 @@ Key docs live in `docs/`:
   separate auth service (e.g. Ory) and integrate via API gateway or shared
   identity flow.
 <!-- COPIER:PROFILE-STANDALONE-END -->
-- Kubernetes manifests are currently static for Postgres credentials; update
-  `k8s/postgres-secret.yaml` if you change these values.
+- `scripts/ensure-db-secret.sh` creates the `postgres-secret` Kubernetes Secret
+  with a generated password and leaves an existing Secret unchanged.

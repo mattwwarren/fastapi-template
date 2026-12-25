@@ -468,6 +468,6 @@ async def test_concurrent_uploads(mock_s3_storage, client):
 
 ## See Also
 
-- [Activity Logging](ACTIVITY_LOGGING.md) - Testing activity logs from external operations
-- [Test Helpers](../tests/helpers/validation.py) - Reusable assertions for API responses
-- [Settings Fixtures](../tests/fixtures/settings.py) - Testing with different configurations
+- [Activity Logging](activity_logging.md) - Testing activity logs from external operations
+- [Test Helpers](../fastapi_template/tests/helpers/validation.py) - Reusable assertions for API responses
+- [Settings Fixtures](../fastapi_template/tests/fixtures/settings.py) - Testing with different configurations
