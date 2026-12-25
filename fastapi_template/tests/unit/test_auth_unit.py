@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
 from pydantic import SecretStr
 
+from fastapi_template.core import auth
 from fastapi_template.core.auth import (
     AuthMiddleware,
     AuthProviderType,
@@ -48,6 +49,12 @@ from fastapi_template.core.auth import (
 )
 from fastapi_template.core.config import Settings
 from fastapi_template.models.shared import CurrentUser
+from fastapi_template.tests.mocks.auth_providers import (
+    mock_auth0_provider,
+    mock_cognito_provider,
+    mock_keycloak_provider,
+    mock_ory_provider,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -62,6 +69,12 @@ VALID_USER_ID = str(uuid4())
 VALID_EMAIL = "test@example.com"
 VALID_ORG_ID = str(uuid4())
 FUTURE_EXP = int((datetime.now(UTC) + timedelta(hours=1)).timestamp())
+_PROVIDER_FIXTURE_EXPORTS = (
+    mock_ory_provider,
+    mock_auth0_provider,
+    mock_keycloak_provider,
+    mock_cognito_provider,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -70,6 +83,27 @@ def clear_cache() -> Generator[None]:
     clear_jwks_cache()
     yield
     clear_jwks_cache()
+
+
+@pytest.mark.parametrize("provider", ["ory", "auth0", "keycloak", "cognito"])
+def test_provider_fixture_sets_explicit_settings(provider: str, request: pytest.FixtureRequest) -> None:
+    """Ensure every provider fixture replaces settings fields used by auth."""
+    fixture_data: dict[str, Any] = request.getfixturevalue(f"mock_{provider}_provider")
+    settings = vars(auth)["settings"]
+
+    assert settings.auth_provider_type == provider
+    assert settings.auth_provider_url == fixture_data["provider_url"]
+    assert settings.auth_provider_audience is None
+    assert settings.jwt_public_key is None
+
+    if provider == "keycloak":
+        assert isinstance(settings.keycloak_client_id, str)
+        assert settings.keycloak_client_id.strip()
+        assert isinstance(settings.keycloak_client_secret, SecretStr)
+        assert settings.keycloak_client_secret.get_secret_value() != ""
+    else:
+        assert settings.keycloak_client_id is None
+        assert settings.keycloak_client_secret is None
 
 
 class TestVerifyTokenLocal:
