@@ -234,12 +234,15 @@ def _exercise_recovery(invitation: Invitation, cookie: str, run_password: str) -
     _operator("recover", invitation.subject_id, refusal="retry after")
     _expect(cookie, "/users", HTTP_OK, "refused recovery")
     # The harness cannot wait out the hour, so it moves the recorded bound instead.
-    _database(
+    expire_codes = (
         "UPDATE gateway_remote_intent SET reconciliation_metadata = jsonb_set("
         "reconciliation_metadata::jsonb, '{code_redeemable_until}', '\"2000-01-01T00:00:00+00:00\"')::json "
-        "WHERE subject_id = %s AND reconciliation_metadata::jsonb ? 'code_redeemable_until'",
-        (invitation.subject_id,),
+        "WHERE subject_id = %s AND reconciliation_metadata::jsonb ? 'code_redeemable_until'"
     )
+    _database(expire_codes, (invitation.subject_id,))
+    _operator("recover", invitation.subject_id)
+    # No login in between, so this recovery finds no session to revoke.
+    _database(expire_codes, (invitation.subject_id,))
     result = _operator("recover", invitation.subject_id)
     with api_client(KRATOS_PUBLIC) as stale:
         stale.cookies.set("ory_kratos_session", cookie)

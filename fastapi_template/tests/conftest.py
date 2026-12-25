@@ -1334,6 +1334,8 @@ class KratosIdentityTransport:
     identities: dict[str, dict[str, object]]
     requests: list[tuple[str, str]]
     fail_session_revocation: bool = False
+    # Kratos v26.2.0 answers 404 when an identity has no session rows to delete.
+    sessionless: bool = False
 
     def add_identity(
         self,
@@ -1398,6 +1400,8 @@ class KratosIdentityTransport:
 
     async def _existing(self, request: httpx.Request, identity: dict[str, object]) -> httpx.Response:
         if request.method == "DELETE":
+            if request.url.path.endswith("/sessions") and self.sessionless:
+                return httpx.Response(404, json={"error": {"id": "not_found"}})
             if request.url.path.endswith("/sessions") and self.fail_session_revocation:
                 return httpx.Response(503, json={"error": {"id": "unavailable"}})
             if not request.url.path.endswith("/sessions"):

@@ -628,6 +628,22 @@ async def test_recover_revokes_sessions_before_issuing_the_code(operator: Operat
     assert calls == [("DELETE", f"/admin/identities/{identity_id}/sessions"), ("POST", "/admin/recovery/code")]
 
 
+@pytest.mark.parametrize("command", ["deactivate", "recover"])
+async def test_an_identity_without_sessions_can_still_be_contained(
+    operator: Operator, configuration: Settings, command: str
+) -> None:
+    subject_id = await operator.active_subject()
+    await operator.expire_codes(subject_id)
+    operator.transport.sessionless = True
+
+    result = await operator.run(command, subject_id)
+
+    assert result["status"] == "completed"
+    assert {intent.status for intent in await operator.intents(subject_id)} == {GatewayIntentStatus.COMPLETED}
+    await operator.run("reactivate", subject_id)
+    assert await operator.admitted(subject_id, configuration) == "allowed"
+
+
 async def test_reactivate_waits_for_the_recovery_session_revocation(
     operator: Operator, configuration: Settings
 ) -> None:

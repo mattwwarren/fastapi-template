@@ -200,7 +200,10 @@ async def revoke_identity_sessions(configuration: Settings, identity_id: UUID) -
     try:
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
             response = await client.delete(_admin_url(configuration, f"/admin/identities/{identity_id}/sessions"))
-            response.raise_for_status()
+            # Kratos answers 404 when there is no session row to delete, which is the
+            # state revocation is after. Callers prove the identity exists first.
+            if response.status_code != httpx.codes.NOT_FOUND:
+                response.raise_for_status()
     except httpx.HTTPError as error:
         msg = "Kratos session revocation failed"
         raise KratosAuthorityUnavailableError(msg) from error
