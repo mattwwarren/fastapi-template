@@ -89,12 +89,15 @@ new_project() {
   export OATHKEEPER_RUNTIME_CONFIG
   OATHKEEPER_RUNTIME_CONFIG="$(uv run --no-project --with pyyaml python - <<'PY'
 import os
+import re
 from pathlib import Path
 
 source = Path(os.environ["KRATOS_CONFIG_DIR"]) / "oathkeeper.yaml"
 placeholder = "__GATEWAY_POLICY_TOKEN__"
 configuration = source.read_text(encoding="utf-8")
 token = os.environ["GATEWAY_POLICY_TOKEN"]
+if not re.fullmatch(r"[A-Za-z0-9._~-]+", token):
+    raise SystemExit("GATEWAY_POLICY_TOKEN must use only RFC 3986 unreserved characters")
 if configuration.count(placeholder) != 1:
     raise SystemExit("Oathkeeper runtime token placeholder is missing or duplicated")
 print(configuration.replace(placeholder, token), end="")

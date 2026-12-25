@@ -69,6 +69,9 @@ if os.environ.get("KRATOS_LAUNCH_MODE") == "true":
     policy_token = os.environ.get("GATEWAY_POLICY_TOKEN", "")
     if len(policy_token) < 32 or policy_token.strip().lower() in {"changeme", "replace-me", "secret", "token"}:
         raise SystemExit("GATEWAY_POLICY_TOKEN must contain at least 32 non-placeholder characters")
+    # The token is substituted into a quoted YAML scalar, so nothing in it may need escaping.
+    if not re.fullmatch(r"[A-Za-z0-9._~-]+", policy_token):
+        raise SystemExit("GATEWAY_POLICY_TOKEN must use only RFC 3986 unreserved characters")
 for name in ("POSTGRES_USER", "POSTGRES_PASSWORD"):
     if not re.fullmatch(r"[A-Za-z0-9._~-]+", os.environ[name]):
         raise SystemExit(f"{name} must use RFC 3986 unreserved characters for the generated DSN")

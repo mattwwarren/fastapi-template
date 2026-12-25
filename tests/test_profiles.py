@@ -1075,8 +1075,44 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         config = str(data["config.yaml"])
         data["config.yaml"] = config.replace('"aud": ["api"],', '"aud": ["api"], "org_id": null,')
         path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    elif case == "literal-policy-token":
+        _replace_in_config_map(
+            destination / "k8s/oathkeeper-config.yaml", "config.yaml", "__GATEWAY_POLICY_TOKEN__", "a" * 40
+        )
+    elif case in ORY_RULE_EDITS:
+        old, new = ORY_RULE_EDITS[case]
+        _replace_in_config_map(destination / "k8s/oathkeeper-rules.yaml", "access-rules.yaml", old, new)
+    elif case == "public-kratos-admin":
+        path = destination / "compose.kratos.yaml"
+        source = path.read_text(encoding="utf-8")
+        assert "http://kratos:4434" in source
+        path.write_text(source.replace("http://kratos:4434", "https://kratos.example.org"), encoding="utf-8")
     else:
         _mutate_kratos_config(destination, case)
+
+
+# Unsafe edits to the protected rules: (text to find, replacement).
+ORY_RULE_EDITS = {
+    "service-id-from-header": (
+        '"service_id": "api"',
+        '"service_id": {{ print (.MatchContext.Header.Get "X-Service-ID") | toJson }}',
+    ),
+    "subject-from-header": (
+        "{{ print .Subject | toJson }}",
+        '{{ print (.MatchContext.Header.Get "X-User-ID") | toJson }}',
+    ),
+    "caller-service-header": ('X-Service-ID: ""', 'X-Service-ID: "api"'),
+    "narrowed-catch-all": ("|ws/socket\\.io)(?:/|$))).*>", "|ws/socket\\.io|users)(?:/|$))).*>"),
+}
+
+
+def _replace_in_config_map(path: Path, key: str, old: str, new: str) -> None:
+    manifest = read_yaml(path)
+    data = cast(dict[str, object], manifest["data"])
+    source = str(data[key])
+    assert old in source, old
+    data[key] = source.replace(old, new)
+    path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -1092,6 +1128,9 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "untrusted-public-headers",
         "gateway-trust-disabled",
         "organization-claim",
+        "literal-policy-token",
+        *ORY_RULE_EDITS,
+        "public-kratos-admin",
     ],
 )
 def test_ory_preparation_rejects_malformed_inputs(case: str, template_path: Path, tmp_path: Path) -> None:
@@ -1100,6 +1139,28 @@ def test_ory_preparation_rejects_malformed_inputs(case: str, template_path: Path
     _mutate_preparation_input(destination, case)
     failed = _run_ory_prepare(destination, env)
     assert failed.returncode != 0, case
+    assert not (config_dir / "kratos.json").exists()
+
+
+@pytest.mark.parametrize(
+    "policy_token",
+    ["short", "a" * 32 + '"', "a" * 32 + "\\n", "a" * 32 + "\n  X-Injected: 1", "a" * 32 + " b"],
+    ids=["short", "quote", "backslash", "newline", "space"],
+)
+def test_ory_launcher_rejects_tokens_that_would_alter_the_configuration(
+    policy_token: str, template_path: Path, tmp_path: Path
+) -> None:
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    failed = subprocess.run(
+        [str(destination / "scripts/prepare-kratos.sh"), "--run", "version"],
+        cwd=destination,
+        env=env | {"GATEWAY_POLICY_TOKEN": policy_token},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert failed.returncode != 0
+    assert "GATEWAY_POLICY_TOKEN" in failed.stderr
     assert not (config_dir / "kratos.json").exists()
 
 
