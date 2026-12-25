@@ -1934,5 +1934,5 @@ async def outstanding_work(session_maker: async_sessionmaker[AsyncSession]) -> d
                 f"status={intent.status} revision={intent.expected_subject_revision} "
                 f"current_revision={revision} initiated_by={intent.initiated_by}"
             )
-            for intent, revision in rows.tuples()
+            for intent, revision in rows
         }
