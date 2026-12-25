@@ -1207,6 +1207,11 @@ class TestGatewayRealtime:
         with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
             await self._assert_namespace_rejected(port, sio, auth=auth)
         assert _logged_reasons(caplog, "socketio_connect_rejected") == [reason]
+        assert [
+            record.__dict__.get("auth_source")
+            for record in caplog.records
+            if record.message == "socketio_connect_rejected"
+        ] == ["ory"]
 
     @pytest.mark.asyncio
     async def test_direct_refuses_primary_key_lookalike_subject_and_nonmember_org(

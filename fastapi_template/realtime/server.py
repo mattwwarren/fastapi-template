@@ -291,7 +291,10 @@ async def _verify_direct_identity(
             require_email=False,
         )
     except auth_core.TokenValidationError as err:
-        LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": err.reason})
+        LOGGER.warning(
+            "socketio_connect_rejected",
+            extra={"sid": sid, "auth_source": str(selected.auth_provider_type), "reason": err.reason},
+        )
         return None
     return identity
 
