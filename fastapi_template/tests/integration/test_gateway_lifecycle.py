@@ -6,9 +6,11 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import cast
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -30,6 +32,12 @@ from fastapi_template.models.gateway_policy import (
 from fastapi_template.models.membership import Membership
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
+from fastapi_template.realtime.revocation import (
+    RENEWAL_INTERVAL_SECONDS,
+    SocketPolicySnapshot,
+    SocketRevocationWatcher,
+    check_clock,
+)
 from fastapi_template.services import gateway_provisioning, kratos_admin
 from fastapi_template.services.gateway_policy import check_service_access
 from fastapi_template.services.gateway_provisioning import (
@@ -1155,3 +1163,64 @@ async def test_provisioning_never_grants_a_tenant(
     await operator.run("map-user", adopted["subject_id"])
 
     assert await _tenant_counts(session_maker) == before
+
+
+async def test_logs_and_audit_details_carry_no_secret_or_external_identity(
+    operator: Operator,
+    configuration: Settings,
+    gateway_operator_sessions: GatewayOperatorSessions,
+    session_maker: async_sessionmaker[AsyncSession],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    invited_email, held_email = "canary-invitee@example.com", "canary-held@example.com"
+    operator.transport.add_identity(uuid4(), held_email, "unverified")
+
+    await operator.run("enroll", "api")
+    invited = await operator.run("invite", invited_email)
+    subject_id, identity_id = invited["subject_id"], UUID(invited["identity_id"])
+    operator.transport.complete_enrollment(identity_id)
+    await operator.run("activate", subject_id)
+    await operator.expire_codes(subject_id)
+    recovered = await operator.run("recover", subject_id)
+    with pytest.raises(GatewayOperationRejectedError):
+        await operator.run("invite", held_email)
+    assert await operator.admitted(subject_id, configuration) == "subject_inactive"
+    await operator.run("reactivate", subject_id)
+
+    subject = await operator.subject(subject_id)
+    server = MagicMock(leave_room=AsyncMock(), disconnect=AsyncMock())
+    watcher = SocketRevocationWatcher(server, session_maker, configuration)
+    stale_revisions = (subject.revision - 1, 1, 0)
+    due = check_clock() - RENEWAL_INTERVAL_SECONDS
+    await watcher.watch("sid", SocketPolicySnapshot(identity_id, uuid4(), uuid4(), stale_revisions, due))
+    await asyncio.wait_for(watcher._tasks["sid"], timeout=10)
+
+    operator.maker = gateway_operator_sessions.unauthorized
+    with pytest.raises(OperatorIdentityRejectedError):
+        await operator.run("enroll", "reports")
+
+    events = {record.getMessage() for record in caplog.records}
+    assert events >= {
+        "gateway_policy_refused",
+        "socketio_policy_revoked",
+        "gateway_operator_identity_rejected",
+        "gateway_remote_intent_unresolved",
+        "gateway_operator_operation_completed",
+    }
+    assert configuration.gateway_policy_token is not None
+    canaries = [
+        recovered["recovery_code"],
+        recovered["recovery_link"],
+        invited_email,
+        held_email,
+        configuration.gateway_policy_token,
+        *operator.transport.identities,
+    ]
+    logged = "\n".join(f"{record.getMessage()} {vars(record)!r}" for record in caplog.records)
+    assert [canary for canary in canaries if canary in logged] == []
+    async with session_maker() as session:
+        rows = list((await session.scalars(select(ActivityLog))).all())
+    # identity_id is the one external ID the audit trail records on purpose.
+    details = json.dumps([{key: value for key, value in row.details.items() if key != "identity_id"} for row in rows])
+    assert [canary for canary in canaries if canary in details] == []

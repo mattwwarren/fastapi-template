@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID
@@ -13,6 +14,14 @@ from fastapi_template.core.http_client import http_client
 
 KRATOS_HTTP_TIMEOUT_SECONDS = 3.0
 RECOVERY_CODE_LIFETIME = timedelta(hours=1)
+
+
+def _omit_identity_urls(record: logging.LogRecord) -> bool:
+    """Drop httpx request lines for identity URLs, which carry the external subject ID."""
+    return "/admin/identities" not in record.getMessage()
+
+
+logging.getLogger("httpx").addFilter(_omit_identity_urls)
 
 
 class KratosAuthorityUnavailableError(RuntimeError):
