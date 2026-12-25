@@ -313,6 +313,44 @@ async def test_policy_change_supersedes_stale_recovery_delivery(operator: Operat
     assert statuses[issue.id] == GatewayIntentStatus.SUPERSEDED
 
 
+async def test_a_role_change_carries_the_queued_recovery_code_step(operator: Operator) -> None:
+    subject_id = await operator.active_subject()
+    await operator.expire_codes(subject_id)
+    async with operator.maker() as session, session.begin():
+        await gateway_provisioning.recover_subject(session, UUID(subject_id))
+
+    await operator.run("grant-role", subject_id, "auditor")
+
+    revision = (await operator.subject(subject_id)).revision
+    carried = {
+        intent.step
+        for intent in await operator.intents(subject_id)
+        if intent.status == GatewayIntentStatus.PENDING and intent.expected_subject_revision == revision
+    }
+    assert carried == {"revoke_sessions", "issue_recovery_code"}
+
+
+async def test_a_role_change_before_the_code_claim_still_delivers_the_invitation(
+    operator: Operator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatch = gateway_provisioning.dispatch_intent
+
+    async def role_changes_after_creation(
+        maker: async_sessionmaker[AsyncSession], selected: Settings, intent_id: UUID
+    ) -> dict[str, str]:
+        monkeypatch.setattr(gateway_provisioning, "dispatch_intent", dispatch)
+        result = await dispatch(maker, selected, intent_id)
+        async with maker() as session:
+            intent = await session.get(GatewayRemoteIntent, intent_id)
+        assert intent is not None
+        await operator.run("grant-role", intent.subject_id, "auditor")
+        return result
+
+    monkeypatch.setattr(gateway_provisioning, "dispatch_intent", role_changes_after_creation)
+
+    assert (await operator.run("invite", "carried@example.com"))["recovery_code"]
+
+
 async def test_unresolved_creation_is_not_replayed_or_reinvited(operator: Operator) -> None:
     async with operator.maker() as session, session.begin():
         subject, intent = await gateway_provisioning.invite_subject(session, "lost@example.com")

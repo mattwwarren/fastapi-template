@@ -333,15 +333,16 @@ async def _advance_subject_revision_preserving_work(
             )
         ).all()
     )
+    # Choose before superseding, which rewrites the status of these same objects.
+    carried = [
+        intent
+        for intent in active_intents
+        if intent.status == GatewayIntentStatus.PENDING
+        or intent.step in {GatewayIntentStep.SET_IDENTITY_STATE, GatewayIntentStep.REVOKE_SESSIONS}
+    ]
     subject.revision += 1
     await _supersede_pending_intents(session, subject, operator_id)
-    for intent in active_intents:
-        safe_to_carry = intent.status == GatewayIntentStatus.PENDING or intent.step in {
-            GatewayIntentStep.SET_IDENTITY_STATE,
-            GatewayIntentStep.REVOKE_SESSIONS,
-        }
-        if not safe_to_carry:
-            continue
+    for intent in carried:
         await _new_intent(
             session,
             subject,

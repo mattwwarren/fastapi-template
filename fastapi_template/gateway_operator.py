@@ -20,6 +20,7 @@ from fastapi_template.core.config import settings
 from fastapi_template.models.gateway_policy import (
     ROLE_PATTERN,
     SERVICE_SLUG_PATTERN,
+    GatewayIntentStatus,
     GatewayIntentStep,
     GatewayRemoteIntent,
     GatewaySubject,
@@ -187,6 +188,8 @@ async def _run_invite(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
             select(GatewayRemoteIntent).where(
                 col(GatewayRemoteIntent.subject_id) == subject_id,
                 col(GatewayRemoteIntent.step) == GatewayIntentStep.ISSUE_RECOVERY_CODE,
+                # A role change leaves a superseded copy beside the carried one.
+                col(GatewayRemoteIntent.status) != GatewayIntentStatus.SUPERSEDED,
             )
         )
     if (
