@@ -19,5 +19,8 @@ File and package layout:
 - ``fastapi_template/services/``: DB-facing CRUD helpers.
 - ``fastapi_template/db/``: async engine/session and Alembic model registry.
 - ``fastapi_template/tests/``: package test suites; the repo-root
-  ``tests/docker-compose.yml`` provides Postgres.
+  ``tests/docker-compose.yml`` provides Postgres and Redis on dynamic host
+  ports. The shared fixture retries ``up`` up to three times for an
+  ``address already in use`` collision; other setup errors propagate
+  immediately.
 - ``alembic/``: migration environment and revisions.
