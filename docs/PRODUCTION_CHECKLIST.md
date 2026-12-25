@@ -31,6 +31,9 @@ Pre-deployment verification checklist for fastapi_template. Complete all items b
 - [ ] Set `AUTH_PROVIDER_TYPE` to the configured provider.
 - [ ] Set `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` to the provider values.
 - [ ] Set `JWT_PUBLIC_KEY` for local key validation, or confirm remote validation is acceptable.
+- [ ] Enable the middleware, which ships commented out in `fastapi_template/main.py`: uncomment the
+  `tenant_isolation` and `AuthMiddleware` imports and both `application.add_middleware(...)` calls. Keep the
+  `TenantIsolationMiddleware` call above the `AuthMiddleware` call, so authentication runs first.
 - [ ] Keep `ENFORCE_TENANT_ISOLATION=true` for isolated tenant access.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-ORY-BEGIN -->

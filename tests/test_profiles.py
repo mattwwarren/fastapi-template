@@ -649,6 +649,8 @@ def _assert_profile_production_guidance(destination: Path, profile: str) -> None
     for name in ("AUTH_PROVIDER_URL", "AUTH_PROVIDER_ISSUER", "JWT_PUBLIC_KEY"):
         assert (name in checklist) is integration, f"{where}: {name}"
         assert (name in production_guides) is integration, f"{profile}: production guide setting {name}"
+    for name in ("AuthMiddleware", "TenantIsolationMiddleware"):
+        assert (name in checklist) is integration, f"{where}: {name}"
     for name in ("OATHKEEPER_JWKS_URL", "OATHKEEPER_ISSUER", "OATHKEEPER_AUDIENCE", "TRUST_GATEWAY_IDENTITY_HEADERS"):
         assert (name in checklist) is (profile == "ory"), f"{where}: {name}"
     assert ("AUTH_PROVIDER_TYPE" in configuration) is demo, f"{profile}: CONFIGURATION-GUIDE.md: AUTH_PROVIDER_TYPE"
