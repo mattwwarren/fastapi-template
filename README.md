@@ -171,12 +171,28 @@ The public Kratos URL is `http://localhost:<port>/`. A browser UI must be
 same-site with it, or Kratos cookies are not sent: use `localhost` for both,
 not `127.0.0.1`.
 
-The companion React template login interface (`mattwwarren/react-template#58`)
-uses `VITE_ORY_SDK_URL` for its public Kratos SDK URL and the
-`/login?flow=…` and `/registration?flow=…` routes. Browser cookies and every
-return destination must match the configured `cors_origins` answer. The shared
-profile has no public enrollment. The remaining React client and proxy
-authorization integration are separate acceptance work.
+The reference app opts into `TRUST_GATEWAY_IDENTITY_HEADERS=true` only on the
+private Compose network. This flag defaults to false for generated application
+settings. Keep it false when callers can reach the app directly; enable it only
+after a private gateway replaces caller-supplied `X-User-ID` and `X-Email`.
+Oathkeeper clears these headers on public routes, denies `/_admin`, and checks
+the session-derived subject plus any `X-Selected-Org` selector before proxying
+protected paths. An absent or empty selector means no organization authority.
+The check covers identity and selection only: `GET /users` and
+`GET /users/{id}` return every user to any signed-in caller.
+
+Deploy the sanitizing gateway before setting the app trust flag. Roll back by
+turning the flag off before reverting gateway rules. The callback has no
+separate audit event; existing request logs show its result, and downstream
+authentication retains identity-refusal and organization-selection events.
+`./scripts/test-kratos.sh` checks these paths against real Kratos sessions and
+the pinned Oathkeeper v26.2.0, including caller header spoofing and upstream
+header counts.
+
+The companion React template login interface uses `VITE_ORY_SDK_URL` for its
+public Kratos SDK URL and the `/login?flow=…` and `/registration?flow=…` routes.
+Browser cookies and every return destination must match the configured
+`cors_origins` answer. The shared profile has no public enrollment.
 
 Run the isolated validation harness to bootstrap clean databases, verify the
 pinned binaries and loaded configuration, exercise disabled and two-step
@@ -289,17 +305,14 @@ deployment.
 - Applies WHERE clauses to all database queries
 - Protects documents, users, memberships, and custom data
 
-The `external` profile ships without Oathkeeper. `GET /users` and the other
-users routes reject `X-User-ID` and `X-Email` unless
+The users routes reject `X-User-ID` and `X-Email` unless
 `TRUST_GATEWAY_IDENTITY_HEADERS=true` is set explicitly; provider settings and
 Oathkeeper JWT verifier settings do not enable this header trust. Existing
 deployments that rely on gateway identity headers must opt in after securing
 the path to the backend. Keep the backend reachable only through that gateway,
 strip every caller-supplied `X-User-ID` and `X-Email`, and inject both from the
 authenticated identity. `X-Selected-Org` remains subject to backend membership
-validation. The setting cannot verify network topology. In the Ory profile,
-the bundled Oathkeeper authenticated rule lists only `id_token`, so confirm
-that your gateway also injects these HTTP headers before enabling it.
+validation. The setting cannot verify network topology.
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Logging

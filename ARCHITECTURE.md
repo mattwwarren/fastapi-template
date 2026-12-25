@@ -245,7 +245,14 @@ Each layer is fail-closed:
   provider-agnostic via configuration. The Ory gateway variant has two
   separate backend contracts: HTTP `CurrentUserFromHeaders` consumes
   Oathkeeper identity headers, while the optional `AuthMiddleware` validates
-  bearer JWTs. Header dependencies are not JWT middleware.
+  bearer JWTs. Both resolve the verified external identity to an application
+  `User.id` before constructing `CurrentUser`. Kratos UUIDs use
+  `app_user.kratos_identity_id`; direct provider subjects use an exact
+  `(issuer, subject)` row in `provider_identity`. `CurrentUser.id`, ownership,
+  membership and `user_id` audit fields always use the application UUID.
+  `CurrentUser.subject` and `CurrentUser.issuer` preserve the external identity
+  separately. Unmapped identities return 401; a mapped nonmember returns 403.
+  One request-scoped resolver caches only UUID and membership-role results.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 - **Tenant isolation** (`core/tenants.py`) — deny by default: endpoints
   opt into tenant context via `TenantDep`; services apply
@@ -373,30 +380,55 @@ the dedicated `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER`, and
 even when `AUTH_PROVIDER_TYPE=none`; partial settings fail configuration
 validation.
 
-For HTTP, `CurrentUserFromHeaders` rejects `X-User-ID` and `X-Email` by default.
-`TRUST_GATEWAY_IDENTITY_HEADERS=true` explicitly trusts them after a gateway
-strips every caller-supplied value and injects identity from an authenticated
-session. Keep the backend reachable only through that gateway; the setting
-cannot verify network topology. Provider configuration and the separate
-Oathkeeper JWT verifier do not enable header trust. The `external` profile
-ships without Oathkeeper, so users routes stay closed until a secured gateway
-is configured and the setting is enabled. In the Ory profile, the bundled
-Oathkeeper authenticated rule lists only `id_token`; verify that your
-deployment also injects the HTTP identity headers before enabling the setting.
+For HTTP, `CurrentUserFromHeaders` receives the trusted Kratos identity UUID
+from `X-User-ID` and resolves it on every credentialed request, including when
+no organization is selected. An unmapped identity returns 401. A selected
+organization is checked against membership by application `User.id`; a
+nonmember receives 403. When both a bearer principal and trusted headers are
+present, each identity is resolved independently and their application IDs
+must agree. Conflicting organization selections are rejected. The optional
+header dependency returns anonymous only when all three identity headers are
+absent. It remains distinct from `AuthMiddleware`, which is opt-in and does
+not activate globally.
 
-Once trusted, `X-Selected-Org` is still checked against database membership.
-With a selected organization, the dependency resolves the Kratos identity to
-the application `User.id` (401 if unmapped) and sets that as the principal ID.
-Without a selection, no database lookup happens and `id` stays the
-`X-User-ID` value. This dependency remains distinct from `AuthMiddleware`, which
-is opt-in and does not activate globally.
+Gateway header trust is disabled by default with
+`TRUST_GATEWAY_IDENTITY_HEADERS=false`. Enabling it is safe only when the
+application is reachable through a private gateway that replaces caller
+`X-User-ID` and `X-Email` values. Ordinary generated apps must remain off unless
+their own ingress enforces that boundary; the setting cannot verify network
+topology, and provider or Oathkeeper JWT settings do not enable it.
+
+Gateway authentication establishes identity only. The selected organization
+remains a caller choice and is checked against the mapped application user
+before the request reaches the API. `GET /users` and `GET /users/{id}` are not
+scoped to the caller or the selected organization. Roll out the private
+sanitizing gateway before enabling app trust. For rollback, disable
+`TRUST_GATEWAY_IDENTITY_HEADERS` before reverting the gateway rules.
+
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+The Ory reference Compose app opts in because its Oathkeeper proxy and app share
+a private network. The Oathkeeper rules clear both headers on each public route,
+deny `/_admin`, and apply cookie authentication, membership authorization, JWT
+issuance, and verified header replacement only to known protected path prefixes.
+
+The private membership callback answers 403 for every refusal of the caller,
+including an unmapped identity or a malformed selector, because Oathkeeper's
+`remote_json` authorizer turns any status other than 200 or 403 into a 500.
+The private membership callback does not emit its own structured audit event.
+Its response status and the existing request lifecycle logs provide callback
+visibility when request logging is enabled. A request that passes the callback
+retains downstream `access_refused` and `organization_selected` audit behavior;
+the callback does not duplicate or replace those events. The generated-stack
+live check uses real Kratos sessions against pinned Oathkeeper v26.2.0 and
+checks the values that arrive at the upstream app.
+<!-- COPIER:PROFILE-ORY-END -->
 
 Ory is the first-party authentication path for the self-hosted stack. The
 browser keeps its Kratos session cookie; Oathkeeper's `authenticated:api` rule
 validates it with the `cookie_session` authenticator, then its `id_token`
 mutator forwards a signed bearer JWT upstream for both HTTP requests and
-Socket.IO upgrades. FastAPI verifies gateway JWT trust independently of HTTP
-identity header trust and checks selected-organization membership.
+Socket.IO upgrades. FastAPI verifies gateway JWT trust independently of the
+trusted HTTP identity headers and checks selected-organization membership.
 
 The cross-template suite uses ephemeral gateway-shaped RS256 credentials to
 check FastAPI verification, the trusted HTTP identity dependency, and socket
@@ -413,14 +445,18 @@ cannot replace the Socket.IO payload. If a gateway header is present, it wins;
 invalid gateway credentials never fall back to a payload token.
 
 Direct non-browser clients may continue using `auth.token` through the
-configured provider verifier. Their room remains based on the verified
-token's `org_id`; a client payload override is ignored. A valid direct token
-without an organization is accepted without joining a tenant room.
+configured provider verifier. FastAPI maps the exact verified issuer and
+subject pair to an application user. Their room uses only the verified token's
+`org_id` or `organization_id`; a client payload override is ignored. A valid
+direct token without an organization is accepted without joining a tenant
+room. Both connection paths authorize before saving session data or joining a
+room.
 
-The Socket.IO saved session's `user_id` is the verified Kratos subject. The
-membership check and gateway connection audit's `user_id` are the resolved
-application user UUID. React's `SocketProvider` must pass the selected
-organization from `getSelectedOrganization()` in the handshake auth payload.
+The Socket.IO saved session stores application UUID as `user_id`, and stores
+external `subject` and `issuer` in separate fields. It stores canonical
+`org_id` or null. Routine authentication and rejection logs omit raw external
+subjects. React's `SocketProvider` must pass the selected organization from
+`getSelectedOrganization()` in the handshake auth payload.
 <!-- COPIER:MAINTAINER-BEGIN -->
 That browser change belongs to the companion react-template ticket. Live
 Oathkeeper proxy upgrade forwarding and deployed signing metadata belong to

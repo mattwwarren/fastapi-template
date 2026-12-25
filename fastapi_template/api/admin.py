@@ -11,16 +11,18 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
+from fastapi_template.core.auth import require_gateway_identity_headers
+from fastapi_template.core.config import Settings
 from fastapi_template.db.session import get_session
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
-from fastapi_template.services.membership_service import is_user_member
+from fastapi_template.services.identity_service import IdentityResolver
 
 # Internal endpoints (called by Ory Oathkeeper authorizer)
 router = APIRouter(prefix="/_admin/internal", tags=["admin-internal"])
@@ -31,6 +33,7 @@ webhooks_router = APIRouter(prefix="/_admin/webhooks/kratos", tags=["admin-webho
 
 @router.get("/check-org-membership")
 async def check_org_membership(
+    gateway_settings: Annotated[Settings, Depends(require_gateway_identity_headers)],
     x_user_id: Annotated[str, Header()],
     x_selected_org: Annotated[str, Header()],
     session: Annotated[AsyncSession, Depends(get_session)],
@@ -53,7 +56,7 @@ async def check_org_membership(
 
     Raises:
         HTTPException: 400 if UUIDs are invalid format
-        HTTPException: 403 if user is not a member of organization
+        HTTPException: 401 if the Kratos identity is unmapped; 403 if user is not a member
     """
     try:
         user_id = UUID(x_user_id)
@@ -65,17 +68,68 @@ async def check_org_membership(
             detail=error_msg,
         ) from err
 
-    # Check if user is a member of the organization
-    is_member = await is_user_member(session, user_id, org_id)
+    return await _check_gateway_membership(session, user_id, org_id, gateway_settings.oathkeeper_issuer)
 
-    if not is_member:
-        error_msg = f"User {user_id} is not a member of organization {org_id}"
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=error_msg,
-        )
+
+class GatewayMembershipCheck(BaseModel):
+    """Session identity and optional organization selection from remote_json."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    subject: UUID
+    # Caller-chosen text: parsed in the route, because a 422 here surfaces as a gateway 500.
+    org_id: str | None = None
+
+
+async def _check_gateway_membership(
+    session: AsyncSession,
+    subject_id: UUID,
+    organization_id: UUID | None,
+    issuer: str | None,
+) -> dict[str, bool]:
+    """Resolve a Kratos subject and optionally require selected-org membership."""
+    resolver = IdentityResolver()
+    application_user_id = await resolver.resolve_kratos(session, str(subject_id), issuer)
+    if application_user_id is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unknown user identity")
+
+    if organization_id is not None:
+        role = await resolver.membership_role(session, application_user_id, organization_id)
+        if role is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User is not a member of the selected organization",
+            )
 
     return {"allowed": True}
+
+
+@router.post("/check-org-membership")
+async def authorize_gateway_request(
+    payload: GatewayMembershipCheck,
+    gateway_settings: Annotated[Settings, Depends(require_gateway_identity_headers)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> dict[str, bool]:
+    """Authorize a session-derived Oathkeeper subject without logging an audit event.
+
+    Oathkeeper's remote_json authorizer understands only 200 and 403 and turns any
+    other status into a 500, so every refusal of the caller is a 403. An absent or
+    empty selector selects no organization.
+    """
+    try:
+        organization_id = UUID(payload.org_id) if payload.org_id else None
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid organization selection") from err
+
+    try:
+        return await _check_gateway_membership(
+            session,
+            payload.subject,
+            organization_id,
+            gateway_settings.oathkeeper_issuer,
+        )
+    except HTTPException as err:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=err.detail) from err
 
 
 class KratosIdentityTraits(BaseModel):

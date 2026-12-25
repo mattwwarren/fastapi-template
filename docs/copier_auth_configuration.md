@@ -41,16 +41,14 @@ JWT_PUBLIC_KEY=-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----
 
 ### Trusting HTTP identity headers
 
-The `external` profile ships without Oathkeeper. Users routes require
-`X-User-ID` and `X-Email`, and reject them unless
+Users routes require `X-User-ID` and `X-Email`, and reject them unless
 `TRUST_GATEWAY_IDENTITY_HEADERS=true` is explicitly configured. Provider
 settings and the separate Oathkeeper JWT verifier do not enable this trust.
 Before opting in, keep the backend reachable only through a secured gateway,
 strip every caller-supplied `X-User-ID` and `X-Email`, and inject both from the
 authenticated identity. `X-Selected-Org` remains subject to backend membership
-validation. This flag cannot verify network topology. In the Ory profile, the
-bundled Oathkeeper authenticated rule lists only `id_token`; verify that the
-gateway also injects the HTTP identity headers before enabling the flag.
+validation. This flag cannot verify network topology. The `external` profile
+ships without Oathkeeper, so you must supply that gateway yourself.
 
 ### Storage Configuration
 
@@ -164,6 +162,44 @@ To enable/disable authentication:
 1. Set `AUTH_PROVIDER_TYPE` in your `.env` file
 2. Configure the provider-specific settings
 3. Restart the application
+
+## Application identity mapping
+
+Authentication verifies an external identity; it does not make the external
+subject the application's user ID. `CurrentUser.id`, ownership checks,
+membership lookups, Socket.IO `user_id` session fields, and `user_id` audit
+fields use the primary key from `app_user`. `CurrentUser.subject` and
+`CurrentUser.issuer` retain the verified external values separately.
+
+Kratos identities resolve through `app_user.kratos_identity_id` on every
+credentialed request, even when no organization is selected. Direct provider
+tokens resolve through an exact `(issuer, subject)` row in the private
+`provider_identity` table. A UUID-shaped subject is still a provider subject;
+email equality and UUID equality never create a link. Unmapped identities
+receive HTTP 401 or a refused Socket.IO connection. A mapped user without the
+selected organization's membership receives HTTP 403 or a refused connection.
+The request-scoped resolver caches only application UUIDs and membership
+roles, never sessions, ORM rows, tokens, or credentials.
+
+Before rollout, apply database migrations, then reconcile identity links from
+authoritative account records. Verify existing Kratos registration links and
+provision missing ones without changing application user IDs. Insert exact
+issuer/subject pairs for direct providers in a trusted administrative
+transaction. Resolve duplicate or conflicting assignments before deploying;
+do not guess from matching email or UUID values. Confirm memberships, the
+reserved standalone actor, HTTP access, Socket.IO rooms, and session fields.
+Keep mapping rows during application rollback. A rollback build must preserve
+the deployed identity and membership checks; otherwise disable affected access,
+disconnect sockets, and verify authorization before restoring traffic. Schema
+downgrade drops provider links and loses that mapping data.
+
+Also check direct-provider tokens before rollout. An `org_id` or
+`organization_id` claim must be absent or hold an application Organization
+UUID, and both must agree when both are present. Any other value now fails
+authentication: HTTP 401, or a refused Socket.IO connection. Auth0
+Organizations issues `org_id` values such as `org_...`, which are rejected;
+stop sending that claim or map it to the application Organization UUID in the
+provider before deploying.
 
 ## Test Configuration
 

@@ -11,7 +11,7 @@ from fastapi_template.db import base  # noqa: F401
 # Constants for migration testing
 FIRST_DIRECTIVE_INDEX = 0
 BASE_MIGRATION = "base"
-DEMO_TABLE_COUNT = 6  # tables in a freshly generated project
+DEMO_TABLE_COUNT = 7  # tables in a freshly generated project
 
 
 def test_single_head_creates_every_model_table(alembic_runner: MigrationContext, alembic_engine: Engine) -> None:

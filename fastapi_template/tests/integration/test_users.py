@@ -4,7 +4,7 @@ Tests cover CRUD operations, validation, relationships, and error handling.
 """
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from http import HTTPStatus
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
@@ -16,6 +16,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
+from fastapi_template.api.users import router as users_router
+from fastapi_template.core.config import settings
+from fastapi_template.db.session import get_session
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User, UserCreate, UserRead
@@ -25,11 +28,18 @@ NUM_TEST_USERS = 3
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
 
 
-@pytest.fixture
-def gateway_app(app: FastAPI) -> FastAPI:
-    """Isolated app behind a simulated gateway that owns the identity headers."""
-    app.state.settings.trust_gateway_identity_headers = True
-    return app
+def _real_identity_app(session_maker: async_sessionmaker[AsyncSession]) -> FastAPI:
+    application = FastAPI()
+    application.state.async_session_maker = session_maker
+    application.state.settings = settings.model_copy(update={"trust_gateway_identity_headers": True})
+    application.include_router(users_router)
+
+    async def get_test_session() -> AsyncGenerator[AsyncSession]:
+        async with session_maker() as session:
+            yield session
+
+    application.dependency_overrides[get_session] = get_test_session
+    return application
 
 
 class TestUserCRUD:
@@ -104,6 +114,95 @@ class TestUserCRUD:
         assert user["id"] == user_id
         assert user["name"] == "John Smith"
         assert user["email"] == "john@example.com"
+
+    @pytest.mark.asyncio
+    async def test_self_ownership_uses_mapped_application_id_with_and_without_selection(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        selected_org, current_user = await tenant_factory(
+            "Mapped Ownership Organization",
+            "Mapped Ownership User",
+            "mapped-owner@example.com",
+            kratos_identity_id=uuid4(),
+        )
+        assert selected_org.id is not None
+        _other_org, other_user = await tenant_factory(
+            "Other Ownership Organization",
+            "Other Ownership User",
+            "other-owner@example.com",
+            kratos_identity_id=uuid4(),
+            additional_organization_ids=[selected_org.id],
+        )
+        assert current_user.id is not None
+        assert current_user.kratos_identity_id is not None
+        assert other_user.id is not None
+        assert other_user.kratos_identity_id is not None
+        assert current_user.id != current_user.kratos_identity_id
+
+        app = _real_identity_app(session_maker)
+        headers = {
+            "X-User-ID": str(current_user.kratos_identity_id),
+            "X-Email": current_user.email,
+        }
+        selected_headers = {**headers, "X-Selected-Org": str(selected_org.id)}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            own_unselected = await http.patch(
+                f"/users/{current_user.id}", json={"name": "Updated without org"}, headers=headers
+            )
+            own_selected = await http.patch(
+                f"/users/{current_user.id}", json={"name": "Updated with org"}, headers=selected_headers
+            )
+            other_unselected = await http.patch(
+                f"/users/{other_user.id}", json={"name": "Must not change"}, headers=headers
+            )
+            other_selected = await http.patch(
+                f"/users/{other_user.id}", json={"name": "Must not change"}, headers=selected_headers
+            )
+            other_delete_unselected = await http.delete(f"/users/{other_user.id}", headers=headers)
+            other_delete_selected = await http.delete(f"/users/{other_user.id}", headers=selected_headers)
+
+        assert own_unselected.status_code == HTTPStatus.OK
+        assert own_selected.status_code == HTTPStatus.OK
+        assert other_unselected.status_code == HTTPStatus.FORBIDDEN
+        assert other_selected.status_code == HTTPStatus.FORBIDDEN
+        assert other_delete_unselected.status_code == HTTPStatus.FORBIDDEN
+        assert other_delete_selected.status_code == HTTPStatus.FORBIDDEN
+        async with session_maker() as verification_session:
+            stored_current = await verification_session.get(User, current_user.id)
+            stored_other = await verification_session.get(User, other_user.id)
+        assert stored_current is not None
+        assert stored_current.name == "Updated with org"
+        assert stored_other is not None
+        assert stored_other.name == other_user.name
+
+    @pytest.mark.parametrize("selected", [False, True], ids=["without-org", "with-org"])
+    @pytest.mark.asyncio
+    async def test_self_delete_uses_application_id(
+        self,
+        selected: bool,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        organization, user = await tenant_factory(
+            "Mapped Delete Organization",
+            "Mapped Delete User",
+            "mapped-delete@example.com",
+            kratos_identity_id=uuid4(),
+        )
+        assert organization.id is not None
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+        if selected:
+            headers["X-Selected-Org"] = str(organization.id)
+        app = _real_identity_app(session_maker)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            response = await http.delete(f"/users/{user.id}", headers=headers)
+        assert response.status_code == HTTPStatus.NO_CONTENT
+        async with session_maker() as verification_session:
+            assert await verification_session.get(User, user.id) is None
 
     @pytest.mark.asyncio
     async def test_update_user(
@@ -251,6 +350,82 @@ class TestUserCRUD:
         response_names = {item["name"] for item in data["items"]}
         assert test_user_names.issubset(response_names)
 
+    @pytest.mark.asyncio
+    async def test_debug_headers_requires_app_local_trust_and_returns_resolved_identity(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        """The debug endpoint never reflects caller values before app-local trust."""
+        _organization, user = await tenant_factory(
+            "Debug Header Organization",
+            "Debug Header User",
+            "debug-header@example.com",
+            kratos_identity_id=uuid4(),
+        )
+        assert user.kratos_identity_id is not None
+        app = _real_identity_app(session_maker)
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            app.state.settings = settings.model_copy(update={"trust_gateway_identity_headers": False})
+            untrusted = await http.get("/users/debug/headers", headers=headers)
+            app.state.settings = settings.model_copy(update={"trust_gateway_identity_headers": True})
+            trusted = await http.get("/users/debug/headers", headers=headers)
+
+        assert untrusted.status_code == HTTPStatus.UNAUTHORIZED
+        assert untrusted.json() == {"detail": "Identity headers are not trusted"}
+        assert str(user.kratos_identity_id) not in untrusted.text
+        assert trusted.status_code == HTTPStatus.OK
+        assert trusted.json() == {"x_user_id": str(user.kratos_identity_id), "x_email": user.email}
+
+    @pytest.mark.asyncio
+    async def test_user_routes_refuse_untrusted_headers_without_reflection_or_mutation(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        """All user routes reject supplied identity headers before reading or changing records."""
+        _organization, user = await tenant_factory(
+            "Untrusted User Organization",
+            "Untrusted User",
+            "untrusted-user@example.com",
+            kratos_identity_id=uuid4(),
+        )
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+        app = _real_identity_app(session_maker)
+        app.state.settings = settings.model_copy(update={"trust_gateway_identity_headers": False})
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            responses = [
+                await http.get("/users", headers=headers),
+                await http.get(f"/users/{user.id}", headers=headers),
+                await http.get("/users/debug/headers", headers=headers),
+                await http.post(
+                    "/users",
+                    json={"name": "Untrusted Create", "email": "untrusted-create@example.com"},
+                    headers=headers,
+                ),
+                await http.patch(f"/users/{user.id}", json={"name": "Changed"}, headers=headers),
+                await http.delete(f"/users/{user.id}", headers=headers),
+            ]
+
+        for response in responses:
+            assert response.status_code == HTTPStatus.UNAUTHORIZED
+            assert response.json() == {"detail": "Identity headers are not trusted"}
+            assert str(user.kratos_identity_id) not in response.text
+            assert user.email not in response.text
+        async with session_maker() as verification_session:
+            stored_user = await verification_session.get(User, user.id)
+            untrusted_create = (
+                await verification_session.execute(
+                    select(User).where(col(User.email) == "untrusted-create@example.com")
+                )
+            ).scalar_one_or_none()
+        assert stored_user is not None
+        assert stored_user.name == "Untrusted User"
+        assert untrusted_create is None
+
 
 class TestUserValidation:
     """Test user input validation."""
@@ -263,7 +438,7 @@ class TestUserValidation:
     )
     async def test_create_user_kratos_identity_link_rejected(
         self,
-        gateway_app: FastAPI,
+        app: FastAPI,
         tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
         session_maker: async_sessionmaker[AsyncSession],
         selected_org: bool,
@@ -280,13 +455,14 @@ class TestUserValidation:
         assert member.id is not None
         assert member.id != caller_identity_id
         assert organization.id is not None
+        app.state.settings = app.state.settings.model_copy(update={"trust_gateway_identity_headers": True})
         target_identity_id = caller_identity_id if matching_identity else uuid4()
         create_email = f"kratos-rejected-{selected_org}-{matching_identity}@example.com"
         headers = {"X-User-ID": str(caller_identity_id), "X-Email": str(member.email)}
         if selected_org:
             headers["X-Selected-Org"] = str(organization.id)
 
-        async with AsyncClient(transport=ASGITransport(app=gateway_app), base_url="http://test") as http:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
             response = await http.post(
                 "/users",
                 json={
@@ -330,7 +506,7 @@ class TestUserValidation:
     @pytest.mark.parametrize("include_null", [False, True], ids=["omitted", "explicit-null"])
     async def test_create_user_kratos_identity_omitted_or_null(
         self,
-        gateway_app: FastAPI,
+        app: FastAPI,
         tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
         session_maker: async_sessionmaker[AsyncSession],
         include_null: bool,
@@ -344,6 +520,7 @@ class TestUserValidation:
             kratos_identity_id=caller_identity_id,
         )
         assert organization.id is not None
+        app.state.settings = app.state.settings.model_copy(update={"trust_gateway_identity_headers": True})
         headers = {
             "X-User-ID": str(caller_identity_id),
             "X-Email": str(member.email),
@@ -357,7 +534,7 @@ class TestUserValidation:
         if include_null:
             payload["kratos_identity_id"] = None
 
-        async with AsyncClient(transport=ASGITransport(app=gateway_app), base_url="http://test") as http:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
             response = await http.post("/users", json=payload, headers=headers)
 
         async with session_maker() as verification_session:

@@ -5,12 +5,12 @@ metadata:
   # namespace managed by DevSpace
 data:
   access-rules.yaml: |
-    # Public endpoints (no auth required)
+    # Public endpoints replace any caller-supplied identity values with blanks.
     - id: "public:health"
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: "http://<**>/health"
+        url: "http://<[^/]+>/health"
         methods:
           - GET
       authenticators:
@@ -18,13 +18,17 @@ data:
       authorizer:
         handler: allow
       mutators:
-        - handler: noop
+        - handler: header
+          config:
+            headers:
+              X-User-ID: ""
+              X-Email: ""
 
     - id: "public:ping"
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: "http://<**>/ping"
+        url: "http://<[^/]+>/ping"
         methods:
           - GET
       authenticators:
@@ -32,13 +36,17 @@ data:
       authorizer:
         handler: allow
       mutators:
-        - handler: noop
+        - handler: header
+          config:
+            headers:
+              X-User-ID: ""
+              X-Email: ""
 
     - id: "public:docs"
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: "http://<**>/docs<**>"
+        url: "http://<[^/]+>/docs<(/.*)?>"
         methods:
           - GET
       authenticators:
@@ -46,13 +54,17 @@ data:
       authorizer:
         handler: allow
       mutators:
-        - handler: noop
+        - handler: header
+          config:
+            headers:
+              X-User-ID: ""
+              X-Email: ""
 
     - id: "public:openapi"
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: "http://<**>/openapi.json"
+        url: "http://<[^/]+>/openapi.json"
         methods:
           - GET
       authenticators:
@@ -60,14 +72,16 @@ data:
       authorizer:
         handler: allow
       mutators:
-        - handler: noop
+        - handler: header
+          config:
+            headers:
+              X-User-ID: ""
+              X-Email: ""
 
-    # Block external access to /_admin (internal-only endpoints)
-    # These endpoints are only accessible from within the cluster
-    # External requests are blocked with 403 Forbidden
+    # Internal endpoints have no upstream and are always denied at the gateway.
     - id: "admin:block-external"
       match:
-        url: "http://<**>/_admin/<**>"
+        url: "http://<[^/]+>/_admin<(/.*)?>"
         methods:
           - GET
           - POST
@@ -83,12 +97,12 @@ data:
       errors:
         - handler: json
 
-    # Protected endpoints (require authentication + JWT with org validation)
+    # One protected rule covers only the known application API prefixes.
     - id: "authenticated:api"
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: "http://<**>/<**>"
+        url: "http://<[^/]+>/<((?:users|organizations|memberships|documents|realtime|ws|redoc|healthz)(?:/.*)?)>"
         methods:
           - GET
           - POST
@@ -98,8 +112,13 @@ data:
       authenticators:
         - handler: cookie_session
       authorizer:
-        handler: remote_json  # Validate org membership via backend
+        handler: remote_json
       mutators:
-        - handler: id_token  # Generate JWT with org_id claim
+        - handler: id_token
+        - handler: header
+          config:
+            headers:
+              X-User-ID: "{{ print .Subject }}"
+              X-Email: "{{ print .Extra.identity.traits.email }}"
       errors:
         - handler: json

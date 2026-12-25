@@ -58,12 +58,10 @@ failed organization membership checks remain errors. Optional identity does
 not provide tenant authority; use ``TenantDep`` for tenant data. Required and
 optional header dependencies reject supplied identity unless
 ``TRUST_GATEWAY_IDENTITY_HEADERS=true`` is explicitly configured. Provider or
-JWT settings alone do not turn this on, and the external profile ships without
-Oathkeeper. Before enabling it, keep the backend reachable only through a
-secured gateway, strip every caller-supplied ``X-User-ID`` and ``X-Email``, and
-inject both from authenticated identity. The flag cannot verify network
-topology. In the Ory profile, the bundled Oathkeeper authenticated rule lists
-only ``id_token``; confirm that the gateway also injects the HTTP headers.
+JWT settings alone do not turn this on. Before enabling it, keep the backend
+reachable only through a secured gateway, strip every caller-supplied
+``X-User-ID`` and ``X-Email``, and inject both from authenticated identity. The
+flag cannot verify network topology.
 ``X-Selected-Org`` is still checked against database membership.
 
 .. COPIER:PROFILE-INTEGRATION-END

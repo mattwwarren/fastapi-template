@@ -53,10 +53,8 @@ from uuid import UUID
 
 from fastapi import Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
-from sqlmodel import col
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
@@ -73,8 +71,9 @@ from fastapi_template.core.config import (
     settings,
 )
 from fastapi_template.core.exemptions import is_exempt_path
-from fastapi_template.models.membership import Membership, MembershipRole
+from fastapi_template.models.membership import MembershipRole
 from fastapi_template.models.shared import CurrentUser
+from fastapi_template.services.identity_service import IdentityResolver
 
 # COPIER:PUBLIC-IMPORT-BEGIN
 from fastapi_template.services.single_tenant import (
@@ -154,45 +153,6 @@ async def revalidate_shared_tenant(session: AsyncSession, tenant: TenantContext)
 
 
 # COPIER:PUBLIC-END
-
-
-async def _validate_user_org_access(
-    session: AsyncSession,
-    user_id: UUID,
-    organization_id: UUID,
-) -> tuple[bool, MembershipRole | None]:
-    """Validate that user has access to the specified organization and return their role.
-
-    This is a critical security check that prevents users from accessing
-    organizations they don't belong to. Called by TenantIsolationMiddleware
-    before granting tenant context.
-
-    Optimization: This function performs a single database query to both validate
-    membership AND retrieve the user's role, eliminating the need for a separate
-    role query later in the RBAC layer.
-
-    Args:
-        session: Database session for membership query
-        user_id: UUID of user to validate
-        organization_id: UUID of organization to check access for
-
-    Returns:
-        Tuple of (has_access, role):
-        - has_access: True if user is a member, False otherwise
-        - role: User's MembershipRole if member, None otherwise
-
-    Security Note:
-        This function MUST be called before setting tenant context.
-        Failure to validate membership allows cross-tenant access.
-    """
-    result = await session.execute(
-        select(col(Membership.role)).where(
-            col(Membership.user_id) == user_id,
-            col(Membership.organization_id) == organization_id,
-        )
-    )
-    role = result.scalar_one_or_none()
-    return (role is not None, role)
 
 
 def _extract_org_id_from_jwt(current_user: object) -> UUID | None:
@@ -317,15 +277,16 @@ async def _validate_tenant_context(
 
     # Validate user has access to this organization and get their role
     # Reuse provided session if available, otherwise create temporary one
+    resolver = getattr(request.state, "identity_resolver", None)
+    if not isinstance(resolver, IdentityResolver):
+        resolver = IdentityResolver()
     if session is not None:
-        # Session provided - use it directly without creating new connection
-        has_access, user_role = await _validate_user_org_access(session, current_user.id, organization_id)
+        user_role = await resolver.membership_role(session, current_user.id, organization_id)
     else:
-        # No session provided - create temporary one for validation using app.state
         async with request.app.state.async_session_maker() as temp_session:
-            has_access, user_role = await _validate_user_org_access(temp_session, current_user.id, organization_id)
+            user_role = await resolver.membership_role(temp_session, current_user.id, organization_id)
 
-    if not has_access:
+    if user_role is None:
         access_denied_msg = "User does not have access to this organization"
         LOGGER.warning(
             "Tenant isolation check failed: user %s attempted access to org %s",
@@ -336,11 +297,6 @@ async def _validate_tenant_context(
             status_code=status.HTTP_403_FORBIDDEN,
             content={"detail": access_denied_msg},
         )
-
-    # user_role is guaranteed to be non-None here because has_access is True
-    if user_role is None:
-        error_msg = "Role must be present when has_access is True"
-        raise RuntimeError(error_msg)
 
     tenant_context = TenantContext(
         organization_id=organization_id,

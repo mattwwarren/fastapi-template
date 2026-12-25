@@ -572,6 +572,40 @@ class TestOtelConfig:
             Settings()
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
+class TestGatewayIdentityHeaderTrust:
+    def test_gateway_identity_headers_default_to_untrusted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("TRUST_GATEWAY_IDENTITY_HEADERS", raising=False)
+        assert Settings().trust_gateway_identity_headers is False
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_gateway_identity_header_trust_is_explicit_and_independent(
+        self,
+        test_settings_factory: Callable[..., Settings],
+        enabled: bool,
+    ) -> None:
+        settings = test_settings_factory(
+            trust_gateway_identity_headers=enabled,
+            auth_provider_type="none",
+            auth_provider_url=None,
+            auth_provider_issuer=None,
+            oathkeeper_jwks_url=None,
+            oathkeeper_issuer=None,
+            oathkeeper_audience=None,
+            jwt_algorithm="RS256",
+            jwt_public_key=None,
+        )
+        assert settings.trust_gateway_identity_headers is enabled
+        assert settings.auth_provider_type == "none"
+        assert settings.oathkeeper_issuer is None
+
+    def test_invalid_gateway_identity_header_trust_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TRUST_GATEWAY_IDENTITY_HEADERS", "not-a-bool")
+        with pytest.raises(ValidationError):
+            Settings()
+
+
+# COPIER:PROFILE-INTEGRATION-END
 # COPIER:PROFILE-DEMO-BEGIN
 class TestOathkeeperGatewayConfig:
     def test_gateway_trust_can_be_absent_or_complete_without_provider_fields(
@@ -623,32 +657,6 @@ class TestOathkeeperGatewayConfig:
         assert settings.validate_config() == [
             "JWT_PUBLIC_KEY not configured - will use remote validation (slower, more network calls)"
         ]
-
-    def test_gateway_identity_header_trust_defaults_false_and_reads_environment(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-    ) -> None:
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("TRUST_GATEWAY_IDENTITY_HEADERS", raising=False)
-        assert Settings().trust_gateway_identity_headers is False
-
-        monkeypatch.setenv("TRUST_GATEWAY_IDENTITY_HEADERS", "false")
-        assert Settings().trust_gateway_identity_headers is False
-
-        monkeypatch.setenv("TRUST_GATEWAY_IDENTITY_HEADERS", "true")
-        assert Settings().trust_gateway_identity_headers is True
-
-    def test_gateway_identity_header_trust_rejects_invalid_boolean(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
-    ) -> None:
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setenv("TRUST_GATEWAY_IDENTITY_HEADERS", "not-a-bool")
-
-        with pytest.raises(ValidationError):
-            Settings()
 
 
 # COPIER:PROFILE-INTEGRATION-END
