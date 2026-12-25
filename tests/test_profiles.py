@@ -626,13 +626,11 @@ def _assert_grafana_dashboard_variables(dashboard: dict[str, object], expected_j
     variable_values = templating.get("list")
     assert isinstance(variable_values, list)
     variables = [cast(dict[str, object], value) for value in variable_values if isinstance(value, dict)]
-    datasource_variables = [variable for variable in variables if variable.get("name") == "datasource"]
-    job_variables = [variable for variable in variables if variable.get("name") == "job"]
-    assert len(datasource_variables) == 1
-    assert datasource_variables[0].get("type") == "datasource"
-    assert datasource_variables[0].get("query") == "prometheus"
-    assert len(job_variables) == 1
-    job_variable = job_variables[0]
+    names = [variable.get("name") for variable in variables]
+    assert names == ["datasource", "job"], f"unexpected dashboard variables: {names}"
+    datasource_variable, job_variable = variables
+    assert datasource_variable.get("type") == "datasource"
+    assert datasource_variable.get("query") == "prometheus"
     current = job_variable.get("current")
     assert isinstance(current, dict)
     assert current.get("text") == expected_job
@@ -647,6 +645,22 @@ def _assert_grafana_dashboard_variables(dashboard: dict[str, object], expected_j
     assert datasource.get("uid") == "${datasource}"
 
 
+def _assert_grafana_dashboard_annotations(dashboard: dict[str, object]) -> None:
+    """Allow only Grafana's built-in annotation, which queries no metrics."""
+    annotations = dashboard.get("annotations")
+    assert isinstance(annotations, dict)
+    built_in = {
+        "builtIn": 1,
+        "datasource": {"type": "grafana", "uid": "-- Grafana --"},
+        "enable": True,
+        "hide": True,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard",
+    }
+    assert annotations.get("list") == [built_in], f"unexpected dashboard annotations: {annotations.get('list')}"
+
+
 def _assert_grafana_dashboard_document(
     dashboard: dict[str, object],
     profile: str,
@@ -654,11 +668,12 @@ def _assert_grafana_dashboard_document(
     expected_job: str,
     metric_names: set[str],
 ) -> None:
-    """Check dashboard panels and variables against one profile's exporter."""
+    """Check dashboard panels, variables and annotations against one profile's exporter."""
     panels_by_id = _grafana_panels_by_id(dashboard, profile, is_demo)
     _assert_grafana_dashboard_targets(panels_by_id, profile, is_demo, metric_names)
     _assert_grafana_database_panel_units(panels_by_id, is_demo)
     _assert_grafana_dashboard_variables(dashboard, expected_job)
+    _assert_grafana_dashboard_annotations(dashboard)
 
 
 def _assert_grafana_dashboard(
@@ -921,6 +936,32 @@ def test_grafana_dashboard_matches_exported_metrics() -> None:
     with pytest.raises(AssertionError, match=r"source panel 2 refId B expression 'unregistered_metric'"):
         _assert_grafana_dashboard_document(
             extra_target_dashboard,
+            "source",
+            True,
+            "{{ project_slug }}",
+            metric_names,
+        )
+
+    extra_variable_dashboard = copy.deepcopy(dashboard)
+    templating = cast(dict[str, list[object]], extra_variable_dashboard["templating"])
+    templating["list"].append(
+        {"name": "handler", "type": "query", "query": "label_values(http_requests_total, handler)"}
+    )
+    with pytest.raises(AssertionError, match="dashboard variables"):
+        _assert_grafana_dashboard_document(
+            extra_variable_dashboard,
+            "source",
+            True,
+            "{{ project_slug }}",
+            metric_names,
+        )
+
+    annotation_dashboard = copy.deepcopy(dashboard)
+    annotations = cast(dict[str, list[object]], annotation_dashboard["annotations"])
+    annotations["list"].append({"name": "restarts", "expr": "changes(http_requests_total[5m])"})
+    with pytest.raises(AssertionError, match="dashboard annotations"):
+        _assert_grafana_dashboard_document(
+            annotation_dashboard,
             "source",
             True,
             "{{ project_slug }}",
