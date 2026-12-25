@@ -315,7 +315,13 @@ identity, then returns the expiring recovery code/link once to the protected
 operator channel. Deliver it privately. The invited person sets a password and
 completes a separate email verification. Activate only after confirming those
 steps. Do not enable public registration or store a role in editable Kratos
-traits. Example commands:
+traits.
+
+Activation admits the account at the gateway, but the application still refuses
+it until the identity is mapped to an application user. Run
+``map-user <subject-uuid>`` after ``activate``. Without ``--user-id`` it creates
+and links a new application user; ``--user-id`` links an existing one. Neither
+creates tenant membership. Example commands:
 
 ```bash
 export GATEWAY_OPERATOR_DATABASE_URL='postgresql+psycopg://gateway_op_<uuidhex>:<secret>@<private-db-host>/app?sslmode=verify-full'
@@ -324,6 +330,7 @@ export GATEWAY_AUDIT_REFERENCE_KEY='<secret-from-your-secret-manager>'
 uv run python -m fastapi_template.gateway_operator enroll api
 uv run python -m fastapi_template.gateway_operator invite operator@example.com
 uv run python -m fastapi_template.gateway_operator activate <subject-uuid>
+uv run python -m fastapi_template.gateway_operator map-user <subject-uuid>
 uv run python -m fastapi_template.gateway_operator restrict api operator
 uv run python -m fastapi_template.gateway_operator grant-role <subject-uuid> operator
 uv run python -m fastapi_template.gateway_operator revoke api <subject-uuid>

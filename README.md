@@ -222,6 +222,7 @@ export GATEWAY_AUDIT_REFERENCE_KEY='<secret-from-your-secret-manager>'
 uv run python -m fastapi_template.gateway_operator enroll api
 uv run python -m fastapi_template.gateway_operator invite user@example.com
 uv run python -m fastapi_template.gateway_operator activate <subject-uuid>
+uv run python -m fastapi_template.gateway_operator map-user <subject-uuid>
 uv run python -m fastapi_template.gateway_operator revoke api <subject-uuid>
 uv run python -m fastapi_template.gateway_operator restore api <subject-uuid>
 ```
@@ -235,7 +236,10 @@ not Kratos traits, and service admission does not create tenant membership.
 The invitation operation creates a passwordless identity and returns a
 one-time, expiring recovery code/link once to the protected operator channel.
 The invited person sets a password and verifies the email before an operator
-activates the subject. Public registration remains disabled. ``reinvite`` and
+activates the subject. ``map-user`` then creates and links an application user,
+or links an existing one with ``--user-id``; without a mapping the application
+refuses the account, and mapping creates no tenant membership. Public
+registration remains disabled. ``reinvite`` and
 ``recover`` are refused until the previous one-hour recovery code has expired,
 because Kratos does not revoke it. The CLI needs ``KRATOS_ADMIN_URL`` for every
 command that reaches Kratos and ``GATEWAY_AUDIT_REFERENCE_KEY`` for ``cancel``.
