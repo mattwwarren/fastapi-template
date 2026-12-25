@@ -1091,15 +1091,20 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         _mutate_kratos_config(destination, case)
 
 
+# Copier renders this file, so the Go template opening braces are never written literally.
+def _go_action(body: str) -> str:
+    return "{" "{ " + body + " }}"
+
+
 # Unsafe edits to the protected rules: (text to find, replacement).
 ORY_RULE_EDITS = {
     "service-id-from-header": (
         '"service_id": "api"',
-        '"service_id": {{ print (.MatchContext.Header.Get "X-Service-ID") | toJson }}',
+        '"service_id": ' + _go_action('print (.MatchContext.Header.Get "X-Service-ID") | toJson'),
     ),
     "subject-from-header": (
-        "{{ print .Subject | toJson }}",
-        '{{ print (.MatchContext.Header.Get "X-User-ID") | toJson }}',
+        _go_action("print .Subject | toJson"),
+        _go_action('print (.MatchContext.Header.Get "X-User-ID") | toJson'),
     ),
     "caller-service-header": ('X-Service-ID: ""', 'X-Service-ID: "api"'),
     "narrowed-catch-all": ("|ws/socket\\.io)(?:/|$))).*>", "|ws/socket\\.io|users)(?:/|$))).*>"),
