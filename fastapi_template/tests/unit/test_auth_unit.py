@@ -515,6 +515,45 @@ class TestVerifyTokenRemoteKeycloak:
             assert await _verify_token_remote_keycloak("unit-test-token", configuration) is None
         mock_http.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_unset_audience_falls_back_after_local_rejection(
+        self,
+        rsa_key_pair_factory: Callable[[], tuple[rsa.RSAPrivateKey, str]],
+    ) -> None:
+        """Ask the provider when the static key rejects a token and no audience is set."""
+        _, public_key = rsa_key_pair_factory()
+        other_private_key, _ = rsa_key_pair_factory()
+        token = jwt.encode(
+            {"sub": VALID_USER_ID, "exp": FUTURE_EXP, "iss": TEST_ISSUER},
+            other_private_key,
+            algorithm="RS256",
+        )
+        claims = {"active": True, "sub": VALID_USER_ID, "email": VALID_EMAIL}
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json=claims)
+
+        configuration = Settings.model_construct(
+            auth_provider_type=AuthProviderType.KEYCLOAK,
+            auth_provider_url="https://keycloak.example.com/realms/test",
+            auth_provider_issuer=TEST_ISSUER,
+            jwt_public_key=public_key,
+            jwt_algorithm="RS256",
+            keycloak_client_id="unit-test-client",
+            keycloak_client_secret=SecretStr("unit-test-secret"),
+        )
+        transport = httpx.MockTransport(respond)
+        with patch(
+            "fastapi_template.core.auth.http_client",
+            side_effect=lambda timeout: httpx.AsyncClient(transport=transport, timeout=timeout),
+        ):
+            result = await verify_token(token, configuration)
+
+        assert result == claims
+        assert [request.method for request in requests] == ["POST"]
+
 
 class TestFetchJwksForCognito:
     """Tests for _fetch_jwks_for_cognito function."""
