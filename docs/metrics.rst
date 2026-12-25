@@ -119,7 +119,7 @@ Histograms
 .. COPIER:PROFILE-DEMO-END
 
 HTTP Metrics (optional OpenTelemetry)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 These metrics are available only when optional OpenTelemetry
 auto-instrumentation is configured:
