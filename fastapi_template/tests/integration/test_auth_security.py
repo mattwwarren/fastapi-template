@@ -10,7 +10,7 @@ import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from contextlib import AbstractContextManager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
@@ -1676,6 +1676,126 @@ async def test_combined_direct_and_kratos_paths_share_request_resolver_and_selec
             "user_id": str(user.id),
             "organization_id": other_organization,
         }
+    ]
+
+
+@dataclass(frozen=True)
+class _GatewayProbe:
+    signer: GatewayTokenSigner
+    configuration: Settings
+    count_identity_queries: Callable[[], AbstractContextManager[dict[str, int]]]
+    caplog: pytest.LogCaptureFixture
+
+
+@pytest.fixture
+def gateway_probe(
+    test_settings_factory: Callable[..., Settings],
+    gateway_signer_unconfigured: GatewayTokenSigner,
+    mock_http_client_factory: MockHTTPClientFactory,
+    count_identity_queries: Callable[[], AbstractContextManager[dict[str, int]]],
+    caplog: pytest.LogCaptureFixture,
+) -> Generator[_GatewayProbe]:
+    """Serve the gateway JWKS; only the injected settings carry gateway trust."""
+    caplog.set_level(logging.DEBUG, logger="fastapi_template.core.auth")
+    signer = gateway_signer_unconfigured
+    configuration = test_settings_factory(
+        oathkeeper_jwks_url=signer.jwks_url,
+        oathkeeper_issuer=signer.issuer,
+        oathkeeper_audience=signer.audience,
+    )
+    mock_client = mock_http_client_factory(get_response=signer.public_jwks)
+    with patch("fastapi_template.core.auth.http_client", return_value=mock_client):
+        yield _GatewayProbe(signer, configuration, count_identity_queries, caplog)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_direct_bearer_and_headers_for_another_user_are_refused(
+    session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    provider_identity_factory: Callable[[UUID, str, str], Awaitable[ProviderIdentity]],
+    test_settings_factory: Callable[..., Settings],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="fastapi_template.core.auth")
+    first_org, first_user = await tenant_factory("Mismatch A", "Mismatch User A", "mismatch-a@example.com")
+    second_org, second_user = await tenant_factory(
+        "Mismatch B",
+        "Mismatch User B",
+        "mismatch-b@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    assert first_user.id is not None
+    issuer = "https://mismatch-provider.example/"
+    await provider_identity_factory(first_user.id, issuer, "opaque-mismatch-subject")
+    configuration = test_settings_factory(
+        auth_provider_type="ory",
+        auth_provider_issuer=issuer,
+        oathkeeper_jwks_url=None,
+        oathkeeper_issuer=None,
+        oathkeeper_audience=None,
+    )
+    app, handled = _header_identity_middleware_app(session_maker, configuration)
+    claims = {"sub": "opaque-mismatch-subject", "iss": issuer, "email": first_user.email}
+    headers = {
+        "Authorization": "Bearer direct-token",
+        "X-User-ID": str(second_user.kratos_identity_id),
+        "X-Email": second_user.email,
+        "X-Selected-Org": str(second_org.id),
+    }
+    with patch.object(auth_module, "verify_token", new=AsyncMock(return_value=claims)):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            # The tenant layer admits the bearer user's own organization.
+            response = await http.get(f"/combined?org_id={first_org.id}", headers=headers)
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication identities do not resolve to the same user"}
+    assert handled == []
+    assert _selection_events(caplog) == []
+    assert _refusals(caplog) == [
+        {"reason": "identity_mismatch", "auth_source": "trusted_headers", "user_id": str(first_user.id)}
+    ]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_gateway_bearer_and_headers_for_another_subject_are_refused_without_lookup(
+    session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    gateway_probe: _GatewayProbe,
+) -> None:
+    signer, caplog = gateway_probe.signer, gateway_probe.caplog
+    first_identity = uuid4()
+    first_org, first_user = await tenant_factory(
+        "Gateway Mismatch A",
+        "Gateway Mismatch User A",
+        "gateway-mismatch-a@example.com",
+        kratos_identity_id=first_identity,
+    )
+    _second_org, second_user = await tenant_factory(
+        "Gateway Mismatch B",
+        "Gateway Mismatch User B",
+        "gateway-mismatch-b@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    app, handled = _header_identity_middleware_app(session_maker, gateway_probe.configuration)
+    token = signer.sign(subject=first_identity, claims={"email": first_user.email})
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-User-ID": str(second_user.kratos_identity_id),
+        "X-Email": second_user.email,
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        with gateway_probe.count_identity_queries() as counts:
+            response = await http.get(f"/combined?org_id={first_org.id}", headers=headers)
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert response.json() == {"detail": "Authentication identities do not resolve to the same user"}
+    assert handled == []
+    assert counts == {"kratos": 1, "provider": 0, "membership": 1}
+    assert _selection_events(caplog) == []
+    assert _refusals(caplog) == [
+        {"reason": "identity_mismatch", "auth_source": "trusted_headers", "user_id": str(first_user.id)}
     ]
 
 
