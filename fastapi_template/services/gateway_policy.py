@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from dataclasses import dataclass
 from typing import cast
@@ -17,6 +16,8 @@ from sqlmodel import col
 from fastapi_template.core.config import Settings
 from fastapi_template.models.gateway_policy import (
     DEFAULT_GATEWAY_ROLE,
+    ROLE_PATTERN,
+    SERVICE_SLUG_PATTERN,
     GatewayDeny,
     GatewayService,
     GatewaySubject,
@@ -29,8 +30,6 @@ LOGGER = logging.getLogger(__name__)
 # The service this application itself is enrolled as.
 API_SERVICE_ID = "api"
 POLICY_DECISION_TIMEOUT_SECONDS = 5.0
-SERVICE_SLUG_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
-ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 
 
 @dataclass(frozen=True)

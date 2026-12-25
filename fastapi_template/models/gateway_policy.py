@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import ClassVar
@@ -15,6 +16,9 @@ from sqlmodel import Field
 from fastapi_template.models.base import TimestampedTable
 
 DEFAULT_GATEWAY_ROLE = "member"
+# Service IDs and role names share one literal slug shape, here and in the database.
+SERVICE_SLUG_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+ROLE_PATTERN = SERVICE_SLUG_PATTERN
 
 
 class GatewaySubjectState(StrEnum):
@@ -132,8 +136,8 @@ class GatewayService(TimestampedTable, table=True):
     revision: int = Field(default=1, nullable=False, ge=1)
 
     __table_args__ = (
-        sa.CheckConstraint("service_id ~ '^[a-z][a-z0-9-]{0,62}$'", name="ck_gateway_service_slug"),
-        sa.CheckConstraint("required_role ~ '^[a-z][a-z0-9-]{0,62}$'", name="ck_gateway_service_required_role"),
+        sa.CheckConstraint(f"service_id ~ '{SERVICE_SLUG_PATTERN.pattern}'", name="ck_gateway_service_slug"),
+        sa.CheckConstraint(f"required_role ~ '{ROLE_PATTERN.pattern}'", name="ck_gateway_service_required_role"),
         sa.CheckConstraint("revision > 0", name="ck_gateway_service_revision_positive"),
     )
 

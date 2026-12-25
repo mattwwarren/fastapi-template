@@ -20,6 +20,8 @@ from fastapi_template.core.config import Settings
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.gateway_policy import (
     DEFAULT_GATEWAY_ROLE,
+    ROLE_PATTERN,
+    SERVICE_SLUG_PATTERN,
     GatewayDeny,
     GatewayIntentOperation,
     GatewayIntentStatus,
@@ -37,8 +39,6 @@ from fastapi_template.services.kratos_admin import RECOVERY_CODE_LIFETIME, Krato
 
 LOGGER = logging.getLogger(__name__)
 OPERATOR_LOGIN_PATTERN = re.compile(r"^gateway_op_([0-9a-f]{32})$")
-SERVICE_SLUG_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
-ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 OPERATOR_GROUP = "gateway_policy_operators"
 REMOTE_CLAIM_SECONDS = 60
 INVITATION_LIFETIME = timedelta(hours=24)

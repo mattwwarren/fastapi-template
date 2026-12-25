@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import json
 import os
-import re
 import sys
 from datetime import datetime
 from uuid import UUID
@@ -19,6 +18,8 @@ from sqlmodel import col
 
 from fastapi_template.core.config import settings
 from fastapi_template.models.gateway_policy import (
+    ROLE_PATTERN,
+    SERVICE_SLUG_PATTERN,
     GatewayIntentStep,
     GatewayRemoteIntent,
     GatewaySubject,
@@ -32,9 +33,6 @@ from fastapi_template.services.kratos_admin import (
     delete_identity,
     get_identity_evidence,
 )
-
-SERVICE_SLUG_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
-ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 
 
 def _service(value: str) -> str:

@@ -9,7 +9,6 @@ never be accessible from the public internet.
 
 import hmac
 import json
-import re
 from typing import Annotated
 from uuid import UUID
 
@@ -20,11 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
 from fastapi_template.db.session import get_session
+
+# COPIER:PROFILE-ORY-BEGIN
+from fastapi_template.models.gateway_policy import SERVICE_SLUG_PATTERN
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
-
-# COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.services.gateway_policy import check_service_access
 
 # COPIER:PROFILE-ORY-END
@@ -37,9 +37,6 @@ webhooks_router = APIRouter(prefix="/_admin/webhooks/kratos", tags=["admin-webho
 
 
 # COPIER:PROFILE-ORY-BEGIN
-SERVICE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
-
-
 class GatewayServiceCheck(BaseModel):
     """Strict internal Oathkeeper request shape."""
 
@@ -64,7 +61,7 @@ class GatewayServiceCheck(BaseModel):
     @field_validator("service_id")
     @classmethod
     def valid_service_id(cls, value: str) -> str:
-        if not SERVICE_ID_PATTERN.fullmatch(value):
+        if not SERVICE_SLUG_PATTERN.fullmatch(value):
             msg = "service_id must be a literal service slug"
             raise ValueError(msg)
         return value

@@ -1098,7 +1098,7 @@ def _publish_kratos_admin(destination: Path) -> None:
 
 # Copier renders this file, so the Go template opening braces are never written literally.
 def _go_action(body: str) -> str:
-    return "{" "{ " + body + " }}"
+    return "{{ " + body + " }}"
 
 
 # Unsafe edits to the protected rules: (text to find, replacement).
