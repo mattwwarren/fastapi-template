@@ -494,8 +494,11 @@ CORS_ALLOWED_ORIGINS=http://localhost:5173,https://app.example.com
 
 For a new project, set the Copier answer `cors_origins`. For an existing
 project, update `CORS_ALLOWED_ORIGINS` in `.env` or the deployment environment;
-Copier preserves an existing `.env` during updates. Socket.IO inherits this
-allowlist unless `SOCKETIO_CORS_ORIGINS` overrides it. See the
+Copier preserves an existing `.env` during updates.
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+Socket.IO inherits this allowlist unless `SOCKETIO_CORS_ORIGINS` overrides it.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+See the
 [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract) for the shared port and auth
 contracts.
 

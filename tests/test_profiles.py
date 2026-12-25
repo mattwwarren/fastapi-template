@@ -67,6 +67,8 @@ EXPECTED_BEFORE_UPDATE = (
     "authentication or tenant isolation, or standalone for a legacy public demo project. "
     f"{LEGACY_WARNING_TEXT}"
 )
+# Environment names the production guides may use that no settings alias or dotenv.example key declares.
+NON_ALIAS_SETTINGS = frozenset({"APP_NAME", "GOOGLE_APPLICATION_CREDENTIALS"})
 EXPECTED_ORY_RULE_COUNT = 6
 EXPECTED_SOURCE_GETTING_STARTED_WARNINGS = 2
 ORY_CONFIG_DIR_MODE = 0o755
@@ -682,6 +684,25 @@ def _assert_profile_guide_metrics(destination: Path, profile: str) -> None:
     assert "does not register by default" in alert_rules, f"{profile}: docs/alerting_rules.md: prerequisites"
 
 
+def _guide_setting_names(guide: str) -> set[str]:
+    """Collect env names assigned in code fences or written as backticked ALL_CAPS_WITH_UNDERSCORE tokens."""
+    fences = "\n".join(re.findall(r"(?ms)^[ \t]*```[^\n]*\n(.*?)^[ \t]*```", guide))
+    names = set(re.findall(r"(?m)^[ \t#]*([A-Z][A-Z0-9_]*)=", fences))
+    names.update(re.findall(r"`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?=[`=])", guide))
+    return names
+
+
+def _assert_guide_setting_names(destination: Path, profile: str) -> None:
+    """Check that the production guides name only settings this profile reads."""
+    settings = (destination / "test_project/core/config.py").read_text(encoding="utf-8")
+    dotenv = (destination / "dotenv.example").read_text(encoding="utf-8")
+    known = set(re.findall(r'alias="([A-Z][A-Z0-9_]+)"', settings)) | NON_ALIAS_SETTINGS
+    known.update(re.findall(r"(?m)^(?:# )?([A-Z][A-Z0-9_]*)=", dotenv))
+    for name in ("docs/PRODUCTION_CHECKLIST.md", "CONFIGURATION-GUIDE.md", "QUICKSTART.md"):
+        unknown = sorted(_guide_setting_names((destination / name).read_text(encoding="utf-8")) - known)
+        assert not unknown, f"{profile}: {name}: settings this profile does not read {unknown}"
+
+
 def _assert_profile_production_guidance(destination: Path, profile: str) -> None:
     """Check applicable production settings against rendered settings and dotenv."""
     guides = {
@@ -738,6 +759,7 @@ def _assert_profile_production_guidance(destination: Path, profile: str) -> None
 
     _assert_profile_specific_production_guidance(profile, production_guides, checklist, aliases, dotenv_values)
     _assert_quickstart_test_paths(destination, profile, guides["QUICKSTART.md"])
+    _assert_guide_setting_names(destination, profile)
 
 
 def _assert_quickstart_test_paths(destination: Path, profile: str, quickstart: str) -> None:
