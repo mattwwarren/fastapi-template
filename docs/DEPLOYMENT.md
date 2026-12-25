@@ -304,12 +304,17 @@ kubectl create secret generic fastapi_template-secrets \
 ```
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 
-With an identity provider, keep `JWT_PUBLIC_KEY` out of `.env.prod` for this
-step: kubectl keeps the quotes and `\n` escapes in an env file literally, so the
-pod would get an invalid PEM. Whichever command you used above, also create a
-second secret from the multi-line PEM file. It is separate because kubectl
-rejects `--from-file` together with `--from-env-file`; the deployment below loads
-both secrets.
+A second secret is needed only for local key validation, where the app checks
+tokens against `JWT_PUBLIC_KEY`. Without that key the app starts without this
+secret, so skip the command below. `AUTH_PROVIDER_AUDIENCE` requires the key for
+every provider except Cognito.
+
+If you do set the key, keep `JWT_PUBLIC_KEY` out of `.env.prod` for this step:
+kubectl keeps the quotes and `\n` escapes in an env file literally, so the pod
+would get an invalid PEM. Whichever command you used above, also create a second
+secret from the multi-line PEM file. It is separate because kubectl rejects
+`--from-file` together with `--from-env-file`; the deployment below loads both
+secrets and marks this one optional.
 
 ```bash
 kubectl create secret generic fastapi_template-jwt \
@@ -355,6 +360,7 @@ spec:
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
             - secretRef:
                 name: fastapi_template-jwt
+                optional: true
 <!-- COPIER:PROFILE-INTEGRATION-END -->
           env:
             - name: ENVIRONMENT

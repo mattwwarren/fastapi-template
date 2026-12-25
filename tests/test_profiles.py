@@ -657,10 +657,11 @@ def _assert_deployment_settings(destination: Path, profile: str) -> None:
 
 def _assert_kubernetes_jwt_key(destination: Path, profile: str) -> None:
     """Check that the key reaches the pod from a PEM file, in a command kubectl accepts."""
-    if profile not in INTEGRATION_PROFILES:
-        return
     where = f"{profile}: docs/DEPLOYMENT.md"
     guide = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    if profile not in INTEGRATION_PROFILES:
+        assert not re.search(r"name: \S+-jwt\b", guide), f"{where}: loads a JWT secret"
+        return
     section = guide.split("## Kubernetes Deployment", 1)[1].split("## Manual Deployment", 1)[0]
     commands = re.sub(r"\\\n\s*", " ", section).splitlines()
     (keyed,) = [line for line in commands if "--from-file=JWT_PUBLIC_KEY=" in line]
@@ -668,6 +669,8 @@ def _assert_kubernetes_jwt_key(destination: Path, profile: str) -> None:
     assert "--from-env-file" not in keyed, f"{where}: {keyed}"
     secret = keyed.split("create secret generic ", 1)[1].split()[0]
     assert f"name: {secret}\n" in section, f"{where}: deployment does not load {secret}"
+    # JWT_PUBLIC_KEY is optional, so a project without the PEM file must still start.
+    assert re.search(rf"name: {secret}\n\s+optional: true\n", section), f"{where}: {secret} is required"
     assert "--from-literal=JWT_PUBLIC_KEY" not in section, f"{where}: inline PEM"
     assert "literally" in section, f"{where}: env file quoting"
 
