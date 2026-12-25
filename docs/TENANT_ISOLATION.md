@@ -11,12 +11,19 @@ Tenant isolation ensures that users can only access data belonging to their orga
 3. **Service-layer filtering** - Query helpers automatically scope queries to organization_id
 4. **Database-level constraints** - Foreign keys and indexes enforce data boundaries
 
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+This project has one shared workspace and no sign-in. With
+`PUBLIC_SINGLE_TENANT=true` and `ENFORCE_TENANT_ISOLATION=false`, every
+request that is not exempt runs as one reserved `MEMBER` of that workspace.
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
 ## Architecture
 
 ### Defense in Depth
 
 The implementation provides multiple layers of protection:
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ```
 Request → AuthMiddleware → TenantIsolationMiddleware → Endpoint (TenantDep) → Service Layer → Database
    ↓              ↓                    ↓                      ↓                    ↓             ↓
@@ -28,6 +35,16 @@ Extract JWT   Validate user   Extract org_id from:     Require tenant    Filter 
                              Verify user ∈ org
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+```
+Request → TenantIsolationMiddleware → Endpoint (TenantDep) → Service Layer → Database
+                    ↓                        ↓                    ↓             ↓
+              Attach the shared        Require tenant       Filter queries   FK constraints
+              actor and workspace      context present      by org_id        prevent orphans
+```
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
 ## Components
 
 ### 1. TenantContext Model (`fastapi_template/core/tenants.py`)
@@ -43,6 +60,7 @@ class TenantContext(BaseModel):
 
 ### 2. TenantIsolationMiddleware
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 **Responsibilities:**
 - Extract organization_id from request (JWT claims, path params, query params)
 - Validate user has membership in the organization
@@ -54,6 +72,15 @@ class TenantContext(BaseModel):
 2. Path parameters (e.g., `/orgs/{org_id}/resources`)
 3. Query parameters (`org_id=xxx`)
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+**Responsibilities:**
+- Verify the reserved shared actor and workspace on every request that is not exempt
+- Store tenant context in `request.state.tenant`
+- Return 503 if the shared identity is not initialized, or 403 if it is no longer valid
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 **Route exemptions:** The canonical, layer-specific rules live in
 `fastapi_template/core/exemptions.py`. Both middleware layers call
 `is_exempt_path(request.url.path, layer=...)`; rules match the complete,
@@ -67,6 +94,20 @@ AuthMiddleware still requires a valid token for ReDoc. The metrics endpoint
 bypasses application middleware, so restrict its scrape path at the network
 edge.
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+**Route exemptions:** The canonical rules live in
+`fastapi_template/core/exemptions.py`. The middleware calls
+`is_exempt_path(request.url.path, layer="tenant")`; rules match the complete,
+case-sensitive path and allow at most one trailing slash for a single route.
+The metrics mount uses a slash-delimited subtree rule. Add a new exemption as
+one narrow compiled pattern in that registry and cover the decision in the
+middleware tests.
+
+`/redoc` is exempt from tenant isolation. The metrics endpoint bypasses
+application middleware, so restrict its scrape path at the network edge.
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Optional Oathkeeper identity for personalization
 
@@ -236,11 +277,18 @@ async def download_document(
 ### Environment Variables
 
 ```bash
+# COPIER:PROFILE-INTEGRATION-BEGIN
 # Enable/disable tenant isolation (default: true)
 ENFORCE_TENANT_ISOLATION=true
 
 # JWT claims must include organization_id
 # Your auth provider should populate this field in the token
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-STANDALONE-BEGIN
+# One shared workspace without sign-in
+PUBLIC_SINGLE_TENANT=true
+ENFORCE_TENANT_ISOLATION=false
+# COPIER:PROFILE-STANDALONE-END
 ```
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
@@ -522,6 +570,7 @@ async def test_document_isolation(session: AsyncSession):
     assert result.scalar_one_or_none() is None  # Should not be accessible
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Integration Tests
 
 ```python
@@ -539,6 +588,7 @@ async def test_middleware_prevents_cross_tenant_access(client: AsyncClient):
     assert response.status_code == 404
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Migration Guide
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
@@ -589,7 +639,12 @@ links.
 
 4. **Update service layer** to use `add_tenant_filter()`
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 5. **Enable middleware** in main.py
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+5. **Keep shared mode on** with `PUBLIC_SINGLE_TENANT=true`
+<!-- COPIER:PROFILE-STANDALONE-END -->
 
 6. **Test thoroughly** with multiple tenants
 
@@ -607,10 +662,17 @@ Follow the patterns shown in:
 **Cause:** Endpoint requires TenantDep but middleware hasn't set tenant context.
 
 **Solutions:**
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 1. Ensure TenantIsolationMiddleware is enabled in main.py
 2. Verify JWT token includes `organization_id` or `org_id` claim
 3. Check user is member of the organization (query Membership table)
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+1. Check `PUBLIC_SINGLE_TENANT=true` and `ENFORCE_TENANT_ISOLATION=false`
+2. Check the endpoint path is not listed in the tenant exemptions
+<!-- COPIER:PROFILE-STANDALONE-END -->
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### "User does not have access to this organization"
 
 **Cause:** User attempting to access organization they're not a member of.
@@ -620,6 +682,7 @@ Follow the patterns shown in:
 2. Check JWT token has correct organization_id claim
 3. Ensure organization_id in request matches user's memberships
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ### Query returns empty results despite data existing
 
 **Cause:** Tenant filter is excluding data (working as intended).

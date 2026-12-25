@@ -1,6 +1,11 @@
 # Testing External Services
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 Guide for testing code that integrates with external services (auth providers, cloud storage, payment processors, etc.) without requiring live credentials or active infrastructure.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+Guide for testing code that integrates with external services (cloud storage, payment processors, etc.) without requiring live credentials or active infrastructure.
+<!-- COPIER:PROFILE-STANDALONE-END -->
 
 ## Table of Contents
 
@@ -24,7 +29,9 @@ Guide for testing code that integrates with external services (auth providers, c
 ### When to Mock vs. Integration Test
 
 **Always use mocks:**
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - Authentication provider calls
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 - Storage provider operations (upload/download)
 - Payment processing
 - SMS/email sending
@@ -36,6 +43,7 @@ Guide for testing code that integrates with external services (auth providers, c
 
 ## Mock Fixtures
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Auth Provider Mocks
 
 Each auth provider mock patches the external service and tracks calls:
@@ -88,6 +96,7 @@ def test_cognito_user_pool(mock_cognito_provider, client):
     assert response.status_code == 200
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ### Storage Provider Mocks
 
 Storage mocks track uploads/downloads and allow simulating errors:
@@ -157,6 +166,7 @@ def test_gcs_upload(mock_gcs_storage, client):
 
 ## Integration Patterns
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Composition: Multiple Mocks
 
 ```python
@@ -210,6 +220,23 @@ def test_with_composite_mock(mock_services, client):
     assert len(mock_services["storage"]['uploaded_files']) == 1
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+### Uploads in Shared Mode
+
+Requests need no token, so a test asks for the storage mock it needs:
+
+```python
+def test_document_upload(mock_s3_storage, client):
+    response = await client.post(
+        "/documents",
+        files={"file": ("doc.pdf", b"content")}
+    )
+    assert response.status_code == 201
+    assert len(mock_s3_storage['uploaded_files']) == 1
+```
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
 ## Error Scenarios
 
 ### Simulating Service Failures
@@ -230,6 +257,7 @@ def test_storage_unavailable(mock_s3_storage, client):
     assert response.status_code == 503
     assert 'storage' in response.json()['detail'].lower()
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 def test_auth_token_invalid(mock_ory_provider, client):
     """Test with invalid authentication token."""
     headers = {"Authorization": "Bearer invalid_token"}
@@ -246,8 +274,10 @@ def test_auth_token_expired(mock_ory_provider, client):
 
     response = await client.get("/users", headers=headers)
     assert response.status_code == 401
+# COPIER:PROFILE-INTEGRATION-END
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Permission Denied
 
 ```python
@@ -266,6 +296,7 @@ def test_cross_tenant_storage_access(mock_s3_storage, client):
     assert response.status_code == 403
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Best Practices
 
 ### 1. Always Mock in Tests
@@ -313,6 +344,7 @@ def test_document_delete_calls_storage(mock_s3_storage, client):
     assert doc_id in mock_s3_storage['deleted_files']
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### 4. Use Fixtures for Reusability
 
 ```python
@@ -335,6 +367,19 @@ def test_authenticated_upload(authenticated_s3_client):
     assert response.status_code == 201
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+### 4. Use Fixtures for Reusability
+
+```python
+@pytest.fixture
+def failing_s3_storage(mock_s3_storage):
+    """Provide an S3 mock that rejects every operation."""
+    mock_s3_storage['should_fail'] = True
+    return mock_s3_storage
+```
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
 ### 5. Document Mock Limitations
 
 ```python

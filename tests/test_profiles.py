@@ -596,6 +596,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_shipped_test_claims(destination, profile)
     _assert_alert_rules(destination, profile)
     _assert_deployment_metrics(destination, profile)
+    _assert_provider_auth_guides(destination, profile)
 
     rendered_docs = (
         "TESTING_GUIDE.md",
@@ -734,6 +735,23 @@ def _assert_architecture_layers(guide: str, profile: str) -> None:
         (guide, "counters/histograms recorded", demo),
     ):
         assert (term in text) is expected, f"{profile}: ARCHITECTURE.md: {term}"
+
+
+def _assert_provider_auth_guides(destination: Path, profile: str) -> None:
+    """Check that standalone guides describe no provider authentication."""
+    if profile == "minimal":
+        return
+    provider_auth = re.compile(
+        r"AuthMiddleware|JWT|Bearer|valid token|\"/users\""
+        r"|mock_(ory|auth0|keycloak|cognito)|[Aa]uth(entication)? provider"
+    )
+    for name in ("docs/TENANT_ISOLATION.md", "docs/testing_external_services.md"):
+        text = (destination / name).read_text(encoding="utf-8")
+        found = provider_auth.search(text)
+        assert bool(found) is (profile in INTEGRATION_PROFILES), f"{profile}: {name}: {found and found[0]}"
+    isolation = (destination / "docs/TENANT_ISOLATION.md").read_text(encoding="utf-8")
+    shared = profile == "standalone"
+    assert ("PUBLIC_SINGLE_TENANT=true" in isolation) is shared, f"{profile}: docs/TENANT_ISOLATION.md: shared mode"
 
 
 def _alert_names(guide: Path) -> tuple[str, list[str]]:
