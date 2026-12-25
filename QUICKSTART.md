@@ -54,7 +54,7 @@ uv run alembic upgrade head
 <!-- COPIER:PROFILE-MINIMAL-END -->
 
 ```bash
-uv run fastapi dev {{ project_slug }}/main.py
+uv run fastapi dev fastapi_template/main.py
 # Opens http://localhost:8000
 # API docs: http://localhost:8000/docs
 ```
@@ -212,7 +212,7 @@ All create, read, update, and delete operations are logged with:
 
 The `/metrics` endpoint is enabled by default with `ENABLE_METRICS=true`.
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
-Demo profiles also register these business metrics:
+Demo profiles also register:
 - User creation count: `users_created_total`
 - Organization creation count: `organizations_created_total`
 - Uploaded file size in bytes: `document_upload_size_bytes`
@@ -230,11 +230,13 @@ registered by the default application metrics.
 uv run pytest -v
 
 # Run the common app-factory tests
-uv run pytest tests/unit/test_app_factory.py -v
+uv run pytest fastapi_template/tests/unit/test_app_factory.py -v
 
+# Run with an HTML coverage report
+uv run pytest --cov-report=html
 ```
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-For user endpoint coverage, run `uv run pytest tests/integration/test_users.py -v`.
+For user endpoint coverage, run `uv run pytest fastapi_template/tests/integration/test_users.py -v`.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 
 After running tests, open `htmlcov/index.html` to view coverage report.
