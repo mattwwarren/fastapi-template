@@ -11,16 +11,15 @@ Rows for features outside the selected profile do not apply.
 
 | Variable | Type | Default | Required | Purpose |
 |----------|------|---------|----------|---------|
-| `SECRET_KEY` | str | (none) | ✅ Prod only | JWT signing key, min 32 chars |
-| `DEBUG` | bool | true | ❌ | Enable debug mode (NEVER in production) |
 | `DATABASE_URL` | str | (required) | ✅ | PostgreSQL async connection URL |
-| `ENVIRONMENT` | str | development | ❌ | Environment name (development, staging, production) |
+| `ENVIRONMENT` | str | local | ❌ | Environment name |
 | `LOG_LEVEL` | str | debug | ❌ | Logging level (debug, info, warning, error, critical) |
-| `LOG_FORMAT` | str | json | ❌ | Log output format (json or text) |
-| `STRUCTURED_LOGGING` | bool | true | ❌ | Include request context in logs |
-<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-| `AUTH_PROVIDER_TYPE` | str | none | ❌ | Auth provider (none, ory, auth0, keycloak, cognito) |
-<!-- COPIER:PROFILE-INTEGRATION-END -->
+| `SQLALCHEMY_ECHO` | bool | false | ❌ | Emit SQL statements in logs |
+| `ENABLE_METRICS` | bool | true | ❌ | Enable the Prometheus `/metrics` endpoint |
+| `INCLUDE_REQUEST_CONTEXT_IN_LOGS` | bool | true | ❌ | Include request context in logs |
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+| `AUTH_PROVIDER_TYPE` | str | none | ❌ | Standalone accepts `none`; external/ory support `ory`, `auth0`, `keycloak`, `cognito` |
+<!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `ENFORCE_TENANT_ISOLATION` | bool | true (generated public mode: false) | ❌ | Enable tenant isolation |
 <!-- COPIER:PROFILE-DEMO-END -->
@@ -33,9 +32,8 @@ Rows for features outside the selected profile do not apply.
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `ACTIVITY_LOG_RETENTION_DAYS` | int | 90 | ❌ | Archive logs older than N days |
 <!-- COPIER:PROFILE-DEMO-END -->
-| `METRICS_ENABLED` | bool | true | ❌ | Enable Prometheus metrics |
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
-| `STORAGE_PROVIDER` | str | local | ❌ | Storage backend (local, s3, azure, gcs) |
+| `STORAGE_PROVIDER` | str | local | ❌ | Storage backend (local, azure, aws_s3, gcs) |
 <!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `STORAGE_LOCAL_PATH` | str | ./uploads | ❌ | Local storage directory (if local) |
@@ -53,201 +51,47 @@ Rows for features outside the selected profile do not apply.
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Authentication Configuration
 
-Choose one authentication provider or disable authentication for local development.
+The `external` and `ory` profiles include provider authentication support.
+The middleware is not enabled by default. Before deployment, uncomment the
+`AuthMiddleware` import and its `application.add_middleware(...)` call in
+`fastapi_template/main.py`.
 
-### Enabling the authentication middleware
-
-`fastapi_template/main.py` ships the middleware commented out. Uncomment both
-lines: the import at the top of the module, and the call inside `create_app()`.
-
-```python
-# Top of fastapi_template/main.py
-from fastapi_template.core.auth import AuthMiddleware
-
-# Inside create_app(), above LoggingMiddleware
-application.add_middleware(AuthMiddleware, configuration=configuration)
-```
-
-Leave the call where it is: `LoggingMiddleware` must stay the last one added.
-
-### Option 1: No Authentication (Development Only)
-
-For local development without any authentication:
+Choose one supported `AUTH_PROVIDER_TYPE`: `ory`, `auth0`, `keycloak` or
+`cognito`. Configure the common provider settings:
 
 ```bash
-# .env
-AUTH_PROVIDER_TYPE=none
-# Don't uncomment AuthMiddleware in fastapi_template/main.py
-```
-
-**Behavior**:
-- All endpoints accessible without tokens
-- Requests have no user context
-- Perfect for local development and testing
-
-**When to use**:
-- Local development
-- Integration testing
-- Prototyping
-
----
-
-### Option 2: Ory (Recommended for Multi-Tenant SaaS)
-
-Ory is an open-source identity and access management platform, perfect for multi-tenant applications.
-
-**Prerequisites**:
-1. Create Ory account at https://console.ory.sh
-2. Create a new Ory project
-3. Get your tenant ID (appears in console URLs)
-
-**Configuration**:
-
-```bash
-# .env
-AUTH_PROVIDER_TYPE=ory
-ORY_TENANT=your-tenant-slug
-ORY_JWKS_URL=https://your-tenant.ory.sh/.well-known/jwks.json
-ORY_INTROSPECTION_URL=https://your-tenant.ory.sh/admin/oauth2/introspect  # Optional
-```
-
-**Enable middleware** in `fastapi_template/main.py` by uncommenting the
-[authentication lines](#enabling-the-authentication-middleware).
-
-**Test integration**:
-
-```bash
-# Login creates JWT token
-curl -X POST https://your-tenant.ory.sh/oauth2/token \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "client_id=...&client_secret=...&grant_type=client_credentials"
-
-# Use token to call your API
-curl http://localhost:8000/users \
-  -H "Authorization: Bearer $TOKEN"
-```
-
-For detailed setup, see the [Ory documentation](https://www.ory.sh/docs/).
-
----
-
-### Option 3: Auth0
-
-Auth0 is a cloud-based identity provider with easy setup and rich features.
-
-**Prerequisites**:
-1. Create Auth0 account at https://auth0.com
-2. Create a new Auth0 application
-3. Get your domain (e.g., `your-domain.auth0.com`)
-
-**Configuration**:
-
-```bash
-# .env
 AUTH_PROVIDER_TYPE=auth0
-AUTH0_DOMAIN=your-domain.auth0.com
-AUTH0_JWKS_URL=https://your-domain.auth0.com/.well-known/jwks.json
-AUTH0_AUDIENCE=your-api-identifier  # Optional: if using audience claims
+AUTH_PROVIDER_URL=https://your-provider.example.com
+AUTH_PROVIDER_ISSUER=https://your-provider.example.com/
+JWT_ALGORITHM=RS256
+# Optional when remote key validation is acceptable:
+# JWT_PUBLIC_KEY=<public key from the provider JWKS endpoint>
 ```
 
-**Enable middleware** in `fastapi_template/main.py` by uncommenting the
-[authentication lines](#enabling-the-authentication-middleware).
+`AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` are required when a provider is
+enabled. `JWT_PUBLIC_KEY` is optional; without it, the app uses remote
+validation, which adds network calls. Follow your provider's guidance for the
+correct URL, issuer and signing algorithm.
 
-**Get JWKS URL**:
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+### Oathkeeper gateway trust
+
+When Oathkeeper supplies verified identity headers, configure all three JWT
+trust values together and keep the admin API on the private network:
 
 ```bash
-# Visit in browser:
-https://your-domain.auth0.com/.well-known/openid-configuration
-
-# The jwks_uri field gives you the JWKS URL
+OATHKEEPER_JWKS_URL=https://oathkeeper.example.com/.well-known/jwks.json
+OATHKEEPER_ISSUER=https://oathkeeper.example.com/
+OATHKEEPER_AUDIENCE=fastapi-template
+TRUST_GATEWAY_IDENTITY_HEADERS=true
 ```
 
-**Test integration**:
-
-```bash
-# Get token via Auth0 (requires configured client)
-# Then use token with your API:
-curl http://localhost:8000/users \
-  -H "Authorization: Bearer $TOKEN"
-```
-
-For detailed setup, see the [Auth0 documentation](https://auth0.com/docs/).
-
----
-
-### Option 4: Keycloak
-
-Keycloak is an open-source identity provider suitable for self-hosted deployments.
-
-**Prerequisites**:
-1. Deploy Keycloak (docker, helm, or on-premises)
-2. Create a realm
-3. Create a client application
-4. Get your realm URL (e.g., `https://keycloak.example.com/realms/myrealm`)
-
-**Configuration**:
-
-```bash
-# .env
-AUTH_PROVIDER_TYPE=keycloak
-KEYCLOAK_REALM_URL=https://keycloak.example.com/realms/myrealm
-KEYCLOAK_JWKS_URL=https://keycloak.example.com/realms/myrealm/protocol/openid-connect/certs
-```
-
-**Enable middleware** in `fastapi_template/main.py` by uncommenting the
-[authentication lines](#enabling-the-authentication-middleware).
-
-**Start Keycloak locally** (for testing):
-
-```bash
-docker run -d \
-  -e KEYCLOAK_ADMIN=admin \
-  -e KEYCLOAK_ADMIN_PASSWORD=admin \
-  -p 8080:8080 \
-  quay.io/keycloak/keycloak:latest \
-  start-dev
-```
-
-Then visit http://localhost:8080 and follow setup wizard.
-
-For detailed setup, see the [Keycloak documentation](https://www.keycloak.org/documentation).
-
----
-
-### Option 5: AWS Cognito
-
-AWS Cognito is managed by Amazon, ideal if you're already in AWS ecosystem.
-
-**Prerequisites**:
-1. Create AWS Cognito User Pool in AWS Console
-2. Create an App Client
-3. Get your user pool ID and region
-
-**Configuration**:
-
-```bash
-# .env
-AUTH_PROVIDER_TYPE=cognito
-COGNITO_REGION=us-east-1
-COGNITO_USER_POOL_ID=us-east-1_xxxxxxxxx  # From AWS Console
-COGNITO_JWKS_URL=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_xxxxxxxxx/.well-known/jwks.json
-```
-
-**Enable middleware** in `fastapi_template/main.py` by uncommenting the
-[authentication lines](#enabling-the-authentication-middleware).
-
-**Get JWKS URL** (can also construct from user pool ID):
-
-```bash
-# Format: https://cognito-idp.{REGION}.amazonaws.com/{USER_POOL_ID}/.well-known/jwks.json
-# Example: https://cognito-idp.us-east-1.amazonaws.com/us-east-1_abc123xyz/.well-known/jwks.json
-```
-
-For detailed setup, see the [AWS Cognito documentation](https://docs.aws.amazon.com/cognito/).
-
----
-
+Set `TRUST_GATEWAY_IDENTITY_HEADERS=true` only when the gateway strips
+caller-supplied identity headers and injects values it verified itself. Keep
+`/_admin` private; do not publish it through the public application ingress.
+<!-- COPIER:PROFILE-ORY-END -->
 <!-- COPIER:PROFILE-INTEGRATION-END -->
+
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 ## Tenant Isolation Configuration
 
@@ -258,10 +102,11 @@ Control whether your application supports single-tenant or multi-tenant isolatio
 
 Every caller of the standalone profile acts as the same MEMBER in one shared
 workspace (`PUBLIC_SINGLE_TENANT=true`, `ENFORCE_TENANT_ISOLATION=false`). Use
-it for local or standalone deployments only, behind an access-controlled
-network edge; it is not suitable for multi-user deployments. Startup creates
-the reserved shared user, workspace and membership after migrations and reuses
-their stable database IDs on restart.
+it behind an access-controlled network edge; it is not suitable for
+multi-user deployments. Startup creates the reserved shared user, workspace
+and membership after migrations and reuses their stable database IDs on
+restart. Leave provider settings unset or use `AUTH_PROVIDER_TYPE=none`, and
+keep gateway trust settings unset for this shared access mode.
 
 Public mode is active wherever the rendered `.env` file is loaded, such as a
 local `uv run` or pytest from the project root. Container, DevSpace and
@@ -276,8 +121,7 @@ curl -F 'file=@notes.txt' http://localhost:8000/documents
 curl http://localhost:8000/documents/DOCUMENT_ID
 ```
 
-Set `PUBLIC_SINGLE_TENANT=false` to opt out. Complete Oathkeeper gateway trust
-also disables public mode. The shared actor does not satisfy dependencies that
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. The shared actor does not satisfy dependencies that
 require an authenticated principal. The shared user and workspace rows remain
 in the database after opting out.
 
@@ -371,11 +215,9 @@ For production deployments on AWS:
 
 ```bash
 # .env
-STORAGE_PROVIDER=s3
+STORAGE_PROVIDER=aws_s3
 STORAGE_AWS_BUCKET=my-app-uploads
 STORAGE_AWS_REGION=us-east-1
-STORAGE_AWS_ACCESS_KEY_ID=AKIA...
-STORAGE_AWS_SECRET_ACCESS_KEY=...
 MAX_FILE_SIZE_BYTES=52428800
 ```
 
@@ -522,10 +364,9 @@ Enable monitoring and debugging features.
 
 ```bash
 # .env
-METRICS_ENABLED=true                       # Prometheus metrics
+ENABLE_METRICS=true                        # Prometheus metrics
 LOG_LEVEL=info                             # Logging verbosity
-LOG_FORMAT=json                            # Output format
-STRUCTURED_LOGGING=true                    # Include request context
+INCLUDE_REQUEST_CONTEXT_IN_LOGS=true       # Include request context
 ```
 
 **Metrics endpoint**:
@@ -533,16 +374,17 @@ STRUCTURED_LOGGING=true                    # Include request context
 curl http://localhost:8000/metrics
 ```
 
-**Metrics include**:
+The common endpoint is `/metrics`.
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
-- `users_created_total` - Total users created
-- `organizations_created_total` - Total organizations
-- `documents_uploaded_total` - File uploads
+Demo profiles also register:
+- `users_created_total` - User creations
+- `organizations_created_total` - Organization creations
+- `document_upload_size_bytes` - Uploaded file size in bytes
+- `database_query_duration_seconds` - Database query duration in seconds
 <!-- COPIER:PROFILE-DEMO-END -->
-- `http_requests_duration_seconds` - Request latency
-<!-- COPIER:PROFILE-DEMO-BEGIN -->
-- `db_query_duration_seconds` - Query duration
-<!-- COPIER:PROFILE-DEMO-END -->
+
+HTTP request latency requires optional OpenTelemetry instrumentation; it is
+not registered by the default application metrics.
 
 **Logging levels**:
 - `debug` - All messages (development default)
@@ -648,108 +490,118 @@ contracts.
 
 Existing installations must change `DATABASE_URL` and the image to one built
 from this version in the same rollout. Never change the URL ahead of the image.
-Rolling back to an earlier image also means restoring the previous
-`DATABASE_URL` value. Copier keeps existing `.env` files, so edit preserved
-`.env` files directly.
+Copier keeps existing `.env` files, so edit a preserved `.env` directly.
 
-### Development Setup
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+### Minimal
+
+Minimal needs a database and network-edge protection. It has no authentication,
+tenant or storage configuration.
 
 ```bash
-# .env
-SECRET_KEY=dev-key-do-not-use-in-production
-DEBUG=true
-DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/myapp
-ENVIRONMENT=development
+DATABASE_URL=postgresql+psycopg://user:password@db.example.com:5432/app
+ENVIRONMENT=production
+LOG_LEVEL=info
+ENABLE_METRICS=true
+CORS_ALLOWED_ORIGINS=https://app.example.com
+```
+<!-- COPIER:PROFILE-MINIMAL-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+### Standalone shared workspace
+
+Keep shared mode behind an access-controlled network edge:
+
+```bash
+DATABASE_URL=postgresql+psycopg://user:password@db.example.com:5432/app
+ENVIRONMENT=production
+LOG_LEVEL=info
+ENABLE_METRICS=true
 AUTH_PROVIDER_TYPE=none
+PUBLIC_SINGLE_TENANT=true
 ENFORCE_TENANT_ISOLATION=false
 STORAGE_PROVIDER=local
-STORAGE_LOCAL_PATH=./uploads
-ACTIVITY_LOGGING_ENABLED=true
-METRICS_ENABLED=true
-LOG_LEVEL=debug
-CORS_ALLOWED_ORIGINS=http://localhost:5173
+MAX_FILE_SIZE_BYTES=52428800
+CORS_ALLOWED_ORIGINS=https://app.example.com
 ```
 
+Leave provider and gateway-trust settings unset for shared mode.
+<!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-### Production Setup (Auth0 + S3)
+### External provider
+
+Enable the middleware in `fastapi_template/main.py`, then set the provider URL
+and issuer. `JWT_PUBLIC_KEY` is optional when remote validation is acceptable.
 
 ```bash
-# .env
-SECRET_KEY=<generate: python -c "import secrets; print(secrets.token_urlsafe(32))">
-DEBUG=false
-DATABASE_URL=postgresql+psycopg://user:password@prod-db.example.com:5432/app_prod
-ENVIRONMENT=production
 AUTH_PROVIDER_TYPE=auth0
-AUTH0_DOMAIN=your-domain.auth0.com
-AUTH0_JWKS_URL=https://your-domain.auth0.com/.well-known/jwks.json
+AUTH_PROVIDER_URL=https://your-tenant.auth0.com
+AUTH_PROVIDER_ISSUER=https://your-tenant.auth0.com/
+JWT_ALGORITHM=RS256
+# Optional local key validation:
+# JWT_PUBLIC_KEY=<public key from the provider JWKS endpoint>
 ENFORCE_TENANT_ISOLATION=true
-STORAGE_PROVIDER=s3
-STORAGE_AWS_BUCKET=app-uploads-prod
-STORAGE_AWS_REGION=us-east-1
-ACTIVITY_LOGGING_ENABLED=true
-METRICS_ENABLED=true
-LOG_LEVEL=info
-CORS_ALLOWED_ORIGINS=https://app.example.com,https://admin.example.com
 ```
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+### Ory gateway trust
 
-### SaaS Setup (Ory + Multi-Tenant)
+Set all Oathkeeper JWT trust values together, trust headers only behind the
+private gateway, and keep `/_admin` private:
 
 ```bash
-# .env
-SECRET_KEY=<generate random 32+ chars>
-DEBUG=false
-DATABASE_URL=postgresql+psycopg://...
-ENVIRONMENT=production
-AUTH_PROVIDER_TYPE=ory
-ORY_TENANT=your-tenant
-ORY_JWKS_URL=https://your-tenant.ory.sh/.well-known/jwks.json
-ENFORCE_TENANT_ISOLATION=true  # CRITICAL for SaaS
-STORAGE_PROVIDER=s3
-STORAGE_AWS_BUCKET=saas-uploads
-ACTIVITY_LOGGING_ENABLED=true  # For compliance
-METRICS_ENABLED=true
-LOG_LEVEL=info
+OATHKEEPER_JWKS_URL=https://oathkeeper.example.com/.well-known/jwks.json
+OATHKEEPER_ISSUER=https://oathkeeper.example.com/
+OATHKEEPER_AUDIENCE=fastapi-template
+TRUST_GATEWAY_IDENTITY_HEADERS=true
 ```
+<!-- COPIER:PROFILE-ORY-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+### Demo storage
 
----
+Choose a storage provider included in this profile. Cloud credentials are
+needed only for the selected cloud provider.
 
-<!-- COPIER:PROFILE-INTEGRATION-END -->
+```bash
+STORAGE_PROVIDER=local
+STORAGE_LOCAL_PATH=./uploads
+MAX_FILE_SIZE_BYTES=52428800
+```
+<!-- COPIER:PROFILE-DEMO-END -->
+
 ## Validation Checklist
 
 **Before deploying to production**, verify:
 
-- [ ] `SECRET_KEY` is set to a random 32+ character value
-- [ ] `SECRET_KEY` is NOT committed to git
-- [ ] `DEBUG=false`
-- [ ] `DATABASE_URL` points to production database (not local)
+- [ ] `DATABASE_URL` points to the production database
+- [ ] `ENVIRONMENT=production` and `LOG_LEVEL=info`
+- [ ] `ENABLE_METRICS=true` if Prometheus scraping is required
+- [ ] `.env` is ignored by Git and is not committed
+- [ ] `settings.validate_config()` reports no configuration errors
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+- [ ] Exposed endpoints are protected at the network edge
+<!-- COPIER:PROFILE-MINIMAL-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+- [ ] Shared mode is restricted at the network edge and uses `PUBLIC_SINGLE_TENANT=true`, `ENFORCE_TENANT_ISOLATION=false`
+- [ ] Provider and gateway-trust settings remain unset, or `AUTH_PROVIDER_TYPE=none`
+<!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-- [ ] `AUTH_PROVIDER_TYPE` is configured (not `none`)
+- [ ] Provider middleware is enabled and `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` are set
+- [ ] `JWT_PUBLIC_KEY` is configured for local validation or remote validation is acceptable
+- [ ] `ENFORCE_TENANT_ISOLATION=true`
 <!-- COPIER:PROFILE-INTEGRATION-END -->
-<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-- [ ] Auth provider credentials are set (JWKS URL, etc.)
-<!-- COPIER:PROFILE-INTEGRATION-END -->
-<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-- [ ] `ENFORCE_TENANT_ISOLATION=true` (if multi-tenant)
-<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+- [ ] `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER` and `OATHKEEPER_AUDIENCE` are set together
+- [ ] Gateway identity headers are trusted only behind Oathkeeper; `/_admin` stays private
+<!-- COPIER:PROFILE-ORY-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
-- [ ] `STORAGE_PROVIDER` is configured (S3, Azure, or GCS - not local)
+- [ ] `STORAGE_PROVIDER` matches the deployment (`local`, `azure`, `aws_s3` or `gcs`)
+- [ ] Cloud storage credentials are set only for the selected provider
+- [ ] `MAX_FILE_SIZE_BYTES` matches the upload limit
 <!-- COPIER:PROFILE-DEMO-END -->
-<!-- COPIER:PROFILE-DEMO-BEGIN -->
-- [ ] All storage credentials are set
-<!-- COPIER:PROFILE-DEMO-END -->
-- [ ] `.env` file is in `.gitignore` (never commit)
-<!-- COPIER:PROFILE-DEMO-BEGIN -->
-- [ ] `ACTIVITY_LOGGING_ENABLED=true` (for compliance)
-<!-- COPIER:PROFILE-DEMO-END -->
-- [ ] `METRICS_ENABLED=true` (for monitoring)
-- [ ] `LOG_LEVEL=info` (not debug)
-- [ ] `ENVIRONMENT=production`
-- [ ] All tests pass: `uv run pytest tests/`
+- [ ] All profile tests pass: `uv run pytest`
 - [ ] Linting passes: `uv run ruff check .`
 - [ ] Type checking passes: `uv run mypy .`
-- [ ] `CORS_ALLOWED_ORIGINS` includes your frontend domains only
-
----
+- [ ] `CORS_ALLOWED_ORIGINS` includes only the intended frontend domains
 
 ## Environment Variable Security
 
@@ -763,11 +615,11 @@ LOG_LEVEL=info
 ```
 
 **Secure practices**:
-1. Generate `SECRET_KEY` with: `python -c "import secrets; print(secrets.token_urlsafe(32))"`
-2. Use different keys for dev, staging, production
+1. Keep provider and storage credentials out of source control
+2. Use separate credentials for development, staging and production
 3. Rotate credentials periodically
 4. Use secrets management (AWS Secrets Manager, Azure Key Vault, etc.) in production
-5. Use IAM roles instead of hardcoding credentials when possible
+5. Use IAM roles instead of hardcoding AWS credentials when possible
 
 ---
 

@@ -99,6 +99,12 @@ profiles existed must pass one explicitly: `ory` if its provider was Ory,
 `external` or `ory` if it otherwise used
 authentication or tenant isolation, otherwise `standalone`.
 
+Warning: Selecting standalone for a legacy public demo project can delete
+template-managed files and directories such as `core/auth.py`, `api/users.py`
+and `realtime/` if present. Commit or back up your work first. Preview the
+update with `copier update --pretend --data profile=standalone` and review the
+proposed deletions before applying the update.
+
 ### Troubleshooting Template Generation
 
 **"Invalid template" error:**
@@ -280,10 +286,10 @@ curl -F 'file=@notes.txt' http://localhost:8000/documents
 curl http://localhost:8000/documents/DOCUMENT_ID
 ```
 
-Set `PUBLIC_SINGLE_TENANT=false` to opt out. Complete Oathkeeper gateway trust
-also disables public mode. The shared actor does not satisfy dependencies that
-require an authenticated principal. The shared user and workspace rows remain
-in the database after opting out.
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Leave provider auth and gateway
+trust settings unset for shared mode. The shared actor does not satisfy
+dependencies that require an authenticated principal. The shared user and
+workspace rows remain in the database after opting out.
 
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->

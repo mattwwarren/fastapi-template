@@ -2,6 +2,11 @@
 
 SQLModel database models and Pydantic schemas.
 
+`TimestampedTable` in `base.py` supplies database-managed IDs and timestamps
+for models that need them. Keep create, read and update schemas separate from
+table models.
+
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ## Inheritance Chain
 
 Every database model follows this pattern:
@@ -19,6 +24,7 @@ class User(TimestampedTable, UserBase, table=True):
 - `TimestampedTable` (from `base.py`) provides `id`, `created_at`, `updated_at` - all DB-managed, typed `X | None` (None until flush/refresh; narrow with `is not None` before passing to `UUID`-typed code)
 - Domain base class (`UserBase`) contains business fields
 - `table=True` marks it as a database table
+<!-- COPIER:PROFILE-DEMO-END -->
 
 ## CRUD Schema Pattern
 
@@ -49,9 +55,12 @@ created_at: datetime = Field(sa_column_kwargs={"server_default": sa.func.now()})
 updated_at: datetime = Field(sa_column_kwargs={"server_default": sa.func.now()})
 ```
 
-For a new timestamped table, generate and apply its table migration locally, then autogenerate a
-trigger migration and ship both migrations together. The trigger guard in the integration suite
-checks that every timestamped table has the database trigger.
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+For a new timestamped table, generate and apply its table migration locally,
+then autogenerate a trigger migration and ship both migrations together. The
+integration test `tests/integration/test_timestamp_triggers.py` checks that
+each demo timestamped table has the database trigger.
+<!-- COPIER:PROFILE-DEMO-END -->
 
 ## Field Validators
 
@@ -94,6 +103,8 @@ __table_args__ = (
 
 Always provide explicit constraint names for migration clarity.
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ## Shared Schemas
 
 Cross-resource relationship schemas live in `shared.py` (e.g., `UserInfo`, `OrganizationInfo`) to avoid circular imports.
+<!-- COPIER:PROFILE-DEMO-END -->

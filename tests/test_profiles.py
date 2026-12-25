@@ -1,10 +1,9 @@
 """Contract tests for generated application profiles.
 
-Git isolation inventory: ``tests/test_tasks.py::isolated_git`` masks developer
-Git config for task tests, while its ``_git``, ``_git_path``, ``_init_repo`` and
-``_init_repo_with_worktree`` helpers cover setup-task repositories. This module
-uses a local isolated Git environment because it renders the separate committed
-Copier source. It does not extract a shared helper. Generated app fixtures live
+Git isolation inventory: this module's autouse ``isolated_git`` fixture masks
+developer Git config while it renders the separate committed Copier source.
+``tests/conftest.py::isolated_git`` is a separate opt-in fixture used by task
+tests. This module does not extract a shared helper. Generated app fixtures live
 in ``fastapi_template/tests/conftest.py``: every profile keeps the plain ASGI
 ``client``; demo profiles keep ``tenant_factory``; integration profiles keep
 authenticated clients and user/org seeding; standalone keeps public-context
@@ -18,6 +17,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,7 +33,41 @@ import yaml
 PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
+DEMO_METRICS = {
+    "users_created_total",
+    "organizations_created_total",
+    "document_upload_size_bytes",
+    "database_query_duration_seconds",
+}
+INVALID_METRICS = (
+    "documents_uploaded_total",
+    "db_query_duration_seconds",
+    "http_requests_duration_seconds",
+    "users_updated_total",
+)
+LEGACY_WARNING_TEXT = (
+    "Warning: Selecting standalone for a legacy public demo project can delete "
+    "template-managed files and directories such as core/auth.py, api/users.py "
+    "and realtime/ if present. Commit or back up your work first. Preview the "
+    "update with copier update --pretend --data profile=standalone and review "
+    "the proposed deletions before applying the update."
+)
+LEGACY_WARNING_MARKDOWN = (
+    "Warning: Selecting standalone for a legacy public demo project can delete "
+    "template-managed files and directories such as `core/auth.py`, `api/users.py` "
+    "and `realtime/` if present. Commit or back up your work first. Preview the "
+    "update with `copier update --pretend --data profile=standalone` and review "
+    "the proposed deletions before applying the update."
+)
+EXPECTED_BEFORE_UPDATE = (
+    "Profiles cannot be changed by an update. If your project was generated before "
+    "profiles existed, select a compatible profile explicitly with --data profile=NAME. "
+    "Choose ory if your provider was Ory, external or ory if you otherwise used "
+    "authentication or tenant isolation, or standalone for a legacy public demo project. "
+    f"{LEGACY_WARNING_TEXT}"
+)
 EXPECTED_ORY_RULE_COUNT = 6
+EXPECTED_LEGACY_WARNING_MARKDOWN_COUNT = 2
 ORY_CONFIG_DIR_MODE = 0o755
 LEGACY_METADATA = {"project_name": "Test Project", "project_slug": "test_project"}
 # dotenv.example exactly as the pre-profile template (9649bfa) rendered it.
@@ -196,6 +230,7 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         assert (package / relative_path).is_file() is (profile in DEMO_PROFILES), relative_path
     assert (package / "tests/integration/test_migration_scaffold.py").is_file() is (profile == "minimal")
     assert (package / "services/single_tenant.py").is_file() is (profile == "standalone")
+    assert (package / "services/CLAUDE.md").is_file() is (package / "services/user_service.py").is_file()
     assert (package / "tests/integration/test_public_single_tenant.py").is_file() is (profile == "standalone")
 
     integration_files = (
@@ -344,26 +379,219 @@ def _assert_profile_readme_claims(destination: Path, profile: str) -> None:
     assert ("Authentication is intentionally excluded" in readme) is (profile not in INTEGRATION_PROFILES)
 
 
+def _assert_profile_documentation(destination: Path, profile: str) -> None:
+    """Check conditional package references and retained rendered guidance."""
+    api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
+    core = (destination / "test_project/core/CLAUDE.md").read_text(encoding="utf-8")
+    models = (destination / "test_project/models/CLAUDE.md").read_text(encoding="utf-8")
+    root = (destination / "CLAUDE.md").read_text(encoding="utf-8")
+    getting_started = (destination / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    project_tree = getting_started.split("## Project Structure", 1)[1].split("## Key Patterns", 1)[0]
+    user_example = getting_started.split("## Key Patterns", 1)[1]
+
+    assert "health.router" in api, f"{profile}: test_project/api/CLAUDE.md: health.router"
+    assert "SessionDep" in api, f"{profile}: test_project/api/CLAUDE.md: SessionDep"
+    assert "config.py" in core, f"{profile}: test_project/core/CLAUDE.md: config.py"
+    assert 'environment: str = "local"' in core, f"{profile}: test_project/core/CLAUDE.md: environment default"
+    assert 'env_file_encoding="utf-8"' in core, f"{profile}: test_project/core/CLAUDE.md: env file encoding"
+    assert "TimestampedTable" in models, f"{profile}: test_project/models/CLAUDE.md: TimestampedTable"
+
+    conditional_terms = (
+        ("test_project/api/CLAUDE.md", api, "TenantDep", profile in DEMO_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "ParamsDep", profile in DEMO_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "services/CLAUDE.md", profile in DEMO_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "CurrentUserFromHeaders", profile in INTEGRATION_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "read_current_user", profile in INTEGRATION_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "UserRead", profile in INTEGRATION_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "users.router", profile in INTEGRATION_PROFILES),
+        ("test_project/core/CLAUDE.md", core, "tenants.py", profile in DEMO_PROFILES),
+        ("test_project/core/CLAUDE.md", core, "permissions.py", profile in DEMO_PROFILES),
+        ("test_project/core/CLAUDE.md", core, "auth.py", profile in INTEGRATION_PROFILES),
+        ("test_project/models/CLAUDE.md", models, "class User(", profile in DEMO_PROFILES),
+        ("test_project/models/CLAUDE.md", models, "shared.py", profile in DEMO_PROFILES),
+        (
+            "test_project/models/CLAUDE.md",
+            models,
+            "tests/integration/test_timestamp_triggers.py",
+            profile in DEMO_PROFILES,
+        ),
+        ("CLAUDE.md", root, "core/storage_providers.py", profile in DEMO_PROFILES),
+        (
+            "GETTING-STARTED.md tree",
+            project_tree,
+            "users.py          # User endpoints",
+            profile in INTEGRATION_PROFILES,
+        ),
+        ("GETTING-STARTED.md tree", project_tree, "core/auth.py", profile in INTEGRATION_PROFILES),
+        ("GETTING-STARTED.md tree", project_tree, "user_service.py", profile in DEMO_PROFILES),
+        ("GETTING-STARTED.md user example", user_example, "api/users.py", profile in INTEGRATION_PROFILES),
+    )
+    for name, text, term, expected in conditional_terms:
+        assert (term in text) is expected, f"{profile}: {name}: {term}"
+
+    update_section = getting_started.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    assert LEGACY_WARNING_MARKDOWN in " ".join(update_section.split()), (
+        f"{profile}: GETTING-STARTED.md: legacy update warning"
+    )
+    assert "Existing profiles cannot be changed in place" in update_section
+    assert "no recorded profile" in update_section
+    assert "debug: bool = False" not in getting_started
+
+    rendered_docs = (
+        "CLAUDE.md",
+        "GETTING-STARTED.md",
+        "QUICKSTART.md",
+        "CONFIGURATION-GUIDE.md",
+        "docs/PRODUCTION_CHECKLIST.md",
+        "docs/alerting_rules.md",
+        "docs/metrics.rst",
+        "test_project/api/CLAUDE.md",
+        "test_project/core/CLAUDE.md",
+        "test_project/models/CLAUDE.md",
+    )
+    empty_heading = re.compile(r"(?m)^#{1,6} [^\n]+\n(?:[ \t]*\n)*(?=^#{1,6} |\Z)")
+    for name in rendered_docs:
+        text = (destination / name).read_text(encoding="utf-8")
+        assert "COPIER:PROFILE-" not in text, f"{profile}: {name}: leaked profile marker"
+        assert empty_heading.search(text) is None, f"{profile}: {name}: empty conditional heading"
+
+
+def _declared_metrics(package: Path) -> set[str]:
+    """Read literal metric names from top-level Prometheus constructors."""
+    source = (package / "core/metrics.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    declared: set[str] = set()
+    for statement in module.body:
+        if not isinstance(statement, ast.Assign) or not isinstance(statement.value, ast.Call):
+            continue
+        constructor = statement.value.func
+        if not isinstance(constructor, ast.Name) or constructor.id not in {"Counter", "Gauge", "Histogram"}:
+            continue
+        if not statement.value.args:
+            continue
+        metric_name = ast.literal_eval(statement.value.args[0])
+        if isinstance(metric_name, str):
+            declared.add(metric_name)
+    return declared
+
+
 def _assert_profile_guide_metrics(destination: Path, profile: str) -> None:
-    """Check that the guides list custom metrics only where core/metrics.py defines them."""
-    demo_metrics = {
-        "CONFIGURATION-GUIDE.md": (
-            "users_created_total",
-            "organizations_created_total",
-            "documents_uploaded_total",
-            "db_query_duration_seconds",
-        ),
-        "QUICKSTART.md": (
-            "users_created_total",
-            "organizations_created_total",
-            "documents_uploaded_total",
-            "Database query duration",
-        ),
-    }
-    for name, metrics in demo_metrics.items():
+    """Check that both Markdown lists match the rendered metric registrations."""
+    declared = _declared_metrics(destination / "test_project")
+    expected = DEMO_METRICS if profile in DEMO_PROFILES else set()
+    for name in ("CONFIGURATION-GUIDE.md", "QUICKSTART.md"):
         guide = (destination / name).read_text(encoding="utf-8")
-        for metric in metrics:
-            assert (metric in guide) is (profile in DEMO_PROFILES), f"{name}: {metric}"
+        if "Demo profiles also register:" in guide:
+            section = guide.split("Demo profiles also register:", 1)[1].split("HTTP request latency", 1)[0]
+            listed = set(re.findall(r"`([a-z][a-z0-9_]+)`", section))
+        else:
+            listed = set()
+        assert listed == expected, f"{profile}: {name}: expected {sorted(expected)}, found {sorted(listed)}"
+        assert listed <= declared, f"{profile}: {name}: unregistered metrics {sorted(listed - declared)}"
+        for metric in INVALID_METRICS:
+            assert metric not in guide, f"{profile}: {name}: {metric}"
+        assert "ENABLE_METRICS" in guide, f"{profile}: {name}: ENABLE_METRICS"
+        assert "optional OpenTelemetry instrumentation" in guide, f"{profile}: {name}: optional HTTP metrics"
+
+    metrics_rst = (destination / "docs/metrics.rst").read_text(encoding="utf-8")
+    alert_rules = (destination / "docs/alerting_rules.md").read_text(encoding="utf-8")
+    for name, text in (("docs/metrics.rst", metrics_rst), ("docs/alerting_rules.md", alert_rules)):
+        for metric in INVALID_METRICS:
+            assert metric not in text, f"{profile}: {name}: {metric}"
+    assert "ENABLE_METRICS" in metrics_rst, f"{profile}: docs/metrics.rst: ENABLE_METRICS"
+    assert "optional OpenTelemetry" in metrics_rst, f"{profile}: docs/metrics.rst: optional HTTP metrics"
+    rst_metric_names = set(re.findall(r"\*\*([a-z][a-z0-9_]+)\*\*", metrics_rst))
+    assert rst_metric_names <= declared, (
+        f"{profile}: docs/metrics.rst: unregistered metrics {sorted(rst_metric_names - declared)}"
+    )
+    assert ("users_created_total" in metrics_rst) is (profile in DEMO_PROFILES)
+    assert ("database_query_duration_seconds_bucket" in metrics_rst) is (profile in DEMO_PROFILES)
+    assert ("database_query_duration_seconds_bucket" in alert_rules) is (profile in DEMO_PROFILES)
+    assert "does not register by default" in alert_rules
+
+
+def _assert_profile_production_guidance(destination: Path, profile: str) -> None:
+    """Check applicable production settings against rendered settings and dotenv."""
+    checklist = (destination / "docs/PRODUCTION_CHECKLIST.md").read_text(encoding="utf-8")
+    configuration = (destination / "CONFIGURATION-GUIDE.md").read_text(encoding="utf-8")
+    quickstart = (destination / "QUICKSTART.md").read_text(encoding="utf-8")
+    settings = (destination / "test_project/core/config.py").read_text(encoding="utf-8")
+    dotenv = (destination / "dotenv.example").read_text(encoding="utf-8")
+    production_guides = checklist + configuration + quickstart
+    aliases = set(re.findall(r'alias="([A-Z][A-Z0-9_]+)"', settings))
+    dotenv_values = {
+        name: value.strip()
+        for line in dotenv.splitlines()
+        if (parts := line.strip().partition("="))[1]
+        for name, value in [(parts[0], parts[2])]
+        if name and not name.startswith("#")
+    }
+
+    for name in ("DATABASE_URL", "ENABLE_METRICS"):
+        assert name in aliases, f"{profile}: test_project/core/config.py: {name} alias"
+        assert name in checklist, f"{profile}: docs/PRODUCTION_CHECKLIST.md: {name}"
+    assert "settings.validate_config()" in checklist
+    assert "settings.validate()" not in production_guides
+    assert "METRICS_ENABLED" not in production_guides
+    assert "All 16 SQL injection tests" not in production_guides
+    assert "152/152" not in production_guides
+
+    integration = profile in INTEGRATION_PROFILES
+    demo = profile in DEMO_PROFILES
+    for name in ("AUTH_PROVIDER_URL", "AUTH_PROVIDER_ISSUER", "JWT_PUBLIC_KEY"):
+        assert (name in production_guides) is integration, f"{profile}: production guide setting {name}"
+    assert ("AUTH_PROVIDER_TYPE" in configuration) is demo
+    assert ("AUTH_PROVIDER_TYPE" in aliases) is demo
+    assert ("PUBLIC_SINGLE_TENANT" in production_guides) is (profile == "standalone")
+    assert ("PUBLIC_SINGLE_TENANT" in aliases) is (profile == "standalone")
+    assert ("ENFORCE_TENANT_ISOLATION" in aliases) is demo
+    for name in ("STORAGE_PROVIDER", "MAX_FILE_SIZE_BYTES"):
+        assert (name in production_guides) is demo, f"{profile}: production guide setting {name}"
+        assert (name in checklist) is demo, f"{profile}: docs/PRODUCTION_CHECKLIST.md: {name}"
+        assert (name in aliases) is demo, f"{profile}: test_project/core/config.py: {name} alias"
+    assert ("ENFORCE_TENANT_ISOLATION" in checklist) is demo
+
+    _assert_profile_specific_production_guidance(profile, production_guides, checklist, aliases, dotenv_values)
+
+    for metric in INVALID_METRICS:
+        assert metric not in production_guides, f"{profile}: production guidance: {metric}"
+
+
+def _assert_profile_specific_production_guidance(
+    profile: str,
+    production_guides: str,
+    checklist: str,
+    aliases: set[str],
+    dotenv_values: dict[str, str],
+) -> None:
+    """Check production guidance required by each profile's access model."""
+    integration = profile in INTEGRATION_PROFILES
+
+    if profile == "minimal":
+        for name in ("AUTH_PROVIDER_TYPE", "PUBLIC_SINGLE_TENANT", "ENFORCE_TENANT_ISOLATION"):
+            assert name not in production_guides, f"minimal: unsupported setting {name}"
+        assert "network edge" in checklist
+    if profile == "standalone":
+        for name in ("PUBLIC_SINGLE_TENANT", "ENFORCE_TENANT_ISOLATION", "AUTH_PROVIDER_TYPE"):
+            assert name in checklist, f"standalone: missing shared access setting {name}"
+            assert name in aliases, f"standalone: test_project/core/config.py: {name} alias"
+        assert dotenv_values.get("PUBLIC_SINGLE_TENANT") == "true"
+        assert dotenv_values["ENFORCE_TENANT_ISOLATION"] == "false"
+        assert dotenv_values.get("AUTH_PROVIDER_TYPE") in {None, "none"}
+        assert "AUTH_PROVIDER_TYPE=none" in checklist
+        assert "do not configure gateway trust" in checklist
+
+    if integration:
+        for name in ("AUTH_PROVIDER_URL", "AUTH_PROVIDER_ISSUER", "JWT_PUBLIC_KEY", "JWT_ALGORITHM"):
+            assert name in aliases, f"{profile}: test_project/core/config.py: {name} alias"
+        assert "remote validation is acceptable" in production_guides
+        assert "ENFORCE_TENANT_ISOLATION=true" in checklist
+    if profile == "ory":
+        for name in ("OATHKEEPER_JWKS_URL", "OATHKEEPER_ISSUER", "OATHKEEPER_AUDIENCE"):
+            assert name in checklist
+            assert name in aliases
+        assert "TRUST_GATEWAY_IDENTITY_HEADERS=true" in checklist
+        assert "`/_admin`" in checklist
 
 
 def _assert_profile_guide_imports(destination: Path, profile: str) -> None:
@@ -440,6 +668,32 @@ def _assert_profile_postgres_references(destination: Path, profile: str) -> None
 def _assert_profile_summary(result: subprocess.CompletedProcess[str], profile: str) -> None:
     """Check the rendered profile summary and next steps."""
     summary = result.stdout + result.stderr
+    quick_start = summary.split("Quick Start:", 1)[1].split("Configuration Summary:", 1)[0]
+    quick_start_lines = [line.strip() for line in quick_start.splitlines() if line.strip()]
+    expected_quick_start = [
+        "1. Open a terminal in the generated project directory.",
+        "2. Edit .env and set DATABASE_URL to your PostgreSQL connection URL.",
+    ]
+    if profile in DEMO_PROFILES:
+        expected_quick_start.append("3. Run uv run alembic upgrade head before starting the server.")
+        expected_quick_start.extend(
+            (
+                "4. Start development server:",
+                "uv run fastapi dev test_project/main.py",
+                "5. View API docs: http://localhost:8000/docs",
+            )
+        )
+    else:
+        expected_quick_start.extend(
+            (
+                "3. Start development server:",
+                "uv run fastapi dev test_project/main.py",
+                "4. View API docs: http://localhost:8000/docs",
+            )
+        )
+    assert quick_start_lines == expected_quick_start, f"{profile}: Quick Start: {quick_start_lines!r}"
+    assert "_copier_conf.dst_path" not in summary
+    assert "From the generated project directory" not in summary
     summary_section = summary.split("Configuration Summary:", 1)[1].split("Next Steps:", 1)[0]
     assert "Profile: " + profile in summary_section
     assert "Development port: 8000" in summary_section
@@ -449,9 +703,6 @@ def _assert_profile_summary(result: subprocess.CompletedProcess[str], profile: s
     for other_profile, details in SUMMARY_DETAILS.items():
         if other_profile != profile:
             assert all(detail not in summary_section for detail in details)
-    assert "http://localhost:8000/docs" in summary
-    if profile != "minimal":
-        assert summary.index("From the generated project directory") < summary.index("alembic upgrade head")
     assert ("uv run alembic upgrade head before starting the server" in summary) is (profile != "minimal")
 
 
@@ -492,6 +743,19 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
         step for step in steps if step.get("name") == "Generated project passes integration tests with fresh install"
     ]
     assert integration_step["env"] == {"GENERATED_TEMPLATE_EXPECTED": "1"}
+
+
+def test_legacy_update_warning_matches_source_guidance(template_path: Path) -> None:
+    """Keep the Copier update message and both maintainer selection guides aligned."""
+    config = read_yaml(template_path / "copier.yaml")
+    assert config["_message_before_update"] == EXPECTED_BEFORE_UPDATE
+
+    for name in ("README.md", "GETTING-STARTED.md"):
+        guide = (template_path / name).read_text(encoding="utf-8")
+        assert LEGACY_WARNING_MARKDOWN in " ".join(guide.split()), f"{name}: legacy selection warning"
+
+    getting_started = (template_path / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    assert " ".join(getting_started.split()).count(LEGACY_WARNING_MARKDOWN) == EXPECTED_LEGACY_WARNING_MARKDOWN_COUNT
 
 
 TOCTREE_ENTRIES = (
@@ -574,6 +838,8 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_architecture(destination, profile)
     _assert_profile_readme_endpoints(destination, profile)
     _assert_profile_readme_claims(destination, profile)
+    _assert_profile_documentation(destination, profile)
+    _assert_profile_production_guidance(destination, profile)
     _assert_profile_guide_metrics(destination, profile)
     _assert_profile_guide_imports(destination, profile)
     _assert_profile_summary(result, profile)
@@ -1204,10 +1470,17 @@ def test_invalid_profile_is_rejected(template_path: Path, tmp_path: Path) -> Non
     assert not (tmp_path / "invalid" / "test_project").exists()
 
 
-def test_same_profile_update_matches_fresh_output(template_path: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("profile", PROFILES)
+def test_same_profile_update_matches_fresh_output(profile: str, template_path: Path, tmp_path: Path) -> None:
     """Updating without changing the profile keeps the project unchanged."""
-    destination = tmp_path / "same-profile"
-    assert_copy_succeeded(copy_project(template_path, destination, profile="external"), "external")
+    destination = tmp_path / f"same-profile-{profile}"
+    result = copy_project(
+        template_path,
+        destination,
+        profile=None if profile == "standalone" else profile,
+    )
+    assert_copy_succeeded(result, profile)
+    _assert_profile_summary(result, profile)
     commit_project(destination)
     copier = shutil.which("copier")
     assert copier is not None
@@ -1219,6 +1492,7 @@ def test_same_profile_update_matches_fresh_output(template_path: Path, tmp_path:
         check=False,
     )
     assert update.returncode == 0, update.stdout + update.stderr
+    _assert_profile_summary(update, profile)
     assert git(destination, "status", "--porcelain") == ""
 
 
@@ -1318,6 +1592,8 @@ def test_legacy_profile_mapping_requires_compatible_explicit_selection(
         env_file = keep_env(destination, custom_env)
         update = update_project(destination, "--data", f"profile={target_profile}")
         assert update.returncode == 0, update.stdout + update.stderr
+        if target_profile == "standalone":
+            assert LEGACY_WARNING_TEXT in " ".join((update.stdout + update.stderr).split())
         assert env_file.read_bytes() == custom_env
 
         recorded = read_yaml(destination / ".copier-answers.yml")

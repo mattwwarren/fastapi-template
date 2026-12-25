@@ -2,6 +2,12 @@
 
 Prometheus alerting rules for fastapi_template. Import these into your Prometheus AlertManager configuration.
 
+Several rules below use series the application does not register by default:
+`http_requests_total`, `http_request_duration_seconds_bucket`,
+`db_connection_errors_total`, `db_connection_pool_size` and
+`db_connection_pool_available`. Provide those series through your Prometheus
+setup or optional instrumentation, and keep only rules whose series exist.
+
 ## Quick Start
 
 1. Copy the alert rules below to your Prometheus rules file
@@ -133,10 +139,11 @@ groups:
           description: "Connection pool is {{ "{{" }} $value | humanizePercentage {{ "}}" }} utilized."
 
       # Slow Database Queries
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
       - alert: SlowDatabaseQueries
         expr: |
           histogram_quantile(0.95,
-            sum(rate(db_query_duration_seconds_bucket[5m])) by (le)
+            sum(rate(database_query_duration_seconds_bucket[5m])) by (le)
           ) > 0.5
         for: 5m
         labels:
@@ -145,6 +152,7 @@ groups:
         annotations:
           summary: "Database queries are slow"
           description: "P95 query time is {{ "{{" }} $value | humanizeDuration {{ "}}" }}."
+<!-- COPIER:PROFILE-DEMO-END -->
 
   - name: fastapi_template_authentication
     rules:

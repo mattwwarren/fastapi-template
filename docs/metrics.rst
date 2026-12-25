@@ -8,10 +8,12 @@ Overview
 --------
 
 The application exposes metrics at ``GET /metrics`` in Prometheus exposition format.
-Metrics are divided into two categories:
+The endpoint is controlled by ``ENABLE_METRICS`` (enabled by default).
+Demo profiles add business metrics; optional OpenTelemetry instrumentation can
+provide HTTP metrics.
 
-1. **HTTP Metrics** - Automatically collected by OpenTelemetry auto-instrumentation
-2. **Business Domain Metrics** - Custom metrics tracking application-specific operations
+1. **HTTP Metrics** - Available with OpenTelemetry auto-instrumentation
+2. **Business Domain Metrics** - Available in demo profiles
 
 Viewing Metrics
 ---------------
@@ -25,7 +27,9 @@ Access metrics locally:
 
    curl http://localhost:8000/metrics
 
-Example output:
+.. COPIER:PROFILE-DEMO-BEGIN
+
+Example output from a demo profile:
 
 .. code-block:: text
 
@@ -39,6 +43,8 @@ Example output:
    database_query_duration_seconds_bucket{query_type="select",le="0.01"} 456
    database_query_duration_seconds_sum{query_type="select"} 12.34
    database_query_duration_seconds_count{query_type="select"} 500
+
+.. COPIER:PROFILE-DEMO-END
 
 Available Metrics
 -----------------
@@ -112,10 +118,11 @@ Histograms
 
 .. COPIER:PROFILE-DEMO-END
 
-HTTP Metrics (OpenTelemetry)
+HTTP Metrics (optional OpenTelemetry)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-When using OpenTelemetry auto-instrumentation, these metrics are collected automatically:
+These metrics are available only when optional OpenTelemetry
+auto-instrumentation is configured:
 
 - ``http.server.request.duration`` - Request latency histogram
 - ``http.server.active_requests`` - Active requests gauge
@@ -289,13 +296,13 @@ Configure Prometheus to scrape the metrics endpoint:
 Example Queries
 ~~~~~~~~~~~~~~~
 
-**Request rate (from OpenTelemetry)**:
+**Request rate (from optional OpenTelemetry instrumentation)**:
 
 .. code-block:: promql
 
    rate(http_server_request_duration_count[5m])
 
-**95th percentile request latency**:
+**95th percentile request latency (optional OpenTelemetry instrumentation)**:
 
 .. code-block:: promql
 
@@ -330,6 +337,8 @@ Example Queries
 
 .. COPIER:PROFILE-DEMO-END
 
+.. COPIER:PROFILE-DEMO-BEGIN
+
 Alerting Rules
 ~~~~~~~~~~~~~~
 
@@ -352,6 +361,7 @@ Example Prometheus alerting rules:
            for: 10m
            annotations:
              summary: "95th percentile database query duration > 1s"
+.. COPIER:PROFILE-DEMO-END
 
 Grafana Dashboards
 ------------------

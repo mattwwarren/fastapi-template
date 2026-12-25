@@ -300,10 +300,12 @@ Use `async def` for endpoints by default, including those that call a synchronou
 overrides upstream FastAPI skill advice to use plain `def` for blocking handlers: it keeps dispatch
 consistent, matches established async test patterns, and avoids per-endpoint handler choices.
 
-Prefer native async I/O. For a synchronous SDK, keep the endpoint async and offload only the blocking
-operation inside the provider. [`upload_document`](fastapi_template/api/documents.py#L94) awaits the
-storage service; [`GCSStorageService.upload`](fastapi_template/core/storage_providers.py#L927) wraps
-the GCS call like this:
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+Prefer native async I/O. For a synchronous storage SDK, keep the endpoint async
+and offload only the blocking operation inside the provider.
+[`upload_document`](fastapi_template/api/documents.py#L94) awaits the storage
+service; [`GCSStorageService.upload`](fastapi_template/core/storage_providers.py#L927)
+wraps the GCS call like this:
 
 ```python
 import asyncio
@@ -317,6 +319,7 @@ await asyncio.to_thread(
 
 Pass the callable and arguments separately so `to_thread` can run the call in a worker thread
 without blocking the event loop.
+<!-- COPIER:PROFILE-DEMO-END -->
 
 Ask the user before switching to plain `def` when blocking work happens outside the handler or
 cannot safely run in a worker thread. The per-route SlowAPI wrapper blocks on Redis before the
