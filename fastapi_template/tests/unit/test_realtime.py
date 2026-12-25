@@ -982,6 +982,14 @@ _ATTEMPTS = {
         event="socketio_connected",
         queries=True,
     ),
+    "direct-database-error": _Attempt(
+        logging.ERROR,
+        {"sid": "log-sid", "auth_source": "ory", "reason": "database_error"},
+        header=None,
+        auth={"token": _PAYLOAD_SECRET, "note": _RAW_AUTH_SECRET},
+        identity="error",
+        queries=True,
+    ),
     "direct-no-auth": _Attempt(
         logging.WARNING,
         {"sid": "log-sid", "reason": "no_auth"},
@@ -1009,6 +1017,14 @@ def _assert_no_secrets(records: list[logging.LogRecord]) -> None:
         rendered = " ".join(str(value) for value in record.__dict__.values())
         for secret in _SECRETS:
             assert secret not in rendered, f"{record.message} leaked {secret!r}"
+
+
+def _assert_refusal_left_no_state(sio: socketio.AsyncServer, terminal: logging.LogRecord) -> None:
+    """A refused attempt saves no session, joins no room and attaches no traceback."""
+    assert terminal.exc_info is None
+    if terminal.message == "socketio_connect_rejected":
+        cast(AsyncMock, sio.save_session).assert_not_awaited()
+        cast(AsyncMock, sio.enter_room).assert_not_awaited()
 
 
 class TestConnectLogging:
@@ -1090,6 +1106,7 @@ class TestConnectLogging:
         fields = {key: value for key, value in terminal[0].__dict__.items() if key not in _STANDARD_RECORD_FIELDS}
         assert fields == attempt.fields
         _assert_no_secrets(caplog.records)
+        _assert_refusal_left_no_state(sio, terminal[0])
         create_membership.assert_not_awaited()
         if not attempt.queries:
             session_maker.assert_not_called()
@@ -1112,6 +1129,42 @@ class TestConnectLogging:
             assert selections[0].__dict__["organization_id"] == str(_ORG_ID)
         else:
             assert selections == []
+
+    @pytest.mark.asyncio
+    async def test_direct_connect_without_a_session_maker_is_refused(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="fastapi_template")
+        configuration = test_settings_factory(
+            auth_provider_type="ory",
+            auth_provider_issuer="https://provider.test/",
+            oathkeeper_jwks_url=None,
+            oathkeeper_issuer=None,
+            oathkeeper_audience=None,
+        )
+        sio, handler = TestConnectHandler()._init_sio_and_get_connect_handler(
+            session_maker=None,
+            configuration=configuration,
+        )
+        sio.enter_room = AsyncMock()
+        sio.save_session = AsyncMock()
+        claims = {"sub": "opaque-provider-subject", "iss": "https://provider.test/", "org_id": str(_ORG_ID)}
+
+        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
+            accepted = await handler("log-sid", {}, {"token": _PAYLOAD_SECRET})
+
+        assert accepted is False
+        sio.enter_room.assert_not_awaited()
+        sio.save_session.assert_not_awaited()
+        terminal = [record for record in caplog.records if record.message in _TERMINAL_EVENTS]
+        assert [(record.message, record.levelno) for record in terminal] == [
+            ("socketio_connect_rejected", logging.ERROR)
+        ]
+        fields = {key: value for key, value in terminal[0].__dict__.items() if key not in _STANDARD_RECORD_FIELDS}
+        assert fields == {"sid": "log-sid", "auth_source": "ory", "reason": "database_error"}
+        _assert_no_secrets(caplog.records)
 
     @pytest.mark.asyncio
     async def test_rejected_gateway_token_is_not_logged_by_the_real_verifier(
