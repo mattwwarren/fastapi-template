@@ -411,6 +411,31 @@ async def test_a_role_change_before_identity_creation_names_the_carried_step(
     assert carried in str(refused.value)
 
 
+async def test_a_role_change_during_deactivation_lists_dispatchable_steps(
+    operator: Operator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subject_id = await operator.active_subject()
+    change_state = kratos_admin.set_identity_state
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def held(selected: Settings, identity_id: UUID, value: str) -> None:
+        reached.set()
+        await release.wait()
+        await change_state(selected, identity_id, value)
+
+    monkeypatch.setattr(kratos_admin, "set_identity_state", held)
+    running = asyncio.create_task(operator.run("deactivate", subject_id))
+    await asyncio.wait_for(reached.wait(), timeout=10)
+    await operator.run("grant-role", subject_id, "auditor")
+    release.set()
+
+    listed = (await running)["not_run_intent_ids"].split(",")
+
+    assert sorted(listed) == sorted(await _pending_ids(operator, subject_id))
+    for intent_id in listed:
+        assert (await operator.run("retry", intent_id))["status"] == "completed"
+
+
 async def test_unresolved_creation_is_not_replayed_or_reinvited(operator: Operator) -> None:
     async with operator.maker() as session, session.begin():
         subject, intent = await gateway_provisioning.invite_subject(session, "lost@example.com")
@@ -1204,7 +1229,8 @@ async def test_a_reactivation_during_deactivation_reports_the_corrections(
     intents = {str(intent.id): intent for intent in await operator.intents(subject_id)}
     assert result["status"] == "uncertain"
     assert intents[result["corrective_intent_ids"]].intended_remote_state == "active"
-    assert intents[result["not_run_intent_ids"]].step == "revoke_sessions"
+    # The queued revocation was superseded, so only the correction is left to run.
+    assert result["not_run_intent_ids"] == result["corrective_intent_ids"]
 
 
 @pytest.mark.parametrize(

@@ -154,6 +154,12 @@ async def _session_mutation(args: argparse.Namespace, maker: async_sessionmaker[
         raise GatewayOperationRejected(msg)
 
 
+async def _pending_intents(maker: async_sessionmaker[AsyncSession], subject_id: UUID) -> str:
+    """List what is still dispatchable; a role change replaces the intents a command queued."""
+    pending = await gateway_provisioning.pending_intent_ids(maker, subject_id)
+    return ",".join(str(item) for item in pending)
+
+
 async def _dispatch_all(
     maker: async_sessionmaker[AsyncSession],
     intents: list[GatewayRemoteIntent],
@@ -163,19 +169,18 @@ async def _dispatch_all(
     if len(intent_ids) != len(intents):
         msg = "remote intent identifier was not assigned"
         raise GatewayOperationRejected(msg)
-    for position, intent_id in enumerate(intent_ids, start=1):
+    for intent_id in intent_ids:
         try:
             result = await gateway_provisioning.dispatch_intent(maker, settings, intent_id)
         except GatewayOperationRejected as error:
-            pending = await gateway_provisioning.pending_intent_ids(maker, intents[0].subject_id)
-            if not pending:
+            not_run = await _pending_intents(maker, intents[0].subject_id)
+            if not not_run:
                 raise
-            listed = ",".join(str(item) for item in pending)
-            msg = f"{error}; intents still pending, retry in this order: {listed}"
+            msg = f"{error}; intents still pending, retry in this order: {not_run}"
             raise type(error)(msg) from error
         if result["status"] != "completed":
             # Later steps may already be superseded; report this answer, not their refusal.
-            not_run = ",".join(str(item) for item in intent_ids[position:])
+            not_run = await _pending_intents(maker, intents[0].subject_id)
             return {**result, "not_run_intent_ids": not_run} if not_run else result
     return result
 
