@@ -453,12 +453,15 @@ Gateway header trust is disabled by default with
 `TRUST_GATEWAY_IDENTITY_HEADERS=false`. Enabling it is safe only when the
 application is reachable through a private gateway that replaces caller
 `X-User-ID` and `X-Email` values. Ordinary generated apps must remain off unless
-their own ingress enforces that boundary.
+their own ingress enforces that boundary; the setting cannot verify network
+topology, and provider or Oathkeeper JWT settings do not enable it.
 
 Gateway authentication establishes identity only. The selected organization
 remains a caller choice and is checked against the mapped application user
-before the request reaches the API. `GET /users` and `GET /users/{id}` are not
-scoped to the caller or the selected organization. Roll out the private
+before the request reaches the API. `GET /users` and `GET /users/{id}` scope
+their own queries: they expose only the caller, plus the members of the selected
+organization when there is one, and return 404 for a hidden user. This does not
+depend on `ENFORCE_TENANT_ISOLATION` or tenant middleware. Roll out the private
 sanitizing gateway before enabling app trust. For rollback, disable
 `TRUST_GATEWAY_IDENTITY_HEADERS` before reverting the gateway rules.
 

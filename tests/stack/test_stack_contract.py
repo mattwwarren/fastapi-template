@@ -44,6 +44,7 @@ GATEWAY_ISSUER = "https://stack-gateway.test/"
 GATEWAY_AUDIENCE = "fastapi-template-stack-contract"
 GATEWAY_SUBJECT_A = "e212f2da-2d8c-49c5-a856-0e008fed94c1"
 HTTP_OK = 200
+HTTP_UNAUTHORIZED = 401
 SOCKET_ORIGIN_REJECTED = 400
 EVENT_NAMES = (
     "task_status_changed",
@@ -650,6 +651,29 @@ def _assert_gateway_discards_caller_identity_headers() -> None:
     assert response.json() == {"x_user_id": GATEWAY_SUBJECT_A, "x_email": "stack-user-a@example.com"}
 
 
+def _assert_gateway_rejects_unauthenticated_identity_headers() -> None:
+    headers = [
+        ("x-uSeR-iD", GATEWAY_SUBJECT_A),
+        ("x-eMaIl", "stack-user-a@example.com"),
+    ]
+    forwarded = httpx.get(
+        f"http://127.0.0.1:{GATEWAY_PORT}/__stack/identity-headers",
+        headers=headers,
+        timeout=20,
+        follow_redirects=False,
+    )
+    assert forwarded.status_code == HTTP_OK
+    assert forwarded.json() == {"x_user_id": None, "x_email": None}
+
+    response = httpx.get(
+        f"http://127.0.0.1:{GATEWAY_PORT}/users",
+        headers=headers,
+        timeout=20,
+        follow_redirects=False,
+    )
+    assert response.status_code == HTTP_UNAUTHORIZED, "Gateway trusted identity headers without a session"
+
+
 def _run_browser_contract(projects: StackProjects, vite_process: subprocess.Popen[bytes], redis_url: str) -> None:
     _wait_for_url(f"http://127.0.0.1:{VITE_PORT}/stack-contract.html", vite_process)
     browser_env = _project_env(
@@ -710,6 +734,7 @@ def _run_live_stack(projects: StackProjects, service_env: dict[str, str], redis_
         _wait_for_url(f"http://127.0.0.1:{API_PORT}/healthz", gateway_process)
         _wait_for_url(f"http://127.0.0.1:{GATEWAY_PORT}/.well-known/jwks.json", gateway_process)
         _assert_live_openapi(projects.spec)
+        _assert_gateway_rejects_unauthenticated_identity_headers()
         _assert_gateway_discards_caller_identity_headers()
         _assert_cors_and_socket_origins(projects.api)
         vite_process = subprocess.Popen(

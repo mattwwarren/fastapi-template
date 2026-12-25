@@ -269,6 +269,7 @@ def _assert_profile_dotenv_sections(destination: Path, profile: str) -> None:
     """Check that no section header outlives the settings under it."""
     dotenv = (destination / "dotenv.example").read_text(encoding="utf-8")
     assert ("# Authentication (JWT)" in dotenv) is (profile in INTEGRATION_PROFILES)
+    assert ("TRUST_GATEWAY_IDENTITY_HEADERS=false" in dotenv) is (profile in INTEGRATION_PROFILES)
     assert ("# File Uploads" in dotenv) is (profile in DEMO_PROFILES)
     assert ("# Tenant Isolation" in dotenv) is (profile in DEMO_PROFILES)
 
@@ -335,6 +336,7 @@ def _assert_profile_architecture(destination: Path, profile: str) -> None:
         "CurrentUserFromHeaders",
         "core/auth.py",
         "core/http_client.py",
+        "TRUST_GATEWAY_IDENTITY_HEADERS",
         "realtime_schemas",
         "realtime/",
         "Socket.IO",
@@ -363,6 +365,28 @@ def _assert_profile_readme_claims(destination: Path, profile: str) -> None:
     readme = " ".join((destination / "README.md").read_text(encoding="utf-8").split())
     assert ("multi-tenant isolation" in readme) is (profile in INTEGRATION_PROFILES)
     assert ("Authentication is intentionally excluded" in readme) is (profile not in INTEGRATION_PROFILES)
+    assert ("TRUST_GATEWAY_IDENTITY_HEADERS" in readme) is (profile in INTEGRATION_PROFILES)
+
+
+def _assert_gateway_identity_header_guidance(destination: Path, profile: str) -> None:
+    """Check gateway header trust guidance renders only in integration profiles."""
+    integration = profile in INTEGRATION_PROFILES
+    for relative_path in (
+        "README.md",
+        "ARCHITECTURE.md",
+        "docs/copier_auth_configuration.md",
+        "docs/howto_add_feature.rst",
+        "docs/configuration.rst",
+        "docs/TENANT_ISOLATION.md",
+    ):
+        path = destination / relative_path
+        if not path.exists():
+            assert not integration, relative_path
+            continue
+        contents = path.read_text(encoding="utf-8")
+        normalized = " ".join(contents.split()).lower()
+        assert ("trust_gateway_identity_headers" in normalized) is integration, relative_path
+        assert ("cannot verify network topology" in normalized) is integration, relative_path
 
 
 def _assert_profile_guide_metrics(destination: Path, profile: str) -> None:
@@ -424,6 +448,7 @@ def _assert_profile_runtime_source(package: Path, profile: str) -> None:
     assert ("storage_provider:" in config_source) is (profile in DEMO_PROFILES)
     assert ("auth_provider_type:" in config_source) is (profile in DEMO_PROFILES)
     assert ("jwt_algorithm:" in config_source) is (profile in INTEGRATION_PROFILES)
+    assert ("trust_gateway_identity_headers:" in config_source) is (profile in INTEGRATION_PROFILES)
     assert ("oathkeeper_jwks_url:" in config_source) is (profile in DEMO_PROFILES)
     assert ("public_single_tenant:" in config_source) is (profile == "standalone")
 
@@ -595,6 +620,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_architecture(destination, profile)
     _assert_profile_readme_endpoints(destination, profile)
     _assert_profile_readme_claims(destination, profile)
+    _assert_gateway_identity_header_guidance(destination, profile)
     _assert_profile_guide_metrics(destination, profile)
     _assert_profile_guide_imports(destination, profile)
     _assert_profile_summary(result, profile)

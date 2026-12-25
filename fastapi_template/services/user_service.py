@@ -14,9 +14,9 @@ Metrics Usage Examples:
 import time
 from uuid import UUID
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import col
+from sqlmodel import col, select
+from sqlmodel.sql.expression import SelectOfScalar
 
 from fastapi_template.core.config import settings
 from fastapi_template.core.metrics import (
@@ -25,10 +25,29 @@ from fastapi_template.core.metrics import (
 )
 from fastapi_template.models.membership import Membership
 from fastapi_template.models.organization import Organization
+from fastapi_template.models.shared import CurrentUser
 from fastapi_template.models.user import User, UserCreate, UserUpdate
+from fastapi_template.services.membership_service import user_org_ids_stmt
 
 
-async def get_user(session: AsyncSession, user_id: UUID) -> User | None:
+def visible_users_stmt(viewer: CurrentUser) -> SelectOfScalar[User]:
+    """Build a user query scoped to the caller and selected organization."""
+    statement = select(User)
+    if viewer.organization_id is None:
+        return statement.where(col(User.id) == viewer.id)
+
+    return statement.join(Membership, col(Membership.user_id) == col(User.id)).where(
+        col(Membership.organization_id) == viewer.organization_id,
+        col(Membership.organization_id).in_(user_org_ids_stmt(viewer.id)),
+    )
+
+
+async def get_user(
+    session: AsyncSession,
+    user_id: UUID,
+    *,
+    viewer: CurrentUser | None = None,
+) -> User | None:
     """Fetch a single user by ID.
 
     Demonstrates histogram metric usage for tracking database query duration.
@@ -39,7 +58,10 @@ async def get_user(session: AsyncSession, user_id: UUID) -> User | None:
     """
     # Record timing for database query using histogram
     start = time.perf_counter()
-    result = await session.execute(select(User).where(col(User.id) == user_id))
+    statement = select(User).where(col(User.id) == user_id)
+    if viewer is not None:
+        statement = visible_users_stmt(viewer).where(col(User.id) == user_id)
+    result = await session.execute(statement)
     duration = time.perf_counter() - start
 
     # Observe duration in histogram with query_type label
@@ -115,10 +137,15 @@ async def list_organizations_for_user(session: AsyncSession, user_id: UUID) -> l
     return list(result.scalars().all())
 
 
-async def list_organizations_for_users(session: AsyncSession, user_ids: list[UUID]) -> dict[UUID, list[Organization]]:
+async def list_organizations_for_users(
+    session: AsyncSession,
+    user_ids: list[UUID],
+    *,
+    organization_id: UUID | None = None,
+) -> dict[UUID, list[Organization]]:
     if not user_ids:
         return {}
-    result = await session.execute(
+    statement = (
         select(col(Membership.user_id), Organization)
         .join(
             Membership,
@@ -126,6 +153,9 @@ async def list_organizations_for_users(session: AsyncSession, user_ids: list[UUI
         )
         .where(col(Membership.user_id).in_(user_ids))
     )
+    if organization_id is not None:
+        statement = statement.where(col(Membership.organization_id) == organization_id)
+    result = await session.execute(statement)
     mapping: dict[UUID, list[Organization]] = {user_id: [] for user_id in user_ids}
     for user_id, organization in result.all():
         if user_id in mapping:

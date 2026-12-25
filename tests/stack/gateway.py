@@ -226,6 +226,7 @@ class GatewayProxy:
         self.client: ClientSession | None = None
         self.app = web.Application()
         self.app.router.add_get("/.well-known/jwks.json", self._jwks_response)
+        self.app.router.add_get("/__stack/identity-headers", self._identity_headers_probe)
         self.app.router.add_route("*", "/{tail:.*}", self._proxy)
 
     async def start(self) -> None:
@@ -238,6 +239,17 @@ class GatewayProxy:
     async def _jwks_response(self, request: web.Request) -> web.Response:
         del request
         return web.json_response(self.jwks)
+
+    async def _identity_headers_probe(self, request: web.Request) -> web.Response:
+        """Expose only sanitized identity headers to the stack contract test."""
+        headers = self._upstream_headers(request, include_http_identity=True)
+        normalized = {name.lower(): value for name, value in headers.items()}
+        return web.json_response(
+            {
+                "x_user_id": normalized.get("x-user-id"),
+                "x_email": normalized.get("x-email"),
+            }
+        )
 
     def _credential(self, request: web.Request) -> GatewayCredential | None:
         session = request.cookies.get(SESSION_COOKIE)
