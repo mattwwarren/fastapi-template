@@ -588,6 +588,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_socketio_mentions(destination, profile)
     _assert_deployment_settings(destination, profile)
     _assert_testing_guide(destination, profile)
+    _assert_services_references(destination, profile)
 
     rendered_docs = (
         "TESTING_GUIDE.md",
@@ -657,6 +658,20 @@ def _assert_testing_guide(destination: Path, profile: str) -> None:
         ("test_read_organization", profile in DEMO_PROFILES),
     ):
         assert (term in guide) is expected, f"{where}: {term}"
+
+
+def _assert_services_references(destination: Path, profile: str) -> None:
+    """Check that only profiles shipping services are pointed at them."""
+    for name in (
+        "README.md",
+        "ARCHITECTURE.md",
+        "AGENTS.md",
+        "docs/architecture.rst",
+        "docs/conventions.rst",
+        "docs/howto_add_feature.rst",
+    ):
+        found = re.search(r"(?<![\w-])services/", (destination / name).read_text(encoding="utf-8"))
+        assert bool(found) is (profile in DEMO_PROFILES), f"{profile}: {name}: services/"
 
 
 def _package_names(package: Path) -> set[str]:

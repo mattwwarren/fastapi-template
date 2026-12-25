@@ -48,9 +48,11 @@ Middleware stack (logging → rate limit → [auth] → [tenant] → CORS)
 api/          routers — HTTP concerns only: routing, status codes,
     │         serialization, pagination, transaction ownership
     ▼
+# COPIER:PROFILE-DEMO-BEGIN
 services/     business logic and data access helpers — flush, never commit
     │
     ▼
+# COPIER:PROFILE-DEMO-END
 models/       SQLModel tables + Pydantic schemas (Create/Read/Update)
     │
     ▼

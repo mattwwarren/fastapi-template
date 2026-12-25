@@ -472,10 +472,17 @@ uv run pre-commit run --all-files
 ## Project layout
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full directory map, layering
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 rules, and design invariants. Quick orientation: routers in
 `fastapi_template/api/`, business logic in `fastapi_template/services/`,
 SQLModel models in `fastapi_template/models/`, engine/session + Alembic
 registry in `fastapi_template/db/`.
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+rules, and design invariants. Quick orientation: routers in
+`fastapi_template/api/`, SQLModel models in `fastapi_template/models/`,
+engine/session + Alembic registry in `fastapi_template/db/`.
+<!-- COPIER:PROFILE-MINIMAL-END -->
 
 ## Documentation (Sphinx)
 
@@ -514,7 +521,12 @@ Key docs live in `docs/`:
 1. Create the SQLModel table + schemas in `fastapi_template/models/`.
 2. Import the model in `fastapi_template/db/base.py` so Alembic sees it.
 3. Generate a migration via `alembic revision --autogenerate`.
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 4. Add service helpers in `fastapi_template/services/`.
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+4. Keep business logic in its own modules.
+<!-- COPIER:PROFILE-MINIMAL-END -->
 5. Add endpoints in `fastapi_template/api/`.
 6. Add tests under `fastapi_template/tests/`.
 
