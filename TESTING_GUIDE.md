@@ -62,25 +62,25 @@ Each module has test classes organizing related tests:
 **test_users.py:**
 - `TestUserCRUD`: CRUD operations (create, read, update, delete)
 - `TestUserOrganizationRelationship`: Relationship expansion, N+1 prevention
-- `TestActivityLogging`: Audit trail recording
-- `TestValidation`: Input validation (email format, length limits)
+- `TestUserValidation`: Input validation (email format, length limits)
+- `TestUserErrorHandling`: Error responses
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 **test_organizations.py:**
 - `TestOrganizationCRUD`: Create, read, update, delete
 - `TestOrganizationUserRelationship`: Related users expansion
-- `TestActivityLogging`: Audit trail
+- `TestOrganizationValidation`: Input validation
 
 **test_memberships.py:**
 - `TestMembershipCRUD`: Create, read, delete
 - `TestMembershipConstraints`: Uniqueness, foreign key validation
-- `TestCascadeDelete`: Deleting users/orgs cascades to memberships
+- `TestMembershipCascadeDelete`: Deleting users/orgs cascades to memberships
 
 **test_documents.py:**
 - `TestDocumentUpload`: File upload with size validation
 - `TestDocumentDownload`: File download and streaming
-- `TestValidation`: Filename, content-type requirements
+- `TestDocumentValidation`: Filename, content-type requirements
 
 <!-- COPIER:PROFILE-DEMO-END -->
 **test_health.py:**

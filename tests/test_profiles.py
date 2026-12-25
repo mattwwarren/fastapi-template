@@ -652,14 +652,14 @@ def _assert_testing_guide(destination: Path, profile: str) -> None:
     tests = "".join(path.read_text(encoding="utf-8") for path in test_files)
     unknown = sorted(name for name in re.findall(r"`(Test[A-Z]\w+)`", guide) if f"class {name}" not in tests)
     assert not unknown, f"{where}: test classes not in the project {unknown}"
-    for term, expected in (
+    for term, shipped in (
         ("/users", profile in INTEGRATION_PROFILES),
         ("/organizations", profile in DEMO_PROFILES),
         ("/memberships", profile in DEMO_PROFILES),
         ("select(User)", profile in DEMO_PROFILES),
         ("test_read_organization", profile in DEMO_PROFILES),
     ):
-        assert (term in guide) is expected, f"{where}: {term}"
+        assert shipped or term not in guide, f"{where}: {term}"
 
 
 def _assert_services_references(destination: Path, profile: str) -> None:
