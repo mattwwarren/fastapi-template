@@ -92,10 +92,19 @@ for local development.
    .. COPIER:PROFILE-INTEGRATION-BEGIN
 
    - ``AUTH_PROVIDER_TYPE`` - Auth provider (``none``, ``ory``, ``auth0``, ``keycloak``, ``cognito``)
-   - ``AUTH_PROVIDER_URL`` - Auth provider base URL
+   - ``AUTH_PROVIDER_URL`` - Provider base URL or Keycloak realm URL
    - ``AUTH_PROVIDER_ISSUER`` - Expected JWT issuer
+   - ``AUTH_PROVIDER_AUDIENCE`` - Optional, case-sensitive expected audience for direct JWTs
    - ``JWT_ALGORITHM`` - JWT signing algorithm (default: ``RS256``)
-   - ``JWT_PUBLIC_KEY`` - Public key for JWT validation
+   - ``JWT_PUBLIC_KEY`` - Optional PEM key for local JWT validation; Cognito can use JWKS instead
+   - ``KEYCLOAK_CLIENT_ID`` - Confidential Keycloak client ID for introspection
+   - ``KEYCLOAK_CLIENT_SECRET`` - Secret-store value for Keycloak introspection
+
+   ``AUTH_PROVIDER_AUDIENCE`` applies to direct provider JWTs, not Oathkeeper
+   gateway tokens. When unset, JWTs without ``aud`` may validate and JWTs that
+   carry ``aud`` are rejected by PyJWT. When set, an expected audience requires
+   ``JWT_PUBLIC_KEY`` or Cognito JWKS; JWT rejection is final and cannot fall
+   through to provider introspection.
 
    .. COPIER:PROFILE-INTEGRATION-END
 
@@ -105,6 +114,18 @@ for local development.
 
    Configure all three Oathkeeper settings together. They enable gateway JWT
    verification.
+
+   ``OATHKEEPER_AUDIENCE`` is separate from ``AUTH_PROVIDER_AUDIENCE`` and
+   applies only to gateway-signed tokens.
+
+   .. COPIER:PROFILE-INTEGRATION-BEGIN
+
+   Keycloak can validate tokens locally with ``JWT_PUBLIC_KEY`` and no client
+   secret. Remote introspection requires both ``KEYCLOAK_CLIENT_ID`` and
+   ``KEYCLOAK_CLIENT_SECRET`` and an HTTPS ``AUTH_PROVIDER_URL``. Keep the
+   client secret in the deployment secret store.
+
+   .. COPIER:PROFILE-INTEGRATION-END
 
    .. COPIER:PROFILE-INTEGRATION-BEGIN
 

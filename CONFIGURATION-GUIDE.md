@@ -20,6 +20,13 @@ Rows for features outside the selected profile do not apply.
 | `STRUCTURED_LOGGING` | bool | true | ❌ | Include request context in logs |
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 | `AUTH_PROVIDER_TYPE` | str | none | ❌ | Auth provider (none, ory, auth0, keycloak, cognito) |
+| `AUTH_PROVIDER_URL` | str | (none) | ❌ | Provider URL or Keycloak realm URL |
+| `AUTH_PROVIDER_ISSUER` | str | (none) | ❌ | Expected JWT issuer |
+| `AUTH_PROVIDER_AUDIENCE` | str | (none) | ❌ | Optional expected audience for direct JWTs |
+| `JWT_ALGORITHM` | str | RS256 | ❌ | Direct JWT signing algorithm |
+| `JWT_PUBLIC_KEY` | str | (none) | ❌ | PEM public key for local JWT verification |
+| `KEYCLOAK_CLIENT_ID` | str | (none) | ❌ | Confidential client ID for Keycloak introspection |
+| `KEYCLOAK_CLIENT_SECRET` | SecretStr | (none) | ❌ | Secret-store value for Keycloak introspection |
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `ENFORCE_TENANT_ISOLATION` | bool | true (generated public mode: false) | ❌ | Enable tenant isolation |
@@ -54,6 +61,13 @@ Rows for features outside the selected profile do not apply.
 ## Authentication Configuration
 
 Choose one authentication provider or disable authentication for local development.
+
+`AUTH_PROVIDER_AUDIENCE` is optional and applies only to direct provider JWTs.
+When unset, JWTs without `aud` can validate and JWTs with `aud` are rejected by
+PyJWT because no expected audience was supplied. When set, verification needs
+`JWT_PUBLIC_KEY` or Cognito JWKS; a rejected JWT does not fall through to
+provider introspection. `OATHKEEPER_AUDIENCE` configures the separate gateway
+JWT verifier.
 
 ### Enabling the authentication middleware
 
@@ -106,9 +120,9 @@ Ory is an open-source identity and access management platform, perfect for multi
 ```bash
 # .env
 AUTH_PROVIDER_TYPE=ory
-ORY_TENANT=your-tenant-slug
-ORY_JWKS_URL=https://your-tenant.ory.sh/.well-known/jwks.json
-ORY_INTROSPECTION_URL=https://your-tenant.ory.sh/admin/oauth2/introspect  # Optional
+AUTH_PROVIDER_URL=https://your-tenant.ory.sh
+AUTH_PROVIDER_ISSUER=https://your-tenant.ory.sh/
+JWT_PUBLIC_KEY=<PEM public key for local JWT verification>
 ```
 
 **Enable middleware** in `fastapi_template/main.py` by uncommenting the
@@ -145,9 +159,10 @@ Auth0 is a cloud-based identity provider with easy setup and rich features.
 ```bash
 # .env
 AUTH_PROVIDER_TYPE=auth0
-AUTH0_DOMAIN=your-domain.auth0.com
-AUTH0_JWKS_URL=https://your-domain.auth0.com/.well-known/jwks.json
-AUTH0_AUDIENCE=your-api-identifier  # Optional: if using audience claims
+AUTH_PROVIDER_URL=https://your-domain.auth0.com
+AUTH_PROVIDER_ISSUER=https://your-domain.auth0.com/
+AUTH_PROVIDER_AUDIENCE=your-api-identifier
+JWT_PUBLIC_KEY=<inject PEM public key from your provider>
 ```
 
 **Enable middleware** in `fastapi_template/main.py` by uncommenting the
@@ -190,8 +205,12 @@ Keycloak is an open-source identity provider suitable for self-hosted deployment
 ```bash
 # .env
 AUTH_PROVIDER_TYPE=keycloak
-KEYCLOAK_REALM_URL=https://keycloak.example.com/realms/myrealm
-KEYCLOAK_JWKS_URL=https://keycloak.example.com/realms/myrealm/protocol/openid-connect/certs
+AUTH_PROVIDER_URL=https://keycloak.example.com/realms/myrealm
+AUTH_PROVIDER_ISSUER=https://keycloak.example.com/realms/myrealm
+KEYCLOAK_CLIENT_ID=api-client
+KEYCLOAK_CLIENT_SECRET=<inject from secret manager>
+# Optional PEM key: use it for local JWT validation. Without it, introspection requires the client pair.
+JWT_PUBLIC_KEY=<PEM public key, or omit for authenticated introspection>
 ```
 
 **Enable middleware** in `fastapi_template/main.py` by uncommenting the
@@ -228,9 +247,10 @@ AWS Cognito is managed by Amazon, ideal if you're already in AWS ecosystem.
 ```bash
 # .env
 AUTH_PROVIDER_TYPE=cognito
-COGNITO_REGION=us-east-1
-COGNITO_USER_POOL_ID=us-east-1_xxxxxxxxx  # From AWS Console
-COGNITO_JWKS_URL=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_xxxxxxxxx/.well-known/jwks.json
+AUTH_PROVIDER_URL=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_xxxxxxxxx
+AUTH_PROVIDER_ISSUER=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_xxxxxxxxx
+AUTH_PROVIDER_AUDIENCE=<Cognito app client ID>
+# JWT_PUBLIC_KEY is optional; Cognito JWKS is fetched from AUTH_PROVIDER_URL when omitted.
 ```
 
 **Enable middleware** in `fastapi_template/main.py` by uncommenting the
@@ -686,8 +706,10 @@ DEBUG=false
 DATABASE_URL=postgresql+psycopg://user:password@prod-db.example.com:5432/app_prod
 ENVIRONMENT=production
 AUTH_PROVIDER_TYPE=auth0
-AUTH0_DOMAIN=your-domain.auth0.com
-AUTH0_JWKS_URL=https://your-domain.auth0.com/.well-known/jwks.json
+AUTH_PROVIDER_URL=https://your-domain.auth0.com
+AUTH_PROVIDER_ISSUER=https://your-domain.auth0.com/
+AUTH_PROVIDER_AUDIENCE=your-api-identifier
+JWT_PUBLIC_KEY=<inject PEM public key from provider>
 ENFORCE_TENANT_ISOLATION=true
 STORAGE_PROVIDER=s3
 STORAGE_AWS_BUCKET=app-uploads-prod
@@ -707,8 +729,9 @@ DEBUG=false
 DATABASE_URL=postgresql+psycopg://...
 ENVIRONMENT=production
 AUTH_PROVIDER_TYPE=ory
-ORY_TENANT=your-tenant
-ORY_JWKS_URL=https://your-tenant.ory.sh/.well-known/jwks.json
+AUTH_PROVIDER_URL=https://your-tenant.ory.sh
+AUTH_PROVIDER_ISSUER=https://your-tenant.ory.sh/
+JWT_PUBLIC_KEY=<inject PEM public key from provider>
 ENFORCE_TENANT_ISOLATION=true  # CRITICAL for SaaS
 STORAGE_PROVIDER=s3
 STORAGE_AWS_BUCKET=saas-uploads

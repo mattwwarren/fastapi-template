@@ -100,7 +100,7 @@ ENFORCE_TENANT_ISOLATION=true
 # COPIER:PROFILE-INTEGRATION-BEGIN
 # =============================================================================
 # Authentication (JWT)
-# Choose one provider and configure its settings below
+# Choose one provider and configure its common settings below
 # Options: none, ory, auth0, keycloak, cognito
 # =============================================================================
 AUTH_PROVIDER_TYPE=none
@@ -112,8 +112,13 @@ TRUST_GATEWAY_IDENTITY_HEADERS=false
 # --- Common Auth Settings (required when AUTH_PROVIDER_TYPE != none) ---
 # AUTH_PROVIDER_URL=https://your-auth-provider.com
 # AUTH_PROVIDER_ISSUER=https://your-auth-provider.com/
+# AUTH_PROVIDER_AUDIENCE=your-api-client-id
 # JWT_ALGORITHM=RS256
 # JWT_PUBLIC_KEY=-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA...\n-----END PUBLIC KEY-----
+# AUTH_PROVIDER_AUDIENCE is optional and case-sensitive. It applies to direct
+# JWT verification. With it unset, JWTs without aud can validate; JWTs carrying
+# aud are rejected by PyJWT because no expected audience was supplied.
+# OATHKEEPER_AUDIENCE is separate and applies only to gateway-signed JWTs.
 
 # Socket.IO also requires auth: { org_id }; membership is checked in Postgres.
 # Direct non-browser clients can continue using auth.token.
@@ -136,15 +141,20 @@ TRUST_GATEWAY_IDENTITY_HEADERS=false
 # AUTH_PROVIDER_TYPE=keycloak
 # AUTH_PROVIDER_URL=https://keycloak.example.com/realms/your-realm
 # AUTH_PROVIDER_ISSUER=https://keycloak.example.com/realms/your-realm
+# KEYCLOAK_CLIENT_ID=api-client
+# KEYCLOAK_CLIENT_SECRET=<inject from secret manager>
 # JWT_ALGORITHM=RS256
-# JWT_PUBLIC_KEY=<fetch from /protocol/openid-connect/certs>
+# JWT_PUBLIC_KEY=<optional PEM public key for local validation>
+# Use JWT_PUBLIC_KEY without client credentials for local-only validation.
+# Remote introspection requires both client credentials and HTTPS.
 
 # --- AWS Cognito Configuration ---
 # AUTH_PROVIDER_TYPE=cognito
 # AUTH_PROVIDER_URL=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX
 # AUTH_PROVIDER_ISSUER=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX
+# AUTH_PROVIDER_AUDIENCE=<Cognito app client ID>
 # JWT_ALGORITHM=RS256
-# JWT_PUBLIC_KEY=<fetch from /.well-known/jwks.json>
+# JWT_PUBLIC_KEY=<optional PEM public key; otherwise Cognito JWKS is used>
 # COPIER:PROFILE-INTEGRATION-END
 
 # =============================================================================

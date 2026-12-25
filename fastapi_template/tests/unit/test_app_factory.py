@@ -36,7 +36,7 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from fastapi_pagination import Page
 from httpx import ASGITransport, AsyncClient
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from slowapi.errors import RateLimitExceeded
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
@@ -315,8 +315,11 @@ async def test_lifespan_passes_the_app_settings_to_socketio(
 
 # COPIER:PROFILE-INTEGRATION-END
 # COPIER:PROFILE-INTEGRATION-BEGIN
-def _identity_claims(issuer: str) -> dict[str, str]:
-    return {"sub": str(uuid4()), "email": "probe@example.com", "iss": issuer}
+def _identity_claims(issuer: str, audience: str | None = None) -> dict[str, str]:
+    claims = {"sub": str(uuid4()), "email": "probe@example.com", "iss": issuer}
+    if audience is not None:
+        claims["aud"] = audience
+    return claims
 
 
 # COPIER:PROFILE-INTEGRATION-END
@@ -367,6 +370,9 @@ def _trust_globally(monkeypatch: pytest.MonkeyPatch, **overrides: object) -> Non
         "auth_provider_type": "ory",
         "auth_provider_url": None,
         "auth_provider_issuer": GLOBAL_ISSUER,
+        "auth_provider_audience": None,
+        "keycloak_client_id": None,
+        "keycloak_client_secret": None,
         "jwt_public_key": None,
         "oathkeeper_jwks_url": None,
         "oathkeeper_issuer": None,
@@ -385,23 +391,30 @@ async def test_auth_middleware_verifies_local_tokens_with_injected_key_and_issue
 ) -> None:
     global_key, global_public_key = rsa_key_pair_factory()
     injected_key, injected_public_key = rsa_key_pair_factory()
-    _trust_globally(monkeypatch, jwt_public_key=global_public_key)
+    _trust_globally(
+        monkeypatch,
+        auth_provider_audience="global-audience",
+        jwt_public_key=global_public_key,
+    )
     application = _authenticated_app(
         test_settings_factory(
             auth_provider_type="ory",
             auth_provider_issuer=INJECTED_ISSUER,
+            auth_provider_audience="injected-audience",
             jwt_public_key=injected_public_key,
         )
     )
 
     statuses = await _probe_statuses(
         application,
-        jwt.encode(_identity_claims(GLOBAL_ISSUER), global_key, algorithm="RS256"),
-        jwt.encode(_identity_claims(GLOBAL_ISSUER), injected_key, algorithm="RS256"),
+        jwt.encode(_identity_claims(GLOBAL_ISSUER, "global-audience"), global_key, algorithm="RS256"),
+        jwt.encode(_identity_claims(GLOBAL_ISSUER, "injected-audience"), injected_key, algorithm="RS256"),
+        jwt.encode(_identity_claims(INJECTED_ISSUER, "injected-audience"), injected_key, algorithm="RS256"),
         jwt.encode(_identity_claims(INJECTED_ISSUER), injected_key, algorithm="RS256"),
+        jwt.encode(_identity_claims(INJECTED_ISSUER, "wrong-audience"), injected_key, algorithm="RS256"),
     )
 
-    assert statuses == [401, 401, 200]
+    assert statuses == [401, 401, 200, 401, 401]
 
 
 @pytest.mark.asyncio
@@ -423,8 +436,15 @@ async def test_auth_middleware_calls_only_the_injected_provider(
         response.json.return_value = {"active": accepted, **_identity_claims(INJECTED_ISSUER)}
         return response
 
-    async def post(url: str, *, data: dict[str, str], headers: dict[str, str]) -> MagicMock:
+    async def post(
+        url: str,
+        *,
+        data: dict[str, str],
+        headers: dict[str, str],
+        auth: object | None = None,
+    ) -> MagicMock:
         del headers
+        assert (auth is not None) is (provider == "keycloak")
         return answer(url, data["token"])
 
     async def get(url: str, *, headers: dict[str, str]) -> MagicMock:
@@ -434,11 +454,18 @@ async def test_auth_middleware_calls_only_the_injected_provider(
     provider_client.post = AsyncMock(side_effect=post)
     provider_client.get = AsyncMock(side_effect=get)
     _trust_globally(monkeypatch, auth_provider_type=provider, auth_provider_url=global_url)
+    provider_credentials: dict[str, object] = {}
+    if provider == "keycloak":
+        provider_credentials = {
+            "keycloak_client_id": "injected-client",
+            "keycloak_client_secret": SecretStr("injected-secret"),
+        }
     application = _authenticated_app(
         test_settings_factory(
             auth_provider_type=provider,
             auth_provider_url=injected_url,
             auth_provider_issuer=INJECTED_ISSUER,
+            **provider_credentials,
         )
     )
 
@@ -457,12 +484,18 @@ async def test_auth_middleware_checks_cognito_tokens_against_injected_issuer(
 ) -> None:
     signer = gateway_signer_unconfigured
     provider_url = "https://cognito.test/pool"
-    _trust_globally(monkeypatch, auth_provider_type="cognito", auth_provider_url=provider_url)
+    _trust_globally(
+        monkeypatch,
+        auth_provider_type="cognito",
+        auth_provider_url=provider_url,
+        auth_provider_audience="global-audience",
+    )
     application = _authenticated_app(
         test_settings_factory(
             auth_provider_type="cognito",
             auth_provider_url=provider_url,
-            auth_provider_issuer=INJECTED_ISSUER,
+            auth_provider_issuer=signer.issuer,
+            auth_provider_audience=signer.audience,
         )
     )
     jwks_client = mock_http_client_factory(get_response=signer.public_jwks)
@@ -470,11 +503,14 @@ async def test_auth_middleware_checks_cognito_tokens_against_injected_issuer(
     with patch("fastapi_template.core.auth.http_client", return_value=jwks_client):
         statuses = await _probe_statuses(
             application,
-            signer.sign(claims=_identity_claims(GLOBAL_ISSUER), excluded_claims={"aud"}),
-            signer.sign(claims=_identity_claims(INJECTED_ISSUER), excluded_claims={"aud"}),
+            signer.sign(claims=_identity_claims(GLOBAL_ISSUER)),
+            signer.sign(claims=_identity_claims(signer.issuer)),
+            signer.sign(claims=_identity_claims(signer.issuer), excluded_claims={"aud"}),
+            signer.sign(claims={**_identity_claims(signer.issuer), "aud": "wrong-audience"}),
         )
 
-    assert statuses == [401, 200]
+    assert statuses == [401, 200, 401, 401]
+    jwks_client.get.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     # COPIER:PROFILE-INTEGRATION-BEGIN
+    SecretStr,
     field_validator,
     # COPIER:PROFILE-INTEGRATION-END
 )
@@ -139,6 +140,21 @@ class Settings(
         default=None,
         alias="AUTH_PROVIDER_ISSUER",
         description="Expected token issuer (iss claim) for JWT validation",
+    )
+    auth_provider_audience: str | None = Field(
+        default=None,
+        alias="AUTH_PROVIDER_AUDIENCE",
+        description="Optional expected audience (aud claim) for direct provider JWT validation",
+    )
+    keycloak_client_id: str | None = Field(
+        default=None,
+        alias="KEYCLOAK_CLIENT_ID",
+        description="Confidential Keycloak client ID for token introspection",
+    )
+    keycloak_client_secret: SecretStr | None = Field(
+        default=None,
+        alias="KEYCLOAK_CLIENT_SECRET",
+        description="Confidential Keycloak client secret for token introspection",
     )
     trust_gateway_identity_headers: bool = Field(
         default=False,
@@ -408,6 +424,31 @@ class Settings(
         return parsed
 
     # COPIER:PROFILE-INTEGRATION-BEGIN
+    def _validate_auth_provider_audience(self, errors: list[str]) -> None:
+        """Require an available JWT verifier for configured provider audiences."""
+        if self.auth_provider_audience is not None:
+            if not self.auth_provider_audience.strip():
+                errors.append("AUTH_PROVIDER_AUDIENCE must not be blank")
+            elif not self.jwt_public_key and self.auth_provider_type != "cognito":
+                errors.append("AUTH_PROVIDER_AUDIENCE requires JWT_PUBLIC_KEY or AUTH_PROVIDER_TYPE=cognito")
+
+    def _validate_keycloak_config(self, errors: list[str]) -> None:
+        """Require a complete confidential client for Keycloak introspection."""
+        if self.auth_provider_type != "keycloak":
+            return
+
+        credentials_supplied = self.keycloak_client_id is not None or self.keycloak_client_secret is not None
+        client_id_valid = bool(self.keycloak_client_id and self.keycloak_client_id.strip())
+        client_secret_value = (
+            self.keycloak_client_secret.get_secret_value() if self.keycloak_client_secret is not None else None
+        )
+        client_secret_valid = bool(client_secret_value and client_secret_value.strip())
+        credentials_valid = client_id_valid and client_secret_valid
+        if (not self.jwt_public_key or credentials_supplied) and not credentials_valid:
+            errors.append("KEYCLOAK_CLIENT_ID and KEYCLOAK_CLIENT_SECRET are required together for introspection")
+        if credentials_valid and self.auth_provider_url and not self.auth_provider_url.lower().startswith("https://"):
+            errors.append("AUTH_PROVIDER_URL must use HTTPS when Keycloak client credentials are configured")
+
     def _validate_auth_config(self, errors: list[str], warnings: list[str]) -> None:
         """Validate authentication configuration."""
         if self.auth_provider_type == AUTH_PROVIDER_NONE:
@@ -417,6 +458,8 @@ class Settings(
             errors.append(f"AUTH_PROVIDER_URL required when AUTH_PROVIDER_TYPE={self.auth_provider_type}")
         if not self.auth_provider_issuer:
             errors.append(f"AUTH_PROVIDER_ISSUER required when AUTH_PROVIDER_TYPE={self.auth_provider_type}")
+        self._validate_auth_provider_audience(errors)
+        self._validate_keycloak_config(errors)
         # JWT_PUBLIC_KEY is recommended but not required (JWKS fallback exists)
         if not self.jwt_public_key and self.auth_provider_type != "cognito":
             warnings.append("JWT_PUBLIC_KEY not configured - will use remote validation (slower, more network calls)")

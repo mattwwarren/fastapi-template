@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs
 from uuid import uuid4
 
 import httpx
@@ -21,6 +23,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
+from pydantic import SecretStr
 
 from fastapi_template.core.auth import (
     AuthMiddleware,
@@ -47,7 +50,7 @@ from fastapi_template.core.config import Settings
 from fastapi_template.models.shared import CurrentUser
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
     from fastapi_template.tests.conftest import GatewayTokenSigner, MockHTTPClientFactory
 
@@ -77,6 +80,7 @@ class TestVerifyTokenLocal:
         """Should return None when auth provider is NONE."""
         with patch("fastapi_template.core.auth.settings") as mock_settings:
             mock_settings.auth_provider_type = AuthProviderType.NONE
+            mock_settings.auth_provider_audience = None
 
             result = await _verify_token_local("some-token")
             assert result is None
@@ -87,6 +91,7 @@ class TestVerifyTokenLocal:
         with patch("fastapi_template.core.auth.settings") as mock_settings:
             mock_settings.auth_provider_type = AuthProviderType.ORY
             mock_settings.jwt_public_key = None
+            mock_settings.auth_provider_audience = None
 
             result = await _verify_token_local("some-token")
             assert result is None
@@ -108,6 +113,7 @@ class TestVerifyTokenLocal:
             mock_settings.jwt_public_key = TEST_SECRET
             mock_settings.jwt_algorithm = "HS256"
             mock_settings.auth_provider_issuer = TEST_ISSUER
+            mock_settings.auth_provider_audience = None
 
             result = await _verify_token_local(expired_token)
             assert result is None
@@ -120,6 +126,7 @@ class TestVerifyTokenLocal:
             mock_settings.jwt_public_key = TEST_SECRET
             mock_settings.jwt_algorithm = "HS256"
             mock_settings.auth_provider_issuer = TEST_ISSUER
+            mock_settings.auth_provider_audience = None
 
             result = await _verify_token_local("not-a-valid-jwt")
             assert result is None
@@ -132,6 +139,7 @@ class TestVerifyTokenLocal:
             mock_settings.jwt_public_key = TEST_SECRET
             mock_settings.jwt_algorithm = "HS256"
             mock_settings.auth_provider_issuer = TEST_ISSUER
+            mock_settings.auth_provider_audience = None
 
             with patch("jwt.decode", side_effect=Exception("Unexpected error")):
                 result = await _verify_token_local("some-token")
@@ -154,10 +162,55 @@ class TestVerifyTokenLocal:
             mock_settings.jwt_public_key = TEST_SECRET
             mock_settings.jwt_algorithm = "HS256"
             mock_settings.auth_provider_issuer = TEST_ISSUER
+            mock_settings.auth_provider_audience = None
 
             result = await _verify_token_local(valid_token)
             assert result is not None
             assert result["sub"] == VALID_USER_ID
+            audience_token = jwt.encode({**valid_claims, "aud": "token-audience"}, TEST_SECRET, algorithm="HS256")
+            assert await _verify_token_local(audience_token) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("token_audience", "expected_valid"),
+        [
+            ("expected-audience", True),
+            (["another-audience", "expected-audience"], True),
+            ("Expected-audience", False),
+            ("wrong-audience", False),
+            (None, False),
+            (7, False),
+        ],
+    )
+    async def test_enforces_configured_audience(
+        self,
+        token_audience: object,
+        expected_valid: bool,
+        rsa_key_pair_factory: Callable[[], tuple[rsa.RSAPrivateKey, str]],
+    ) -> None:
+        """Accept exact string or array membership, and reject malformed or mismatched claims."""
+        private_key, public_key = rsa_key_pair_factory()
+        claims: dict[str, Any] = {
+            "sub": VALID_USER_ID,
+            "email": VALID_EMAIL,
+            "exp": FUTURE_EXP,
+            "iat": int(datetime.now(UTC).timestamp()),
+            "iss": TEST_ISSUER,
+        }
+        if token_audience is not None:
+            claims["aud"] = token_audience
+        token = jwt.encode(claims, private_key, algorithm="RS256")
+        configuration = Settings.model_construct(
+            auth_provider_type=AuthProviderType.AUTH0,
+            jwt_public_key=public_key,
+            jwt_algorithm="RS256",
+            auth_provider_issuer=TEST_ISSUER,
+            auth_provider_audience="expected-audience",
+        )
+
+        result = await _verify_token_local(token, configuration)
+
+        assert (result is not None) is expected_valid
 
 
 class TestGetJwksCached:
@@ -321,6 +374,8 @@ class TestVerifyTokenRemoteKeycloak:
         """Should return None when token is not active."""
         with patch("fastapi_template.core.auth.settings") as mock_settings:
             mock_settings.auth_provider_url = "https://keycloak.example.com/realms/test"
+            mock_settings.keycloak_client_id = "unit-test-client"
+            mock_settings.keycloak_client_secret = SecretStr("unit-test-secret")
 
             with patch("fastapi_template.core.auth.http_client") as mock_http:
                 mock_client = AsyncMock()
@@ -336,15 +391,18 @@ class TestVerifyTokenRemoteKeycloak:
                 assert result is None
 
     @pytest.mark.asyncio
-    async def test_returns_none_on_failed_status(self) -> None:
+    @pytest.mark.parametrize("status_code", [401, 500])
+    async def test_returns_none_on_failed_status(self, status_code: int) -> None:
         """Should return None on non-200 status."""
         with patch("fastapi_template.core.auth.settings") as mock_settings:
             mock_settings.auth_provider_url = "https://keycloak.example.com/realms/test"
+            mock_settings.keycloak_client_id = "unit-test-client"
+            mock_settings.keycloak_client_secret = SecretStr("unit-test-secret")
 
             with patch("fastapi_template.core.auth.http_client") as mock_http:
                 mock_client = AsyncMock()
                 mock_response = MagicMock()
-                mock_response.status_code = 500
+                mock_response.status_code = status_code
                 mock_client.post = AsyncMock(return_value=mock_response)
                 mock_client.__aenter__.return_value = mock_client
                 mock_client.__aexit__ = AsyncMock(return_value=None)
@@ -352,12 +410,15 @@ class TestVerifyTokenRemoteKeycloak:
 
                 result = await _verify_token_remote_keycloak("some-token")
                 assert result is None
+                mock_client.post.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_returns_none_on_network_error(self) -> None:
         """Should return None on network error."""
         with patch("fastapi_template.core.auth.settings") as mock_settings:
             mock_settings.auth_provider_url = "https://keycloak.example.com/realms/test"
+            mock_settings.keycloak_client_id = "unit-test-client"
+            mock_settings.keycloak_client_secret = SecretStr("unit-test-secret")
 
             with patch("fastapi_template.core.auth.http_client") as mock_http:
                 mock_client = AsyncMock()
@@ -376,6 +437,8 @@ class TestVerifyTokenRemoteKeycloak:
 
         with patch("fastapi_template.core.auth.settings") as mock_settings:
             mock_settings.auth_provider_url = "https://keycloak.example.com/realms/test"
+            mock_settings.keycloak_client_id = "unit-test-client"
+            mock_settings.keycloak_client_secret = SecretStr("unit-test-secret")
 
             with patch("fastapi_template.core.auth.http_client") as mock_http:
                 mock_client = AsyncMock()
@@ -389,6 +452,68 @@ class TestVerifyTokenRemoteKeycloak:
 
                 result = await _verify_token_remote_keycloak("valid-token")
                 assert result == claims
+
+    @pytest.mark.asyncio
+    async def test_sends_token_with_request_scoped_basic_auth(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Send only the token form field and authenticate the HTTPS request."""
+        client_id = "unit-test-client"
+        client_secret = "unit-test-secret"
+        token = "unit-test-token"
+        requests: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, json={"active": True, "sub": VALID_USER_ID})
+
+        configuration = Settings.model_construct(
+            auth_provider_type=AuthProviderType.KEYCLOAK,
+            auth_provider_url="https://keycloak.example.com/realms/test",
+            keycloak_client_id=client_id,
+            keycloak_client_secret=SecretStr(client_secret),
+        )
+        caplog.set_level(logging.INFO, logger="fastapi_template.core.auth")
+        transport = httpx.MockTransport(respond)
+        with patch(
+            "fastapi_template.core.auth.http_client",
+            side_effect=lambda timeout: httpx.AsyncClient(transport=transport, timeout=timeout),
+        ):
+            result = await _verify_token_remote_keycloak(token, configuration)
+
+        assert result == {"active": True, "sub": VALID_USER_ID}
+        assert len(requests) == 1
+        request = requests[0]
+        assert request.method == "POST"
+        assert request.url == "https://keycloak.example.com/realms/test/protocol/openid-connect/token/introspect"
+        assert request.headers["content-type"] == "application/x-www-form-urlencoded"
+        assert parse_qs(request.content.decode()) == {"token": [token]}
+        expected_credentials = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+        assert request.headers["authorization"] == f"Basic {expected_credentials}"
+        assert all(value not in caplog.text for value in (token, client_secret, expected_credentials))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("url", "client_id", "client_secret"),
+        [
+            ("https://keycloak.example.com/realms/test", None, None),
+            ("http://keycloak.example.com/realms/test", "unit-test-client", SecretStr("unit-test-secret")),
+        ],
+    )
+    async def test_skips_request_without_complete_https_credentials(
+        self,
+        url: str,
+        client_id: str | None,
+        client_secret: SecretStr | None,
+    ) -> None:
+        """Do not send a token without both credentials over HTTPS."""
+        configuration = Settings.model_construct(
+            auth_provider_type=AuthProviderType.KEYCLOAK,
+            auth_provider_url=url,
+            keycloak_client_id=client_id,
+            keycloak_client_secret=client_secret,
+        )
+        with patch("fastapi_template.core.auth.http_client") as mock_http:
+            assert await _verify_token_remote_keycloak("unit-test-token", configuration) is None
+        mock_http.assert_not_called()
 
 
 class TestFetchJwksForCognito:
@@ -551,6 +676,7 @@ class TestVerifyTokenRemoteCognito:
             mock_settings.jwt_algorithm = "HS256"
             mock_settings.auth_provider_issuer = TEST_ISSUER
             mock_settings.auth_provider_type = AuthProviderType.COGNITO
+            mock_settings.auth_provider_audience = None
 
             result = await _verify_token_remote_cognito(valid_token)
             assert result is not None
@@ -609,6 +735,7 @@ class TestVerifyToken:
         with patch("fastapi_template.core.auth.settings") as mock_settings:
             mock_settings.auth_provider_type = AuthProviderType.ORY
             mock_settings.jwt_public_key = None
+            mock_settings.auth_provider_audience = None
 
             # Mock to return None from validator lookup
             with patch.dict(
@@ -624,6 +751,7 @@ class TestVerifyToken:
             mock_settings.auth_provider_type = AuthProviderType.ORY
             mock_settings.jwt_public_key = None
             mock_settings.auth_provider_url = None  # Will cause Ory to return None
+            mock_settings.auth_provider_audience = None
 
             result = await verify_token("some-token")
             assert result is None
