@@ -506,11 +506,14 @@ async def test_adopt_never_takes_over_an_invitation_for_the_same_address(operato
 
 async def _stuck_invitation(operator: Operator, email: str) -> str:
     """Invite an address Kratos already holds, leaving the creation unresolved."""
-    with pytest.raises(GatewayOperationRejectedError, match="reconcile the durable intent"):
+    with pytest.raises(GatewayOperationRejectedError, match="create_identity failed") as failed:
         await operator.run("invite", email)
     async with operator.maker() as session:
         subject = await session.scalar(select(GatewaySubject).where(col(GatewaySubject.invited_email) == email))
     assert subject is not None
+    assert f"run cancel {subject.id}" in str(failed.value)
+    with pytest.raises(GatewayOperationRejectedError, match=f"subject {subject.id}"):
+        await operator.run("invite", email)
     return str(subject.id)
 
 
@@ -610,7 +613,7 @@ async def test_an_unanswered_code_request_also_blocks_reissue(
         raise KratosAuthorityUnavailableError
 
     monkeypatch.setattr(kratos_admin, "issue_recovery_code", lost)
-    with pytest.raises(GatewayOperationRejectedError, match="reconcile the durable intent"):
+    with pytest.raises(GatewayOperationRejectedError, match=f"code lifetime, run reinvite {subject_id}"):
         await operator.run("recover", subject_id)
     with pytest.raises(GatewayOperationRejectedError, match="may still be redeemable"):
         await operator.run("recover", subject_id)
@@ -708,7 +711,7 @@ async def test_cancel_audit_identifies_the_invitation_without_its_address(operat
     await operator.run("enroll", "api")
     identity_id = _existing_user(operator)
     email = f"{identity_id.hex}@example.com"
-    with pytest.raises(GatewayOperationRejectedError, match="reconcile the durable intent"):
+    with pytest.raises(GatewayOperationRejectedError, match="create_identity failed"):
         await operator.run("invite", email, "--role", "auditor")
     async with operator.maker() as session:
         subject = await session.scalar(select(GatewaySubject).where(col(GatewaySubject.invited_email) == email))

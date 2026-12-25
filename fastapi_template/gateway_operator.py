@@ -190,7 +190,7 @@ async def _run_invite(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
         or followup is None
         or followup.id is None
     ):
-        msg = "recovery delivery intent was not created"
+        msg = f"recovery delivery intent was not created for subject {subject_id}"
         raise GatewayOperationRejected(msg)
     result = await gateway_provisioning.dispatch_intent(maker, settings, followup.id)
     result.update({"subject_id": str(subject_id), "identity_id": str(refreshed_subject.kratos_identity_id)})

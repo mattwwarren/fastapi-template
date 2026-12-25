@@ -1367,7 +1367,7 @@ def _exercise_unresolved_invitations(prefix: str, adopted_email: str) -> None:
         if created.status_code != HTTP_CREATED:
             fail("Could not create the harness leftover identity")
         orphan_id = str(object_value(json_response(created, "leftover identity"), "leftover identity").get("id"))
-        _operator("invite", orphan_email, refusal="reconcile the durable intent")
+        _operator("invite", orphan_email, refusal="create_identity failed")
         subject_id = _unresolved_subject_id(orphan_email)
         _operator("cancel", subject_id, "--delete-orphan", orphan_id)
         if admin.get(f"/admin/identities/{orphan_id}").status_code != HTTP_NOT_FOUND:

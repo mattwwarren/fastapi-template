@@ -590,7 +590,7 @@ async def invite_subject(
         )
     )
     if existing is not None:
-        msg = "an invitation or gateway subject already exists for this email"
+        msg = f"an invitation or gateway subject already exists for this email: subject {existing}"
         raise GatewayOperationRejected(msg)
     subject = GatewaySubject(
         invited_email=normalized_email,
@@ -1209,6 +1209,21 @@ async def bind_user(
     return user
 
 
+def _failed_step_advice(attempt: RemoteAttempt) -> str:
+    """The next operator command that can act on this failed step."""
+    if attempt.step == GatewayIntentStep.CREATE_IDENTITY:
+        return (
+            f"run cancel {attempt.subject_id}, "
+            "with --delete-orphan <identity-uuid> if Kratos created an empty identity"
+        )
+    if attempt.step == GatewayIntentStep.ISSUE_RECOVERY_CODE:
+        return (
+            f"after the code lifetime, run reinvite {attempt.subject_id} for a pending invitation "
+            f"or recover {attempt.subject_id} for an activated account"
+        )
+    return f"reconcile the durable intent {attempt.intent_id}"
+
+
 async def dispatch_intent(
     session_maker: async_sessionmaker[AsyncSession],
     configuration: Settings,
@@ -1226,7 +1241,7 @@ async def dispatch_intent(
             "gateway_remote_intent_unresolved",
             extra={"reason": "remote_error", "intent_id": str(claim.intent_id)},
         )
-        msg = f"remote operation failed; reconcile the durable intent {claim.intent_id}"
+        msg = f"remote step {claim.step} failed for subject {claim.subject_id}; {_failed_step_advice(claim)}"
         raise GatewayOperationRejected(msg) from error
     return await _record_remote_success(session_maker, claim, result)
 
