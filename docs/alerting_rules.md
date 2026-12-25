@@ -4,9 +4,13 @@ Prometheus alerting rules for fastapi_template. Import these into your Prometheu
 
 Several rules below use series the application does not register by default:
 `http_requests_total`, `http_request_duration_seconds_bucket`,
-`db_connection_errors_total`, `db_connection_pool_size` and
-`db_connection_pool_available`. Provide those series through your Prometheus
-setup or optional instrumentation, and keep only rules whose series exist.
+`db_connection_errors_total`, `db_connection_pool_size`,
+`db_connection_pool_available`, `jwt_validation_errors_total`,
+`jwks_fetch_errors_total`, `storage_operation_errors_total` and
+`storage_operation_retries_total`. The `probe_success` series comes from the
+Prometheus blackbox exporter, `container_*` series from cAdvisor and `kube_*`
+series from kube-state-metrics. Provide those series through your Prometheus
+setup or instrumentation, and keep only rules whose series exist.
 
 ## Quick Start
 
