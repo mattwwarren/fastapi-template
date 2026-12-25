@@ -92,10 +92,16 @@ To enable authentication:
 2. Set `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` for that provider.
 3. Set `JWT_ALGORITHM` to the provider's signing algorithm. `JWT_PUBLIC_KEY` is
    optional when remote validation is acceptable.
-4. In `fastapi_template/main.py`, uncomment the `AuthMiddleware` import at the top and its
-   `application.add_middleware(...)` call inside `create_app()`
+4. In `fastapi_template/main.py`, uncomment the `tenant_isolation` and `AuthMiddleware` imports at the top
+   and both `application.add_middleware(...)` calls inside `create_app()`. Keep the
+   `TenantIsolationMiddleware` call above the `AuthMiddleware` call, so authentication runs first.
 
 <!-- COPIER:PROFILE-ORY-BEGIN -->
+These are two validation paths. With complete gateway trust, `AuthMiddleware`
+validates the Oathkeeper token with `verify_gateway_token`, so the provider
+settings in steps 1-3 and in the production checklist do not apply. Leave
+`AUTH_PROVIDER_TYPE=none`; the middleware step still applies.
+
 For Oathkeeper gateway trust, set `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER`
 and `OATHKEEPER_AUDIENCE` together. Set
 `TRUST_GATEWAY_IDENTITY_HEADERS=true` only behind a private gateway that strips
@@ -374,7 +380,8 @@ Before deploying to production, verify all items:
 - [ ] Leave provider and gateway-trust settings unset, or set `AUTH_PROVIDER_TYPE=none`
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-- [ ] Configure provider middleware, `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER`
+- [ ] Enable both middleware, with the `TenantIsolationMiddleware` call above the `AuthMiddleware` call
+- [ ] Configure `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER`
 - [ ] Keep `ENFORCE_TENANT_ISOLATION=true`
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-ORY-BEGIN -->

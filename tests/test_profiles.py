@@ -446,6 +446,25 @@ def _assert_quickstart_metrics_spacing(destination: Path, profile: str) -> None:
     assert len(blank_lines[1]) == 1, f"{profile}: QUICKSTART.md: {len(blank_lines[1])} blank lines before latency"
 
 
+def _assert_middleware_steps(destination: Path, profile: str) -> None:
+    """Check that every place a guide enables the middleware names both, in order."""
+    order = "`TenantIsolationMiddleware` call above the `AuthMiddleware` call"
+    integration = profile in INTEGRATION_PROFILES
+    for name, places in (("docs/PRODUCTION_CHECKLIST.md", 1), ("QUICKSTART.md", 2), ("CONFIGURATION-GUIDE.md", 2)):
+        guide = " ".join((destination / name).read_text(encoding="utf-8").split())
+        found = guide.count(order)
+        assert found == (places if integration else 0), f"{profile}: {name}: middleware order stated {found} times"
+        assert "provider middleware" not in guide.lower(), f"{profile}: {name}: unnamed provider middleware"
+
+
+def _assert_gateway_validation_paths(destination: Path, profile: str) -> None:
+    """Check that Ory guidance separates gateway validation from direct provider validation."""
+    for name in ("docs/PRODUCTION_CHECKLIST.md", "QUICKSTART.md"):
+        guide = " ".join((destination / name).read_text(encoding="utf-8").split())
+        for term in ("two validation paths", "verify_gateway_token", "Leave `AUTH_PROVIDER_TYPE=none`"):
+            assert (term in guide) is (profile == "ory"), f"{profile}: {name}: {term}"
+
+
 def _assert_profile_documentation(destination: Path, profile: str) -> None:
     """Check conditional package references and retained rendered guidance."""
     api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
@@ -516,6 +535,8 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_neutral_constraint(destination, profile)
     _assert_quickstart_services_step(destination, profile)
     _assert_quickstart_metrics_spacing(destination, profile)
+    _assert_middleware_steps(destination, profile)
+    _assert_gateway_validation_paths(destination, profile)
 
     rendered_docs = (
         "CLAUDE.md",

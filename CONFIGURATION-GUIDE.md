@@ -53,8 +53,10 @@ Rows for features outside the selected profile do not apply.
 
 The `external` and `ory` profiles include provider authentication support.
 The middleware is not enabled by default. Before deployment, uncomment the
-`AuthMiddleware` import and its `application.add_middleware(...)` call in
-`fastapi_template/main.py`.
+`tenant_isolation` and `AuthMiddleware` imports and both
+`application.add_middleware(...)` calls in `fastapi_template/main.py`. Keep the
+`TenantIsolationMiddleware` call above the `AuthMiddleware` call, so
+authentication runs first.
 
 Choose one supported `AUTH_PROVIDER_TYPE`: `ory`, `auth0`, `keycloak` or
 `cognito`. Configure the common provider settings:
@@ -544,7 +546,7 @@ Leave provider and gateway-trust settings unset for shared mode.
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### External provider
 
-Enable the middleware in `fastapi_template/main.py`, then set the provider URL
+Enable both middleware in `fastapi_template/main.py`, then set the provider URL
 and issuer. `JWT_PUBLIC_KEY` is optional when remote validation is acceptable.
 
 ```bash
@@ -600,7 +602,8 @@ MAX_FILE_SIZE_BYTES=52428800
 - [ ] Provider and gateway-trust settings remain unset, or `AUTH_PROVIDER_TYPE=none`
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-- [ ] Provider middleware is enabled and `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` are set
+- [ ] Both middleware are enabled, with the `TenantIsolationMiddleware` call above the `AuthMiddleware` call
+- [ ] `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` are set
 - [ ] `JWT_PUBLIC_KEY` is configured for local validation or remote validation is acceptable
 - [ ] `ENFORCE_TENANT_ISOLATION=true`
 <!-- COPIER:PROFILE-INTEGRATION-END -->

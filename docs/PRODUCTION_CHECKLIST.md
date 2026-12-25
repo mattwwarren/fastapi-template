@@ -19,6 +19,16 @@ Pre-deployment verification checklist for fastapi_template. Complete all items b
 
 ### Access model
 
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+These are two validation paths. With complete gateway trust (the three
+`OATHKEEPER_*` values below), `AuthMiddleware` validates the Oathkeeper token
+with `verify_gateway_token`, so the provider items (`AUTH_PROVIDER_TYPE`,
+`AUTH_PROVIDER_URL`, `AUTH_PROVIDER_ISSUER` and `JWT_PUBLIC_KEY`) do not apply.
+Leave `AUTH_PROVIDER_TYPE=none`, because `settings.validate_config()` requires
+the provider URL and issuer for any other value. The middleware and tenant
+isolation items still apply.
+
+<!-- COPIER:PROFILE-ORY-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
 - [ ] Protect exposed endpoints at the network edge; this profile has no sign-in or tenant settings.
 <!-- COPIER:PROFILE-MINIMAL-END -->
