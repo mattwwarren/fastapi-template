@@ -108,14 +108,16 @@ Edit these keys first:
   `data.kratos.yaml.selfservice.flows.registration.after.password.hooks` to
   `POST` `/_admin/webhooks/kratos/registration` on the private app service,
   such as `https://api.apps.svc:8443/_admin/webhooks/kratos/registration`.
-- Replace the Mailpit courier with a credential-free SMTP relay URI that uses
+- In `k8s/kratos-config.yaml`, set
+  `data.kratos.yaml.courier.smtp.connection_uri`, replacing the Mailpit URI, to
+  a credential-free SMTP relay URI that uses
   TLS, for example `smtp://smtp.auth.svc:587` for STARTTLS or
   `smtps://smtp.auth.svc:465` for implicit TLS. Keep relay credentials in the
   runtime secret input; do not disable STARTTLS outside the local Mailpit URI.
 
 The preparation check rejects malformed URLs, unexpected callback paths,
-public/admin/metrics route coverage, and identity-header bypasses. It checks
-configuration only; it does not prove that private routes, DNS, certificates,
+missing route coverage, protected rules that reach public, admin or metrics
+paths, and identity-header bypasses. It checks configuration only; it does not prove that private routes, DNS, certificates,
 or TLS work in the deployed network. Verify those from the Oathkeeper and
 Kratos network boundary. Keep the deployed Oathkeeper issuer and audience
 aligned with the FastAPI verifier, and mount the private JWKS from a secret at
@@ -129,8 +131,14 @@ aligned. When the first origin changes, also update
 `selfservice.default_browser_return_url`, the `error`, `settings`, `recovery`,
 `verification`, `login`, and `registration` `ui_url` values, and the logout
 `default_browser_return_url`. Run preparation again and roll out the updated
-Kratos ConfigMap. These destinations are separate from the isolated Compose
-reference stack; never point `scripts/test-kratos.sh` at deployed services.
+Kratos ConfigMap.
+
+The isolated Compose reference stack reads the same `k8s/` ConfigMaps as your
+deployment. After you edit them in place, `--reference` and
+`./scripts/test-kratos.sh` fail by design, and preparing without the flag would
+start local Compose against your deployed addresses. Keep deployment edits on a
+separate branch or copy, do not start `compose.kratos.yaml` from edited
+ConfigMaps, and never point `scripts/test-kratos.sh` at deployed services.
 
 Before an existing deployment migration:
 
