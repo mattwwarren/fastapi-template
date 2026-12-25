@@ -234,7 +234,7 @@ Metric Recording
    .. code-block:: python
 
       await session.commit()  # May raise exception
-      users_created_total.labels(environment=settings.environment).inc()  # Only if commit succeeds
+      api_calls_total.labels(service=service, environment=settings.environment).inc()  # Only if commit succeeds
 
 2. **Use consistent labels**: Use the same label names across metrics (``environment``, not ``env``)
 
@@ -246,7 +246,7 @@ Metric Recording
       start = time.perf_counter()
       result = await db.execute(query)
       duration = time.perf_counter() - start
-      database_query_duration_seconds.labels(query_type="select").observe(duration)
+      api_response_time_seconds.labels(service=service).observe(duration)
 
       # Bad - expensive operation in timing block
       start = time.perf_counter()
@@ -259,10 +259,10 @@ Metric Recording
    .. code-block:: python
 
       # Good - bounded label values
-      users_created_total.labels(environment=settings.environment).inc()
+      api_calls_total.labels(service=service, environment=settings.environment).inc()
 
       # Bad - unbounded label values (will create millions of time series)
-      users_created_total.labels(email=user.email).inc()  # DON'T DO THIS
+      api_calls_total.labels(service=user.email, environment=settings.environment).inc()  # DON'T DO THIS
 
 Label Usage
 ~~~~~~~~~~~
@@ -481,17 +481,17 @@ If labels aren't showing up:
 
    .. code-block:: python
 
-      users_created_total = Counter(
-          "users_created_total",
-          "Total users created",
-          ["environment"],  # Must declare labels here
+      api_calls_total = Counter(
+          "api_calls_total",
+          "Total number of external API calls",
+          ["service", "environment"],  # Must declare labels here
       )
 
 2. Ensure label is provided when recording:
 
    .. code-block:: python
 
-      users_created_total.labels(environment=settings.environment).inc()
+      api_calls_total.labels(service=service, environment=settings.environment).inc()
 
 Further Reading
 ---------------
