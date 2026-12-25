@@ -1011,12 +1011,14 @@ def _assert_profile_compose_provider_environment(destination: Path, profile: str
         "KEYCLOAK_CLIENT_ID",
         "KEYCLOAK_CLIENT_SECRET",
     )
+    keys = [str(entry).split("=", 1)[0] for entry in environment]
     if profile in INTEGRATION_PROFILES:
         for variable in provider_variables:
-            assert environment.count(variable) == 1
+            assert keys.count(variable) == 1
+            assert variable in environment
     else:
         for variable in provider_variables:
-            assert variable not in environment
+            assert variable not in keys
         for variable in ("KEYCLOAK_CLIENT_ID", "KEYCLOAK_CLIENT_SECRET"):
             assert variable not in deployment_doc
 
