@@ -1249,6 +1249,29 @@ def _failed_step_advice(attempt: RemoteAttempt) -> str:
     return f"reconcile the durable intent {attempt.intent_id}"
 
 
+async def pending_intent_ids(session_maker: async_sessionmaker[AsyncSession], subject_id: UUID) -> list[UUID]:
+    """Undispatched work at the subject's current revision, in the order to retry it."""
+    async with session_maker() as session, session.begin():
+        await resolve_operator_id(session)
+        intent_ids = await session.scalars(
+            select(col(GatewayRemoteIntent.id))
+            .join(
+                GatewaySubject,
+                and_(
+                    col(GatewaySubject.id) == col(GatewayRemoteIntent.subject_id),
+                    col(GatewaySubject.revision) == col(GatewayRemoteIntent.expected_subject_revision),
+                ),
+            )
+            .where(
+                col(GatewayRemoteIntent.subject_id) == subject_id,
+                col(GatewayRemoteIntent.status) == GatewayIntentStatus.PENDING,
+            )
+            # Descending: state change, then session revocation, then the recovery code.
+            .order_by(col(GatewayRemoteIntent.step).desc())
+        )
+        return [intent_id for intent_id in intent_ids if intent_id is not None]
+
+
 async def dispatch_intent(
     session_maker: async_sessionmaker[AsyncSession],
     configuration: Settings,

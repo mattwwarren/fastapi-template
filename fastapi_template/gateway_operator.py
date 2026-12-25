@@ -164,7 +164,15 @@ async def _dispatch_all(
         msg = "remote intent identifier was not assigned"
         raise GatewayOperationRejected(msg)
     for position, intent_id in enumerate(intent_ids, start=1):
-        result = await gateway_provisioning.dispatch_intent(maker, settings, intent_id)
+        try:
+            result = await gateway_provisioning.dispatch_intent(maker, settings, intent_id)
+        except GatewayOperationRejected as error:
+            pending = await gateway_provisioning.pending_intent_ids(maker, intents[0].subject_id)
+            if not pending:
+                raise
+            listed = ",".join(str(item) for item in pending)
+            msg = f"{error}; intents still pending, retry in this order: {listed}"
+            raise type(error)(msg) from error
         if result["status"] != "completed":
             # Later steps may already be superseded; report this answer, not their refusal.
             not_run = ",".join(str(item) for item in intent_ids[position:])
@@ -181,7 +189,7 @@ async def _run_invite(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
     if subject_id is None or intent.id is None:
         msg = "gateway invitation identifiers were not assigned"
         raise GatewayOperationRejected(msg)
-    await gateway_provisioning.dispatch_intent(maker, settings, intent.id)
+    await _dispatch_all(maker, [intent])
     async with maker() as session:
         refreshed_subject = await session.scalar(select(GatewaySubject).where(col(GatewaySubject.id) == subject_id))
         followup = await session.scalar(

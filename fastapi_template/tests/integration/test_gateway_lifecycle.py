@@ -351,6 +351,66 @@ async def test_a_role_change_before_the_code_claim_still_delivers_the_invitation
     assert (await operator.run("invite", "carried@example.com"))["recovery_code"]
 
 
+async def _pending_ids(operator: Operator, subject_id: str) -> list[str]:
+    """Undispatched work at the subject's current revision."""
+    revision = (await operator.subject(subject_id)).revision
+    return [
+        str(intent.id)
+        for intent in await operator.intents(subject_id)
+        if intent.status == GatewayIntentStatus.PENDING and intent.expected_subject_revision == revision
+    ]
+
+
+@pytest.mark.parametrize(
+    ("command", "call"), [("deactivate", "set_identity_state"), ("recover", "revoke_identity_sessions")]
+)
+async def test_a_failed_step_names_the_steps_that_did_not_run(
+    operator: Operator, monkeypatch: pytest.MonkeyPatch, command: str, call: str
+) -> None:
+    subject_id = await operator.active_subject()
+    await operator.expire_codes(subject_id)
+
+    async def unavailable(*_args: object) -> None:
+        message = "synthetic outage"
+        raise KratosAuthorityUnavailableError(message)
+
+    monkeypatch.setattr(kratos_admin, call, unavailable)
+
+    with pytest.raises(GatewayOperationRejectedError) as refused:
+        await operator.run(command, subject_id)
+
+    [not_run] = await _pending_ids(operator, subject_id)
+    assert not_run in str(refused.value)
+
+
+async def test_a_role_change_before_identity_creation_names_the_carried_step(
+    operator: Operator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatch = gateway_provisioning.dispatch_intent
+
+    async def role_changes_before_creation(
+        maker: async_sessionmaker[AsyncSession], selected: Settings, intent_id: UUID
+    ) -> dict[str, str]:
+        monkeypatch.setattr(gateway_provisioning, "dispatch_intent", dispatch)
+        async with maker() as session:
+            intent = await session.get(GatewayRemoteIntent, intent_id)
+        assert intent is not None
+        await operator.run("grant-role", intent.subject_id, "auditor")
+        return await dispatch(maker, selected, intent_id)
+
+    monkeypatch.setattr(gateway_provisioning, "dispatch_intent", role_changes_before_creation)
+
+    with pytest.raises(GatewayOperationRejectedError) as refused:
+        await operator.run("invite", "carried-create@example.com")
+
+    async with operator.maker() as session:
+        subject_id = await session.scalar(
+            select(col(GatewaySubject.id)).where(col(GatewaySubject.invited_email) == "carried-create@example.com")
+        )
+    [carried] = await _pending_ids(operator, str(subject_id))
+    assert carried in str(refused.value)
+
+
 async def test_unresolved_creation_is_not_replayed_or_reinvited(operator: Operator) -> None:
     async with operator.maker() as session, session.begin():
         subject, intent = await gateway_provisioning.invite_subject(session, "lost@example.com")

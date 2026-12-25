@@ -438,8 +438,10 @@ late or earlier call left Kratos in the wrong state, the result lists
 ``corrective_intent_ids``; run ``retry`` for each, and the account stays denied
 until they succeed. Running ``deactivate`` again resumes outstanding work and
 names any step that still needs ``reconcile``. A command with several remote
-steps stops at the first one that does not complete and lists the rest in
-``not_run_intent_ids``. Never
+steps stops at the first one that does not complete. It names the intents still
+pending for the subject, in the order to ``retry`` them: in
+``not_run_intent_ids`` when it returns a result, or in the error message when
+the step fails or is refused. Resolve the failed step first. Never
 copy or reconstruct recovery codes from logs or database rows. Keep admission
 denied while account synchronization is pending or uncertain. Confirm the
 intent's expected revision still equals the subject's latest revision and
