@@ -12,6 +12,69 @@ remains the Uvicorn and OpenAPI entry point, so the launch command does not
 change. Tests can create an app with test settings and attach their worker
 engine and session maker to that app's state.
 
+.. COPIER:PROFILE-INTEGRATION-BEGIN
+Public user creation and identity links
+---------------------------------------
+
+``POST /users`` creates an unlinked user. Omit ``kratos_identity_id`` or send
+it as ``null``; both return a user with a null link. The field is available in
+user responses as read-only data. Sending any non-null value returns HTTP 422
+with ``VALIDATION_ERROR`` before a user is created. The caller of
+``POST /users`` must already have a linked identity.
+
+No HTTP route changes an identity link. An operator with database access links
+a user after verifying that the identity belongs to that person. Every
+credentialed request from an identity with no link is rejected with 401, with
+or without a selected organization. Which link is needed depends on how the
+identity is verified.
+
+Kratos identities (the ``X-User-ID`` header and gateway tokens) use
+``app_user.kratos_identity_id``. Where the registration webhook is not deployed,
+link an existing user:
+
+.. code-block:: sql
+
+   UPDATE app_user
+   SET kratos_identity_id = '<verified-identity-uuid>'
+   WHERE id = '<user-uuid>' AND kratos_identity_id IS NULL;
+
+The statement must report one updated row. The column is unique, so linking an
+identity that already belongs to another user fails.
+
+Direct provider tokens do not use that column. Insert one
+``provider_identity`` row for each issuer and subject:
+
+.. code-block:: sql
+
+   INSERT INTO provider_identity (issuer, subject, user_id)
+   VALUES ('<issuer>', '<verified-subject>', '<user-uuid>');
+
+``<issuer>`` must equal ``AUTH_PROVIDER_ISSUER`` exactly, including any trailing
+slash, and ``<verified-subject>`` is the token's ``sub`` claim unchanged. The
+pair is unique, so a subject that is already linked cannot be linked again.
+
+Neither statement creates a user. Because ``POST /users`` requires a linked
+caller, create the first user in the database, then link it:
+
+.. code-block:: sql
+
+   INSERT INTO app_user (email, name)
+   VALUES ('<email>', '<name>')
+   RETURNING id;
+
+.. COPIER:PROFILE-INTEGRATION-END
+
+.. COPIER:PROFILE-ORY-BEGIN
+Kratos registration webhook
+---------------------------
+
+The Ory Kratos registration workflow provisions linked users through
+``POST /_admin/webhooks/kratos/registration``. Deployment edge rules must
+restrict access to this internal callback; the FastAPI route does not authorize
+the webhook itself.
+
+.. COPIER:PROFILE-ORY-END
+
 .. COPIER:PROFILE-DEMO-BEGIN
 Tenant-scoped collection endpoints
 ----------------------------------

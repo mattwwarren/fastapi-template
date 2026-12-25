@@ -20,7 +20,7 @@ from fastapi_template.api.users import router as users_router
 from fastapi_template.db.session import get_session
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.organization import Organization
-from fastapi_template.models.user import User
+from fastapi_template.models.user import User, UserCreate, UserRead
 
 # Test constants
 NUM_TEST_USERS = 3
@@ -351,6 +351,122 @@ class TestUserCRUD:
 
 class TestUserValidation:
     """Test user input validation."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("selected_org", "matching_identity"),
+        [(False, False), (True, False), (True, True)],
+        ids=["without-selected-org", "foreign-with-selected-org", "matching-caller"],
+    )
+    async def test_create_user_kratos_identity_link_rejected(
+        self,
+        app: FastAPI,
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+        session_maker: async_sessionmaker[AsyncSession],
+        selected_org: bool,
+        matching_identity: bool,
+    ) -> None:
+        """Reject public identity links for foreign and matching caller identities."""
+        caller_identity_id = uuid4()
+        organization, member = await tenant_factory(
+            "Kratos Test Organization",
+            "Kratos Test Member",
+            "kratos-test-member@example.com",
+            kratos_identity_id=caller_identity_id,
+        )
+        assert member.id is not None
+        assert member.id != caller_identity_id
+        assert organization.id is not None
+        target_identity_id = caller_identity_id if matching_identity else uuid4()
+        create_email = f"kratos-rejected-{selected_org}-{matching_identity}@example.com"
+        headers = {"X-User-ID": str(caller_identity_id), "X-Email": str(member.email)}
+        if selected_org:
+            headers["X-Selected-Org"] = str(organization.id)
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            response = await http.post(
+                "/users",
+                json={
+                    "name": "Kratos Test Request",
+                    "email": create_email,
+                    "kratos_identity_id": str(target_identity_id),
+                },
+                headers=headers,
+            )
+
+        async with session_maker() as verification_session:
+            created_by_email = (
+                await verification_session.execute(select(User).where(col(User.email) == create_email))
+            ).scalar_one_or_none()
+            target_user = (
+                await verification_session.execute(
+                    select(User).where(col(User.kratos_identity_id) == target_identity_id)
+                )
+            ).scalar_one_or_none()
+            stored_member = (
+                await verification_session.execute(select(User).where(col(User.id) == member.id))
+            ).scalar_one()
+
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        body = response.json()
+        assert body["error_code"] == "VALIDATION_ERROR"
+        assert body["message"] == "Request validation failed"
+        assert body["details"][0]["loc"] == ["body"]
+        assert body["details"][0]["type"] == "value_error"
+        assert "kratos_identity_id" in body["details"][0]["msg"]
+        assert str(target_identity_id) not in response.text
+        assert created_by_email is None
+        if matching_identity:
+            assert target_user is not None
+            assert target_user.id == stored_member.id
+        else:
+            assert target_user is None
+        assert stored_member.kratos_identity_id == caller_identity_id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("include_null", [False, True], ids=["omitted", "explicit-null"])
+    async def test_create_user_kratos_identity_omitted_or_null(
+        self,
+        app: FastAPI,
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+        session_maker: async_sessionmaker[AsyncSession],
+        include_null: bool,
+    ) -> None:
+        """Allow public creation when the reserved link is omitted or null."""
+        caller_identity_id = uuid4()
+        organization, member = await tenant_factory(
+            "Kratos Null Organization",
+            "Kratos Null Member",
+            "kratos-null-member@example.com",
+            kratos_identity_id=caller_identity_id,
+        )
+        assert organization.id is not None
+        headers = {
+            "X-User-ID": str(caller_identity_id),
+            "X-Email": str(member.email),
+            "X-Selected-Org": str(organization.id),
+        }
+        create_email = f"kratos-null-created-{include_null}@example.com"
+        payload: dict[str, str | None] = {
+            "name": "Kratos Null Request",
+            "email": create_email,
+        }
+        if include_null:
+            payload["kratos_identity_id"] = None
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            response = await http.post("/users", json=payload, headers=headers)
+
+        async with session_maker() as verification_session:
+            stored_user = (
+                await verification_session.execute(select(User).where(col(User.email) == create_email))
+            ).scalar_one()
+
+        assert response.status_code == HTTPStatus.CREATED
+        assert response.json()["kratos_identity_id"] is None
+        assert stored_user.kratos_identity_id is None
+        assert "kratos_identity_id" not in UserCreate.model_fields
+        assert "kratos_identity_id" in UserRead.model_fields
 
     @pytest.mark.asyncio
     async def test_create_user_invalid_email(self, client: AsyncClient) -> None:
