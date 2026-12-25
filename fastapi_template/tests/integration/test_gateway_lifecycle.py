@@ -1051,3 +1051,27 @@ async def test_a_late_recovery_answer_releases_no_secret(operator: Operator) -> 
     )
 
     assert result == {"status": "uncertain", "intent_id": str(issue.id)}
+
+
+async def test_reconcile_audits_the_reset_even_when_the_retry_never_starts(
+    operator: Operator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subject_id = await operator.active_subject()
+    disable = (await _queue(operator, subject_id, GatewaySubjectState.DISABLED))[0]
+    claim = await _claim(operator, disable)
+    await gateway_provisioning._record_remote_failure(operator.maker, claim)
+
+    async def never_starts(*_args: object) -> dict[str, str]:
+        message = "process died before the claim"
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(gateway_provisioning, "dispatch_intent", never_starts)
+    with pytest.raises(RuntimeError, match="before the claim"):
+        await operator.run("reconcile", disable.id)
+
+    [row] = [item for item in await _audit_rows(operator, str(disable.id)) if item.details["phase"] == "reconciled"]
+    assert row.details["outcome"] == "remote_state_requires_current_retry"
+    assert row.details["operator_id"]
+    assert row.details["initiated_by"] == claim.initiated_by
+    assert row.details["attempt_id"] == str(claim.attempt_id)
+    assert row.details["expected_revision"] == disable.expected_subject_revision

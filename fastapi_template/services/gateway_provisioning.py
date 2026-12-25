@@ -1779,4 +1779,22 @@ async def reconcile_intent(
         current.status = GatewayIntentStatus.PENDING
         current.safe_outcome = "remote_state_requires_current_retry"
         current_subject.remote_sync_status = GatewaySyncStatus.PENDING
+        _audit(
+            session,
+            AuditEvent(
+                action=ActivityAction.UPDATE,
+                resource_type="gateway_remote_intent",
+                record_id=intent_id,
+                subject_id=current.subject_id,
+                operator_id=operator_id,
+                initiated_by=current.initiated_by,
+                operation=current.operation,
+                phase="reconciled",
+                outcome="remote_state_requires_current_retry",
+                attempt_id=current.attempt_id,
+                attempt_number=current.attempt_number,
+                expected_revision=current.expected_subject_revision,
+                intended_state=current.intended_remote_state,
+            ),
+        )
     return await dispatch_intent(session_maker, configuration, intent_id)
