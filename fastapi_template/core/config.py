@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 # COPIER:PROFILE-INTEGRATION-BEGIN
+# This comment keeps the blank line above in generated projects; do not remove it.
 from enum import StrEnum
 
 # COPIER:PROFILE-INTEGRATION-END
