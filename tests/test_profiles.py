@@ -587,8 +587,10 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_gateway_validation_paths(destination, profile)
     _assert_socketio_mentions(destination, profile)
     _assert_deployment_settings(destination, profile)
+    _assert_testing_guide(destination, profile)
 
     rendered_docs = (
+        "TESTING_GUIDE.md",
         "CLAUDE.md",
         "GETTING-STARTED.md",
         "QUICKSTART.md",
@@ -634,6 +636,27 @@ def _assert_deployment_settings(destination: Path, profile: str) -> None:
     for fence in re.findall(r"(?ms)^```bash\n(.*?)^```", guide):
         broken = re.search(r"\\\n[ \t]*(?:#|<!--|\n|\Z)", fence)
         assert not broken, f"{profile}: docs/DEPLOYMENT.md: broken line continuation in {fence[:60]!r}"
+
+
+def _assert_testing_guide(destination: Path, profile: str) -> None:
+    """Check that the testing guide names only tests, routes and models this profile ships."""
+    guide = (destination / "TESTING_GUIDE.md").read_text(encoding="utf-8")
+    where = f"{profile}: TESTING_GUIDE.md"
+    test_files = list((destination / "test_project/tests").rglob("test_*.py"))
+    missing = sorted(set(re.findall(r"\btest_\w+\.py\b", guide)) - {path.name for path in test_files})
+    assert not missing, f"{where}: test files not in the project {missing}"
+    assert "test_health.py" in guide, f"{where}: test_health.py"
+    tests = "".join(path.read_text(encoding="utf-8") for path in test_files)
+    unknown = sorted(name for name in re.findall(r"`(Test[A-Z]\w+)`", guide) if f"class {name}" not in tests)
+    assert not unknown, f"{where}: test classes not in the project {unknown}"
+    for term, expected in (
+        ("/users", profile in INTEGRATION_PROFILES),
+        ("/organizations", profile in DEMO_PROFILES),
+        ("/memberships", profile in DEMO_PROFILES),
+        ("select(User)", profile in DEMO_PROFILES),
+        ("test_read_organization", profile in DEMO_PROFILES),
+    ):
+        assert (term in guide) is expected, f"{where}: {term}"
 
 
 def _package_names(package: Path) -> set[str]:

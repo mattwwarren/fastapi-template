@@ -9,7 +9,9 @@ This template includes a comprehensive test suite with production-grade coverage
 Tests use:
 - **pytest**: Test framework with asyncio support
 - **pytest-docker**: Automatically spins up Postgres via docker-compose.yml
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - **pytest-alembic**: Integration with Alembic for schema validation
+<!-- COPIER:PROFILE-DEMO-END -->
 - **httpx**: Async HTTP client for API testing
 - **Real Database**: Tests use real Postgres, not SQLite mocks
 
@@ -39,30 +41,32 @@ All tests follow Arrange-Act-Assert with blank lines:
 
 ```python
 @pytest.mark.asyncio
-async def test_create_user_with_valid_data(client: AsyncClient) -> None:
-    """Create user with valid data returns 201."""
+async def test_ping_returns_pong(client: AsyncClient) -> None:
+    """Ping returns 200 with a pong message."""
     # Arrange
-    payload = {"name": "Jane Doe", "email": "jane@example.com"}
+    path = "/ping"
 
     # Act
-    response = await client.post("/users", json=payload)
+    response = await client.get(path)
 
     # Assert
-    assert response.status_code == HTTPStatus.CREATED
-    data = response.json()
-    assert data["name"] == "Jane Doe"
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == {"message": "pong"}
 ```
 
 ### Test Organization by Feature
 
 Each module has test classes organizing related tests:
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 **test_users.py:**
 - `TestUserCRUD`: CRUD operations (create, read, update, delete)
 - `TestUserOrganizationRelationship`: Relationship expansion, N+1 prevention
 - `TestActivityLogging`: Audit trail recording
 - `TestValidation`: Input validation (email format, length limits)
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 **test_organizations.py:**
 - `TestOrganizationCRUD`: Create, read, update, delete
 - `TestOrganizationUserRelationship`: Related users expansion
@@ -78,17 +82,31 @@ Each module has test classes organizing related tests:
 - `TestDocumentDownload`: File download and streaming
 - `TestValidation`: Filename, content-type requirements
 
+<!-- COPIER:PROFILE-DEMO-END -->
 **test_health.py:**
-- `TestHealth`: Database connectivity checks
-- `TestPing`: Liveness probe
+- `TestHealthErrorPaths`: Database timeout and error responses
+- `TestHealthLogging`: Health check log lines
+- Module-level `test_ping`, `test_health_success` and `test_healthz_success`
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 **test_migrations.py:**
-- `TestMigrations`: Upgrade/downgrade cycles
-- `TestSchemaDrift`: ORM models match database schema
+- Upgrade/downgrade cycles
+- ORM models match the database schema
 
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+**test_migration_scaffold.py:**
+- A fresh project has no revisions or application tables
+- The first revision autogenerates
+
+<!-- COPIER:PROFILE-MINIMAL-END -->
 ## Test Coverage Categories
 
-### 1. Happy Path Tests
+Cover each endpoint's happy path, validation errors, missing resources,
+constraints and pagination limits.
+
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+### Happy Path Tests
 
 Normal operation, valid inputs:
 
@@ -100,7 +118,7 @@ async def test_create_user_success(client: AsyncClient) -> None:
     # Validate response structure
 ```
 
-### 2. Validation Error Tests
+### Validation Error Tests
 
 Invalid inputs, expected 422 responses:
 
@@ -115,7 +133,7 @@ async def test_create_user_invalid_email(client: AsyncClient) -> None:
     # Validate error detail mentions email
 ```
 
-### 3. Not Found Tests
+### Not Found Tests
 
 Resource not found, expected 404 responses:
 
@@ -126,7 +144,9 @@ async def test_get_user_not_found(client: AsyncClient) -> None:
     assert response.status_code == HTTPStatus.NOT_FOUND
 ```
 
-### 4. Constraint Tests
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+### Constraint Tests
 
 Database constraints enforced:
 
@@ -138,7 +158,9 @@ async def test_create_duplicate_membership(client: AsyncClient) -> None:
     # Try duplicate (fails with 400 or constraint error)
 ```
 
-### 5. Relationship Tests
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+### Relationship Tests
 
 Related data properly expanded:
 
@@ -150,7 +172,7 @@ async def test_user_read_includes_organizations(client: AsyncClient) -> None:
     # Assert organizations list populated
 ```
 
-### 6. N+1 Prevention Tests
+### N+1 Prevention Tests
 
 List endpoints don't have N+1 query problems:
 
@@ -162,7 +184,7 @@ async def test_list_users_includes_organizations_efficiently(client: AsyncClient
     # Assert all organizations populated (via batch loading, not N queries)
 ```
 
-### 7. Cascade Tests
+### Cascade Tests
 
 Foreign key cascades work correctly:
 
@@ -174,7 +196,7 @@ async def test_delete_user_cascades_to_memberships(client: AsyncClient) -> None:
     # Assert memberships also deleted
 ```
 
-### 8. Pagination Tests
+### Pagination Tests
 
 Pagination parameters respected:
 
@@ -186,6 +208,7 @@ async def test_list_users_respects_page_size(client: AsyncClient) -> None:
     # Assert 422 validation error
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Running Tests
 
 ### Run all tests
@@ -232,7 +255,9 @@ uv run pytest-watch fastapi_template/tests/
 - Framework code (FastAPI decorators, Pydantic internals)
 - Third-party library code
 - Configuration files
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - Database migrations (tested via pytest-alembic)
+<!-- COPIER:PROFILE-DEMO-END -->
 - Development-only scripts
 
 ### Coverage Report
@@ -279,12 +304,14 @@ overlapped; sysmon was slower in the third pair. Since the speedup was not
 consistent, keep greenlet/thread. The line-set comparison found no async
 attribution difference between the cores.
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 As an attribution spot check, `test_health_success` alone covered the real
 `SELECT 1`, timeout resumption, success timing log and response; the timeout
 and database-error handlers remained cold. A real Postgres
 `test_read_organization` run covered `session.execute`, result handling and
 the service's post-await metric update.
 
+<!-- COPIER:PROFILE-DEMO-END -->
 ## Adding New Tests
 
 When adding a new endpoint:
@@ -341,6 +368,7 @@ async def test_something(client: AsyncClient) -> None:
 SQLALCHEMY_ECHO=true uv run pytest fastapi_template/tests/integration/test_health.py --no-cov
 ```
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ### Check database state during test
 ```python
 async def test_something(session_maker: async_sessionmaker) -> None:
@@ -352,6 +380,8 @@ async def test_something(session_maker: async_sessionmaker) -> None:
         print(f"Users in DB: {users}")
 ```
 
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Common Test Patterns
 
 ### Testing with relationships
@@ -425,6 +455,7 @@ async def test_list_users_performance(client: AsyncClient) -> None:
     assert response.json()["total"] == 100
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## CI/CD Integration
 
 When running in CI/CD:
