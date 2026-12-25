@@ -617,7 +617,7 @@ async def test_kratos_outage_leaves_the_subject_unchanged(operator: Operator, co
 
     with pytest.raises(KratosAuthorityUnavailableError):
         await operator.run("map-user", subject_id)
-    assert await operator.admitted(subject_id, configuration) == "authority_unavailable"
+    assert await operator.admitted(subject_id, configuration) == "identity_not_found"
 
 
 async def test_service_layer_validates_input_without_the_cli(
@@ -985,6 +985,29 @@ async def test_reactivate_revokes_before_it_restores_an_unrevoked_recovery(
     await operator.run("reactivate", subject_id)
     assert await operator.admitted(subject_id, configuration) == "allowed"
     assert identity_id not in operator.transport.live_sessions
+
+
+async def test_invite_reports_the_identity_of_a_creation_that_did_not_complete(
+    operator: Operator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_create = kratos_admin.create_identity
+    created: list[UUID] = []
+
+    async def answered_after_expiry(selected: Settings, email: str) -> UUID:
+        created.append(await real_create(selected, email))
+        async with operator.maker() as session, session.begin():
+            subject = await session.scalar(select(GatewaySubject).where(col(GatewaySubject.invited_email) == email))
+            assert subject is not None
+            subject.invitation_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        return created[-1]
+
+    monkeypatch.setattr(kratos_admin, "create_identity", answered_after_expiry)
+
+    result = await operator.run("invite", f"{uuid4().hex}@example.com")
+
+    assert result["status"] == "uncertain"
+    assert result["identity_id"] == str(created[0])
+    assert (await operator.subject(result["subject_id"])).kratos_identity_id is None
 
 
 async def test_reactivate_revokes_a_sign_in_made_after_the_recovery_revocation(

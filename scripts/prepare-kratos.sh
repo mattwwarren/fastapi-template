@@ -67,13 +67,22 @@ PUBLIC_RULE_URLS = {
     "http://<[^/]+>/docs<(/.*)?>",
     "http://<[^/]+>/openapi.json",
 }
+MIN_POLICY_TOKEN_LENGTH = 32
+MIN_POLICY_TOKEN_DISTINCT_CHARACTERS = 8
+WEAK_POLICY_TOKENS = {"changeme", "change-me", "replace-me", "secret", "token", "development"}
 ADMIN_RULE_URL = "http://<[^/]+>/_admin<(/.*)?>"
 METRICS_RULE_URL = "http://<[^/]+>/metrics<(/.*)?>"
 SOCKET_RULE_URL = "http://<[^/]+>/ws/socket.io<(/.*)?>"
 # Deny by default: the catch-all owns every path that no other rule names.
-CATCH_ALL_RULE_URL = (
-    r"http://<[^/]+>/<(?!(?:health$|ping$|openapi\.json$|(?:docs|metrics|_admin|ws/socket\.io)(?:/|$))).*>"
+CATCH_ALL_RULE_HEAD = r"http://<[^/]+>/<(?!(?:health$|ping$|openapi\.json$|(?:docs|metrics|_admin|ws/socket\.io"
+CATCH_ALL_RULE_TAIL = r")(?:/|$))).*>"
+# The catch-all also excludes the path of every further upstream, each named once.
+CATCH_ALL_RULE_PATTERN = re.compile(
+    re.escape(CATCH_ALL_RULE_HEAD) + r"((?:\|[a-z][a-z0-9-]{0,62})*)" + re.escape(CATCH_ALL_RULE_TAIL)
 )
+# Another upstream owns one literal path, which is also its service ID.
+UPSTREAM_RULE_PATTERN = re.compile(re.escape("http://<[^/]+>/") + r"([a-z][a-z0-9-]{0,62})" + re.escape("<(/.*)?>"))
+APPLICATION_SERVICE_ID = "api"
 PROTECTED_RULE_PREFIX = "http://<[^/]+>/<((?:"
 PROTECTED_RULE_SUFFIX = ")(?:/.*)?)>"
 REQUIRED_PROTECTED_PREFIXES = {
@@ -87,6 +96,7 @@ REQUIRED_PROTECTED_PREFIXES = {
     "healthz",
 }
 RESERVED_PROTECTED_PREFIXES = {"_admin", "metrics", "health", "ping", "docs", "openapi.json"}
+RESERVED_UPSTREAM_NAMES = RESERVED_PROTECTED_PREFIXES | {APPLICATION_SERVICE_ID, "ws"}
 
 parser = argparse.ArgumentParser(description="Validate and prepare Ory ConfigMaps")
 parser.add_argument("--reference", action="store_true", help="require isolated reference-stack destinations")
@@ -210,7 +220,12 @@ if not isinstance(keys, list) or not keys or not any(
 
 if os.environ.get("KRATOS_LAUNCH_MODE") == "true":
     policy_token = os.environ.get("GATEWAY_POLICY_TOKEN", "")
-    if len(policy_token) < 32 or policy_token.strip().lower() in {"changeme", "replace-me", "secret", "token"}:
+    # The same bounds the application applies at startup.
+    if (
+        len(policy_token) < MIN_POLICY_TOKEN_LENGTH
+        or len(set(policy_token)) < MIN_POLICY_TOKEN_DISTINCT_CHARACTERS
+        or policy_token.strip().lower() in WEAK_POLICY_TOKENS
+    ):
         raise SystemExit("GATEWAY_POLICY_TOKEN must contain at least 32 non-placeholder characters")
     # The token is substituted into a quoted YAML scalar, so nothing in it may need escaping.
     if not re.fullmatch(r"[A-Za-z0-9._~-]+", policy_token):
@@ -530,6 +545,9 @@ socket_rules: list[Mapping[str, object]] = []
 catch_all_rules: list[Mapping[str, object]] = []
 protected_rules: list[Mapping[str, object]] = []
 upstream_urls: list[str] = []
+# Rule ID to the service an upstream rule must bind; every other protected rule binds the application.
+rule_services: dict[object, str] = {}
+excluded_upstreams: list[str] = []
 supported_methods = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 every_method = supported_methods | {"OPTIONS", "HEAD"}
 
@@ -566,10 +584,19 @@ for rule in rule_maps:
             raise SystemExit("Oathkeeper socket rule must cover polling and upgrade requests")
         socket_rules.append(rule)
         protected_rules.append(rule)
-    elif match_url == CATCH_ALL_RULE_URL:
+    elif catch_all_match := CATCH_ALL_RULE_PATTERN.fullmatch(match_url):
+        excluded_upstreams = [name for name in catch_all_match[1].split("|") if name]
         if set(methods_for_rule) != every_method:
             raise SystemExit("Oathkeeper protected rules must cover every supported HTTP method")
         catch_all_rules.append(rule)
+        protected_rules.append(rule)
+    elif upstream_match := UPSTREAM_RULE_PATTERN.fullmatch(match_url):
+        service = upstream_match[1]
+        if service in RESERVED_UPSTREAM_NAMES or service in rule_services.values():
+            raise SystemExit("Oathkeeper upstream rules must each own one unreserved literal path")
+        if not supported_methods <= set(methods_for_rule) <= every_method:
+            raise SystemExit("Oathkeeper protected rules must cover every supported HTTP method")
+        rule_services[rule.get("id")] = service
         protected_rules.append(rule)
     else:
         prefixes = protected_prefixes(match_url)
@@ -626,6 +653,8 @@ if catch_all_rules or socket_rules:
         raise SystemExit("Oathkeeper catch-all must be paired with one socket rule and no prefix rules")
 elif not REQUIRED_PROTECTED_PREFIXES.issubset(protected_seen):
     raise SystemExit("Oathkeeper protected rules must cover every required application prefix")
+if sorted(excluded_upstreams) != sorted(rule_services.values()):
+    raise SystemExit("Oathkeeper catch-all must exclude exactly the paths of the other upstream rules")
 
 blank_identity_headers = dict.fromkeys(
     ("X-User-ID", "X-Email", "X-Name-First", "X-Name-Last", "X-User-Role", "X-Service-ID"), ""
@@ -696,17 +725,20 @@ for protected_rule in protected_rules:
         raise SystemExit("Oathkeeper protected authorizer must use the remote_json handler")
     policy_config = mapping(authorizer.get("config"), "Oathkeeper rule policy config")
     payload = policy_config.get("payload")
+    service = rule_services.get(protected_rule.get("id"), APPLICATION_SERVICE_ID)
     # The payload is the only setting a rule may set: the endpoint and token stay global.
     if (
         set(authorizer) != {"handler", "config"}
         or set(policy_config) != {"payload"}
         or not isinstance(payload, str)
         or f'"subject": {subject_json}' not in payload
-        or '"service_id": "api"' not in payload
+        or f'"service_id": "{service}"' not in payload
+        or payload.count('"service_id"') != 1
         or any(selector in payload for selector in ("X-Selected-Org", "X-User-ID", "X-Service-ID"))
     ):
-        raise SystemExit("Protected Oathkeeper rules must bind verified subject to fixed api service")
-    policy_payloads.add(payload)
+        raise SystemExit("Protected Oathkeeper rules must bind verified subject to their own literal service")
+    if service == APPLICATION_SERVICE_ID:
+        policy_payloads.add(payload)
     protected_mutators = protected_rule.get("mutators")
     if not isinstance(protected_mutators, list) or len(protected_mutators) != 2:
         raise SystemExit("Oathkeeper protected rules must issue and then sanitize identity")

@@ -587,14 +587,17 @@ Each upstream has its own service ID, written literally in its rule. To add
 ``reports``:
 
 1. In ``k8s/oathkeeper-rules.yaml`` copy the ``authenticated:api`` rule. Give
-   it a new ID, its own upstream, a match such as
+   it a new ID, its own upstream, the match
    ``http://<[^/]+>/reports<(/.*)?>`` and ``"service_id": "reports"`` in the
    payload. Never build the service ID from anything the client sends. Keep
-   the ``id_token`` mutator only if the upstream validates the JWT.
-2. Add ``reports`` to the excluded paths of the ``authenticated:api`` match.
-3. Teach the preparation validator in ``scripts/prepare-kratos.sh`` about it:
-   ``expected_rule_ids``, the allowed upstream URL, and the ``protected_url``
-   catch-all. It refuses any rule set it does not expect.
+   both mutators; the upstream may ignore the JWT.
+2. Add ``reports`` to the excluded paths of the ``authenticated:api`` match, so
+   that it ends ``ws/socket\.io|reports)(?:/|$))).*>``.
+3. Run ``./scripts/prepare-kratos.sh``. It accepts the new rule only if the
+   match is exactly one literal path, the payload binds the service of that
+   name, and the catch-all excludes it. The name cannot be ``api``, ``ws`` or a
+   public, administrative or metrics path. ``--reference`` and ``--run`` accept
+   only the reference upstream, so prepare a second upstream without them.
 4. Run ``enroll reports``, with ``--required-role`` to restrict it.
 
 The upstream must accept traffic only from the gateway. It needs no database or

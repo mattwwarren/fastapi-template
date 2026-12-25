@@ -24,7 +24,12 @@ from fastapi_template.models.gateway_policy import (
     GatewaySubjectState,
     GatewaySyncStatus,
 )
-from fastapi_template.services.kratos_admin import KratosIdentityEmailMismatchError, get_identity_evidence
+from fastapi_template.services.kratos_admin import (
+    KratosIdentityEmailMismatchError,
+    KratosIdentityEvidence,
+    KratosIdentityNotFoundError,
+    get_identity_evidence,
+)
 
 LOGGER = logging.getLogger(__name__)
 # The service this application itself is enrolled as.
@@ -101,6 +106,17 @@ def _policy_refusal(row: PolicyRow) -> GatewayPolicyDecision | None:
     return _refused(reason, subject_revision, service_revision, pair_revision) if reason else None
 
 
+def _evidence_refusal(evidence: KratosIdentityEvidence) -> str | None:
+    """Why the live account may not be admitted, or None when it may."""
+    if not evidence.active:
+        return "identity_inactive"
+    if not evidence.email_verified:
+        return "identity_unverified"
+    if not evidence.password_enrolled:
+        return "password_not_enrolled"
+    return None
+
+
 async def _decide_from_row(
     configuration: Settings,
     subject_id: UUID,
@@ -118,12 +134,10 @@ async def _decide_from_row(
     except KratosIdentityEmailMismatchError:
         # A definitive answer about the account, not an outage of the authority.
         return _refused("identity_email_mismatch", subject_revision, service_revision, pair_revision)
-    if not evidence.active:
-        return _refused("identity_inactive", subject_revision, service_revision, pair_revision)
-    if not evidence.email_verified:
-        return _refused("identity_unverified", subject_revision, service_revision, pair_revision)
-    if not evidence.password_enrolled:
-        return _refused("password_not_enrolled", subject_revision, service_revision, pair_revision)
+    except KratosIdentityNotFoundError:
+        return _refused("identity_not_found", subject_revision, service_revision, pair_revision)
+    if reason := _evidence_refusal(evidence):
+        return _refused(reason, subject_revision, service_revision, pair_revision)
     return GatewayPolicyDecision(True, "allowed", subject_revision, service_revision, pair_revision)
 
 

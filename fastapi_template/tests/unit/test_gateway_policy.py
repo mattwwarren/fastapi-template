@@ -28,7 +28,7 @@ from fastapi_template.models.gateway_policy import (
     GatewaySyncStatus,
 )
 from fastapi_template.services import gateway_policy, gateway_provisioning
-from fastapi_template.services.kratos_admin import KratosIdentityEvidence
+from fastapi_template.services.kratos_admin import KratosIdentityEvidence, KratosIdentityNotFoundError
 
 CANONICAL_SUBJECT = "1e3e4567-e89b-42d3-a456-426614174000"
 POLICY_TEST_TIMEOUT_SECONDS = 0.02
@@ -160,6 +160,20 @@ async def test_live_identity_and_password_evidence_are_required(monkeypatch: pyt
     monkeypatch.setattr(gateway_policy, "get_identity_evidence", passwordless)
     denied = await gateway_policy._decide_from_row(configuration, identity_id, row)
     assert denied.reason == "password_not_enrolled"
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_identity_is_a_refusal_not_an_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    configuration = Settings.model_construct(kratos_admin_url="http://kratos.test", gateway_policy_token="x" * 40)
+
+    async def missing(*_args: object) -> KratosIdentityEvidence:
+        message = "Kratos identity was not found"
+        raise KratosIdentityNotFoundError(message)
+
+    monkeypatch.setattr(gateway_policy, "get_identity_evidence", missing)
+    denied = await gateway_policy._decide_from_row(configuration, UUID(CANONICAL_SUBJECT), _policy_row())
+    assert not denied.allowed
+    assert denied.reason == "identity_not_found"
 
 
 @pytest.mark.asyncio

@@ -1344,6 +1344,49 @@ def _edit_ory_rule_policy(rule: dict[str, object], url: str, case: str) -> None:
         cast(dict[str, object], rule["upstream"])["strip_path"] = "/users"
 
 
+def _add_ory_upstream(rules: list[dict[str, object]], service: str, *, excluded: bool, bound: str) -> None:
+    """Protect another upstream the way docs/DEPLOYMENT.md describes."""
+    catch_all = next(rule for rule in rules if rule["id"] == "authenticated:api")
+    added = copy.deepcopy(catch_all)
+    added["id"] = f"authenticated:{service}"
+    added["upstream"] = {"url": f"http://{service}:9000"}
+    cast(dict[str, object], added["match"])["url"] = f"http://<[^/]+>/{service}<(/.*)?>"
+    config = cast(dict[str, str], cast(dict[str, object], added["authorizer"])["config"])
+    config["payload"] = config["payload"].replace('"service_id": "api"', f'"service_id": "{bound}"')
+    if excluded:
+        match = cast(dict[str, str], catch_all["match"])
+        match["url"] = match["url"].replace(r"ws/socket\.io)", rf"ws/socket\.io|{service})")
+    rules.append(added)
+
+
+@pytest.mark.parametrize(
+    ("upstream", "accepted"),
+    [
+        (("reports", True, "reports"), True),
+        (("reports", False, "reports"), False),
+        (("reports", True, "api"), False),
+        (("reports", True, "billing"), False),
+        (("api", True, "api"), False),
+        (("health", True, "health"), False),
+    ],
+    ids=["documented", "not-excluded", "bound-to-api", "bound-elsewhere", "claims-api", "reserved-path"],
+)
+def test_ory_preparation_accepts_only_a_disjoint_literal_upstream(
+    upstream: tuple[str, bool, str], accepted: bool, template_path: Path, tmp_path: Path
+) -> None:
+    service, excluded, bound = upstream
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+
+    def edit_rules(rules: list[object]) -> None:
+        _add_ory_upstream(cast(list[dict[str, object]], rules), service, excluded=excluded, bound=bound)
+
+    _edit_ory_access_rules(destination, edit_rules)
+    prepared = _run_ory_prepare(destination, env)
+
+    assert (prepared.returncode == 0) is accepted, prepared.stderr
+    assert (config_dir / "kratos.json").exists() is accepted
+
+
 def _split_ory_protected_rules(rules: list[dict[str, object]], groups: tuple[tuple[str, str], ...]) -> None:
     """Replace the catch-all and socket rules with prefix rules, one per group."""
     catch_all = next(rule for rule in rules if rule["id"] == "authenticated:api")
@@ -1860,8 +1903,8 @@ def test_ory_app_cors_edits_do_not_change_prepared_kratos_allowlists(
 
 @pytest.mark.parametrize(
     "policy_token",
-    ["short", "a" * 32 + '"', "a" * 32 + "\\n", "a" * 32 + "\n  X-Injected: 1", "a" * 32 + " b"],
-    ids=["short", "quote", "backslash", "newline", "space"],
+    ["short", "a" * 32 + '"', "a" * 32 + "\\n", "a" * 32 + "\n  X-Injected: 1", "a" * 32 + " b", "abcdefg" * 6],
+    ids=["short", "quote", "backslash", "newline", "space", "low-variety"],
 )
 def test_ory_launcher_rejects_tokens_that_would_alter_the_configuration(
     policy_token: str, template_path: Path, tmp_path: Path

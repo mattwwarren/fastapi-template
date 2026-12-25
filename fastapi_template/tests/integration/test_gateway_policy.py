@@ -274,7 +274,7 @@ async def test_subjects_are_independent_and_a_database_failure_denies_until_reco
         await unreachable.dispose()
 
     del kratos_identity_transport.identities[str(allowed.identity_id)]
-    assert await reason(session_maker, allowed.identity_id) == "authority_unavailable"
+    assert await reason(session_maker, allowed.identity_id) == "identity_not_found"
 
 
 @pytest.mark.integration

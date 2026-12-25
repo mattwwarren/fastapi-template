@@ -240,7 +240,10 @@ async def _run_invite(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
     if subject_id is None or intent.id is None:
         msg = "gateway invitation identifiers were not assigned"
         raise GatewayOperationRejected(msg)
-    await _dispatch_all(maker, [intent])
+    created = await _dispatch_all(maker, [intent])
+    if created["status"] != GatewayIntentStatus.COMPLETED:
+        # A late answer can carry an identity that no row names; the operator needs it.
+        return {**created, "subject_id": str(subject_id)}
     async with maker() as session, session.begin():
         await gateway_provisioning.resolve_operator_id(session)
         refreshed_subject = await session.scalar(select(GatewaySubject).where(col(GatewaySubject.id) == subject_id))
