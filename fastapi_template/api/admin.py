@@ -25,8 +25,13 @@ from fastapi_template.models.gateway_policy import SERVICE_SLUG_PATTERN
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
-from fastapi_template.services.gateway_policy import check_service_access
+from fastapi_template.services.gateway_policy import GatewayDecisionReason, check_service_access
 
+# COPIER:PROFILE-ORY-END
+
+# COPIER:PROFILE-ORY-BEGIN
+POLICY_UNAVAILABLE_DETAIL = "Policy authority unavailable"
+SUBJECT_FORMAT_MESSAGE = "subject must be a canonical UUID"
 # COPIER:PROFILE-ORY-END
 
 # Internal endpoints (called by Ory Oathkeeper authorizer)
@@ -51,10 +56,10 @@ class GatewayServiceCheck(BaseModel):
         try:
             canonical = str(UUID(value))
         except ValueError as error:
-            msg = "subject must be a canonical UUID"
+            msg = SUBJECT_FORMAT_MESSAGE
             raise ValueError(msg) from error
         if value != canonical:
-            msg = "subject must be a canonical UUID"
+            msg = SUBJECT_FORMAT_MESSAGE
             raise ValueError(msg)
         return value
 
@@ -85,7 +90,7 @@ async def check_service(
     """Evaluate live service policy for Oathkeeper's verified identity payload."""
     configuration = request.app.state.settings
     if not configuration.kratos_admin_url or not configuration.gateway_policy_token:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Policy authority unavailable")
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=POLICY_UNAVAILABLE_DETAIL)
     values = request.headers.getlist("x-gateway-policy")
     # Compared as bytes: compare_digest raises on non-ASCII text, which a header can carry.
     if len(values) != 1 or not hmac.compare_digest(values[0].encode(), configuration.gateway_policy_token.encode()):
@@ -105,13 +110,13 @@ async def check_service(
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Policy authority unavailable",
+            detail=POLICY_UNAVAILABLE_DETAIL,
         ) from None
     if not decision.allowed:
-        if decision.reason == "authority_unavailable":
+        if decision.reason == GatewayDecisionReason.AUTHORITY_UNAVAILABLE:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Policy authority unavailable",
+                detail=POLICY_UNAVAILABLE_DETAIL,
             )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service access denied")
     return {"allowed": True}

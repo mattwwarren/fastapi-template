@@ -140,14 +140,13 @@ def _conditionalize_paths(root: Path) -> None:
     demo_paths = [path for path in demo_paths if path not in ory_service_paths]
     # The policy models travel with the shared migration chain, not with the Ory runtime.
     demo_paths.append("models/gateway_policy.py")
-    integration_paths = [path for path in integration_paths if path != "realtime/revocation.py"]
+    revocation_path = "realtime/revocation.py"
+    integration_paths = [path for path in integration_paths if path != revocation_path]
     ory_paths.extend(
         [
             "gateway_operator.py",
-            "services/gateway_policy.py",
-            "services/kratos_admin.py",
-            "services/gateway_provisioning.py",
-            "realtime/revocation.py",
+            *sorted(ory_service_paths),
+            revocation_path,
             "tests/fixtures/kratos_identity.json",
             "tests/integration/test_gateway_invariant.py",
             "tests/integration/test_gateway_lifecycle.py",

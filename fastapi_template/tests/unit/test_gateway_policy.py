@@ -182,7 +182,7 @@ async def test_service_check_fails_closed_when_policy_authority_times_out(
 ) -> None:
     async def slow_decision(*_args: object) -> gateway_policy.GatewayPolicyDecision:
         await asyncio.sleep(POLICY_TEST_TIMEOUT_SECONDS * 4)
-        return gateway_policy.GatewayPolicyDecision(True, "allowed", 1, 1, 0)
+        return gateway_policy.GatewayPolicyDecision(True, gateway_policy.GatewayDecisionReason.ALLOWED, 1, 1, 0)
 
     monkeypatch.setattr(gateway_policy, "_decide", slow_decision)
     monkeypatch.setattr(gateway_policy, "POLICY_DECISION_TIMEOUT_SECONDS", POLICY_TEST_TIMEOUT_SECONDS)
@@ -225,7 +225,7 @@ async def test_internal_route_authenticates_before_policy_and_is_not_public_sche
         service_id: str,
     ) -> gateway_policy.GatewayPolicyDecision:
         checked.append((subject_id, service_id))
-        return gateway_policy.GatewayPolicyDecision(True, "allowed", 1, 1, 0)
+        return gateway_policy.GatewayPolicyDecision(True, gateway_policy.GatewayDecisionReason.ALLOWED, 1, 1, 0)
 
     monkeypatch.setattr(admin_api, "check_service_access", allowed)
     assert "/_admin/internal/check-service" not in application.openapi()["paths"]
@@ -260,7 +260,9 @@ async def test_internal_route_authenticates_before_policy_and_is_not_public_sche
             _subject_id: UUID,
             _service_id: str,
         ) -> gateway_policy.GatewayPolicyDecision:
-            return gateway_policy.GatewayPolicyDecision(False, "authority_unavailable", 0, 0, 0)
+            return gateway_policy.GatewayPolicyDecision(
+                False, gateway_policy.GatewayDecisionReason.AUTHORITY_UNAVAILABLE, 0, 0, 0
+            )
 
         monkeypatch.setattr(admin_api, "check_service_access", unavailable)
         service_unavailable = await client.post(
@@ -296,7 +298,7 @@ async def test_policy_route_is_not_capped_by_the_per_address_rate_limit(
         yield cast(AsyncSession, object())
 
     async def allowed(*_args: object) -> gateway_policy.GatewayPolicyDecision:
-        return gateway_policy.GatewayPolicyDecision(True, "allowed", 1, 1, 0)
+        return gateway_policy.GatewayPolicyDecision(True, gateway_policy.GatewayDecisionReason.ALLOWED, 1, 1, 0)
 
     application.dependency_overrides[get_session] = fake_session
     monkeypatch.setattr(admin_api, "check_service_access", allowed)

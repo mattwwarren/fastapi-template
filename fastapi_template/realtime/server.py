@@ -317,11 +317,7 @@ async def _connect_gateway(
     room = f"org:{org_id}"
     LOGGER.debug(
         "organization_selected",
-        extra={
-            "user_id": str(user_id),
-            "organization_id": str(org_id),
-            "source": "socketio.auth.org_id",
-        },
+        extra={"user_id": str(user_id), "organization_id": str(org_id), "source": "socketio.auth.org_id"},
     )
     entered_room = False
     try:

@@ -29,6 +29,7 @@ AUTH_PROVIDER_NONE = "none"
 # COPIER:PROFILE-ORY-BEGIN
 MIN_GATEWAY_POLICY_TOKEN_LENGTH = 32
 MIN_GATEWAY_POLICY_TOKEN_DISTINCT_CHARACTERS = 8
+KRATOS_ADMIN_URL_SCHEMES = frozenset({"http", "https"})
 WEAK_GATEWAY_POLICY_TOKENS = {"changeme", "change-me", "replace-me", "secret", "token", "development"}
 # COPIER:PROFILE-ORY-END
 
@@ -457,7 +458,12 @@ class Settings(
             errors.append("KRATOS_ADMIN_URL and GATEWAY_POLICY_TOKEN must be configured together")
         if self.kratos_admin_url:
             parsed = urlsplit(self.kratos_admin_url)
-            if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username or parsed.password:
+            if (
+                parsed.scheme not in KRATOS_ADMIN_URL_SCHEMES
+                or not parsed.netloc
+                or parsed.username
+                or parsed.password
+            ):
                 errors.append("KRATOS_ADMIN_URL must be a private HTTP(S) origin without embedded credentials")
         if self.gateway_policy_token:
             token = self.gateway_policy_token

@@ -9,7 +9,7 @@ import socket
 import sys
 import threading
 from collections.abc import Mapping
-from http import HTTPStatus
+from http import HTTPMethod, HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import NoReturn, cast
 
@@ -18,18 +18,31 @@ import httpx
 APP_API = "http://127.0.0.1:8000"
 OATHKEEPER_API = "http://oathkeeper:4456"
 OATHKEEPER_PROXY = "http://oathkeeper:4455"
+POLICY_PATH = "/_admin/internal/check-service"
+POLICY_HEADER = "X-Gateway-Policy"
+API_SERVICE = "api"
+HTTP_RULE_ID = "authenticated:api"
+SOCKET_RULE_ID = "authenticated:api-socket"
+RECEIPTS_PATH = "/receipts"
+RECEIPTS_FIELD = "receipts"
+DEFAULT_ROLE = "member"
+POLICY_CALLER_VARIABLE = "GATEWAY_POLICY_TOKEN"
+MALFORMED_RULE = "Oathkeeper policy rule entry was malformed"
+RESPONDER_MODE = "responder"
+SERVICE_ID_FIELD = "service_id"
+SUBJECT_FIELD = "subject"
 # Every request must match exactly one rule: Oathkeeper answers 500 when two match.
 PROXY_ROUTES = (
-    ("GET", "/health", HTTPStatus.OK),
-    ("GET", "/ping", HTTPStatus.OK),
-    ("GET", "/openapi.json", HTTPStatus.OK),
-    ("GET", "/_admin/internal/check-service", HTTPStatus.FORBIDDEN),
-    ("POST", "/_admin/internal/check-service", HTTPStatus.FORBIDDEN),
-    ("GET", "/metrics", HTTPStatus.FORBIDDEN),
-    ("GET", "/metrics/", HTTPStatus.FORBIDDEN),
-    ("GET", "/users", HTTPStatus.UNAUTHORIZED),
-    ("GET", "/healthz-extra", HTTPStatus.UNAUTHORIZED),
-    ("GET", "/ws/socket.io/?EIO=4&transport=polling", HTTPStatus.UNAUTHORIZED),
+    (HTTPMethod.GET, "/health", HTTPStatus.OK),
+    (HTTPMethod.GET, "/ping", HTTPStatus.OK),
+    (HTTPMethod.GET, "/openapi.json", HTTPStatus.OK),
+    (HTTPMethod.GET, POLICY_PATH, HTTPStatus.FORBIDDEN),
+    (HTTPMethod.POST, POLICY_PATH, HTTPStatus.FORBIDDEN),
+    (HTTPMethod.GET, "/metrics", HTTPStatus.FORBIDDEN),
+    (HTTPMethod.GET, "/metrics/", HTTPStatus.FORBIDDEN),
+    (HTTPMethod.GET, "/users", HTTPStatus.UNAUTHORIZED),
+    (HTTPMethod.GET, "/healthz-extra", HTTPStatus.UNAUTHORIZED),
+    (HTTPMethod.GET, "/ws/socket.io/?EIO=4&transport=polling", HTTPStatus.UNAUTHORIZED),
 )
 SUBJECT_ID = "00000000-0000-4000-8000-000000000157"
 
@@ -40,13 +53,13 @@ def fail(message: str) -> NoReturn:
 
 def _policy_rule_payload(rule: object) -> tuple[str, str] | None:
     if not isinstance(rule, Mapping):
-        fail("Oathkeeper policy rule entry was malformed")
+        fail(MALFORMED_RULE)
     rule_data = cast(Mapping[str, object], rule)
     rule_id_value = rule_data.get("id")
     if not isinstance(rule_id_value, str):
-        fail("Oathkeeper policy rule entry was malformed")
+        fail(MALFORMED_RULE)
     rule_id: str = rule_id_value
-    if rule_id not in {"authenticated:api", "authenticated:api-socket"}:
+    if rule_id not in {HTTP_RULE_ID, SOCKET_RULE_ID}:
         return None
     authorizer = rule_data.get("authorizer")
     config = authorizer.get("config") if isinstance(authorizer, Mapping) else None
@@ -65,7 +78,7 @@ def _loaded_policy_payloads() -> list[tuple[str, str]]:
     if not isinstance(payload, list):
         fail("Oathkeeper policy rule inventory was malformed")
     result = [parsed for rule in cast(list[object], payload) if (parsed := _policy_rule_payload(rule)) is not None]
-    if {rule_id for rule_id, _payload in result} != {"authenticated:api", "authenticated:api-socket"}:
+    if {rule_id for rule_id, _payload in result} != {HTTP_RULE_ID, SOCKET_RULE_ID}:
         fail("Oathkeeper policy rule inventory is incomplete")
     if any(".Subject" not in payload or '"service_id": "api"' not in payload for _, payload in result):
         fail("Oathkeeper policy rules must bind verified subject to literal api service")
@@ -84,32 +97,32 @@ def verify_proxy_routes() -> None:
 
 
 def verify_policy_contract() -> None:
-    token = os.environ.get("GATEWAY_POLICY_TOKEN", "")
+    token = os.environ.get(POLICY_CALLER_VARIABLE, "")
     if not token:
         fail("Gateway policy token is unavailable to the policy host")
     rules = _loaded_policy_payloads()
-    body = {"subject": SUBJECT_ID, "service_id": "api"}
+    body = {SUBJECT_FIELD: SUBJECT_ID, SERVICE_ID_FIELD: API_SERVICE}
     with httpx.Client(base_url=APP_API, timeout=5.0) as client:
-        missing_header = client.post("/_admin/internal/check-service", json=body)
+        missing_header = client.post(POLICY_PATH, json=body)
         duplicate_header = client.post(
-            "/_admin/internal/check-service",
+            POLICY_PATH,
             json=body,
-            headers=[("X-Gateway-Policy", token), ("X-Gateway-Policy", token)],
+            headers=[(POLICY_HEADER, token), (POLICY_HEADER, token)],
         )
         spoofed_identity = client.post(
-            "/_admin/internal/check-service",
+            POLICY_PATH,
             json=body,
             headers={
-                "X-Gateway-Policy": token,
+                POLICY_HEADER: token,
                 "X-User-ID": SUBJECT_ID,
-                "X-User-Role": "member",
-                "X-Service-ID": "api",
+                "X-User-Role": DEFAULT_ROLE,
+                "X-Service-ID": API_SERVICE,
             },
         )
         forged_selector = client.post(
-            "/_admin/internal/check-service",
-            json={**body, "role": "member"},
-            headers={"X-Gateway-Policy": token},
+            POLICY_PATH,
+            json={**body, "role": DEFAULT_ROLE},
+            headers={POLICY_HEADER: token},
         )
     if missing_header.status_code != HTTPStatus.FORBIDDEN or duplicate_header.status_code != HTTPStatus.FORBIDDEN:
         fail("Private policy route accepted a missing or duplicate caller credential")
@@ -143,9 +156,9 @@ class _ReceiptHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         with self.lock:
-            if self.path != "/receipts":
+            if self.path != RECEIPTS_PATH:
                 _ReceiptHandler.received += 1
-            body = json.dumps({"receipts": _ReceiptHandler.received}).encode()
+            body = json.dumps({RECEIPTS_FIELD: _ReceiptHandler.received}).encode()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -163,7 +176,7 @@ def serve_responder() -> None:
 
 
 def main() -> None:
-    if sys.argv[1:] == ["responder"]:
+    if sys.argv[1:] == [RESPONDER_MODE]:
         serve_responder()
     verify_proxy_routes()
     verify_policy_contract()

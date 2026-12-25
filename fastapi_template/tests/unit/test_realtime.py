@@ -44,7 +44,7 @@ from fastapi_template.realtime.events import emit_to_org
 from fastapi_template.realtime.server import get_sio, init_sio
 
 # COPIER:PROFILE-ORY-BEGIN
-from fastapi_template.services.gateway_policy import GatewayPolicyDecision
+from fastapi_template.services.gateway_policy import GatewayDecisionReason, GatewayPolicyDecision
 
 # COPIER:PROFILE-ORY-END
 
@@ -94,7 +94,7 @@ def _stub_gateway_policy(monkeypatch: pytest.MonkeyPatch) -> None:
             return None
 
     async def allow(*_args: object) -> GatewayPolicyDecision:
-        return GatewayPolicyDecision(True, "allowed", 1, 1, 0)
+        return GatewayPolicyDecision(True, GatewayDecisionReason.ALLOWED, 1, 1, 0)
 
     monkeypatch.setattr(server_mod, "SocketRevocationWatcher", NoopWatcher)
     monkeypatch.setattr(server_mod, "check_service_access", allow)
@@ -703,7 +703,7 @@ class TestConnectHandler:
             patch(
                 "fastapi_template.realtime.server.check_service_access",
                 new_callable=AsyncMock,
-                return_value=GatewayPolicyDecision(False, "explicit_deny", 3, 2, 1),
+                return_value=GatewayPolicyDecision(False, GatewayDecisionReason.EXPLICIT_DENY, 3, 2, 1),
             ) as check_policy,
         ):
             result = await handler(

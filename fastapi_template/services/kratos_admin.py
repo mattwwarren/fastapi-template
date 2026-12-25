@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
+from enum import StrEnum
 from uuid import UUID
 
 import httpx
@@ -16,6 +17,23 @@ KRATOS_HTTP_TIMEOUT_SECONDS = 3.0
 RECOVERY_CODE_LIFETIME = timedelta(hours=1)
 # Every identity request URL and the log filter below are built from this.
 IDENTITIES_PATH = "/admin/identities"
+# The identity trait and courier channel are both named for the address.
+EMAIL_KEY = "email"
+# Keys that several Kratos requests and responses share.
+ID_KEY = "id"
+TRAITS_KEY = "traits"
+VALUE_KEY = "value"
+# The credential that proves enrollment, and the login method that goes by its name.
+LOGIN_CREDENTIAL = "password"
+CODE_CREDENTIAL = "code"
+MALFORMED_CREATION_MESSAGE = "Kratos identity creation response is malformed"
+
+
+class KratosIdentityState(StrEnum):
+    """Account states of a Kratos identity."""
+
+    ACTIVE = "active"
+    INACTIVE = "inactive"
 
 
 def _omit_identity_urls(record: logging.LogRecord) -> bool:
@@ -65,7 +83,7 @@ def _identity_evidence(payload: object, expected_id: UUID, expected_email: str |
     if not isinstance(payload, dict):
         msg = "Kratos identity response is malformed"
         raise KratosAuthorityUnavailableError(msg)
-    raw_id = payload.get("id")
+    raw_id = payload.get(ID_KEY)
     try:
         identity_id = UUID(raw_id) if isinstance(raw_id, str) else None
     except ValueError:
@@ -74,8 +92,8 @@ def _identity_evidence(payload: object, expected_id: UUID, expected_email: str |
         msg = "Kratos identity response did not match the requested identity"
         raise KratosAuthorityUnavailableError(msg)
     state = payload.get("state")
-    traits = payload.get("traits")
-    raw_email = traits.get("email") if isinstance(traits, dict) else None
+    traits = payload.get(TRAITS_KEY)
+    raw_email = traits.get(EMAIL_KEY) if isinstance(traits, dict) else None
     if not isinstance(raw_email, str) or not raw_email.strip():
         msg = "Kratos identity has no email address"
         raise KratosAuthorityUnavailableError(msg)
@@ -86,14 +104,14 @@ def _identity_evidence(payload: object, expected_id: UUID, expected_email: str |
     addresses = payload.get("verifiable_addresses")
     verified = isinstance(addresses, list) and any(
         isinstance(address, dict)
-        and address.get("via") == "email"
+        and address.get("via") == EMAIL_KEY
         and address.get("verified") is True
-        and isinstance(address.get("value"), str)
-        and address["value"].strip().casefold() == email_key
+        and isinstance(address.get(VALUE_KEY), str)
+        and address[VALUE_KEY].strip().casefold() == email_key
         for address in addresses
     )
     credentials = payload.get("credentials")
-    password = credentials.get("password") if isinstance(credentials, dict) else None
+    password = credentials.get(LOGIN_CREDENTIAL) if isinstance(credentials, dict) else None
     # Identifiers exist on passwordless identities too, because the schema derives them
     # from the email trait. Only a stored hash proves that a password was set.
     password_config = password.get("config") if isinstance(password, dict) else None
@@ -101,7 +119,7 @@ def _identity_evidence(payload: object, expected_id: UUID, expected_email: str |
     password_enrolled = isinstance(hashed_password, str) and bool(hashed_password)
     return KratosIdentityEvidence(
         identity_id=expected_id,
-        active=state == "active",
+        active=state == KratosIdentityState.ACTIVE,
         email=raw_email,
         email_verified=verified,
         password_enrolled=password_enrolled,
@@ -123,7 +141,7 @@ async def get_identity_evidence(
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
             response = await client.get(
                 _admin_url(configuration, f"{IDENTITIES_PATH}/{identity_id}"),
-                params={"include_credential": "password"},
+                params={"include_credential": LOGIN_CREDENTIAL},
             )
             if response.status_code == httpx.codes.NOT_FOUND:
                 msg = "Kratos identity was not found"
@@ -142,20 +160,20 @@ async def create_identity(configuration: Settings, email: str) -> UUID:
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
             response = await client.post(
                 _admin_url(configuration, IDENTITIES_PATH),
-                json={"schema_id": "default", "traits": {"email": email}},
+                json={"schema_id": "default", TRAITS_KEY: {EMAIL_KEY: email}},
             )
             response.raise_for_status()
             payload = response.json()
     except (httpx.HTTPError, ValueError) as error:
         msg = "Kratos identity creation failed"
         raise KratosAuthorityUnavailableError(msg) from error
-    if not isinstance(payload, dict) or not isinstance(payload.get("id"), str):
-        msg = "Kratos identity creation response is malformed"
+    if not isinstance(payload, dict) or not isinstance(payload.get(ID_KEY), str):
+        msg = MALFORMED_CREATION_MESSAGE
         raise KratosAuthorityUnavailableError(msg)
     try:
-        return UUID(payload["id"])
+        return UUID(payload[ID_KEY])
     except ValueError as error:
-        msg = "Kratos identity creation response is malformed"
+        msg = MALFORMED_CREATION_MESSAGE
         raise KratosAuthorityUnavailableError(msg) from error
 
 
@@ -191,14 +209,14 @@ async def issue_recovery_code(configuration: Settings, identity_id: UUID) -> dic
 
 async def set_identity_state(configuration: Settings, identity_id: UUID, state: str) -> None:
     """Set an identity state through Kratos' private admin API."""
-    if state not in {"active", "inactive"}:
+    if state not in set(KratosIdentityState):
         msg = "unsupported Kratos identity state"
         raise ValueError(msg)
     try:
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
             response = await client.patch(
                 _admin_url(configuration, f"{IDENTITIES_PATH}/{identity_id}"),
-                json=[{"op": "replace", "path": "/state", "value": state}],
+                json=[{"op": "replace", "path": "/state", VALUE_KEY: state}],
             )
             response.raise_for_status()
     except httpx.HTTPError as error:

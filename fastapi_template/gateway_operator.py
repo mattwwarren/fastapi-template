@@ -11,6 +11,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
+from enum import StrEnum
 from uuid import UUID
 
 import ecs_logging
@@ -22,16 +23,23 @@ from sqlmodel import col
 
 from fastapi_template.core.config import settings
 from fastapi_template.models.gateway_policy import (
+    ID_LIST_SEPARATOR,
     ROLE_PATTERN,
     SERVICE_SLUG_PATTERN,
+    GatewayField,
     GatewayIntentStatus,
     GatewayIntentStep,
+    GatewayOutcome,
     GatewayRemoteIntent,
     GatewaySubject,
     GatewaySubjectState,
 )
 from fastapi_template.services import gateway_provisioning
-from fastapi_template.services.gateway_provisioning import GatewayOperationRejected
+from fastapi_template.services.gateway_provisioning import (
+    IDENTITY_NOT_BOUND_MESSAGE,
+    OPERATION_COMPLETED_EVENT,
+    GatewayOperationRejected,
+)
 from fastapi_template.services.kratos_admin import (
     KratosAuthorityUnavailableError,
     KratosIdentityEvidence,
@@ -43,19 +51,49 @@ from fastapi_template.services.kratos_admin import (
 # Run as a module this file is __main__, so name the logger after the package.
 PACKAGE_NAME = __package__ or "fastapi_template"
 LOGGER = logging.getLogger(f"{PACKAGE_NAME}.gateway_operator")
+
+
+class GatewayCommand(StrEnum):
+    """Operator command names, as typed."""
+
+    ENROLL = "enroll"
+    RESTRICT = "restrict"
+    GRANT_ROLE = "grant-role"
+    REMOVE_ROLE = "remove-role"
+    REVOKE = "revoke"
+    RESTORE = "restore"
+    INVITE = "invite"
+    ACTIVATE = "activate"
+    DEACTIVATE = "deactivate"
+    REACTIVATE = "reactivate"
+    RECOVER = "recover"
+    REINVITE = "reinvite"
+    ADOPT = "adopt"
+    CANCEL = "cancel"
+    MAP_USER = "map-user"
+    RETRY = "retry"
+    RECONCILE = "reconcile"
+
+
+ROLE_FLAG = "--role"
+# Result statuses that no audit outcome names.
+ALREADY_CONVERGED_STATUS = "already_converged"
+LISTED_STATUS = "listed"
+UPDATED_STATUS = "updated"
+EVIDENCE_UNAVAILABLE_MESSAGE = "identity evidence is unavailable"
 # Commands that finish with their database commit. Remote steps log their own completion.
 LOCAL_COMMANDS = frozenset(
     {
-        "enroll",
-        "restrict",
-        "grant-role",
-        "remove-role",
-        "revoke",
-        "restore",
-        "map-user",
-        "activate",
-        "adopt",
-        "cancel",
+        GatewayCommand.ENROLL,
+        GatewayCommand.RESTRICT,
+        GatewayCommand.GRANT_ROLE,
+        GatewayCommand.REMOVE_ROLE,
+        GatewayCommand.REVOKE,
+        GatewayCommand.RESTORE,
+        GatewayCommand.MAP_USER,
+        GatewayCommand.ACTIVATE,
+        GatewayCommand.ADOPT,
+        GatewayCommand.CANCEL,
     }
 )
 
@@ -118,40 +156,46 @@ def _timestamp(value: str) -> datetime:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m fastapi_template.gateway_operator")
     commands = parser.add_subparsers(dest="command", required=True)
-    enroll = commands.add_parser("enroll", help="enroll service with its intended required role")
-    enroll.add_argument("service", type=_service)
+    enroll = commands.add_parser(GatewayCommand.ENROLL, help="enroll service with its intended required role")
+    enroll.add_argument(GatewayField.SERVICE, type=_service)
     enroll.add_argument("--required-role", type=_role)
-    restrict = commands.add_parser("restrict", help="restrict an enrolled service to a role")
-    restrict.add_argument("service", type=_service)
-    restrict.add_argument("required_role", type=_role)
-    for name in ("grant-role", "remove-role"):
+    restrict = commands.add_parser(GatewayCommand.RESTRICT, help="restrict an enrolled service to a role")
+    restrict.add_argument(GatewayField.SERVICE, type=_service)
+    restrict.add_argument(GatewayField.REQUIRED_ROLE, type=_role)
+    for name in (GatewayCommand.GRANT_ROLE, GatewayCommand.REMOVE_ROLE):
         command = commands.add_parser(name)
-        command.add_argument("subject_id", type=UUID)
-        command.add_argument("role", type=_role)
-    for name in ("revoke", "restore"):
+        command.add_argument(GatewayField.SUBJECT_ID, type=UUID)
+        command.add_argument(GatewayField.ROLE, type=_role)
+    for name in (GatewayCommand.REVOKE, GatewayCommand.RESTORE):
         command = commands.add_parser(name)
-        command.add_argument("service", type=_service)
-        command.add_argument("subject_id", type=UUID)
-    invite = commands.add_parser("invite")
+        command.add_argument(GatewayField.SERVICE, type=_service)
+        command.add_argument(GatewayField.SUBJECT_ID, type=UUID)
+    invite = commands.add_parser(GatewayCommand.INVITE)
     invite.add_argument("email", type=_email)
-    invite.add_argument("--role", type=_role, action="append", default=[])
+    invite.add_argument(ROLE_FLAG, type=_role, action="append", default=[])
     invite.add_argument("--expires-at", type=_timestamp)
-    for name in ("activate", "deactivate", "reactivate", "recover", "reinvite"):
+    for name in (
+        GatewayCommand.ACTIVATE,
+        GatewayCommand.DEACTIVATE,
+        GatewayCommand.REACTIVATE,
+        GatewayCommand.RECOVER,
+        GatewayCommand.REINVITE,
+    ):
         command = commands.add_parser(name)
-        command.add_argument("subject_id", type=UUID)
-    adopt = commands.add_parser("adopt", help="enroll an existing verified identity")
-    adopt.add_argument("identity_id", type=UUID)
-    adopt.add_argument("--role", type=_role, action="append", default=[])
-    cancel = commands.add_parser("cancel", help="remove an invitation that never obtained an identity")
-    cancel.add_argument("subject_id", type=UUID)
+        command.add_argument(GatewayField.SUBJECT_ID, type=UUID)
+    adopt = commands.add_parser(GatewayCommand.ADOPT, help="enroll an existing verified identity")
+    adopt.add_argument(GatewayField.IDENTITY_ID, type=UUID)
+    adopt.add_argument(ROLE_FLAG, type=_role, action="append", default=[])
+    cancel = commands.add_parser(GatewayCommand.CANCEL, help="remove an invitation that never obtained an identity")
+    cancel.add_argument(GatewayField.SUBJECT_ID, type=UUID)
     cancel.add_argument("--delete-orphan", type=UUID, metavar="IDENTITY_ID")
-    mapping = commands.add_parser("map-user")
-    mapping.add_argument("subject_id", type=UUID)
+    mapping = commands.add_parser(GatewayCommand.MAP_USER)
+    mapping.add_argument(GatewayField.SUBJECT_ID, type=UUID)
     mapping.add_argument("--user-id", type=UUID)
-    retry = commands.add_parser("retry")
-    retry.add_argument("intent_id", type=UUID)
-    reconcile = commands.add_parser("reconcile", help="resolve one intent, or list unfinished ones")
-    reconcile.add_argument("intent_id", type=UUID, nargs="?")
+    retry = commands.add_parser(GatewayCommand.RETRY)
+    retry.add_argument(GatewayField.INTENT_ID, type=UUID)
+    reconcile = commands.add_parser(GatewayCommand.RECONCILE, help="resolve one intent, or list unfinished ones")
+    reconcile.add_argument(GatewayField.INTENT_ID, type=UUID, nargs="?")
     return parser
 
 
@@ -163,7 +207,7 @@ async def _subject_evidence(
         await gateway_provisioning.resolve_operator_id(session)
         subject = await session.scalar(select(GatewaySubject).where(col(GatewaySubject.id) == subject_id))
         if subject is None or subject.kratos_identity_id is None:
-            msg = "gateway identity is not bound"
+            msg = IDENTITY_NOT_BOUND_MESSAGE
             raise GatewayOperationRejected(msg)
         identity_id = subject.kratos_identity_id
         email = subject.invited_email
@@ -171,30 +215,38 @@ async def _subject_evidence(
 
 
 async def _session_mutation(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
-    evidence = await _subject_evidence(maker, args.subject_id) if args.command == "map-user" else None
+    evidence = await _subject_evidence(maker, args.subject_id) if args.command == GatewayCommand.MAP_USER else None
     async with maker() as session, session.begin():
-        if args.command == "enroll":
+        if args.command == GatewayCommand.ENROLL:
             service = await gateway_provisioning.enroll_service(session, args.service, args.required_role)
-            return {"status": "enrolled", "service_id": service.service_id}
-        if args.command == "restrict":
+            return {GatewayField.STATUS: GatewayOutcome.ENROLLED, GatewayField.SERVICE_ID: service.service_id}
+        if args.command == GatewayCommand.RESTRICT:
             service = await gateway_provisioning.restrict_service(session, args.service, args.required_role)
-            return {"status": "restricted", "service_id": service.service_id}
-        if args.command in {"grant-role", "remove-role"}:
+            return {GatewayField.STATUS: GatewayOutcome.RESTRICTED, GatewayField.SERVICE_ID: service.service_id}
+        if args.command in {GatewayCommand.GRANT_ROLE, GatewayCommand.REMOVE_ROLE}:
             subject = await gateway_provisioning.update_subject_role(
-                session, args.subject_id, args.role, grant=args.command == "grant-role"
+                session, args.subject_id, args.role, grant=args.command == GatewayCommand.GRANT_ROLE
             )
-            return {"status": "updated", "subject_id": str(subject.id)}
-        if args.command in {"revoke", "restore"}:
+            return {GatewayField.STATUS: UPDATED_STATUS, GatewayField.SUBJECT_ID: str(subject.id)}
+        if args.command in {GatewayCommand.REVOKE, GatewayCommand.RESTORE}:
             await gateway_provisioning.set_subject_service_deny(
-                session, args.subject_id, args.service, denied=args.command == "revoke"
+                session, args.subject_id, args.service, denied=args.command == GatewayCommand.REVOKE
             )
-            return {"status": args.command, "subject_id": str(args.subject_id), "service_id": args.service}
-        if args.command == "map-user":
+            return {
+                GatewayField.STATUS: args.command,
+                GatewayField.SUBJECT_ID: str(args.subject_id),
+                GatewayField.SERVICE_ID: args.service,
+            }
+        if args.command == GatewayCommand.MAP_USER:
             if evidence is None:
                 msg = "verified identity evidence is unavailable"
                 raise GatewayOperationRejected(msg)
             user = await gateway_provisioning.bind_user(session, args.subject_id, args.user_id, evidence)
-            return {"status": "mapped", "subject_id": str(args.subject_id), "user_id": str(user.id)}
+            return {
+                GatewayField.STATUS: GatewayOutcome.MAPPED,
+                GatewayField.SUBJECT_ID: str(args.subject_id),
+                GatewayField.USER_ID: str(user.id),
+            }
         msg = "unsupported database mutation"
         raise GatewayOperationRejected(msg)
 
@@ -202,7 +254,7 @@ async def _session_mutation(args: argparse.Namespace, maker: async_sessionmaker[
 async def _pending_intents(maker: async_sessionmaker[AsyncSession], subject_id: UUID) -> str:
     """List what is still dispatchable; a role change replaces the intents a command queued."""
     pending = await gateway_provisioning.pending_intent_ids(maker, subject_id)
-    return ",".join(str(item) for item in pending)
+    return ID_LIST_SEPARATOR.join(str(item) for item in pending)
 
 
 async def _dispatch_all(
@@ -210,7 +262,7 @@ async def _dispatch_all(
     intents: list[GatewayRemoteIntent],
 ) -> dict[str, str]:
     # A repeated command on a converged subject has no intents and nothing pending.
-    result = {"status": "already_converged"}
+    result: dict[str, str] = {GatewayField.STATUS: ALREADY_CONVERGED_STATUS}
     intent_ids = [intent.id for intent in intents if intent.id is not None]
     if len(intent_ids) != len(intents):
         msg = "remote intent identifier was not assigned"
@@ -224,10 +276,10 @@ async def _dispatch_all(
                 raise
             msg = f"{error}; intents still pending, retry in this order: {not_run}"
             raise type(error)(msg) from error
-        if result["status"] != GatewayIntentStatus.COMPLETED:
+        if result[GatewayField.STATUS] != GatewayIntentStatus.COMPLETED:
             # Later steps may already be superseded; report this answer, not their refusal.
             not_run = await _pending_intents(maker, intents[0].subject_id)
-            return {**result, "not_run_intent_ids": not_run} if not_run else result
+            return {**result, GatewayField.NOT_RUN_INTENT_IDS: not_run} if not_run else result
     return result
 
 
@@ -241,9 +293,9 @@ async def _run_invite(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
         msg = "gateway invitation identifiers were not assigned"
         raise GatewayOperationRejected(msg)
     created = await _dispatch_all(maker, [intent])
-    if created["status"] != GatewayIntentStatus.COMPLETED:
+    if created[GatewayField.STATUS] != GatewayIntentStatus.COMPLETED:
         # A late answer can carry an identity that no row names; the operator needs it.
-        return {**created, "subject_id": str(subject_id)}
+        return {**created, GatewayField.SUBJECT_ID: str(subject_id)}
     async with maker() as session, session.begin():
         await gateway_provisioning.resolve_operator_id(session)
         refreshed_subject = await session.scalar(select(GatewaySubject).where(col(GatewaySubject.id) == subject_id))
@@ -259,22 +311,28 @@ async def _run_invite(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
         msg = f"recovery delivery intent was not created for subject {subject_id}"
         raise GatewayOperationRejected(msg)
     result = await _dispatch_all(maker, [followup])
-    result.update({"subject_id": str(subject_id), "identity_id": str(refreshed_subject.kratos_identity_id)})
+    result.update(
+        {GatewayField.SUBJECT_ID: str(subject_id), GatewayField.IDENTITY_ID: str(refreshed_subject.kratos_identity_id)}
+    )
     return result
 
 
 async def _run_transition(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
-    evidence = await _subject_evidence(maker, args.subject_id) if args.command in {"activate", "reactivate"} else None
+    evidence = (
+        await _subject_evidence(maker, args.subject_id)
+        if args.command in {GatewayCommand.ACTIVATE, GatewayCommand.REACTIVATE}
+        else None
+    )
     async with maker() as session, session.begin():
-        if args.command == "activate":
+        if args.command == GatewayCommand.ACTIVATE:
             if evidence is None:
-                msg = "identity evidence is unavailable"
+                msg = EVIDENCE_UNAVAILABLE_MESSAGE
                 raise GatewayOperationRejected(msg)
             subject = await gateway_provisioning.activate_subject(session, args.subject_id, evidence)
-            return {"status": "active", "subject_id": str(subject.id)}
-        if args.command == "reactivate":
+            return {GatewayField.STATUS: GatewayOutcome.ACTIVE, GatewayField.SUBJECT_ID: str(subject.id)}
+        if args.command == GatewayCommand.REACTIVATE:
             if evidence is None:
-                msg = "identity evidence is unavailable"
+                msg = EVIDENCE_UNAVAILABLE_MESSAGE
                 raise GatewayOperationRejected(msg)
             intents = await gateway_provisioning.transition_subject(
                 session,
@@ -282,7 +340,7 @@ async def _run_transition(args: argparse.Namespace, maker: async_sessionmaker[As
                 target=GatewaySubjectState.ACTIVE,
                 verified_evidence=evidence,
             )
-        elif args.command == "deactivate":
+        elif args.command == GatewayCommand.DEACTIVATE:
             intents = await gateway_provisioning.transition_subject(
                 session,
                 args.subject_id,
@@ -296,7 +354,7 @@ async def _run_transition(args: argparse.Namespace, maker: async_sessionmaker[As
 
 async def _run_recovery(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
     async with maker() as session, session.begin():
-        if args.command == "reinvite":
+        if args.command == GatewayCommand.REINVITE:
             intents = [await gateway_provisioning.reinvite_subject(session, args.subject_id)]
         else:
             intents = await gateway_provisioning.recover_subject(session, args.subject_id)
@@ -309,7 +367,11 @@ async def _run_adopt(args: argparse.Namespace, maker: async_sessionmaker[AsyncSe
     evidence = await get_identity_evidence(settings, args.identity_id, None)
     async with maker() as session, session.begin():
         subject = await gateway_provisioning.adopt_identity(session, evidence, roles=args.role or None)
-    return {"status": "active", "subject_id": str(subject.id), "identity_id": str(evidence.identity_id)}
+    return {
+        GatewayField.STATUS: GatewayOutcome.ACTIVE,
+        GatewayField.SUBJECT_ID: str(subject.id),
+        GatewayField.IDENTITY_ID: str(evidence.identity_id),
+    }
 
 
 async def _delete_orphan(maker: async_sessionmaker[AsyncSession], subject_id: UUID, identity_id: UUID) -> None:
@@ -332,10 +394,13 @@ async def _delete_orphan(maker: async_sessionmaker[AsyncSession], subject_id: UU
 
 
 async def _run_cancel(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
-    result = {"status": "cancelled", "subject_id": str(args.subject_id)}
+    result: dict[str, str] = {
+        GatewayField.STATUS: GatewayOutcome.CANCELLED,
+        GatewayField.SUBJECT_ID: str(args.subject_id),
+    }
     if args.delete_orphan is not None:
         await _delete_orphan(maker, args.subject_id, args.delete_orphan)
-        result["deleted_identity_id"] = str(args.delete_orphan)
+        result[GatewayField.DELETED_IDENTITY_ID] = str(args.delete_orphan)
     async with maker() as session, session.begin():
         await gateway_provisioning.cancel_invitation(
             session,
@@ -347,27 +412,39 @@ async def _run_cancel(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
 
 
 async def _run_remote(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
-    if args.command == "retry":
+    if args.command == GatewayCommand.RETRY:
         return await gateway_provisioning.dispatch_intent(maker, settings, args.intent_id)
-    if args.command == "reconcile":
+    if args.command == GatewayCommand.RECONCILE:
         if args.intent_id is None:
-            return {"status": "listed", **await gateway_provisioning.outstanding_work(maker)}
+            return {GatewayField.STATUS: LISTED_STATUS, **await gateway_provisioning.outstanding_work(maker)}
         return await gateway_provisioning.reconcile_intent(maker, settings, args.intent_id)
     msg = "unsupported remote command"
     raise GatewayOperationRejected(msg)
 
 
 async def _execute(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
-    if args.command in {"enroll", "restrict", "grant-role", "remove-role", "revoke", "restore", "map-user"}:
+    if args.command in {
+        GatewayCommand.ENROLL,
+        GatewayCommand.RESTRICT,
+        GatewayCommand.GRANT_ROLE,
+        GatewayCommand.REMOVE_ROLE,
+        GatewayCommand.REVOKE,
+        GatewayCommand.RESTORE,
+        GatewayCommand.MAP_USER,
+    }:
         return await _session_mutation(args, maker)
-    lifecycle = {"invite": _run_invite, "adopt": _run_adopt, "cancel": _run_cancel}
+    lifecycle = {
+        GatewayCommand.INVITE: _run_invite,
+        GatewayCommand.ADOPT: _run_adopt,
+        GatewayCommand.CANCEL: _run_cancel,
+    }
     if args.command in lifecycle:
         return await lifecycle[args.command](args, maker)
-    if args.command in {"activate", "deactivate", "reactivate"}:
+    if args.command in {GatewayCommand.ACTIVATE, GatewayCommand.DEACTIVATE, GatewayCommand.REACTIVATE}:
         return await _run_transition(args, maker)
-    if args.command in {"recover", "reinvite"}:
+    if args.command in {GatewayCommand.RECOVER, GatewayCommand.REINVITE}:
         return await _run_recovery(args, maker)
-    if args.command in {"retry", "reconcile"}:
+    if args.command in {GatewayCommand.RETRY, GatewayCommand.RECONCILE}:
         return await _run_remote(args, maker)
     msg = "unsupported operator command"
     raise GatewayOperationRejected(msg)
@@ -376,29 +453,31 @@ async def _execute(args: argparse.Namespace, maker: async_sessionmaker[AsyncSess
 # Every command that calls the private Kratos admin API, directly or by dispatch.
 KRATOS_COMMANDS = frozenset(
     {
-        "invite",
-        "adopt",
-        "activate",
-        "deactivate",
-        "reactivate",
-        "recover",
-        "reinvite",
-        "map-user",
-        "retry",
-        "reconcile",
+        GatewayCommand.INVITE,
+        GatewayCommand.ADOPT,
+        GatewayCommand.ACTIVATE,
+        GatewayCommand.DEACTIVATE,
+        GatewayCommand.REACTIVATE,
+        GatewayCommand.RECOVER,
+        GatewayCommand.REINVITE,
+        GatewayCommand.MAP_USER,
+        GatewayCommand.RETRY,
+        GatewayCommand.RECONCILE,
     }
 )
 
 
 def _require_configuration(args: argparse.Namespace) -> None:
     """Refuse a command this job cannot finish, before it changes anything."""
-    needs_kratos = args.command in KRATOS_COMMANDS or (args.command == "cancel" and args.delete_orphan is not None)
-    if args.command == "reconcile" and args.intent_id is None:
+    needs_kratos = args.command in KRATOS_COMMANDS or (
+        args.command == GatewayCommand.CANCEL and args.delete_orphan is not None
+    )
+    if args.command == GatewayCommand.RECONCILE and args.intent_id is None:
         needs_kratos = False
     if needs_kratos and not settings.kratos_admin_url:
         msg = f"KRATOS_ADMIN_URL is required for {args.command}"
         raise GatewayOperationRejected(msg)
-    if args.command == "cancel":
+    if args.command == GatewayCommand.CANCEL:
         gateway_provisioning.require_reference_key(settings.gateway_audit_reference_key)
 
 
@@ -415,10 +494,13 @@ async def _run(args: argparse.Namespace) -> dict[str, str]:
     finally:
         await engine.dispose()
     if args.command in LOCAL_COMMANDS:
-        subject_id = result.get("subject_id")
+        subject_id = result.get(GatewayField.SUBJECT_ID)
         LOGGER.info(
-            "gateway_operator_operation_completed",
-            extra={"operation": args.command, **({"subject_id": subject_id} if subject_id else {})},
+            OPERATION_COMPLETED_EVENT,
+            extra={
+                GatewayField.OPERATION: args.command,
+                **({GatewayField.SUBJECT_ID: subject_id} if subject_id else {}),
+            },
         )
     return result
 

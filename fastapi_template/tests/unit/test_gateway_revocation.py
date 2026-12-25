@@ -12,11 +12,12 @@ import pytest
 from fastapi_template.core.config import Settings
 from fastapi_template.realtime import revocation
 from fastapi_template.realtime.revocation import (
+    SocketEvictionReason,
     SocketPolicySnapshot,
     SocketRevocationWatcher,
     SocketRevocationWatcherClosedError,
 )
-from fastapi_template.services.gateway_policy import GatewayPolicyDecision
+from fastapi_template.services.gateway_policy import GatewayDecisionReason, GatewayPolicyDecision
 
 SHORT_SECONDS = 0.01
 
@@ -90,7 +91,7 @@ async def test_failed_room_cleanup_still_closes_the_transport(transport_fails: b
         server.eio.disconnect.side_effect = RuntimeError("socket wedged")
     watcher = _watcher(server)
 
-    await watcher._evict("sid", "policy_changed", 0.0)
+    await watcher._evict("sid", SocketEvictionReason.POLICY_CHANGED, 0.0)
 
     server.eio.disconnect.assert_awaited_once_with("transport")
 
@@ -104,7 +105,7 @@ async def test_eviction_names_an_outage_apart_from_a_policy_change(
 ) -> None:
     server = _server()
     watcher = SocketRevocationWatcher(server, MagicMock(), Settings.model_construct(db_pool_size=1, db_max_overflow=0))
-    decision = GatewayPolicyDecision(False, refusal, 0, 0, 0)
+    decision = GatewayPolicyDecision(False, GatewayDecisionReason(refusal), 0, 0, 0)
     monkeypatch.setattr(revocation, "check_service_access", AsyncMock(return_value=decision))
     monkeypatch.setattr(revocation, "RENEWAL_INTERVAL_SECONDS", SHORT_SECONDS)
 

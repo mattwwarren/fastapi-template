@@ -7,13 +7,15 @@ import logging
 import time
 import weakref
 from dataclasses import dataclass
+from enum import StrEnum
 from uuid import UUID
 
 import socketio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from fastapi_template.core.config import Settings
-from fastapi_template.services.gateway_policy import API_SERVICE_ID, check_service_access
+from fastapi_template.models.gateway_policy import GatewayField
+from fastapi_template.services.gateway_policy import API_SERVICE_ID, GatewayDecisionReason, check_service_access
 from fastapi_template.services.identity_service import IdentityResolver
 
 LOGGER = logging.getLogger(__name__)
@@ -21,6 +23,7 @@ RENEWAL_INTERVAL_SECONDS = 20.0
 MAX_STALE_SECONDS = 45.0
 POLICY_CHECK_TIMEOUT_SECONDS = 5.0
 CLEANUP_TIMEOUT_SECONDS = 5.0
+SOCKET_NAMESPACE = "/"
 GRACEFUL_CLEANUP_TIMEOUT_SECONDS = 4.0
 MAX_CONCURRENT_RENEWALS = 128
 # Snapshots must be stamped with the clock the watcher measures staleness on.
@@ -36,6 +39,15 @@ class SocketPolicySnapshot:
     org_id: UUID
     revisions: tuple[int, int, int]
     successful_check_started: float
+
+
+class SocketEvictionReason(StrEnum):
+    """Why a socket was evicted, or its transport could not be closed."""
+
+    AUTHORITY_UNAVAILABLE = "authority_unavailable"
+    POLICY_CHANGED = "policy_changed"
+    RENEWAL_EXPIRED = "renewal_expired"
+    TRANSPORT_CLOSE_FAILED = "transport_close_failed"
 
 
 class SocketRevocationWatcherClosedError(RuntimeError):
@@ -109,13 +121,13 @@ class SocketRevocationWatcher:
         if checker is not None:
             checker.cancel()
         eviction = asyncio.create_task(
-            self._evict(sid, "renewal_expired", time.monotonic() - last_success_started),
+            self._evict(sid, SocketEvictionReason.RENEWAL_EXPIRED, time.monotonic() - last_success_started),
             name="socketio-policy-expiry",
         )
         self._expiries.add(eviction)
         eviction.add_done_callback(self._expiries.discard)
 
-    async def _revocation_reason(self, snapshot: SocketPolicySnapshot) -> str | None:
+    async def _revocation_reason(self, snapshot: SocketPolicySnapshot) -> SocketEvictionReason | None:
         """Why this socket must be evicted, or None while it is still authorized."""
         async with self.session_maker() as session:
             decision = await check_service_access(
@@ -124,16 +136,16 @@ class SocketRevocationWatcher:
                 snapshot.subject_id,
                 API_SERVICE_ID,
             )
-            if decision.reason == "authority_unavailable":
-                return "authority_unavailable"
+            if decision.reason == GatewayDecisionReason.AUTHORITY_UNAVAILABLE:
+                return SocketEvictionReason.AUTHORITY_UNAVAILABLE
             if not decision.allowed:
-                return "policy_changed"
+                return SocketEvictionReason.POLICY_CHANGED
             if (
                 decision.subject_revision,
                 decision.service_revision,
                 decision.pair_revision,
             ) != snapshot.revisions:
-                return "policy_changed"
+                return SocketEvictionReason.POLICY_CHANGED
             resolver = IdentityResolver()
             mapped_user = await resolver.resolve_kratos(
                 session,
@@ -141,9 +153,9 @@ class SocketRevocationWatcher:
                 self.configuration.oathkeeper_issuer,
             )
             if mapped_user != snapshot.user_id:
-                return "policy_changed"
+                return SocketEvictionReason.POLICY_CHANGED
             role = await resolver.membership_role(session, snapshot.user_id, snapshot.org_id)
-            return None if role is not None else "policy_changed"
+            return None if role is not None else SocketEvictionReason.POLICY_CHANGED
 
     async def _acquire_slot(self, expires_at: float) -> bool:
         """Wait for a renewal slot no longer than the last success stays fresh."""
@@ -163,7 +175,7 @@ class SocketRevocationWatcher:
                 await asyncio.sleep(delay)
             expires_at = last_success_started + MAX_STALE_SECONDS
             if expires_at <= time.monotonic() or not await self._acquire_slot(expires_at):
-                await self._evict(sid, "renewal_expired", time.monotonic() - last_success_started)
+                await self._evict(sid, SocketEvictionReason.RENEWAL_EXPIRED, time.monotonic() - last_success_started)
                 return
             # Queueing spends only the stale budget; the check timeout starts with the check.
             check_started = time.monotonic()
@@ -173,7 +185,9 @@ class SocketRevocationWatcher:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                await self._evict(sid, "authority_unavailable", time.monotonic() - last_success_started)
+                await self._evict(
+                    sid, SocketEvictionReason.AUTHORITY_UNAVAILABLE, time.monotonic() - last_success_started
+                )
                 return
             finally:
                 self._semaphore.release()
@@ -184,21 +198,25 @@ class SocketRevocationWatcher:
             self._arm(sid, check_started)
             next_start = check_started + RENEWAL_INTERVAL_SECONDS
 
-    async def _evict(self, sid: str, reason: str, elapsed: float) -> None:
+    async def _evict(self, sid: str, reason: SocketEvictionReason, elapsed: float) -> None:
         self._disarm(sid)
         LOGGER.warning(
             "socketio_policy_revoked",
-            extra={"reason": reason, "service_id": API_SERVICE_ID, "elapsed_ms": round(elapsed * 1000)},
+            extra={
+                GatewayField.REASON: reason,
+                GatewayField.SERVICE_ID: API_SERVICE_ID,
+                GatewayField.ELAPSED_MS: round(elapsed * 1000),
+            },
         )
         deadline = asyncio.get_running_loop().time() + CLEANUP_TIMEOUT_SECONDS
         try:
             async with asyncio.timeout(GRACEFUL_CLEANUP_TIMEOUT_SECONDS):
-                for room in self.sio.rooms(sid, namespace="/"):
+                for room in self.sio.rooms(sid, namespace=SOCKET_NAMESPACE):
                     if room != sid:
-                        await self.sio.leave_room(sid, room, namespace="/")
-                await self.sio.disconnect(sid, namespace="/")
+                        await self.sio.leave_room(sid, room, namespace=SOCKET_NAMESPACE)
+                await self.sio.disconnect(sid, namespace=SOCKET_NAMESPACE)
         except Exception:
-            engineio_sid = self.sio.manager.eio_sid_from_sid(sid, namespace="/")
+            engineio_sid = self.sio.manager.eio_sid_from_sid(sid, namespace=SOCKET_NAMESPACE)
             remaining = deadline - asyncio.get_running_loop().time()
             if engineio_sid is not None and remaining > 0:
                 try:
@@ -207,7 +225,10 @@ class SocketRevocationWatcher:
                 except Exception:
                     LOGGER.warning(
                         "socketio_policy_disconnect_failed",
-                        extra={"reason": "transport_close_failed", "service_id": API_SERVICE_ID},
+                        extra={
+                            GatewayField.REASON: SocketEvictionReason.TRANSPORT_CLOSE_FAILED,
+                            GatewayField.SERVICE_ID: API_SERVICE_ID,
+                        },
                     )
         finally:
             await self.unwatch(sid)

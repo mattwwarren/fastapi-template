@@ -20,14 +20,20 @@ from fastapi_template.core.config import Settings
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.gateway_policy import (
     DEFAULT_GATEWAY_ROLE,
+    ID_LIST_SEPARATOR,
     ROLE_PATTERN,
     SERVICE_SLUG_PATTERN,
+    GatewayAuditOperation,
+    GatewayAuditPhase,
     GatewayDeny,
+    GatewayField,
     GatewayIntentOperation,
     GatewayIntentStatus,
     GatewayIntentStep,
+    GatewayOutcome,
     GatewayRemoteIntent,
     GatewayRemoteState,
+    GatewayResourceType,
     GatewayService,
     GatewaySubject,
     GatewaySubjectState,
@@ -35,7 +41,12 @@ from fastapi_template.models.gateway_policy import (
 )
 from fastapi_template.models.user import User
 from fastapi_template.services import kratos_admin
-from fastapi_template.services.kratos_admin import RECOVERY_CODE_LIFETIME, KratosIdentityEvidence
+from fastapi_template.services.kratos_admin import (
+    CODE_CREDENTIAL,
+    LOGIN_CREDENTIAL,
+    RECOVERY_CODE_LIFETIME,
+    KratosIdentityEvidence,
+)
 
 LOGGER = logging.getLogger(__name__)
 OPERATOR_LOGIN_PATTERN = re.compile(r"^gateway_op_([0-9a-f]{32})$")
@@ -46,6 +57,16 @@ INVITATION_LIFETIME = timedelta(hours=24)
 RECOVERY_CODE_MARGIN = timedelta(seconds=REMOTE_CLAIM_SECONDS)
 CODE_REDEEMABLE_UNTIL = "code_redeemable_until"
 MIN_REFERENCE_KEY_LENGTH = 32
+IDENTITY_REJECTED_EVENT = "gateway_operator_identity_rejected"
+OPERATION_COMPLETED_EVENT = "gateway_operator_operation_completed"
+IDENTITY_REJECTED_MESSAGE = "authenticated operator identity rejected"
+IDENTITY_NOT_BOUND_MESSAGE = "gateway identity is not bound"
+SERVICE_NOT_ENROLLED_MESSAGE = "gateway service is not enrolled"
+INCOMPLETE_IDENTITY_MESSAGE = "identity must be active, verified and password-enabled"
+INTENT_NOT_FOUND_MESSAGE = "gateway intent not found"
+INTENT_DISAPPEARED_MESSAGE = "gateway intent or subject disappeared"
+INTENT_CHANGED_MESSAGE = "gateway intent changed during reconciliation"
+REQUIRED_ROLE_LABEL = "required role"
 UNRESOLVED_STATUSES = (GatewayIntentStatus.PENDING, GatewayIntentStatus.IN_FLIGHT, GatewayIntentStatus.UNCERTAIN)
 
 
@@ -71,7 +92,7 @@ class AuditEvent:
     """One mandatory audit event mapped to the shared activity vocabulary."""
 
     action: ActivityAction
-    resource_type: str
+    resource_type: GatewayResourceType
     record_id: UUID
     operator_id: str
     operation: str
@@ -152,13 +173,13 @@ async def resolve_operator_id(session: AsyncSession) -> str:
         )
         row = result.one_or_none()
     except Exception as error:
-        LOGGER.warning("gateway_operator_identity_rejected", extra={"reason": "identity_query_failed"})
-        msg = "authenticated operator identity rejected"
+        LOGGER.warning(IDENTITY_REJECTED_EVENT, extra={GatewayField.REASON: GatewayOutcome.IDENTITY_QUERY_FAILED})
+        msg = IDENTITY_REJECTED_MESSAGE
         raise OperatorIdentityRejected(msg) from error
 
     if row is None:
-        LOGGER.warning("gateway_operator_identity_rejected", extra={"reason": "identity_missing"})
-        msg = "authenticated operator identity rejected"
+        LOGGER.warning(IDENTITY_REJECTED_EVENT, extra={GatewayField.REASON: GatewayOutcome.IDENTITY_MISSING})
+        msg = IDENTITY_REJECTED_MESSAGE
         raise OperatorIdentityRejected(msg)
     (
         login,
@@ -186,12 +207,12 @@ async def resolve_operator_id(session: AsyncSession) -> str:
         or bypass_rls
         or not member
     ):
-        LOGGER.warning("gateway_operator_identity_rejected", extra={"reason": "identity_not_authorized"})
-        msg = "authenticated operator identity rejected"
+        LOGGER.warning(IDENTITY_REJECTED_EVENT, extra={GatewayField.REASON: GatewayOutcome.IDENTITY_NOT_AUTHORIZED})
+        msg = IDENTITY_REJECTED_MESSAGE
         raise OperatorIdentityRejected(msg)
     if UUID(match.group(1)).int == 0:
-        LOGGER.warning("gateway_operator_identity_rejected", extra={"reason": "identity_not_authorized"})
-        msg = "authenticated operator identity rejected"
+        LOGGER.warning(IDENTITY_REJECTED_EVENT, extra={GatewayField.REASON: GatewayOutcome.IDENTITY_NOT_AUTHORIZED})
+        msg = IDENTITY_REJECTED_MESSAGE
         raise OperatorIdentityRejected(msg)
     return match.group(1)
 
@@ -205,29 +226,29 @@ def _validated_slug(value: str, label: str, pattern: re.Pattern[str]) -> str:
 
 def _audit(session: AsyncSession, event: AuditEvent) -> None:
     details: dict[str, object] = {
-        "operator_id": event.operator_id,
-        "initiated_by": event.initiated_by if event.initiated_by is not None else event.operator_id,
-        "operation": event.operation,
-        "phase": event.phase,
-        "record_id": str(event.record_id),
-        "outcome": event.outcome,
+        GatewayField.OPERATOR_ID: event.operator_id,
+        GatewayField.INITIATED_BY: event.initiated_by if event.initiated_by is not None else event.operator_id,
+        GatewayField.OPERATION: event.operation,
+        GatewayField.PHASE: event.phase,
+        GatewayField.RECORD_ID: str(event.record_id),
+        GatewayField.OUTCOME: event.outcome,
     }
-    if event.resource_type == "gateway_remote_intent":
-        details["intent_id"] = str(event.record_id)
+    if event.resource_type == GatewayResourceType.REMOTE_INTENT:
+        details[GatewayField.INTENT_ID] = str(event.record_id)
     if event.subject_id is not None:
-        details["subject_id"] = str(event.subject_id)
+        details[GatewayField.SUBJECT_ID] = str(event.subject_id)
     if event.identity_reference is not None:
-        details["identity_reference"] = event.identity_reference
+        details[GatewayField.IDENTITY_REFERENCE] = event.identity_reference
     if event.service_id is not None:
-        details["service_id"] = event.service_id
+        details[GatewayField.SERVICE_ID] = event.service_id
     if event.attempt_id is not None:
-        details["attempt_id"] = str(event.attempt_id)
+        details[GatewayField.ATTEMPT_ID] = str(event.attempt_id)
     if event.attempt_number is not None:
-        details["attempt_number"] = event.attempt_number
+        details[GatewayField.ATTEMPT_NUMBER] = event.attempt_number
     if event.expected_revision is not None:
-        details["expected_revision"] = event.expected_revision
+        details[GatewayField.EXPECTED_REVISION] = event.expected_revision
     if event.intended_state is not None:
-        details["intended_state"] = event.intended_state
+        details[GatewayField.INTENDED_STATE] = event.intended_state
     details.update(event.changes)
     session.add(
         ActivityLog(
@@ -288,16 +309,22 @@ def _intent_rank(intent: GatewayRemoteIntent) -> int:
 
 
 def _log_unresolved(intent_id: UUID, reason: str) -> None:
-    LOGGER.warning("gateway_remote_intent_unresolved", extra={"reason": reason, "intent_id": str(intent_id)})
+    LOGGER.warning(
+        "gateway_remote_intent_unresolved", extra={GatewayField.REASON: reason, GatewayField.INTENT_ID: str(intent_id)}
+    )
 
 
 def _log_completed(intent_id: UUID, step: str) -> None:
     """Call only after the completion has committed."""
-    LOGGER.info("gateway_operator_operation_completed", extra={"intent_id": str(intent_id), "operation": step})
+    LOGGER.info(
+        OPERATION_COMPLETED_EVENT, extra={GatewayField.INTENT_ID: str(intent_id), GatewayField.OPERATION: step}
+    )
 
 
 def _log_superseded(intent_id: UUID, reason: str) -> None:
-    LOGGER.warning("gateway_remote_intent_superseded", extra={"reason": reason, "intent_id": str(intent_id)})
+    LOGGER.warning(
+        "gateway_remote_intent_superseded", extra={GatewayField.REASON: reason, GatewayField.INTENT_ID: str(intent_id)}
+    )
 
 
 async def _supersede_pending_intents(session: AsyncSession, subject: GatewaySubject, operator_id: str) -> None:
@@ -314,27 +341,27 @@ async def _supersede_pending_intents(session: AsyncSession, subject: GatewaySubj
     ).all()
     for intent in intents:
         intent.status = GatewayIntentStatus.SUPERSEDED
-        intent.safe_outcome = "subject_revision_changed"
+        intent.safe_outcome = GatewayOutcome.SUBJECT_REVISION_CHANGED
         await session.flush()
         _audit(
             session,
             AuditEvent(
                 action=ActivityAction.UPDATE,
-                resource_type="gateway_remote_intent",
+                resource_type=GatewayResourceType.REMOTE_INTENT,
                 record_id=_record_id(intent),
                 subject_id=intent.subject_id,
                 operator_id=operator_id,
                 initiated_by=intent.initiated_by,
                 operation=intent.operation,
-                phase="superseded",
-                outcome="subject_revision_changed",
+                phase=GatewayAuditPhase.SUPERSEDED,
+                outcome=GatewayOutcome.SUBJECT_REVISION_CHANGED,
                 attempt_id=intent.attempt_id,
                 attempt_number=intent.attempt_number,
                 expected_revision=intent.expected_subject_revision,
                 intended_state=intent.intended_remote_state,
             ),
         )
-        _log_superseded(_record_id(intent), "subject_revision_changed")
+        _log_superseded(_record_id(intent), GatewayOutcome.SUBJECT_REVISION_CHANGED)
 
 
 async def _advance_subject_revision_preserving_work(
@@ -409,14 +436,14 @@ async def _new_intent(
         session,
         AuditEvent(
             action=ActivityAction.CREATE,
-            resource_type="gateway_remote_intent",
+            resource_type=GatewayResourceType.REMOTE_INTENT,
             record_id=_record_id(intent),
             subject_id=intent.subject_id,
             operator_id=spec.operator_id,
             initiated_by=intent.initiated_by,
             operation=spec.operation,
-            phase="intent_created",
-            outcome="pending",
+            phase=GatewayAuditPhase.INTENT_CREATED,
+            outcome=GatewayOutcome.PENDING,
             expected_revision=subject.revision,
             intended_state=spec.intended_remote_state,
         ),
@@ -430,9 +457,9 @@ async def enroll_service(session: AsyncSession, service_id: str, required_role: 
     Running it again is a no-op unless it would change policy, which is refused:
     only ``restrict`` changes a required role.
     """
-    service_id = _validated_slug(service_id, "service", SERVICE_SLUG_PATTERN)
+    service_id = _validated_slug(service_id, GatewayField.SERVICE, SERVICE_SLUG_PATTERN)
     if required_role is not None:
-        required_role = _validated_slug(required_role, "required role", ROLE_PATTERN)
+        required_role = _validated_slug(required_role, REQUIRED_ROLE_LABEL, ROLE_PATTERN)
     operator_id = await resolve_operator_id(session)
     service = await session.scalar(
         select(GatewayService).where(col(GatewayService.service_id) == service_id).with_for_update()
@@ -452,14 +479,14 @@ async def enroll_service(session: AsyncSession, service_id: str, required_role: 
         session,
         AuditEvent(
             action=ActivityAction.CREATE,
-            resource_type="gateway_service",
+            resource_type=GatewayResourceType.SERVICE,
             record_id=_record_id(service),
             operator_id=operator_id,
-            operation="enroll_service",
-            phase="mutation",
-            outcome="enrolled",
+            operation=GatewayAuditOperation.ENROLL_SERVICE,
+            phase=GatewayAuditPhase.MUTATION,
+            outcome=GatewayOutcome.ENROLLED,
             service_id=service_id,
-            changes={"previous_required_role": None, "required_role": service.required_role},
+            changes={GatewayField.PREVIOUS_REQUIRED_ROLE: None, GatewayField.REQUIRED_ROLE: service.required_role},
         ),
     )
     return service
@@ -467,14 +494,14 @@ async def enroll_service(session: AsyncSession, service_id: str, required_role: 
 
 async def restrict_service(session: AsyncSession, service_id: str, required_role: str) -> GatewayService:
     """Set required role without creating an interval of default access."""
-    service_id = _validated_slug(service_id, "service", SERVICE_SLUG_PATTERN)
-    required_role = _validated_slug(required_role, "required role", ROLE_PATTERN)
+    service_id = _validated_slug(service_id, GatewayField.SERVICE, SERVICE_SLUG_PATTERN)
+    required_role = _validated_slug(required_role, REQUIRED_ROLE_LABEL, ROLE_PATTERN)
     operator_id = await resolve_operator_id(session)
     service = await session.scalar(
         select(GatewayService).where(col(GatewayService.service_id) == service_id).with_for_update()
     )
     if service is None:
-        msg = "gateway service is not enrolled"
+        msg = SERVICE_NOT_ENROLLED_MESSAGE
         raise GatewayOperationRejected(msg)
     previous_role = service.required_role
     if previous_role != required_role:
@@ -485,14 +512,17 @@ async def restrict_service(session: AsyncSession, service_id: str, required_role
             session,
             AuditEvent(
                 action=ActivityAction.UPDATE,
-                resource_type="gateway_service",
+                resource_type=GatewayResourceType.SERVICE,
                 record_id=_record_id(service),
                 operator_id=operator_id,
-                operation="restrict_service",
-                phase="mutation",
-                outcome="restricted",
+                operation=GatewayAuditOperation.RESTRICT_SERVICE,
+                phase=GatewayAuditPhase.MUTATION,
+                outcome=GatewayOutcome.RESTRICTED,
                 service_id=service_id,
-                changes={"previous_required_role": previous_role, "required_role": required_role},
+                changes={
+                    GatewayField.PREVIOUS_REQUIRED_ROLE: previous_role,
+                    GatewayField.REQUIRED_ROLE: required_role,
+                },
             ),
         )
     return service
@@ -523,7 +553,7 @@ async def _refuse_during_one_time_step(session: AsyncSession, subject: GatewaySu
 
 async def update_subject_role(session: AsyncSession, subject_id: UUID, role: str, *, grant: bool) -> GatewaySubject:
     """Grant or remove one private gateway role without touching tenant roles."""
-    role = _validated_slug(role, "role", ROLE_PATTERN)
+    role = _validated_slug(role, GatewayField.ROLE, ROLE_PATTERN)
     operator_id = await resolve_operator_id(session)
     subject = await _locked_subject(session, subject_id)
     roles = set(subject.roles)
@@ -539,13 +569,13 @@ async def update_subject_role(session: AsyncSession, subject_id: UUID, role: str
             session,
             AuditEvent(
                 action=ActivityAction.UPDATE,
-                resource_type="gateway_subject",
+                resource_type=GatewayResourceType.SUBJECT,
                 record_id=_record_id(subject),
                 operator_id=operator_id,
-                operation="grant_role" if grant else "remove_role",
-                phase="mutation",
-                outcome="role_updated",
-                changes={"role": role},
+                operation=GatewayAuditOperation.GRANT_ROLE if grant else GatewayAuditOperation.REMOVE_ROLE,
+                phase=GatewayAuditPhase.MUTATION,
+                outcome=GatewayOutcome.ROLE_UPDATED,
+                changes={GatewayField.ROLE: role},
             ),
         )
     return subject
@@ -562,12 +592,12 @@ async def set_subject_service_deny(
 
     The pair revision records the change, so sockets of other services stay up.
     """
-    service_slug = _validated_slug(service_slug, "service", SERVICE_SLUG_PATTERN)
+    service_slug = _validated_slug(service_slug, GatewayField.SERVICE, SERVICE_SLUG_PATTERN)
     operator_id = await resolve_operator_id(session)
     subject = await _locked_subject(session, subject_id)
     service = await session.scalar(select(GatewayService).where(col(GatewayService.service_id) == service_slug))
     if service is None:
-        msg = "gateway service is not enrolled"
+        msg = SERVICE_NOT_ENROLLED_MESSAGE
         raise GatewayOperationRejected(msg)
     deny = await session.scalar(
         select(GatewayDeny)
@@ -593,13 +623,13 @@ async def set_subject_service_deny(
         session,
         AuditEvent(
             action=action,
-            resource_type="gateway_deny",
+            resource_type=GatewayResourceType.DENY,
             record_id=_record_id(deny),
             subject_id=_record_id(subject),
             operator_id=operator_id,
-            operation="revoke" if denied else "restore",
-            phase="mutation",
-            outcome="denied" if denied else "restored",
+            operation=GatewayAuditOperation.REVOKE if denied else GatewayAuditOperation.RESTORE,
+            phase=GatewayAuditPhase.MUTATION,
+            outcome=GatewayOutcome.DENIED if denied else GatewayOutcome.RESTORED,
             service_id=service_slug,
         ),
     )
@@ -637,7 +667,7 @@ async def invite_subject(
         raise GatewayOperationRejected(msg)
     normalized_roles = {DEFAULT_GATEWAY_ROLE}
     for role in roles or []:
-        normalized_roles.add(_validated_slug(role, "role", ROLE_PATTERN))
+        normalized_roles.add(_validated_slug(role, GatewayField.ROLE, ROLE_PATTERN))
     await _lock_email(session, normalized_email)
     existing = await session.scalar(
         select(col(GatewaySubject.id)).where(
@@ -660,13 +690,13 @@ async def invite_subject(
         session,
         AuditEvent(
             action=ActivityAction.CREATE,
-            resource_type="gateway_subject",
+            resource_type=GatewayResourceType.SUBJECT,
             record_id=_record_id(subject),
             operator_id=operator_id,
             operation=GatewayIntentOperation.INVITE,
-            phase="mutation",
-            outcome="pending",
-            changes={"roles": subject.roles},
+            phase=GatewayAuditPhase.MUTATION,
+            outcome=GatewayOutcome.PENDING,
+            changes={GatewayField.ROLES: subject.roles},
         ),
     )
     intent = await _new_intent(
@@ -695,12 +725,12 @@ async def adopt_identity(
     """
     operator_id = await resolve_operator_id(session)
     if not evidence.active or not evidence.email_verified or not evidence.password_enrolled:
-        msg = "identity must be active, verified and password-enabled"
+        msg = INCOMPLETE_IDENTITY_MESSAGE
         raise GatewayOperationRejected(msg)
     email = evidence.email.strip()
     normalized_roles = {DEFAULT_GATEWAY_ROLE}
     for role in roles or []:
-        normalized_roles.add(_validated_slug(role, "role", ROLE_PATTERN))
+        normalized_roles.add(_validated_slug(role, GatewayField.ROLE, ROLE_PATTERN))
     await _lock_email(session, email)
     existing = await session.scalar(
         select(col(GatewaySubject.id)).where(
@@ -725,13 +755,13 @@ async def adopt_identity(
         session,
         AuditEvent(
             action=ActivityAction.CREATE,
-            resource_type="gateway_subject",
+            resource_type=GatewayResourceType.SUBJECT,
             record_id=_record_id(subject),
             operator_id=operator_id,
-            operation="adopt",
-            phase="mutation",
-            outcome="active",
-            changes={"roles": subject.roles},
+            operation=GatewayAuditOperation.ADOPT,
+            phase=GatewayAuditPhase.MUTATION,
+            outcome=GatewayOutcome.ACTIVE,
+            changes={GatewayField.ROLES: subject.roles},
         ),
     )
     return subject
@@ -769,7 +799,11 @@ async def authorize_orphan_deletion(
     if evidence.email.strip().casefold() != subject.invited_email.strip().casefold():
         msg = "identity email does not match this invitation"
         raise GatewayOperationRejected(msg)
-    if evidence.password_enrolled or evidence.email_verified or evidence.credential_types - {"password", "code"}:
+    if (
+        evidence.password_enrolled
+        or evidence.email_verified
+        or evidence.credential_types - {LOGIN_CREDENTIAL, CODE_CREDENTIAL}
+    ):
         msg = "identity has been enrolled and will not be deleted; adopt it instead"
         raise GatewayOperationRejected(msg)
     linked = await session.scalar(
@@ -783,12 +817,12 @@ async def authorize_orphan_deletion(
         session,
         AuditEvent(
             action=ActivityAction.DELETE,
-            resource_type="gateway_subject",
+            resource_type=GatewayResourceType.SUBJECT,
             record_id=_record_id(subject),
             operator_id=operator_id,
-            operation="delete_orphan_identity",
-            phase="requested",
-            outcome="pending",
+            operation=GatewayAuditOperation.DELETE_ORPHAN_IDENTITY,
+            phase=GatewayAuditPhase.REQUESTED,
+            outcome=GatewayOutcome.PENDING,
             identity_reference=_keyed_reference(reference_key, str(evidence.identity_id)),
         ),
     )
@@ -811,10 +845,11 @@ async def require_recorded_orphan_deletion(
     recorded = await session.scalar(
         select(col(ActivityLog.id))
         .where(
-            col(ActivityLog.resource_type) == "gateway_subject",
+            col(ActivityLog.resource_type) == GatewayResourceType.SUBJECT,
             col(ActivityLog.resource_id) == subject_id,
-            col(ActivityLog.details)["operation"].as_string() == "delete_orphan_identity",
-            col(ActivityLog.details)["identity_reference"].as_string()
+            col(ActivityLog.details)[GatewayField.OPERATION].as_string()
+            == GatewayAuditOperation.DELETE_ORPHAN_IDENTITY,
+            col(ActivityLog.details)[GatewayField.IDENTITY_REFERENCE].as_string()
             == _keyed_reference(reference_key, str(identity_id)),
         )
         .limit(1)
@@ -858,19 +893,19 @@ async def cancel_invitation(
         session,
         AuditEvent(
             action=ActivityAction.DELETE,
-            resource_type="gateway_subject",
+            resource_type=GatewayResourceType.SUBJECT,
             record_id=_record_id(subject),
             operator_id=operator_id,
-            operation="cancel",
-            phase="mutation",
-            outcome="cancelled",
+            operation=GatewayAuditOperation.CANCEL,
+            phase=GatewayAuditPhase.MUTATION,
+            outcome=GatewayOutcome.CANCELLED,
             identity_reference=None
             if deleted_identity_id is None
             else _keyed_reference(reference_key, str(deleted_identity_id)),
             changes={
-                "removed_roles": subject.roles,
-                "denied_services": list(denied_services),
-                "invitation_reference": _keyed_reference(reference_key, subject.invited_email),
+                GatewayField.REMOVED_ROLES: subject.roles,
+                GatewayField.DENIED_SERVICES: list(denied_services),
+                GatewayField.INVITATION_REFERENCE: _keyed_reference(reference_key, subject.invited_email),
             },
         ),
     )
@@ -1016,7 +1051,7 @@ async def transition_subject(
     operator_id = await resolve_operator_id(session)
     subject = await _locked_subject(session, subject_id)
     if subject.kratos_identity_id is None:
-        msg = "gateway identity is not bound"
+        msg = IDENTITY_NOT_BOUND_MESSAGE
         raise GatewayOperationRejected(msg)
     # A disabled subject can be reactivated, so a never-activated one must not
     # become disabled: that would skip the pending guard and invitation expiry.
@@ -1057,14 +1092,14 @@ async def transition_subject(
         session,
         AuditEvent(
             action=ActivityAction.UPDATE,
-            resource_type="gateway_subject",
+            resource_type=GatewayResourceType.SUBJECT,
             record_id=_record_id(subject),
             operator_id=operator_id,
             operation=GatewayIntentOperation.DEACTIVATE
             if target == GatewaySubjectState.DISABLED
             else GatewayIntentOperation.REACTIVATE,
-            phase="mutation",
-            outcome="remote_sync_pending",
+            phase=GatewayAuditPhase.MUTATION,
+            outcome=GatewayOutcome.REMOTE_SYNC_PENDING,
         ),
     )
     operation = (
@@ -1094,7 +1129,7 @@ async def activate_subject(
 ) -> GatewaySubject:
     """Activate one unexpired invitation after live password and email evidence."""
     if not evidence.active or not evidence.email_verified or not evidence.password_enrolled:
-        msg = "identity must be active, verified and password-enabled"
+        msg = INCOMPLETE_IDENTITY_MESSAGE
         raise GatewayOperationRejected(msg)
     operator_id = await resolve_operator_id(session)
     locked = await _locked_subject(session, subject_id)
@@ -1115,12 +1150,12 @@ async def activate_subject(
         session,
         AuditEvent(
             action=ActivityAction.UPDATE,
-            resource_type="gateway_subject",
+            resource_type=GatewayResourceType.SUBJECT,
             record_id=_record_id(locked),
             operator_id=operator_id,
-            operation="activate",
-            phase="mutation",
-            outcome="active",
+            operation=GatewayAuditOperation.ACTIVATE,
+            phase=GatewayAuditPhase.MUTATION,
+            outcome=GatewayOutcome.ACTIVE,
         ),
     )
     return locked
@@ -1180,12 +1215,12 @@ async def recover_subject(session: AsyncSession, subject_id: UUID) -> list[Gatew
         session,
         AuditEvent(
             action=ActivityAction.UPDATE,
-            resource_type="gateway_subject",
+            resource_type=GatewayResourceType.SUBJECT,
             record_id=_record_id(subject),
             operator_id=operator_id,
             operation=GatewayIntentOperation.RECOVER,
-            phase="mutation",
-            outcome="access_denied",
+            phase=GatewayAuditPhase.MUTATION,
+            outcome=GatewayOutcome.ACCESS_DENIED,
         ),
     )
     revoke = RemoteIntentSpec(
@@ -1219,12 +1254,12 @@ async def reinvite_subject(session: AsyncSession, subject_id: UUID) -> GatewayRe
         session,
         AuditEvent(
             action=ActivityAction.UPDATE,
-            resource_type="gateway_subject",
+            resource_type=GatewayResourceType.SUBJECT,
             record_id=_record_id(subject),
             operator_id=operator_id,
             operation=GatewayIntentOperation.REINVITE,
-            phase="mutation",
-            outcome="pending",
+            phase=GatewayAuditPhase.MUTATION,
+            outcome=GatewayOutcome.PENDING,
         ),
     )
     return await _new_intent(
@@ -1292,13 +1327,13 @@ async def bind_user(
             session,
             AuditEvent(
                 action=ActivityAction.UPDATE,
-                resource_type="gateway_subject",
+                resource_type=GatewayResourceType.SUBJECT,
                 record_id=_record_id(subject),
                 operator_id=operator_id,
-                operation="map_user",
-                phase="mutation",
-                outcome="mapped",
-                changes={"user_id": str(user.id)},
+                operation=GatewayAuditOperation.MAP_USER,
+                phase=GatewayAuditPhase.MUTATION,
+                outcome=GatewayOutcome.MAPPED,
+                changes={GatewayField.USER_ID: str(user.id)},
             ),
         )
     return user
@@ -1360,7 +1395,7 @@ async def dispatch_intent(
     try:
         result = await _perform_remote_step(configuration, claim)
     except Exception as error:
-        _log_unresolved(claim.intent_id, "remote_error")
+        _log_unresolved(claim.intent_id, GatewayOutcome.REMOTE_ERROR)
         await _record_remote_failure(session_maker, claim)
         msg = f"remote step {claim.step} failed for subject {claim.subject_id}; {_failed_step_advice(claim)}"
         raise GatewayOperationRejected(msg) from error
@@ -1368,7 +1403,7 @@ async def dispatch_intent(
         return await _record_remote_success(session_maker, claim, result)
     except Exception:
         # The committed claim stays behind for reconciliation.
-        _log_unresolved(claim.intent_id, "completion_not_recorded")
+        _log_unresolved(claim.intent_id, GatewayOutcome.COMPLETION_NOT_RECORDED)
         raise
 
 
@@ -1428,11 +1463,11 @@ async def _claim_remote_intent(
         operator_id = await resolve_operator_id(session)
         locked = await _locked_intent_and_subject(session, intent_id)
         if locked is None:
-            msg = "gateway intent not found"
+            msg = INTENT_NOT_FOUND_MESSAGE
             raise GatewayOperationRejected(msg)
         intent, subject = locked
         if intent.status == GatewayIntentStatus.COMPLETED:
-            return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(intent_id)}
+            return {GatewayField.STATUS: GatewayIntentStatus.COMPLETED, GatewayField.INTENT_ID: str(intent_id)}
         if intent.status in {GatewayIntentStatus.FAILED, GatewayIntentStatus.SUPERSEDED}:
             msg = "gateway intent is not dispatchable"
             raise GatewayOperationRejected(msg)
@@ -1442,53 +1477,53 @@ async def _claim_remote_intent(
                 raise GatewayIntentBusy(msg)
             intent.status = GatewayIntentStatus.UNCERTAIN
             subject.remote_sync_status = GatewaySyncStatus.UNCERTAIN
-            intent.safe_outcome = "claim_expired_requires_reconcile"
+            intent.safe_outcome = GatewayOutcome.CLAIM_EXPIRED_REQUIRES_RECONCILE
             _audit(
                 session,
                 AuditEvent(
                     action=ActivityAction.UPDATE,
-                    resource_type="gateway_remote_intent",
+                    resource_type=GatewayResourceType.REMOTE_INTENT,
                     record_id=intent_id,
                     subject_id=intent.subject_id,
                     operator_id=operator_id,
                     initiated_by=intent.initiated_by,
                     operation=intent.operation,
-                    phase="uncertain",
-                    outcome="claim_expired_requires_reconcile",
+                    phase=GatewayAuditPhase.UNCERTAIN,
+                    outcome=GatewayOutcome.CLAIM_EXPIRED_REQUIRES_RECONCILE,
                     attempt_id=intent.attempt_id,
                     attempt_number=intent.attempt_number,
                     expected_revision=intent.expected_subject_revision,
                     intended_state=intent.intended_remote_state,
                 ),
             )
-            _log_unresolved(intent_id, "claim_expired_requires_reconcile")
-            return {"status": GatewayIntentStatus.UNCERTAIN, "intent_id": str(intent_id)}
+            _log_unresolved(intent_id, GatewayOutcome.CLAIM_EXPIRED_REQUIRES_RECONCILE)
+            return {GatewayField.STATUS: GatewayIntentStatus.UNCERTAIN, GatewayField.INTENT_ID: str(intent_id)}
         if intent.status == GatewayIntentStatus.UNCERTAIN:
             msg = "uncertain remote attempt requires reconciliation"
             raise GatewayOperationRejected(msg)
         if not _policy_matches(intent, subject):
             intent.status = GatewayIntentStatus.SUPERSEDED
-            intent.safe_outcome = "current_policy_mismatch"
+            intent.safe_outcome = GatewayOutcome.CURRENT_POLICY_MISMATCH
             _audit(
                 session,
                 AuditEvent(
                     action=ActivityAction.UPDATE,
-                    resource_type="gateway_remote_intent",
+                    resource_type=GatewayResourceType.REMOTE_INTENT,
                     record_id=intent_id,
                     subject_id=intent.subject_id,
                     operator_id=operator_id,
                     initiated_by=intent.initiated_by,
                     operation=intent.operation,
-                    phase="superseded",
-                    outcome="current_policy_mismatch",
+                    phase=GatewayAuditPhase.SUPERSEDED,
+                    outcome=GatewayOutcome.CURRENT_POLICY_MISMATCH,
                     attempt_id=intent.attempt_id,
                     attempt_number=intent.attempt_number,
                     expected_revision=intent.expected_subject_revision,
                     intended_state=intent.intended_remote_state,
                 ),
             )
-            _log_superseded(intent_id, "current_policy_mismatch")
-            return {"status": GatewayIntentStatus.SUPERSEDED, "intent_id": str(intent_id)}
+            _log_superseded(intent_id, GatewayOutcome.CURRENT_POLICY_MISMATCH)
+            return {GatewayField.STATUS: GatewayIntentStatus.SUPERSEDED, GatewayField.INTENT_ID: str(intent_id)}
         await _require_prerequisites(session, intent)
         attempt_id = uuid4()
         intent.status = GatewayIntentStatus.IN_FLIGHT
@@ -1501,14 +1536,14 @@ async def _claim_remote_intent(
             session,
             AuditEvent(
                 action=ActivityAction.UPDATE,
-                resource_type="gateway_remote_intent",
+                resource_type=GatewayResourceType.REMOTE_INTENT,
                 record_id=intent_id,
                 subject_id=intent.subject_id,
                 operator_id=operator_id,
                 initiated_by=intent.initiated_by,
                 operation=intent.operation,
-                phase="attempt_claimed",
-                outcome="in_flight",
+                phase=GatewayAuditPhase.ATTEMPT_CLAIMED,
+                outcome=GatewayOutcome.IN_FLIGHT,
                 attempt_id=attempt_id,
                 attempt_number=intent.attempt_number,
                 expected_revision=intent.expected_subject_revision,
@@ -1542,7 +1577,7 @@ async def _perform_remote_step(configuration: Settings, attempt: RemoteAttempt) 
     """Perform one bounded Kratos operation outside every database transaction."""
     if attempt.step == GatewayIntentStep.CREATE_IDENTITY:
         identity_id = await kratos_admin.create_identity(configuration, attempt.email)
-        return {"identity_id": str(identity_id)}
+        return {GatewayField.IDENTITY_ID: str(identity_id)}
     if attempt.identity_binding is None:
         msg = "remote intent identity binding is missing"
         raise GatewayOperationRejected(msg)
@@ -1584,14 +1619,14 @@ async def _record_remote_failure(session_maker: async_sessionmaker[AsyncSession]
                 session,
                 AuditEvent(
                     action=ActivityAction.UPDATE,
-                    resource_type="gateway_remote_intent",
+                    resource_type=GatewayResourceType.REMOTE_INTENT,
                     record_id=attempt.intent_id,
                     subject_id=intent.subject_id,
                     operator_id=actor,
                     initiated_by=attempt.initiated_by,
                     operation=intent.operation,
-                    phase="late_result",
-                    outcome="late_remote_error",
+                    phase=GatewayAuditPhase.LATE_RESULT,
+                    outcome=GatewayOutcome.LATE_REMOTE_ERROR,
                     attempt_id=attempt.attempt_id,
                     attempt_number=attempt.attempt_number,
                     expected_revision=intent.expected_subject_revision,
@@ -1600,20 +1635,20 @@ async def _record_remote_failure(session_maker: async_sessionmaker[AsyncSession]
             )
         else:
             intent.status = GatewayIntentStatus.UNCERTAIN
-            intent.safe_outcome = "remote_error"
+            intent.safe_outcome = GatewayOutcome.REMOTE_ERROR
             subject.remote_sync_status = GatewaySyncStatus.UNCERTAIN
             _audit(
                 session,
                 AuditEvent(
                     action=ActivityAction.UPDATE,
-                    resource_type="gateway_remote_intent",
+                    resource_type=GatewayResourceType.REMOTE_INTENT,
                     record_id=attempt.intent_id,
                     subject_id=intent.subject_id,
                     operator_id=actor,
                     initiated_by=attempt.initiated_by,
                     operation=intent.operation,
-                    phase="uncertain",
-                    outcome="remote_error",
+                    phase=GatewayAuditPhase.UNCERTAIN,
+                    outcome=GatewayOutcome.REMOTE_ERROR,
                     attempt_id=attempt.attempt_id,
                     attempt_number=attempt.attempt_number,
                     expected_revision=intent.expected_subject_revision,
@@ -1664,8 +1699,8 @@ async def _record_late_result(
     intent, subject = locked
     if late.current_claim:
         intent.status = GatewayIntentStatus.SUPERSEDED
-        intent.safe_outcome = "late_remote_result"
-        _log_superseded(attempt.intent_id, "late_remote_result")
+        intent.safe_outcome = GatewayOutcome.LATE_REMOTE_RESULT
+        _log_superseded(attempt.intent_id, GatewayOutcome.LATE_REMOTE_RESULT)
     if await _has_unresolved_work(session, subject):
         subject.remote_sync_status = GatewaySyncStatus.PENDING
     elif late.current_claim:
@@ -1674,31 +1709,34 @@ async def _record_late_result(
         session,
         AuditEvent(
             action=ActivityAction.UPDATE,
-            resource_type="gateway_remote_intent",
+            resource_type=GatewayResourceType.REMOTE_INTENT,
             record_id=attempt.intent_id,
             subject_id=intent.subject_id,
             operator_id=actor,
             initiated_by=attempt.initiated_by,
             operation=intent.operation,
-            phase="late_result",
-            outcome="late_remote_result",
+            phase=GatewayAuditPhase.LATE_RESULT,
+            outcome=GatewayOutcome.LATE_REMOTE_RESULT,
             attempt_id=attempt.attempt_id,
             attempt_number=attempt.attempt_number,
             expected_revision=intent.expected_subject_revision,
             intended_state=intent.intended_remote_state,
         ),
     )
-    outcome = {"status": GatewayIntentStatus.UNCERTAIN, "intent_id": str(attempt.intent_id)}
+    outcome: dict[str, str] = {
+        GatewayField.STATUS: GatewayIntentStatus.UNCERTAIN,
+        GatewayField.INTENT_ID: str(attempt.intent_id),
+    }
     if late.created_identity is not None:
         # Bound nowhere else: the operator needs it to clean up.
-        outcome["identity_id"] = str(late.created_identity)
+        outcome[GatewayField.IDENTITY_ID] = str(late.created_identity)
     if attempt.step == GatewayIntentStep.SET_IDENTITY_STATE:
         corrections = await _correct_divergence(
             session, subject, _stale_spec(intent, actor), attempt.intended_remote_state
         )
         if corrections:
-            outcome["corrective_intent_ids"] = ",".join(str(item.id) for item in corrections)
-    _log_unresolved(attempt.intent_id, "late_remote_result")
+            outcome[GatewayField.CORRECTIVE_INTENT_IDS] = ID_LIST_SEPARATOR.join(str(item.id) for item in corrections)
+    _log_unresolved(attempt.intent_id, GatewayOutcome.LATE_REMOTE_RESULT)
     return outcome
 
 
@@ -1716,7 +1754,9 @@ async def _record_remote_success(
         intent, subject = locked
         if attempt.step == GatewayIntentStep.ISSUE_RECOVERY_CODE:
             _record_code_bound(intent)
-        created_identity = UUID(result["identity_id"]) if attempt.step == GatewayIntentStep.CREATE_IDENTITY else None
+        created_identity = (
+            UUID(result[GatewayField.IDENTITY_ID]) if attempt.step == GatewayIntentStep.CREATE_IDENTITY else None
+        )
         current_claim = intent.attempt_id == attempt.attempt_id and intent.status == GatewayIntentStatus.IN_FLIGHT
         if not current_claim or not _policy_matches(intent, subject):
             return await _record_late_result(
@@ -1727,7 +1767,7 @@ async def _record_remote_success(
                 LateResult(current_claim, created_identity),
             )
         intent.status = GatewayIntentStatus.COMPLETED
-        intent.safe_outcome = "completed"
+        intent.safe_outcome = GatewayOutcome.COMPLETED
         intent.claim_expires_at = None
         followup: dict[str, str] = {}
         if created_identity is not None:
@@ -1747,23 +1787,23 @@ async def _record_remote_success(
                     initiated_by=attempt.initiated_by,
                 ),
             )
-            followup["queued_intent_id"] = str(_record_id(queued))
+            followup[GatewayField.QUEUED_INTENT_ID] = str(_record_id(queued))
         if not await _has_unresolved_work(session, subject):
             subject.remote_sync_status = GatewaySyncStatus.RESOLVED
         elif blocking := await _stale_state_attempts(session, subject):
-            followup["blocking_intent_ids"] = ",".join(str(item) for item in blocking)
+            followup[GatewayField.BLOCKING_INTENT_IDS] = ID_LIST_SEPARATOR.join(str(item) for item in blocking)
         _audit(
             session,
             AuditEvent(
                 action=ActivityAction.UPDATE,
-                resource_type="gateway_remote_intent",
+                resource_type=GatewayResourceType.REMOTE_INTENT,
                 record_id=attempt.intent_id,
                 subject_id=intent.subject_id,
                 operator_id=actor,
                 initiated_by=attempt.initiated_by,
                 operation=intent.operation,
-                phase="completion",
-                outcome="completed",
+                phase=GatewayAuditPhase.COMPLETION,
+                outcome=GatewayOutcome.COMPLETED,
                 attempt_id=attempt.attempt_id,
                 attempt_number=attempt.attempt_number,
                 expected_revision=intent.expected_subject_revision,
@@ -1771,7 +1811,12 @@ async def _record_remote_success(
             ),
         )
     _log_completed(attempt.intent_id, attempt.step)
-    return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(attempt.intent_id), **result, **followup}
+    return {
+        GatewayField.STATUS: GatewayIntentStatus.COMPLETED,
+        GatewayField.INTENT_ID: str(attempt.intent_id),
+        **result,
+        **followup,
+    }
 
 
 def _stale_spec(intent: GatewayRemoteIntent, operator_id: str) -> RemoteIntentSpec:
@@ -1803,7 +1848,7 @@ async def _read_intent_and_subject(
         await resolve_operator_id(session)
         locked = await _locked_intent_and_subject(session, intent_id)
     if locked is None:
-        msg = "gateway intent not found"
+        msg = INTENT_NOT_FOUND_MESSAGE
         raise GatewayOperationRejected(msg)
     return locked
 
@@ -1819,7 +1864,7 @@ async def _supersede_reconciled(
     intent, subject = locked
     intent_id = _record_id(intent)
     intent.status = GatewayIntentStatus.SUPERSEDED
-    intent.safe_outcome = "current_policy_mismatch"
+    intent.safe_outcome = GatewayOutcome.CURRENT_POLICY_MISMATCH
     unresolved = await _has_unresolved_work(session, subject)
     if unresolved:
         subject.remote_sync_status = GatewaySyncStatus.PENDING
@@ -1827,28 +1872,31 @@ async def _supersede_reconciled(
         session,
         AuditEvent(
             action=ActivityAction.UPDATE,
-            resource_type="gateway_remote_intent",
+            resource_type=GatewayResourceType.REMOTE_INTENT,
             record_id=intent_id,
             subject_id=intent.subject_id,
             operator_id=operator_id,
             initiated_by=intent.initiated_by,
             operation=intent.operation,
-            phase="superseded",
-            outcome="current_policy_mismatch",
+            phase=GatewayAuditPhase.SUPERSEDED,
+            outcome=GatewayOutcome.CURRENT_POLICY_MISMATCH,
             attempt_id=intent.attempt_id,
             attempt_number=intent.attempt_number,
             expected_revision=intent.expected_subject_revision,
             intended_state=intent.intended_remote_state,
         ),
     )
-    _log_superseded(intent_id, "current_policy_mismatch")
-    outcome = {"status": GatewayIntentStatus.SUPERSEDED, "intent_id": str(intent_id)}
+    _log_superseded(intent_id, GatewayOutcome.CURRENT_POLICY_MISMATCH)
+    outcome: dict[str, str] = {
+        GatewayField.STATUS: GatewayIntentStatus.SUPERSEDED,
+        GatewayField.INTENT_ID: str(intent_id),
+    }
     if intent.step != GatewayIntentStep.SET_IDENTITY_STATE:
         return outcome
     observed = GatewayRemoteState.ACTIVE if observed_active else GatewayRemoteState.INACTIVE
     corrections = await _correct_divergence(session, subject, _stale_spec(intent, operator_id), observed)
     if corrections:
-        outcome["corrective_intent_ids"] = ",".join(str(item.id) for item in corrections)
+        outcome[GatewayField.CORRECTIVE_INTENT_IDS] = ID_LIST_SEPARATOR.join(str(item.id) for item in corrections)
     elif not unresolved:
         # Kratos already agrees with the newer decision and nothing else is queued.
         subject.remote_sync_status = GatewaySyncStatus.RESOLVED
@@ -1867,11 +1915,11 @@ async def _apply_reconciliation(
         operator_id = await resolve_operator_id(session)
         current_pair = await _locked_intent_and_subject(session, intent_id)
         if current_pair is None:
-            msg_0 = "gateway intent or subject disappeared"
+            msg_0 = INTENT_DISAPPEARED_MESSAGE
             raise GatewayOperationRejected(msg_0)
         current, current_subject = current_pair
         if not _needs_reconciliation(current):
-            msg_0 = "gateway intent changed during reconciliation"
+            msg_0 = INTENT_CHANGED_MESSAGE
             raise GatewayOperationRejected(msg_0)
         if (
             current_subject.revision != current.expected_subject_revision
@@ -1882,20 +1930,20 @@ async def _apply_reconciliation(
             )
         if state_matches:
             current.status = GatewayIntentStatus.COMPLETED
-            current.safe_outcome = "reconciled_remote_state"
+            current.safe_outcome = GatewayOutcome.RECONCILED_REMOTE_STATE
             current.claim_expires_at = None
             _audit(
                 session,
                 AuditEvent(
                     action=ActivityAction.UPDATE,
-                    resource_type="gateway_remote_intent",
+                    resource_type=GatewayResourceType.REMOTE_INTENT,
                     record_id=intent_id,
                     subject_id=current.subject_id,
                     operator_id=operator_id,
                     initiated_by=current.initiated_by,
                     operation=current.operation,
-                    phase="reconciled",
-                    outcome="remote_state_matches",
+                    phase=GatewayAuditPhase.RECONCILED,
+                    outcome=GatewayOutcome.REMOTE_STATE_MATCHES,
                     attempt_id=current.attempt_id,
                     attempt_number=current.attempt_number,
                     expected_revision=current.expected_subject_revision,
@@ -1904,22 +1952,22 @@ async def _apply_reconciliation(
             )
             if not await _has_unresolved_work(session, current_subject):
                 current_subject.remote_sync_status = GatewaySyncStatus.RESOLVED
-            return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(intent_id)}
+            return {GatewayField.STATUS: GatewayIntentStatus.COMPLETED, GatewayField.INTENT_ID: str(intent_id)}
         current.status = GatewayIntentStatus.PENDING
-        current.safe_outcome = "remote_state_requires_current_retry"
+        current.safe_outcome = GatewayOutcome.REMOTE_STATE_REQUIRES_CURRENT_RETRY
         current_subject.remote_sync_status = GatewaySyncStatus.PENDING
         _audit(
             session,
             AuditEvent(
                 action=ActivityAction.UPDATE,
-                resource_type="gateway_remote_intent",
+                resource_type=GatewayResourceType.REMOTE_INTENT,
                 record_id=intent_id,
                 subject_id=current.subject_id,
                 operator_id=operator_id,
                 initiated_by=current.initiated_by,
                 operation=current.operation,
-                phase="reconciled",
-                outcome="remote_state_requires_current_retry",
+                phase=GatewayAuditPhase.RECONCILED,
+                outcome=GatewayOutcome.REMOTE_STATE_REQUIRES_CURRENT_RETRY,
                 attempt_id=current.attempt_id,
                 attempt_number=current.attempt_number,
                 expected_revision=current.expected_subject_revision,
@@ -1938,16 +1986,16 @@ async def _retire_code_request(session_maker: async_sessionmaker[AsyncSession], 
         operator_id = await resolve_operator_id(session)
         locked = await _locked_intent_and_subject(session, intent_id)
         if locked is None:
-            msg = "gateway intent or subject disappeared"
+            msg = INTENT_DISAPPEARED_MESSAGE
             raise GatewayOperationRejected(msg)
         intent, _subject = locked
         if not _needs_reconciliation(intent):
-            msg = "gateway intent changed during reconciliation"
+            msg = INTENT_CHANGED_MESSAGE
             raise GatewayOperationRejected(msg)
         now = datetime.now(UTC)
         until = _code_redeemable_until(intent.reconciliation_metadata, now)
         if until > now:
-            _log_unresolved(intent_id, "manual_evidence_required")
+            _log_unresolved(intent_id, GatewayOutcome.MANUAL_EVIDENCE_REQUIRED)
             retry_at = (until + timedelta(seconds=1)).isoformat(timespec="seconds")
             msg = (
                 "this uncertain step needs manual Kratos evidence and cannot be replayed; "
@@ -1955,27 +2003,27 @@ async def _retire_code_request(session_maker: async_sessionmaker[AsyncSession], 
             )
             raise GatewayOperationRejected(msg)
         intent.status = GatewayIntentStatus.SUPERSEDED
-        intent.safe_outcome = "unanswered_code_expired"
+        intent.safe_outcome = GatewayOutcome.UNANSWERED_CODE_EXPIRED
         _audit(
             session,
             AuditEvent(
                 action=ActivityAction.UPDATE,
-                resource_type="gateway_remote_intent",
+                resource_type=GatewayResourceType.REMOTE_INTENT,
                 record_id=intent_id,
                 subject_id=intent.subject_id,
                 operator_id=operator_id,
                 initiated_by=intent.initiated_by,
                 operation=intent.operation,
-                phase="superseded",
-                outcome="unanswered_code_expired",
+                phase=GatewayAuditPhase.SUPERSEDED,
+                outcome=GatewayOutcome.UNANSWERED_CODE_EXPIRED,
                 attempt_id=intent.attempt_id,
                 attempt_number=intent.attempt_number,
                 expected_revision=intent.expected_subject_revision,
                 intended_state=intent.intended_remote_state,
             ),
         )
-    _log_superseded(intent_id, "unanswered_code_expired")
-    return {"status": GatewayIntentStatus.SUPERSEDED, "intent_id": str(intent_id)}
+    _log_superseded(intent_id, GatewayOutcome.UNANSWERED_CODE_EXPIRED)
+    return {GatewayField.STATUS: GatewayIntentStatus.SUPERSEDED, GatewayField.INTENT_ID: str(intent_id)}
 
 
 async def reconcile_intent(
@@ -1986,14 +2034,14 @@ async def reconcile_intent(
     """Resolve a remote state attempt from fresh Kratos evidence before retry."""
     intent, subject = await _read_intent_and_subject(session_maker, intent_id)
     if intent.status == GatewayIntentStatus.COMPLETED:
-        return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(intent_id)}
+        return {GatewayField.STATUS: GatewayIntentStatus.COMPLETED, GatewayField.INTENT_ID: str(intent_id)}
     if not _needs_reconciliation(intent):
         msg = "only an uncertain or abandoned remote attempt can be reconciled"
         raise GatewayOperationRejected(msg)
     if intent.step == GatewayIntentStep.ISSUE_RECOVERY_CODE:
         return await _retire_code_request(session_maker, intent_id)
     if intent.step == GatewayIntentStep.CREATE_IDENTITY or intent.identity_binding is None:
-        _log_unresolved(intent_id, "manual_evidence_required")
+        _log_unresolved(intent_id, GatewayOutcome.MANUAL_EVIDENCE_REQUIRED)
         msg = "this uncertain step needs manual Kratos evidence and cannot be replayed"
         raise GatewayOperationRejected(msg)
     # An obsolete attempt is only retired, so a changed address must not block that.
@@ -2002,7 +2050,7 @@ async def reconcile_intent(
     try:
         evidence = await kratos_admin.get_identity_evidence(configuration, intent.identity_binding, expected_email)
     except Exception:
-        _log_unresolved(intent_id, "reconcile_evidence_unavailable")
+        _log_unresolved(intent_id, GatewayOutcome.RECONCILE_EVIDENCE_UNAVAILABLE)
         raise
     state_matches = (intent.intended_remote_state == GatewayRemoteState.ACTIVE and evidence.active) or (
         intent.intended_remote_state == GatewayRemoteState.INACTIVE and not evidence.active

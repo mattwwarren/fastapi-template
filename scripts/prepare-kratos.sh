@@ -83,6 +83,14 @@ CATCH_ALL_RULE_PATTERN = re.compile(
 # Another upstream owns one literal path, which is also its service ID.
 UPSTREAM_RULE_PATTERN = re.compile(re.escape("http://<[^/]+>/") + r"([a-z][a-z0-9-]{0,62})" + re.escape("<(/.*)?>"))
 APPLICATION_SERVICE_ID = "api"
+METHOD_COVERAGE_MESSAGE = "Oathkeeper protected rules must cover every supported HTTP method"
+USER_ID_HEADER = "X-User-ID"
+EMAIL_HEADER = "X-Email"
+FIRST_NAME_HEADER = "X-Name-First"
+LAST_NAME_HEADER = "X-Name-Last"
+SERVICE_ID_HEADER = "X-Service-ID"
+LAUNCH_MODE_VARIABLE = "KRATOS_LAUNCH_MODE"
+POLICY_CALLER_VARIABLE = "GATEWAY_POLICY_TOKEN"
 PROTECTED_RULE_PREFIX = "http://<[^/]+>/<((?:"
 PROTECTED_RULE_SUFFIX = ")(?:/.*)?)>"
 REQUIRED_PROTECTED_PREFIXES = {
@@ -218,8 +226,8 @@ if not isinstance(keys, list) or not keys or not any(
 ):
     raise SystemExit("OATHKEEPER_JWKS must contain at least one private signing key")
 
-if os.environ.get("KRATOS_LAUNCH_MODE") == "true":
-    policy_token = os.environ.get("GATEWAY_POLICY_TOKEN", "")
+if os.environ.get(LAUNCH_MODE_VARIABLE) == "true":
+    policy_token = os.environ.get(POLICY_CALLER_VARIABLE, "")
     # The same bounds the application applies at startup.
     if (
         len(policy_token) < MIN_POLICY_TOKEN_LENGTH
@@ -587,7 +595,7 @@ for rule in rule_maps:
     elif catch_all_match := CATCH_ALL_RULE_PATTERN.fullmatch(match_url):
         excluded_upstreams = [name for name in catch_all_match[1].split("|") if name]
         if set(methods_for_rule) != every_method:
-            raise SystemExit("Oathkeeper protected rules must cover every supported HTTP method")
+            raise SystemExit(METHOD_COVERAGE_MESSAGE)
         catch_all_rules.append(rule)
         protected_rules.append(rule)
     elif upstream_match := UPSTREAM_RULE_PATTERN.fullmatch(match_url):
@@ -595,7 +603,7 @@ for rule in rule_maps:
         if service in RESERVED_UPSTREAM_NAMES or service in rule_services.values():
             raise SystemExit("Oathkeeper upstream rules must each own one unreserved literal path")
         if not supported_methods <= set(methods_for_rule) <= every_method:
-            raise SystemExit("Oathkeeper protected rules must cover every supported HTTP method")
+            raise SystemExit(METHOD_COVERAGE_MESSAGE)
         rule_services[rule.get("id")] = service
         protected_rules.append(rule)
     else:
@@ -603,7 +611,7 @@ for rule in rule_maps:
         if prefixes is None:
             raise SystemExit("Oathkeeper rule contains an unrecognized or overly broad route match")
         if not supported_methods <= set(methods_for_rule) <= every_method:
-            raise SystemExit("Oathkeeper protected rules must cover every supported HTTP method")
+            raise SystemExit(METHOD_COVERAGE_MESSAGE)
         if protected_seen.intersection(prefixes):
             raise SystemExit("Oathkeeper protected rules overlap on a route prefix")
         protected_seen.update(prefixes)
@@ -657,7 +665,7 @@ if sorted(excluded_upstreams) != sorted(rule_services.values()):
     raise SystemExit("Oathkeeper catch-all must exclude exactly the paths of the other upstream rules")
 
 blank_identity_headers = dict.fromkeys(
-    ("X-User-ID", "X-Email", "X-Name-First", "X-Name-Last", "X-User-Role", "X-Service-ID"), ""
+    (USER_ID_HEADER, EMAIL_HEADER, FIRST_NAME_HEADER, LAST_NAME_HEADER, "X-User-Role", SERVICE_ID_HEADER), ""
 )
 
 
@@ -672,10 +680,10 @@ def name_header(part: str) -> str:
 
 
 session_identity_headers = blank_identity_headers | {
-    "X-User-ID": go_action("print .Subject"),
-    "X-Email": go_action("print .Extra.identity.traits.email"),
-    "X-Name-First": name_header("first"),
-    "X-Name-Last": name_header("last"),
+    USER_ID_HEADER: go_action("print .Subject"),
+    EMAIL_HEADER: go_action("print .Extra.identity.traits.email"),
+    FIRST_NAME_HEADER: name_header("first"),
+    LAST_NAME_HEADER: name_header("last"),
 }
 
 for public_rule in public_rules:
@@ -734,7 +742,7 @@ for protected_rule in protected_rules:
         or f'"subject": {subject_json}' not in payload
         or f'"service_id": "{service}"' not in payload
         or payload.count('"service_id"') != 1
-        or any(selector in payload for selector in ("X-Selected-Org", "X-User-ID", "X-Service-ID"))
+        or any(selector in payload for selector in ("X-Selected-Org", USER_ID_HEADER, SERVICE_ID_HEADER))
     ):
         raise SystemExit("Protected Oathkeeper rules must bind verified subject to their own literal service")
     if service == APPLICATION_SERVICE_ID:
@@ -823,13 +831,13 @@ if (
     app_environment.get("TRUST_GATEWAY_IDENTITY_HEADERS") != "true"
     or app_environment.get("OATHKEEPER_JWKS_URL") != "http://oathkeeper:4456/.well-known/jwks.json"
     or app_environment.get("OATHKEEPER_ISSUER") != "http://oathkeeper:4456/"
-    or app_environment.get("OATHKEEPER_AUDIENCE") != "api"
+    or app_environment.get("OATHKEEPER_AUDIENCE") != APPLICATION_SERVICE_ID
 ):
     raise SystemExit("The private reference app must opt into gateway identity and JWT trust")
 
 if app_environment.get("KRATOS_ADMIN_URL") != "http://kratos:4434":
     raise SystemExit("Compose must configure the private Kratos admin origin")
-if app_environment.get("GATEWAY_POLICY_TOKEN") != "${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}":
+if app_environment.get(POLICY_CALLER_VARIABLE) != "${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}":
     raise SystemExit("Compose must pass the policy token only to the policy host")
 compose_secrets = mapping(mapping(compose_source, "Compose file").get("secrets"), "Compose secrets")
 if mapping(compose_secrets.get("oathkeeper-runtime-config"), "Oathkeeper runtime config secret").get(
@@ -844,7 +852,7 @@ write_output(config_dir / "oathkeeper.yaml", oathkeeper_source, mode=0o644)
 write_output(config_dir / "access-rules.yaml", rules_source, mode=0o644)
 write_output(config_dir / "access-rules.json", json.dumps(parsed_rules, indent=2) + "\n")
 write_output(config_dir / "init.sql", postgres_init.rstrip() + "\n", mode=0o644)
-status_stream = sys.stderr if os.environ.get("KRATOS_LAUNCH_MODE") == "true" else sys.stdout
+status_stream = sys.stderr if os.environ.get(LAUNCH_MODE_VARIABLE) == "true" else sys.stdout
 print(f"Prepared validated Ory configs in {config_dir}", file=status_stream)
 PY
 
