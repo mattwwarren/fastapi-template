@@ -58,6 +58,9 @@ if TYPE_CHECKING:
 VALID_USER_ID = str(uuid4())
 VALID_USER_EMAIL = "testuser@example.com"
 VALID_ORG_ID = str(uuid4())
+# Direct providers name users opaquely; this is neither the app ID nor the Kratos UUID.
+PROVIDER_SUBJECT = "auth0|opaque-provider-subject"
+PRINCIPAL_PROBE = "/_probe/principal"
 TEST_SECRET = "test-secret-key-for-jwt-signing-do-not-use-in-production"
 TEST_ISSUER = "https://test-auth.example.com"
 PROTECTED_ENDPOINT = "/users"
@@ -100,24 +103,12 @@ def verify_spy() -> Generator[AsyncMock]:
 
 
 @pytest.fixture
-async def auth_client(
-    app: FastAPI,
-    auth_settings: Settings,
-    mock_http_client_factory: MockHTTPClientFactory,
+async def provider_user(
     tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
     provider_identity_factory: Callable[[UUID, str, str], Awaitable[ProviderIdentity]],
-) -> AsyncGenerator[AsyncClient]:
-    """Client with real AuthMiddleware for testing authentication security.
-
-    Unlike the default client fixture, this uses the real AuthMiddleware
-    instead of TestAuthMiddleware, allowing us to test actual auth failures.
-
-    Every request carries the identity headers ``/users`` requires, so a 401
-    can only come from the middleware and skipped verification yields a 200.
-    The provider rejects every token unless a test patches its own client.
-    """
-
-    organization, user = await tenant_factory(
+) -> User:
+    """Application user linked to ``PROVIDER_SUBJECT`` at every issuer the provider tests use."""
+    _organization, user = await tenant_factory(
         "Provider Authorization Tenant",
         "Provider Authorization User",
         # The autouse default user already owns VALID_USER_EMAIL; identity
@@ -125,7 +116,6 @@ async def auth_client(
         "provider-authorization@example.com",
         kratos_identity_id=UUID(VALID_USER_ID),
     )
-    assert organization.id is not None
     assert user.id is not None
     for issuer in (
         TEST_ISSUER,
@@ -135,7 +125,32 @@ async def auth_client(
         "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX",
         "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_ABCDEF123",
     ):
-        await provider_identity_factory(user.id, issuer, VALID_USER_ID)
+        await provider_identity_factory(user.id, issuer, PROVIDER_SUBJECT)
+    return user
+
+
+@pytest.fixture
+async def auth_client(
+    app: FastAPI,
+    auth_settings: Settings,
+    mock_http_client_factory: MockHTTPClientFactory,
+    provider_user: User,
+) -> AsyncGenerator[AsyncClient]:
+    """Client with real AuthMiddleware for testing authentication security.
+
+    Unlike the default client fixture, this uses the real AuthMiddleware
+    instead of TestAuthMiddleware, allowing us to test actual auth failures.
+
+    Every request carries the identity headers ``/users`` requires, so a 401
+    can only come from the middleware and skipped verification yields a 200.
+    The provider rejects every token unless a test patches its own client.
+    ``PRINCIPAL_PROBE`` reports the principal the middleware published.
+    """
+    del provider_user  # Its links are what the middleware resolves.
+
+    @app.get(PRINCIPAL_PROBE)
+    async def principal_probe(request: Request) -> dict[str, str]:
+        return {"id": str(request.state.user.id), "subject": request.state.user.subject}
 
     # This per-test app has not built its stack yet, so the opt-in middleware
     # can be added without mutating any other test's application. One that
@@ -233,7 +248,7 @@ class TestJWTValidation:
         """Verify expired JWT token returns 401."""
         # Create expired token
         expired_claims = {
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "exp": EXPIRED_TOKEN_CLAIM_EXP,
             "iat": int(time.time()) - 7200,
@@ -294,7 +309,7 @@ class TestJWTValidation:
 
         # Token missing 'email' claim
         missing_email_claims = {
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "exp": FUTURE_TOKEN_CLAIM_EXP,
             "iat": int(time.time()),
             "iss": TEST_ISSUER,
@@ -339,7 +354,7 @@ class TestJWTValidation:
         """Verify token signed with wrong algorithm is rejected."""
         # Create token with HS512 when we expect RS256/HS256
         wrong_algo_claims = {
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "exp": FUTURE_TOKEN_CLAIM_EXP,
             "iat": int(time.time()),
@@ -366,13 +381,13 @@ class TestOryProvider:
 
     @pytest.mark.asyncio
     async def test_ory_token_validation_success(
-        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock, provider_user: User
     ) -> None:
         """Verify successful Ory token introspection returns 200 with user context."""
         test_token = "ory_valid_token_12345"
         ory_introspection_response = {
             "active": True,
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "scope": "openid profile email",
             "exp": FUTURE_TOKEN_CLAIM_EXP,
@@ -394,12 +409,11 @@ class TestOryProvider:
             mock_http_client.return_value = mock_client
 
             response = await auth_client.get(
-                PROTECTED_ENDPOINT,
+                PRINCIPAL_PROBE,
                 headers={"Authorization": f"Bearer {test_token}"},
             )
-            # Note: Will return 401 because TestAuthMiddleware overrides auth
-            # This test verifies the introspection logic itself
             assert response.status_code == HTTPStatus.OK
+            assert response.json() == {"id": str(provider_user.id), "subject": PROVIDER_SUBJECT}
             verify_spy.assert_awaited_once()
             mock_client.post.assert_awaited_once()
             assert [call.args for call in mock_client.post.await_args_list] == [
@@ -498,12 +512,12 @@ class TestAuth0Provider:
 
     @pytest.mark.asyncio
     async def test_auth0_jwks_validation_success(
-        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock, provider_user: User
     ) -> None:
         """Verify successful Auth0 JWT validation returns 200."""
         test_token = "auth0_valid_token_12345"
         auth0_userinfo_response = {
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "email_verified": True,
         }
@@ -524,11 +538,11 @@ class TestAuth0Provider:
             mock_http_client.return_value = mock_client
 
             response = await auth_client.get(
-                PROTECTED_ENDPOINT,
+                PRINCIPAL_PROBE,
                 headers={"Authorization": f"Bearer {test_token}"},
             )
-            # Note: Will return 401 because TestAuthMiddleware overrides
             assert response.status_code == HTTPStatus.OK
+            assert response.json() == {"id": str(provider_user.id), "subject": PROVIDER_SUBJECT}
             verify_spy.assert_awaited_once()
             mock_client.get.assert_awaited_once()
 
@@ -567,7 +581,7 @@ class TestAuth0Provider:
         """Verify Auth0 token with wrong audience is rejected."""
         # Create token with wrong audience
         wrong_audience_claims = {
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "aud": "https://wrong-audience.example.com",
             "exp": FUTURE_TOKEN_CLAIM_EXP,
@@ -597,7 +611,7 @@ class TestAuth0Provider:
         """Verify Auth0 token with wrong issuer is rejected."""
         wrong_issuer = "https://wrong-issuer.auth0.com/"
         wrong_issuer_claims = {
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "exp": FUTURE_TOKEN_CLAIM_EXP,
             "iat": int(time.time()),
@@ -624,13 +638,13 @@ class TestKeycloakProvider:
 
     @pytest.mark.asyncio
     async def test_keycloak_token_validation(
-        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock, provider_user: User
     ) -> None:
         """Verify Keycloak token validation succeeds with valid token."""
         test_token = "keycloak_valid_token_12345"
         keycloak_introspection_response = {
             "active": True,
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "exp": FUTURE_TOKEN_CLAIM_EXP,
             "realm_access": {"roles": ["user"]},
@@ -651,10 +665,11 @@ class TestKeycloakProvider:
             mock_http_client.return_value = mock_client
 
             response = await auth_client.get(
-                PROTECTED_ENDPOINT,
+                PRINCIPAL_PROBE,
                 headers={"Authorization": f"Bearer {test_token}"},
             )
             assert response.status_code == HTTPStatus.OK
+            assert response.json() == {"id": str(provider_user.id), "subject": PROVIDER_SUBJECT}
             verify_spy.assert_awaited_once()
             mock_client.post.assert_awaited_once()
 
@@ -677,7 +692,7 @@ class TestKeycloakProvider:
             mock_response.status_code = SUCCESSFUL_HTTP_STATUS
             mock_response.json.return_value = {
                 "active": True,
-                "sub": VALID_USER_ID,
+                "sub": PROVIDER_SUBJECT,
                 "email": VALID_USER_EMAIL,
             }
             mock_client.post = AsyncMock(return_value=mock_response)
@@ -704,7 +719,7 @@ class TestKeycloakProvider:
         offline_token = "keycloak_offline_token_12345"
         keycloak_offline_response = {
             "active": True,
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "typ": "Offline",
             "exp": FUTURE_TOKEN_CLAIM_EXP + 86400 * 30,  # 30 days from now
@@ -738,12 +753,12 @@ class TestCognitoProvider:
 
     @pytest.mark.asyncio
     async def test_cognito_jwks_validation(
-        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock, provider_user: User
     ) -> None:
         """Verify Cognito JWKS validation succeeds with valid token."""
         # Cognito uses local JWT validation, so create valid token
         cognito_claims = {
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "email_verified": True,
             "token_use": "access",
@@ -760,11 +775,11 @@ class TestCognitoProvider:
         auth_settings.auth_provider_issuer = TEST_ISSUER
 
         response = await auth_client.get(
-            PROTECTED_ENDPOINT,
+            PRINCIPAL_PROBE,
             headers={"Authorization": f"Bearer {cognito_token}"},
         )
-        # Will be 401 due to TestAuthMiddleware override
         assert response.status_code == HTTPStatus.OK
+        assert response.json() == {"id": str(provider_user.id), "subject": PROVIDER_SUBJECT}
         verify_spy.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -776,7 +791,7 @@ class TestCognitoProvider:
         correct_issuer = f"https://cognito-idp.us-east-1.amazonaws.com/{user_pool_id}"
 
         cognito_claims = {
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "token_use": "access",
             "exp": FUTURE_TOKEN_CLAIM_EXP,
@@ -805,7 +820,7 @@ class TestCognitoProvider:
         """Verify Cognito distinguishes between ID tokens and access tokens."""
         # Create ID token (typically used for user info)
         id_token_claims = {
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "token_use": "id",  # ID token
             "exp": FUTURE_TOKEN_CLAIM_EXP,
@@ -816,7 +831,7 @@ class TestCognitoProvider:
 
         # Create access token (typically used for API authorization)
         access_token_claims = {
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "token_use": "access",  # Access token
             "exp": FUTURE_TOKEN_CLAIM_EXP,
@@ -987,7 +1002,7 @@ class TestAuthHelperFunctions:
         test_settings_factory: Callable[..., Settings],
     ) -> None:
         claims: dict[str, Any] = {
-            "sub": VALID_USER_ID,
+            "sub": PROVIDER_SUBJECT,
             "email": VALID_USER_EMAIL,
             "iss": "https://wrong.example/",
         }
