@@ -40,7 +40,7 @@ isolation items still apply.
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - [ ] Set `AUTH_PROVIDER_TYPE` to the configured provider.
 - [ ] Set `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` to the provider values.
-- [ ] Set `JWT_PUBLIC_KEY` for local key validation, or confirm remote validation is acceptable (Keycloak needs the key).
+- [ ] Set `JWT_PUBLIC_KEY` for local key validation, or confirm remote validation is acceptable and `AUTH_PROVIDER_AUDIENCE` is unset (Cognito checks an audience through its JWKS). Keycloak remote validation also needs `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_CLIENT_SECRET` and an HTTPS realm URL.
 - [ ] Enable the middleware, which ships commented out in `fastapi_template/main.py`: uncomment the
   `tenant_isolation` and `AuthMiddleware` imports and both `application.add_middleware(...)` calls. Keep the
   `TenantIsolationMiddleware` call above the `AuthMiddleware` call, so authentication runs first.
@@ -185,8 +185,8 @@ isolation items still apply.
 
 ### Test Suite
 
-- [ ] **All profile tests passing**: `uv run pytest` reports no failures
-- [ ] **Coverage acceptable**: Minimum 80% code coverage
+- [ ] **All tests passing**: `uv run pytest` exits successfully
+- [ ] **Coverage acceptable**: Minimum 90% code coverage on the full test run
 - [ ] **Security tests pass**: All security-specific tests green
 
 ### Load Testing
@@ -213,13 +213,12 @@ uv run ruff check .              # Expected: 0 violations
 uv run mypy .                    # Expected: 0 errors; pyproject.toml enables strict mode
 
 # Test suite
-uv run pytest -v
+uv run pytest                    # Full suite; enforces the 90% coverage floor
 
-# COPIER:PROFILE-DEMO-BEGIN
-# Security tests specifically
-uv run pytest -v --no-cov -k "security or sql_injection or xss or auth"
+# Focused security check; this subset does not measure project-wide coverage
+uv run pytest -v -k "security or sql_injection or xss or auth" --no-cov
 
-# COPIER:PROFILE-DEMO-END
+
 # Configuration validation
 uv run python -c "from fastapi_template.core.config import settings; print(settings.validate_config())"
 

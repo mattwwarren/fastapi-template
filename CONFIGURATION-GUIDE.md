@@ -20,6 +20,15 @@ Rows for features outside the selected profile do not apply.
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `AUTH_PROVIDER_TYPE` | str | none | ❌ | Standalone accepts `none`; external/ory support `ory`, `auth0`, `keycloak`, `cognito` |
 <!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+| `AUTH_PROVIDER_URL` | str | (none) | ❌ | Provider URL or Keycloak realm URL |
+| `AUTH_PROVIDER_ISSUER` | str | (none) | ❌ | Expected JWT issuer |
+| `AUTH_PROVIDER_AUDIENCE` | str | (none) | ❌ | Optional expected audience for direct JWTs |
+| `JWT_ALGORITHM` | str | RS256 | ❌ | Direct JWT signing algorithm |
+| `JWT_PUBLIC_KEY` | str | (none) | ❌ | PEM public key for local JWT verification |
+| `KEYCLOAK_CLIENT_ID` | str | (none) | ❌ | Confidential client ID for Keycloak introspection |
+| `KEYCLOAK_CLIENT_SECRET` | SecretStr | (none) | ❌ | Secret-store value for Keycloak introspection |
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 | `ENFORCE_TENANT_ISOLATION` | bool | true (generated public mode: false) | ❌ | Enable tenant isolation |
 <!-- COPIER:PROFILE-DEMO-END -->
@@ -74,19 +83,36 @@ AUTH_PROVIDER_TYPE=auth0
 AUTH_PROVIDER_URL=https://your-provider.example.com
 AUTH_PROVIDER_ISSUER=https://your-provider.example.com/
 JWT_ALGORITHM=RS256
-# Optional when remote key validation is acceptable:
+# Optional when remote validation is acceptable and no audience is set (Cognito excepted):
 # JWT_PUBLIC_KEY="<PEM public key of the provider>"
+# Optional expected audience of direct JWTs:
+# AUTH_PROVIDER_AUDIENCE=your-api-identifier
 ```
 
 `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` are required when a provider is
 enabled. `JWT_PUBLIC_KEY` is a PEM public key for local validation. A JWKS
 endpoint serves keys as JSON (JWK), so convert the key to PEM first, and in
 `.env` put it in double quotes with `\n` between lines. Without it, the app
-validates against the provider, which adds network calls. Keycloak needs the key:
-the app sends no client credentials to Keycloak introspection, which requires
-them. Local validation rejects tokens that carry an `aud` claim, because the app
-configures no audience. Set `JWT_ALGORITHM` to the provider's
-signing algorithm. Cognito validation through JWKS accepts only RS256.
+validates against the provider, which adds network calls. Set `JWT_ALGORITHM` to
+the provider's signing algorithm. Cognito validation through JWKS accepts only
+RS256.
+
+`AUTH_PROVIDER_AUDIENCE` is optional, case-sensitive and applies only to direct
+provider JWTs. When unset, JWTs without `aud` can validate and JWTs with `aud`
+are rejected by PyJWT because no expected audience was supplied. When set,
+verification needs `JWT_PUBLIC_KEY` or Cognito JWKS; a rejected JWT does not fall
+through to provider introspection.
+
+Keycloak can validate locally with `JWT_PUBLIC_KEY` alone. Introspection needs
+both `KEYCLOAK_CLIENT_ID` and `KEYCLOAK_CLIENT_SECRET`, injected from a secret
+store, and an HTTPS realm URL.
+
+With Cognito, `AUTH_PROVIDER_AUDIENCE` checks only the `aud` claim. ID tokens carry
+the app client ID there. Cognito access tokens have no `aud` unless resource
+binding is used, and then it holds the resource URL. Ordinary access tokens
+carry `client_id` instead, which this setting does not read, so every one gets
+401 once an audience is set. Deployments that accept plain access tokens should
+leave it unset.
 
 Set `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` in these shapes. The issuer
 must match the token's `iss` claim exactly, including any trailing slash.
@@ -573,16 +599,18 @@ Leave provider and gateway-trust settings unset for shared mode.
 ### External provider
 
 Enable both middleware in `fastapi_template/main.py`, then set the provider URL
-and issuer. `JWT_PUBLIC_KEY` is optional when remote validation is acceptable,
-except for Keycloak (see [Authentication Configuration](#authentication-configuration)).
+and issuer. `JWT_PUBLIC_KEY` is optional when remote validation is acceptable and
+no audience is set (Cognito excepted); Keycloak introspection also needs client credentials (see
+[Authentication Configuration](#authentication-configuration)).
 
 ```bash
 AUTH_PROVIDER_TYPE=auth0
 AUTH_PROVIDER_URL=https://your-tenant.auth0.com
 AUTH_PROVIDER_ISSUER=https://your-tenant.auth0.com/
 JWT_ALGORITHM=RS256
-# Optional local key validation:
-# JWT_PUBLIC_KEY="<PEM public key of the provider>"
+# Local key validation; an audience requires the key:
+AUTH_PROVIDER_AUDIENCE=your-api-identifier
+JWT_PUBLIC_KEY="<PEM public key of the provider>"
 ENFORCE_TENANT_ISOLATION=true
 ```
 <!-- COPIER:PROFILE-INTEGRATION-END -->
@@ -639,7 +667,7 @@ uses `verify_gateway_token`, so skip the `AUTH_PROVIDER_URL`,
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - [ ] Both middleware are enabled, with the `TenantIsolationMiddleware` call above the `AuthMiddleware` call
 - [ ] `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` are set
-- [ ] `JWT_PUBLIC_KEY` is configured for local validation or remote validation is acceptable (Keycloak needs the key)
+- [ ] `JWT_PUBLIC_KEY` is configured for local validation or remote validation is acceptable and no audience is set, Cognito excepted (Keycloak introspection also needs its client credentials and HTTPS)
 - [ ] `ENFORCE_TENANT_ISOLATION=true`
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-ORY-BEGIN -->

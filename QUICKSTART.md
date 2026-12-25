@@ -91,15 +91,22 @@ To enable authentication:
 1. Set `AUTH_PROVIDER_TYPE` to `ory`, `auth0`, `keycloak` or `cognito`.
 2. Set `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` for that provider.
 3. Set `JWT_ALGORITHM` to the provider's signing algorithm. `JWT_PUBLIC_KEY` is
-   optional when remote validation is acceptable; Keycloak needs it.
-4. In `fastapi_template/main.py`, uncomment the `tenant_isolation` and `AuthMiddleware` imports at the top
+   optional when remote validation is acceptable and no audience is set (Cognito excepted).
+4. Set `AUTH_PROVIDER_AUDIENCE` when direct JWTs must match an expected `aud`
+   claim. With it set, configure `JWT_PUBLIC_KEY`; Cognito can use its JWKS
+   instead. A failed audience check is final. When unset, tokens without `aud`
+   can validate and tokens with `aud` are rejected by PyJWT.
+5. For Keycloak introspection, configure both `KEYCLOAK_CLIENT_ID` and
+   `KEYCLOAK_CLIENT_SECRET` from a secret store and use an HTTPS realm URL.
+   `JWT_PUBLIC_KEY` alone supports local-only validation.
+6. In `fastapi_template/main.py`, uncomment the `tenant_isolation` and `AuthMiddleware` imports at the top
    and both `application.add_middleware(...)` calls inside `create_app()`. Keep the
    `TenantIsolationMiddleware` call above the `AuthMiddleware` call, so authentication runs first.
 
 <!-- COPIER:PROFILE-ORY-BEGIN -->
 These are two validation paths. With complete gateway trust, `AuthMiddleware`
 validates the Oathkeeper token with `verify_gateway_token`, so the provider
-settings in steps 1-3 and in the production checklist do not apply. Leave
+settings in steps 1-5 and in the production checklist do not apply. Leave
 `AUTH_PROVIDER_TYPE=none`; the middleware step still applies.
 
 For Oathkeeper gateway trust, set `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER`
