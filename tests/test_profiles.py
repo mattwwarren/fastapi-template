@@ -249,6 +249,7 @@ def _assert_profile_support_files(destination: Path, profile: str) -> None:
         "scripts/prepare-kratos.sh",
         "scripts/ory_flows.py",
         "scripts/ory_policy_flows.py",
+        "scripts/ory_gateway_flows.py",
         "scripts/test-kratos.sh",
     ):
         assert (destination / relative_path).is_file() is (profile == "ory"), relative_path

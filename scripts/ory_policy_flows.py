@@ -5,8 +5,12 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import sys
+import threading
 from collections.abc import Mapping
 from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import NoReturn, cast
 
 import httpx
@@ -131,7 +135,36 @@ def verify_policy_contract() -> None:
     )
 
 
+class _ReceiptHandler(BaseHTTPRequestHandler):
+    """A second protected upstream with no database or Ory access of its own."""
+
+    received = 0
+    lock = threading.Lock()
+
+    def do_GET(self) -> None:
+        with self.lock:
+            if self.path != "/receipts":
+                _ReceiptHandler.received += 1
+            body = json.dumps({"receipts": _ReceiptHandler.received}).encode()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args: object) -> None:
+        return None
+
+
+def serve_responder() -> None:
+    # Bind the container's own address on the disposable Compose network.
+    address = socket.gethostbyname(socket.gethostname())
+    ThreadingHTTPServer((address, 9000), _ReceiptHandler).serve_forever()
+
+
 def main() -> None:
+    if sys.argv[1:] == ["responder"]:
+        serve_responder()
     verify_proxy_routes()
     verify_policy_contract()
 

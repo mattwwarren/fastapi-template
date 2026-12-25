@@ -48,6 +48,7 @@ on:
       - 'scripts/prepare-kratos.sh'
       - 'scripts/ory_flows.py'
       - 'scripts/ory_policy_flows.py'
+      - 'scripts/ory_gateway_flows.py'
       - 'scripts/test-kratos.sh'
       - 'k8s/kratos-config.yaml'
       - 'k8s/kratos-identity-schema.yaml'

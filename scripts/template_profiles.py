@@ -182,6 +182,7 @@ def _conditionalize_paths(root: Path) -> None:
         "compose.kratos.yaml",
         "scripts/ory_flows.py",
         "scripts/ory_policy_flows.py",
+        "scripts/ory_gateway_flows.py",
         "scripts/prepare-kratos.sh",
         "scripts/test-kratos.sh",
         "k8s/kratos-config.yaml",
