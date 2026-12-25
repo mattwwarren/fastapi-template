@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import secrets
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import LiteralString
 from uuid import UUID, uuid4
@@ -20,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 from sqlmodel import col
 
+from fastapi_template import gateway_operator
 from fastapi_template.core.config import Settings
 from fastapi_template.core.config import settings as app_settings
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
@@ -730,3 +732,113 @@ async def test_concurrent_invite_and_adopt_of_one_address_create_one_subject(
             await session.scalars(select(GatewaySubject).where(col(GatewaySubject.invited_email) == email))
         )
     assert len(subjects) == 1
+
+
+async def _change_policy_behind_intent(sessions: GatewayOperatorSessions, intent_id: UUID) -> None:
+    """Advance the subject without retiring its queued or claimed work."""
+    async with sessions.operator_a() as session, session.begin():
+        intent = await session.get(GatewayRemoteIntent, intent_id)
+        assert intent is not None
+        subject = await session.get(GatewaySubject, intent.subject_id)
+        assert subject is not None
+        subject.revision += 1
+
+
+async def _supersede_on_role_change(
+    sessions: GatewayOperatorSessions, _configuration: Settings, intent_id: UUID
+) -> None:
+    async with sessions.operator_a() as session, session.begin():
+        intent = await session.get(GatewayRemoteIntent, intent_id)
+        assert intent is not None
+        await gateway_provisioning.update_subject_role(session, intent.subject_id, "support", grant=True)
+
+
+async def _supersede_at_claim(sessions: GatewayOperatorSessions, configuration: Settings, intent_id: UUID) -> None:
+    await _change_policy_behind_intent(sessions, intent_id)
+    await gateway_provisioning.dispatch_intent(sessions.operator_a, configuration, intent_id)
+
+
+async def _expire_claim(sessions: GatewayOperatorSessions, configuration: Settings, intent_id: UUID) -> None:
+    await gateway_provisioning._claim_remote_intent(sessions.operator_a, intent_id)
+    async with sessions.operator_a() as session, session.begin():
+        intent = await session.get(GatewayRemoteIntent, intent_id)
+        assert intent is not None
+        intent.claim_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    await gateway_provisioning.dispatch_intent(sessions.operator_a, configuration, intent_id)
+
+
+async def _supersede_at_reconcile(sessions: GatewayOperatorSessions, configuration: Settings, intent_id: UUID) -> None:
+    await _expire_claim(sessions, configuration, intent_id)
+    await _change_policy_behind_intent(sessions, intent_id)
+    await gateway_provisioning.reconcile_intent(sessions.operator_a, configuration, intent_id)
+
+
+RetireCase = tuple[Callable[[GatewayOperatorSessions, Settings, UUID], Awaitable[None]], str, str]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        (_supersede_on_role_change, "gateway_remote_intent_superseded", "subject_revision_changed"),
+        (_supersede_at_claim, "gateway_remote_intent_superseded", "current_policy_mismatch"),
+        (_expire_claim, "gateway_remote_intent_unresolved", "claim_expired_requires_reconcile"),
+        (_supersede_at_reconcile, "gateway_remote_intent_superseded", "current_policy_mismatch"),
+    ],
+    ids=["role-change", "claim", "claim-expired", "reconcile"],
+)
+async def test_retired_or_abandoned_intent_is_logged_with_its_reason(
+    gateway_operator_sessions: GatewayOperatorSessions,
+    queued_disable: QueuedDisable,
+    caplog: pytest.LogCaptureFixture,
+    case: RetireCase,
+) -> None:
+    retire, event, reason = case
+    configuration, intent_id = queued_disable
+    caplog.set_level(logging.WARNING, logger=gateway_provisioning.__name__)
+
+    await retire(gateway_operator_sessions, configuration, intent_id)
+
+    logged = [
+        (record.levelno, record.getMessage(), vars(record).get("reason"))
+        for record in caplog.records
+        if vars(record).get("intent_id") == str(intent_id)
+    ]
+    assert (logging.WARNING, event, reason) in logged
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("option", ["--actor", "--operator-id"])
+@pytest.mark.parametrize("position", ["before-command", "after-command"])
+def test_cli_rejects_a_caller_supplied_actor(option: str, position: str, capsys: pytest.CaptureFixture[str]) -> None:
+    claimed = f"{option}={uuid4()}"
+    command = ["enroll", "api"]
+    argv = [claimed, *command] if position == "before-command" else [*command, claimed]
+
+    with pytest.raises(SystemExit):
+        gateway_operator._parser().parse_args(argv)
+
+    assert f"unrecognized arguments: {claimed}" in capsys.readouterr().err
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_environment_labels_cannot_change_the_audited_operator(
+    session_maker: async_sessionmaker[AsyncSession],
+    gateway_operator_sessions: GatewayOperatorSessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    operator_a, operator_b = (login.removeprefix("gateway_op_") for login in gateway_operator_sessions.logins[:2])
+    for label in ("USER", "LOGNAME", "SUDO_USER"):
+        monkeypatch.setenv(label, operator_b)
+    engine = gateway_operator_sessions.operator_a.kw["bind"]
+    monkeypatch.setenv("GATEWAY_OPERATOR_DATABASE_URL", engine.url.render_as_string(hide_password=False))
+
+    await gateway_operator._run(gateway_operator._parser().parse_args(["enroll", "labelled-api"]))
+
+    async with session_maker() as session:
+        [audit] = list(
+            await session.scalars(select(ActivityLog).where(col(ActivityLog.resource_type) == "gateway_service"))
+        )
+    assert (audit.details["operator_id"], audit.details["initiated_by"]) == (operator_a, operator_a)

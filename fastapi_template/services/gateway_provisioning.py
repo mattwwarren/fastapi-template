@@ -274,6 +274,10 @@ def _record_id(record: GatewaySubject | GatewayService | GatewayDeny | GatewayRe
     return record.id
 
 
+def _log_superseded(intent_id: UUID, reason: str) -> None:
+    LOGGER.warning("gateway_remote_intent_superseded", extra={"reason": reason, "intent_id": str(intent_id)})
+
+
 async def _supersede_pending_intents(session: AsyncSession, subject: GatewaySubject, operator_id: str) -> None:
     intents = (
         await session.scalars(
@@ -306,6 +310,7 @@ async def _supersede_pending_intents(session: AsyncSession, subject: GatewaySubj
                 intended_state=intent.intended_remote_state,
             ),
         )
+        _log_superseded(_record_id(intent), "subject_revision_changed")
 
 
 async def _advance_subject_revision_preserving_work(
@@ -1373,6 +1378,10 @@ async def _claim_remote_intent(
                     intended_state=intent.intended_remote_state,
                 ),
             )
+            LOGGER.warning(
+                "gateway_remote_intent_unresolved",
+                extra={"reason": "claim_expired_requires_reconcile", "intent_id": str(intent_id)},
+            )
             return {"status": GatewayIntentStatus.UNCERTAIN, "intent_id": str(intent_id)}
         if intent.status == GatewayIntentStatus.UNCERTAIN:
             msg = "uncertain remote attempt requires reconciliation"
@@ -1402,6 +1411,7 @@ async def _claim_remote_intent(
                     intended_state=intent.intended_remote_state,
                 ),
             )
+            _log_superseded(intent_id, "current_policy_mismatch")
             return {"status": GatewayIntentStatus.SUPERSEDED, "intent_id": str(intent_id)}
         await _require_prerequisites(session, intent)
         attempt_id = uuid4()
@@ -1724,6 +1734,7 @@ async def _supersede_reconciled(
             intended_state=intent.intended_remote_state,
         ),
     )
+    _log_superseded(intent_id, "current_policy_mismatch")
     outcome = {"status": GatewayIntentStatus.SUPERSEDED, "intent_id": str(intent_id)}
     if intent.step != GatewayIntentStep.SET_IDENTITY_STATE:
         return outcome

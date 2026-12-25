@@ -164,7 +164,8 @@ async def _dispatch_all(
     maker: async_sessionmaker[AsyncSession],
     intents: list[GatewayRemoteIntent],
 ) -> dict[str, str]:
-    result = {"status": "remote_sync_pending"}
+    # A repeated command on a converged subject has no intents and nothing pending.
+    result = {"status": "already_converged"}
     intent_ids = [intent.id for intent in intents if intent.id is not None]
     if len(intent_ids) != len(intents):
         msg = "remote intent identifier was not assigned"

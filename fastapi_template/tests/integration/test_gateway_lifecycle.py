@@ -188,12 +188,12 @@ async def test_deactivate_reactivate_and_recover_converge_with_kratos(
     await operator.run("deactivate", subject_id)
     assert identities[identity_id]["state"] == "inactive"
     assert await operator.admitted(subject_id, configuration) == "subject_inactive"
-    assert (await operator.run("deactivate", subject_id))["status"] == "remote_sync_pending"
+    assert await operator.run("deactivate", subject_id) == {"status": "already_converged"}
 
     await operator.run("reactivate", subject_id)
     assert identities[identity_id]["state"] == "active"
     assert await operator.admitted(subject_id, configuration) == "allowed"
-    assert (await operator.run("reactivate", subject_id))["status"] == "remote_sync_pending"
+    assert await operator.run("reactivate", subject_id) == {"status": "already_converged"}
 
     await operator.expire_codes(subject_id)
     assert (await operator.run("recover", subject_id))["recovery_link"]

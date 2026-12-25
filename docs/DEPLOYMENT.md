@@ -342,7 +342,8 @@ account. For each account that must stay out:
 1. If the subject is ``active`` or ``disabled``, run
    ``deactivate <subject-uuid>``. After ``recover``, which leaves the Kratos
    identity active, this makes it inactive and revokes its sessions. On an
-   already deactivated subject it has nothing left to queue. If it reports
+   already deactivated subject it has nothing left to queue and prints
+   ``already_converged``. If it reports
    unresolved intents, ``reconcile`` or ``retry`` them as listed.
 2. ``deactivate`` refuses a ``pending`` subject, and an identity you did not
    adopt has no subject. If there is a Kratos identity ID, use the private admin
