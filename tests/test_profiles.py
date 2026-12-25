@@ -252,6 +252,46 @@ def _assert_profile_dotenv_sections(destination: Path, profile: str) -> None:
     assert ("# Tenant Isolation" in dotenv) is (profile in DEMO_PROFILES)
 
 
+def _yaml_values(node: object, key: str, location: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], object]]:
+    """Find every value a parsed compose or Kubernetes document gives one variable."""
+    found: list[tuple[tuple[str, ...], object]] = []
+    if isinstance(node, dict):
+        if node.get("name") == key:
+            found.append((location, node.get("value")))
+        for name, value in node.items():
+            if name == key:
+                found.append((location, value))
+            found.extend(_yaml_values(value, key, (*location, str(name))))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_yaml_values(item, key, location))
+    elif isinstance(node, str) and node.startswith(f"{key}="):
+        found.append((location, node.partition("=")[2]))
+    return found
+
+
+def _assert_profile_gateway_trust(destination: Path, profile: str) -> None:
+    """Check that only the Ory reference app service opts into gateway identity headers."""
+    key = "TRUST_GATEWAY_IDENTITY_HEADERS"
+    env_files = {*destination.glob(".env*"), *destination.glob("*.env"), destination / "dotenv.example"}
+    for path in env_files:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            name, separator, value = line.strip().removeprefix("export ").partition("=")
+            if separator and name.strip() == key:
+                assert value.strip() == "false", f"{path.name}: {line}"
+
+    yaml_files = {*destination.glob("*compose*.y*ml"), *(destination / "k8s").rglob("*.y*ml")}
+    enabled = [
+        (str(path.relative_to(destination)), location)
+        for path in sorted(yaml_files)
+        for document in yaml.safe_load_all(path.read_text(encoding="utf-8"))
+        for location, value in _yaml_values(document, key)
+        if str(value).lower() != "false"
+    ]
+    app_environment = ("compose.kratos.yaml", ("services", "fastapi-template", "environment"))
+    assert enabled == ([app_environment] if profile == "ory" else [])
+
+
 def _assert_profile_toctrees(destination: Path, profile: str) -> None:
     """Check that the rendered index lists this profile's guides and no others."""
     index = (destination / "docs/index.rst").read_text(encoding="utf-8")
@@ -527,6 +567,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_support_files(destination, profile)
     _assert_profile_dependencies(destination, profile)
     _assert_profile_dotenv_sections(destination, profile)
+    _assert_profile_gateway_trust(destination, profile)
     _assert_profile_runtime_source(package, profile)
     _assert_profile_postgres_references(destination, profile)
     _assert_profile_toctrees(destination, profile)
