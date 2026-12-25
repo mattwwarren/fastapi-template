@@ -604,6 +604,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_quickstart_metrics_spacing(destination, profile)
     _assert_middleware_steps(destination, profile)
     _assert_gateway_validation_paths(destination, profile)
+    _assert_socketio_mentions(destination, profile)
 
     rendered_docs = (
         "CLAUDE.md",
@@ -622,6 +623,16 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
         assert "COPIER:PROFILE-" not in text, f"{profile}: {name}: leaked profile marker"
         empty = _empty_headings(text)
         assert not empty, f"{profile}: {name}: empty conditional headings {empty}"
+
+
+def _assert_socketio_mentions(destination: Path, profile: str) -> None:
+    """Check that only profiles with realtime code are told about Socket.IO."""
+    integration = profile in INTEGRATION_PROFILES
+    for name in ("docs/caching.md", "docs/TENANT_ISOLATION.md"):
+        path = destination / name
+        if path.is_file():
+            found = "Socket.IO" in path.read_text(encoding="utf-8")
+            assert found is integration, f"{profile}: {name}: Socket.IO"
 
 
 def _package_names(package: Path) -> set[str]:

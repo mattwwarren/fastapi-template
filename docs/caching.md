@@ -12,10 +12,14 @@ This template provides optional Redis caching with:
 - **Graceful degradation** if Redis is unavailable
 - **Observability** via Prometheus metrics
 
-Caching is **enabled by the presence of `REDIS_URL`** (the same variable the
-Socket.IO layer uses). When `REDIS_URL` is unset — or Redis is unreachable at
-startup — the cache client is `None` and every cache operation becomes a silent
-no-op. There is no separate `REDIS_ENABLED` flag.
+Caching is **enabled by the presence of `REDIS_URL`**. When `REDIS_URL` is
+unset — or Redis is unreachable at startup — the cache client is `None` and
+every cache operation becomes a silent no-op. There is no separate
+`REDIS_ENABLED` flag.
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
+The Socket.IO layer reads the same `REDIS_URL` variable.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 ## Configuration
 

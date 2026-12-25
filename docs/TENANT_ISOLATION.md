@@ -657,9 +657,15 @@ stmt = stmt.where(Document.organization_id == tenant.organization_id)
 
 ### Caching
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 Membership results are cached for one request or Socket.IO connection only, so
 a revoked membership is refused on the next request or reconnect. `user_id` is
 the application `User.id`:
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+Membership results are cached for one request only, so a revoked membership is
+refused on the next request. `user_id` is the application `User.id`:
+<!-- COPIER:PROFILE-STANDALONE-END -->
 
 ```python
 resolver = IdentityResolver()
