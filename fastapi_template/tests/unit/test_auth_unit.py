@@ -488,7 +488,10 @@ class TestVerifyTokenRemoteKeycloak:
         assert parse_qs(request.content.decode()) == {"token": [token]}
         expected_credentials = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
         assert request.headers["authorization"] == f"Basic {expected_credentials}"
-        assert all(value not in caplog.text for value in (token, client_secret, expected_credentials))
+        # caplog.text omits `extra` fields, so search each record's attributes too.
+        assert caplog.records
+        logged = caplog.text + "".join(repr(record.__dict__) for record in caplog.records)
+        assert all(value not in logged for value in (token, client_secret, expected_credentials))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
