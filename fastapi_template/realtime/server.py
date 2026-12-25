@@ -195,6 +195,7 @@ async def _resolve_gateway_user(
         )
         return None
     resolver = IdentityResolver()
+    user_id: UUID | None = None
     try:
         async with context.session_maker() as session:
             user_id = await resolver.resolve_kratos(session, identity.subject, identity.issuer)
@@ -215,7 +216,7 @@ async def _resolve_gateway_user(
         _log_gateway_rejection(
             sid,
             "database_error",
-            identity=GatewayRejectionContext(org_id=org_id),
+            identity=GatewayRejectionContext(user_id=user_id, org_id=org_id),
             database_error=True,
         )
         return None
@@ -295,11 +296,19 @@ async def _verify_direct_identity(
     return identity
 
 
-def _log_direct_database_error(sid: str, auth_source: str) -> None:
-    LOGGER.error(
-        "socketio_connect_rejected",
-        extra={"sid": sid, "auth_source": auth_source, "reason": "database_error"},
-    )
+def _log_direct_database_error(
+    sid: str,
+    auth_source: str,
+    *,
+    user_id: UUID | None = None,
+    org_id: UUID | None = None,
+) -> None:
+    details: dict[str, str] = {"sid": sid, "auth_source": auth_source, "reason": "database_error"}
+    if user_id is not None:
+        details["user_id"] = str(user_id)
+    if org_id is not None:
+        details["org_id"] = str(org_id)
+    LOGGER.error("socketio_connect_rejected", extra=details)
 
 
 async def _resolve_direct_user(
@@ -309,14 +318,13 @@ async def _resolve_direct_user(
     context: _ConnectionContext,
 ) -> UUID | None:
     if context.session_maker is None:
-        _log_direct_database_error(sid, identity.auth_source)
+        _log_direct_database_error(sid, identity.auth_source, org_id=token_org_id)
         return None
     resolver = IdentityResolver()
+    user_id: UUID | None = None
     try:
         async with context.session_maker() as session:
-            if identity.issuer is None:
-                user_id = None
-            else:
+            if identity.issuer is not None:
                 user_id = await resolver.resolve_provider(session, identity.issuer, identity.subject)
             if user_id is None:
                 LOGGER.warning(
@@ -343,7 +351,7 @@ async def _resolve_direct_user(
                     )
                     return None
     except Exception:
-        _log_direct_database_error(sid, identity.auth_source)
+        _log_direct_database_error(sid, identity.auth_source, user_id=user_id, org_id=token_org_id)
         return None
     return user_id
 

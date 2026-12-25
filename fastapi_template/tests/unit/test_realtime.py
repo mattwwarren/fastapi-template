@@ -968,6 +968,12 @@ _ATTEMPTS = {
         identity="error",
         queries=True,
     ),
+    "membership-database-error": _Attempt(
+        logging.ERROR,
+        _gateway_fields("database_error", **_RESOLVED),
+        identity="membership-error",
+        queries=True,
+    ),
     "direct-accepted": _Attempt(
         logging.INFO,
         {
@@ -984,10 +990,24 @@ _ATTEMPTS = {
     ),
     "direct-database-error": _Attempt(
         logging.ERROR,
-        {"sid": "log-sid", "auth_source": "ory", "reason": "database_error"},
+        {"sid": "log-sid", "auth_source": "ory", "org_id": str(_ORG_ID), "reason": "database_error"},
         header=None,
         auth={"token": _PAYLOAD_SECRET, "note": _RAW_AUTH_SECRET},
         identity="error",
+        queries=True,
+    ),
+    "direct-membership-database-error": _Attempt(
+        logging.ERROR,
+        {
+            "sid": "log-sid",
+            "auth_source": "ory",
+            "user_id": str(_APP_USER_ID),
+            "org_id": str(_ORG_ID),
+            "reason": "database_error",
+        },
+        header=None,
+        auth={"token": _PAYLOAD_SECRET, "note": _RAW_AUTH_SECRET},
+        identity="membership-error",
         queries=True,
     ),
     "direct-no-auth": _Attempt(
@@ -1069,6 +1089,8 @@ class TestConnectLogging:
         elif attempt.identity == "error":
             kratos_lookup.side_effect = RuntimeError(_EXCEPTION_SECRET)
             provider_lookup.side_effect = RuntimeError(_EXCEPTION_SECRET)
+        elif attempt.identity == "membership-error":
+            membership_lookup.side_effect = RuntimeError(_EXCEPTION_SECRET)
 
         with (
             patch(
@@ -1163,7 +1185,7 @@ class TestConnectLogging:
             ("socketio_connect_rejected", logging.ERROR)
         ]
         fields = {key: value for key, value in terminal[0].__dict__.items() if key not in _STANDARD_RECORD_FIELDS}
-        assert fields == {"sid": "log-sid", "auth_source": "ory", "reason": "database_error"}
+        assert fields == {"sid": "log-sid", "auth_source": "ory", "org_id": str(_ORG_ID), "reason": "database_error"}
         _assert_no_secrets(caplog.records)
 
     @pytest.mark.asyncio
