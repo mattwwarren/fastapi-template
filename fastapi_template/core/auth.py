@@ -50,6 +50,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
 from fastapi_template.core.config import (
+    AuthProviderType,
     Settings,
     gateway_trust_configured,
     gateway_trust_values,
@@ -62,6 +63,10 @@ from fastapi_template.core.logging import get_logging_context
 from fastapi_template.db.session import get_session
 from fastapi_template.models.shared import CurrentUser
 from fastapi_template.services.identity_service import IdentityResolver
+
+# Explicit re-export: callers import the provider enum from here; config.py owns it
+# because this module imports config.py.
+__all__ = ["AuthProviderType"]
 
 LOGGER = logging.getLogger(__name__)
 
@@ -79,16 +84,6 @@ JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour cache for JWKS
 _jwks_cache: dict[str, Any] | None = None
 _jwks_cache_url: str | None = None
 _jwks_cache_expires: datetime | None = None
-
-
-class AuthProviderType(StrEnum):
-    """Supported authentication provider types."""
-
-    NONE = "none"
-    ORY = "ory"
-    AUTH0 = "auth0"
-    KEYCLOAK = "keycloak"
-    COGNITO = "cognito"
 
 
 class GatewayTokenFailure(StrEnum):

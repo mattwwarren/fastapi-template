@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
+from enum import StrEnum
+
+# COPIER:PROFILE-INTEGRATION-END
 from typing import TYPE_CHECKING
 
 from pydantic import (
@@ -23,6 +27,20 @@ if TYPE_CHECKING:
 
 # AUTH_PROVIDER_TYPE value that selects no authentication provider.
 AUTH_PROVIDER_NONE = "none"
+
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
+class AuthProviderType(StrEnum):
+    """Supported authentication provider types."""
+
+    NONE = AUTH_PROVIDER_NONE
+    ORY = "ory"
+    AUTH0 = "auth0"
+    KEYCLOAK = "keycloak"
+    COGNITO = "cognito"
+
+
+# COPIER:PROFILE-INTEGRATION-END
 
 
 class ConfigurationError(ValueError):
@@ -429,12 +447,12 @@ class Settings(
         if self.auth_provider_audience is not None:
             if not self.auth_provider_audience.strip():
                 errors.append("AUTH_PROVIDER_AUDIENCE must not be blank")
-            elif not self.jwt_public_key and self.auth_provider_type != "cognito":
+            elif not self.jwt_public_key and self.auth_provider_type != AuthProviderType.COGNITO:
                 errors.append("AUTH_PROVIDER_AUDIENCE requires JWT_PUBLIC_KEY or AUTH_PROVIDER_TYPE=cognito")
 
     def _validate_keycloak_config(self, errors: list[str]) -> None:
         """Require a complete confidential client for Keycloak introspection."""
-        if self.auth_provider_type != "keycloak":
+        if self.auth_provider_type != AuthProviderType.KEYCLOAK:
             return
 
         credentials_supplied = self.keycloak_client_id is not None or self.keycloak_client_secret is not None
@@ -461,7 +479,7 @@ class Settings(
         self._validate_auth_provider_audience(errors)
         self._validate_keycloak_config(errors)
         # JWT_PUBLIC_KEY is recommended but not required (JWKS fallback exists)
-        if not self.jwt_public_key and self.auth_provider_type != "cognito":
+        if not self.jwt_public_key and self.auth_provider_type != AuthProviderType.COGNITO:
             warnings.append("JWT_PUBLIC_KEY not configured - will use remote validation (slower, more network calls)")
 
     # COPIER:PROFILE-INTEGRATION-END
