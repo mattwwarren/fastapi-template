@@ -84,8 +84,15 @@ you: follow [Authentication](#authentication) before deployment.
 
 To enable authentication:
 1. Set `AUTH_PROVIDER_TYPE` to your provider (ory, auth0, keycloak, cognito)
-2. Configure `AUTH_PROVIDER_URL`, `AUTH_PROVIDER_ISSUER`, `JWT_PUBLIC_KEY`
-3. In `fastapi_template/main.py`, uncomment the `AuthMiddleware` import at the top and its
+2. Configure `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER`
+3. Set `AUTH_PROVIDER_AUDIENCE` when direct JWTs must match an expected `aud`
+   claim. With it set, configure `JWT_PUBLIC_KEY`; Cognito can use its JWKS
+   instead. A failed audience check is final. When unset, tokens without `aud`
+   can validate and tokens with `aud` are rejected by PyJWT.
+4. For Keycloak introspection, configure both `KEYCLOAK_CLIENT_ID` and
+   `KEYCLOAK_CLIENT_SECRET` from a secret store and use an HTTPS realm URL.
+   `JWT_PUBLIC_KEY` alone supports local-only validation.
+5. In `fastapi_template/main.py`, uncomment the `AuthMiddleware` import at the top and its
    `application.add_middleware(...)` call inside `create_app()`
 
 **Available Providers**: ory, auth0, keycloak, cognito

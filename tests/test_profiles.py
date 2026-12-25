@@ -748,6 +748,12 @@ def _assert_profile_runtime_source(package: Path, profile: str) -> None:
     assert ("storage_provider:" in config_source) is (profile in DEMO_PROFILES)
     assert ("auth_provider_type:" in config_source) is (profile in DEMO_PROFILES)
     assert ("jwt_algorithm:" in config_source) is (profile in INTEGRATION_PROFILES)
+    for setting in (
+        "auth_provider_audience:",
+        "keycloak_client_id:",
+        "keycloak_client_secret:",
+    ):
+        assert (setting in config_source) is (profile in INTEGRATION_PROFILES)
     assert ("trust_gateway_identity_headers:" in config_source) is (profile in INTEGRATION_PROFILES)
     assert ("oathkeeper_jwks_url:" in config_source) is (profile in DEMO_PROFILES)
     assert ("public_single_tenant:" in config_source) is (profile == "standalone")
