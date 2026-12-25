@@ -404,6 +404,11 @@ def _assert_ory_cors_guidance(destination: Path, profile: str) -> None:
         "api.apps.svc:8080",
         "issuer",
         "audience",
+        "POSTGRES_USER",
+        "POSTGRES_PASSWORD",
+        "SECRETS_COOKIE",
+        "SECRETS_CIPHER",
+        "OATHKEEPER_JWKS",
     )
     assert all(value in deployment for value in required)
     assert "./scripts/prepare-kratos.sh --reference" in rendered["README.md"]

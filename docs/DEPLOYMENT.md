@@ -73,7 +73,22 @@ over the values in `kratos.yaml`:
 Kratos serves plain HTTP inside the network; terminate browser-facing TLS at
 your ingress or reverse proxy. UI URLs and allowed origins come from the
 `cors_origins` answer. For a deployment, edit the ConfigMap data before running
-`./scripts/prepare-kratos.sh` without `--reference`:
+`./scripts/prepare-kratos.sh` without `--reference`.
+
+The script stops unless these five variables are set in its environment:
+
+- `POSTGRES_USER` and `POSTGRES_PASSWORD`: only RFC 3986 unreserved characters
+  (letters, digits, `.`, `_`, `~`, `-`).
+- `SECRETS_COOKIE`: at least 32 characters.
+- `SECRETS_CIPHER`: exactly 32 characters.
+- `OATHKEEPER_JWKS`: a JSON object whose `keys` list holds at least one private
+  signing key (a key with a `d` member).
+
+It checks these values and does not write them into the prepared files. Output
+goes to `build/kratos/`, or to `KRATOS_CONFIG_DIR` when set (an absolute path,
+or one starting with `./` or `../`).
+
+Edit these keys first:
 
 - In `k8s/kratos-config.yaml`, set `data.kratos.yaml.serve.public.base_url` to
   the public Kratos HTTPS origin and `data.kratos.yaml.serve.admin.base_url` to
