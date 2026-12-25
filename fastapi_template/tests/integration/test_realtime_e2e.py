@@ -12,7 +12,6 @@ Requires Docker Redis (started by tests/docker-compose.yml).
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import socket as stdlib_socket
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping
 from contextlib import (
@@ -2013,7 +2012,7 @@ class TestGatewayRealtime:
 
         monkeypatch.setattr(realtime_server, "check_service_access", disconnect_meanwhile)
 
-        with contextlib.suppress(SocketIOConnectionError):
+        with suppress(SocketIOConnectionError):
             await self._connect_gateway(port, gateway_signer.sign(subject=user_a.kratos_identity_id), str(org_a.id))
         await asyncio.sleep(NO_EVENT_WAIT)
 
