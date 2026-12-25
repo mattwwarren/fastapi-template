@@ -92,15 +92,15 @@ def _conditionalize_grafana_dashboard(root: Path) -> None:
         **dashboard,
         "panels": [panel for panel in panels if panel.get("id") != DATABASE_QUERY_PANEL_ID],
     }
-    content = "\n".join(
-        (
-            "{% if " + PROFILE_CONDITIONS["DEMO"] + " %}",
-            json.dumps(dashboard, indent=2),
-            "{% else %}",
-            json.dumps(minimal_dashboard, indent=2),
-            "{% endif %}",
-            "",
-        )
+    # Tags stay inline: Copier keeps their newlines, so own-line tags would render extra blank lines.
+    content = (
+        "{% if "
+        + PROFILE_CONDITIONS["DEMO"]
+        + " %}"
+        + json.dumps(dashboard, indent=2)
+        + "{% else %}"
+        + json.dumps(minimal_dashboard, indent=2)
+        + "{% endif %}\n"
     )
     path.write_text(content, encoding="utf-8")
 

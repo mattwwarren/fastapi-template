@@ -951,6 +951,11 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
         profile in DEMO_PROFILES,
         "test_project",
     )
+    # The generated project's end-of-file hook rejects extra blank lines.
+    dashboard_text = (destination / "k8s/grafana-dashboard.json").read_text(encoding="utf-8")
+    assert dashboard_text.startswith("{")
+    assert dashboard_text.endswith("}\n")
+    assert not dashboard_text.endswith("\n\n")
     _assert_profile_package_files(package, profile)
     _assert_profile_support_files(destination, profile)
     _assert_profile_dependencies(destination, profile)
