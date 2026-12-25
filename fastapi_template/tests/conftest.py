@@ -10,6 +10,7 @@ import contextlib
 
 # COPIER:PROFILE-ORY-BEGIN
 import copy
+import dataclasses
 
 # COPIER:PROFILE-ORY-END
 import hashlib
@@ -39,7 +40,7 @@ from collections.abc import (
 )
 
 # COPIER:PROFILE-INTEGRATION-BEGIN
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 # COPIER:PROFILE-INTEGRATION-END
@@ -1337,7 +1338,7 @@ class KratosIdentityTransport:
     # Kratos v26.2.0 answers 404 when an identity has no session rows to delete.
     sessionless: bool = False
     # Identities still holding a session created before the last revocation.
-    live_sessions: set[str] = field(default_factory=set)
+    live_sessions: set[str] = dataclasses.field(default_factory=set)
 
     def add_identity(
         self,
