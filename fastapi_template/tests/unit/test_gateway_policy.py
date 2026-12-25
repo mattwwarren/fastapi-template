@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import cast
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -26,7 +27,7 @@ from fastapi_template.models.gateway_policy import (
     GatewaySubjectState,
     GatewaySyncStatus,
 )
-from fastapi_template.services import gateway_policy
+from fastapi_template.services import gateway_policy, gateway_provisioning
 from fastapi_template.services.kratos_admin import KratosIdentityEvidence
 
 CANONICAL_SUBJECT = "1e3e4567-e89b-42d3-a456-426614174000"
@@ -298,3 +299,21 @@ async def test_policy_route_is_not_capped_by_the_per_address_rate_limit(
         ]
 
     assert set(statuses) == {200}
+
+
+@pytest.mark.parametrize("method", ["scram-sha-256", "md5", "trust", None])
+@pytest.mark.asyncio
+async def test_operator_login_requires_scram_authentication_evidence(method: str | None) -> None:
+    login = f"gateway_op_{'0f' * 16}"
+    evidence = None if method is None else f"{method}:{login}"
+    session = MagicMock(spec=AsyncSession)
+    # login, current user, evidence, can login, five privilege flags, direct member
+    session.execute.return_value.one_or_none = MagicMock(
+        return_value=(login, login, evidence, True, False, False, False, False, False, True)
+    )
+
+    if method == "scram-sha-256":
+        assert await gateway_provisioning.resolve_operator_id(session) == "0f" * 16
+    else:
+        with pytest.raises(gateway_provisioning.OperatorIdentityRejectedError):
+            await gateway_provisioning.resolve_operator_id(session)

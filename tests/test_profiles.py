@@ -1084,12 +1084,16 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         old, new = ORY_RULE_EDITS[case]
         _replace_in_config_map(destination / "k8s/oathkeeper-rules.yaml", "access-rules.yaml", old, new)
     elif case == "public-kratos-admin":
-        path = destination / "compose.kratos.yaml"
-        source = path.read_text(encoding="utf-8")
-        assert "http://kratos:4434" in source
-        path.write_text(source.replace("http://kratos:4434", "https://kratos.example.org"), encoding="utf-8")
+        _publish_kratos_admin(destination)
     else:
         _mutate_kratos_config(destination, case)
+
+
+def _publish_kratos_admin(destination: Path) -> None:
+    path = destination / "compose.kratos.yaml"
+    source = path.read_text(encoding="utf-8")
+    assert "http://kratos:4434" in source
+    path.write_text(source.replace("http://kratos:4434", "https://kratos.example.org"), encoding="utf-8")
 
 
 # Copier renders this file, so the Go template opening braces are never written literally.
