@@ -67,6 +67,10 @@ async def default_auth_user_in_org() -> None:
 
 def _build_probe_app(configuration: Settings) -> FastAPI:
     """Build a fresh factory app wired to the real lifespan and /health."""
+    # This probe skips schema setup, so it must not provision the shared actor.
+    # COPIER:PUBLIC-BEGIN
+    configuration = configuration.model_copy(update={"public_single_tenant": False})
+    # COPIER:PUBLIC-END
     return create_app(configuration)
 
 
@@ -89,6 +93,9 @@ async def test_health_request_emits_server_span_with_db_child_span(
     exporter = sdk_in_memory.InMemorySpanExporter()
 
     async with lifespan(app):
+        # COPIER:PUBLIC-BEGIN
+        assert getattr(app.state, "single_tenant_identity", None) is None
+        # COPIER:PUBLIC-END
         assert isinstance(app.state.tracer_provider, sdk_trace.TracerProvider)
         app.state.tracer_provider.add_span_processor(sdk_export.SimpleSpanProcessor(exporter))
         transport = ASGITransport(app=app)
