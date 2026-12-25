@@ -215,9 +215,11 @@ uv run mypy .                    # Expected: 0 errors; pyproject.toml enables st
 # Test suite
 uv run pytest -v
 
+# COPIER:PROFILE-DEMO-BEGIN
 # Security tests specifically
 uv run pytest -v --no-cov -k "security or sql_injection or xss or auth"
 
+# COPIER:PROFILE-DEMO-END
 # Configuration validation
 uv run python -c "from fastapi_template.core.config import settings; print(settings.validate_config())"
 

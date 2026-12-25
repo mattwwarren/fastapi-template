@@ -485,6 +485,28 @@ def _assert_gateway_validation_paths(destination: Path, profile: str) -> None:
             assert (term in guide) is (profile == "ory"), f"{profile}: {name}: {term}"
 
 
+def _assert_schema_and_test_claims(destination: Path, profile: str) -> None:
+    """Claim the updated_at trigger and select security tests only where the profile ships them."""
+    demo = profile in DEMO_PROFILES
+    claims = (
+        ("test_project/models/CLAUDE.md", "`updated_at` trigger advances the value", demo),
+        ("test_project/models/CLAUDE.md", "no `updated_at` trigger", not demo),
+        ("README.md", "maintained by a Postgres trigger", demo),
+        ("README.md", "DB-managed `updated_at`", demo),
+        ("README.md", "no `updated_at` trigger", not demo),
+        ("ARCHITECTURE.md", "`updated_at` is maintained by a Postgres trigger", demo),
+        ("ARCHITECTURE.md", "no `updated_at` trigger", not demo),
+        ("docs/decision_log.rst", "handled by Postgres triggers", demo),
+        ("docs/PRODUCTION_CHECKLIST.md", '-k "security or sql_injection or xss or auth"', demo),
+    )
+    wrong = [
+        f"{profile}: {name}: {term!r} expected={expected}"
+        for name, term, expected in claims
+        if (term in " ".join((destination / name).read_text(encoding="utf-8").split())) is not expected
+    ]
+    assert not wrong, "\n".join(wrong)
+
+
 def _assert_profile_documentation(destination: Path, profile: str) -> None:
     """Check conditional package references and retained rendered guidance."""
     api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
@@ -1136,6 +1158,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_architecture(destination, profile)
     _assert_profile_readme_endpoints(destination, profile)
     _assert_profile_readme_claims(destination, profile)
+    _assert_schema_and_test_claims(destination, profile)
     _assert_profile_documentation(destination, profile)
     _assert_profile_production_guidance(destination, profile)
     _assert_gateway_identity_header_guidance(destination, profile)
