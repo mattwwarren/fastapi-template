@@ -1207,6 +1207,8 @@ def _edit_ory_rule_upstream(rule: dict[str, object], url: str, case: str) -> Non
         cast(dict[str, object], rule["upstream"])["url"] = (
             "http://api.apps.svc:8080" if case == "reference-upstream" else "http://bad host:8080"
         )
+    elif case == "upstream-path" and "upstream" in rule and "users|organizations" in url:
+        cast(dict[str, object], rule["upstream"])["url"] = "http://api.apps.svc:8080/_admin"
     elif case == "admin-upstream" and "_admin" in url:
         rule["upstream"] = {"url": "http://api.apps.svc:8080"}
 
@@ -1356,6 +1358,7 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
     elif case in {
         "reference-upstream",
         "bad-upstream",
+        "upstream-path",
         "admin-upstream",
         "broad-public-match",
         "broad-protected-match",
@@ -1553,6 +1556,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         ("wrong-membership-path", "membership endpoint must use its required callback path"),
         ("invalid-public-base", "Kratos public base URL has an invalid host or port"),
         ("bad-upstream", "upstream URL must not contain whitespace"),
+        ("upstream-path", "upstream URL must be an origin without a path"),
         ("preserve-host-override", "must preserve the reference host and path behavior"),
         ("strip-path-override", "must preserve the reference host and path behavior"),
         ("disabled-handler", "handler cookie_session is disabled"),
