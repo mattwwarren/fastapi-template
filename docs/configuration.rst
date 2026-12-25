@@ -115,10 +115,10 @@ for local development.
    Configure all three Oathkeeper settings together. They enable gateway JWT
    verification.
 
+   .. COPIER:PROFILE-INTEGRATION-BEGIN
+
    ``OATHKEEPER_AUDIENCE`` is separate from ``AUTH_PROVIDER_AUDIENCE`` and
    applies only to gateway-signed tokens.
-
-   .. COPIER:PROFILE-INTEGRATION-BEGIN
 
    Keycloak can validate tokens locally with ``JWT_PUBLIC_KEY`` and no client
    secret. Remote introspection requires both ``KEYCLOAK_CLIENT_ID`` and
