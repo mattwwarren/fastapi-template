@@ -28,9 +28,10 @@ isolation checks it. See ARCHITECTURE.md's "Request lifecycle" section.
 Performance Implications
 ------------------------
 - CORS: Minimal overhead, only affects preflight requests
-- Rate Limiting: Redis lookup per request when REDIS_URL is set (~1-2ms),
-  bounded by Redis socket timeouts and falling back to in-process memory on
-  outage; in-process memory otherwise (per-worker, not shared across replicas)
+- Rate Limiting: Redis lookup per eligible request when REDIS_URL is set
+  (~1-2ms), bounded by Redis socket timeouts and falling back to in-process
+  memory on outage; in-process memory otherwise (per-worker, not shared across
+  replicas)
 - Structured Logging: ContextVar operations, negligible overhead (<0.1ms)
 # COPIER:PROFILE-INTEGRATION-BEGIN
 - Authentication: JWT validation (~5-10ms for RS256)
@@ -294,15 +295,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 
 # Rate Limiting Middleware
-# Protects against brute force attacks and DoS by limiting requests per IP.
-# Default limits: 100 requests/minute, 2000 requests/hour
+# Default limits: 100 requests/minute and 2000 requests/hour per remote address
+# and URL path. With the locked FastAPI and SlowAPI versions, the middleware
+# resolves directly registered routes such as /openapi.json, /docs,
+# /docs/oauth2-redirect, and /redoc, but skips routes added through included
+# routers or mounted ASGI applications. Explicit route decorators still apply
+# their own limits; verify coverage for intended public routes and arrange edge
+# enforcement where needed.
 #
 # Requires: pip install slowapi
-#
-# Configuration in .env:
-#   RATE_LIMIT_ENABLED=true (default)
-#   RATE_LIMIT_PER_MINUTE=100 (default)
-#   RATE_LIMIT_PER_HOUR=2000 (default)
 #
 # Storage backend follows REDIS_URL: set -> Redis-backed (shared across
 # replicas/workers); unset -> in-process memory (per-worker only). Redis

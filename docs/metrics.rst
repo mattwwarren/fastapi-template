@@ -374,10 +374,24 @@ Dashboard Setup
    - URL: ``http://prometheus:9090``
    - Access: Server (default)
 
-2. **Create dashboard** with panels:
+.. COPIER:PROFILE-DEMO-BEGIN
+
+2. **Import the bundled dashboard** from ``k8s/grafana-dashboard.json``. It
+   includes Service Status and Database Query Time panels.
+
+.. COPIER:PROFILE-DEMO-END
+.. COPIER:PROFILE-MINIMAL-BEGIN
+
+2. **Import the bundled dashboard** from ``k8s/grafana-dashboard.json``. It
+   includes a Service Status panel.
+
+.. COPIER:PROFILE-MINIMAL-END
 
 HTTP Metrics Panel
 ~~~~~~~~~~~~~~~~~~
+
+The HTTP PromQL examples below require additional instrumentation. They are
+examples only and are not panels in the bundled dashboard.
 
 **Request Rate**:
 

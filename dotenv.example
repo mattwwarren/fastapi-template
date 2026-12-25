@@ -161,9 +161,13 @@ CORS_ALLOWED_ORIGINS=http://localhost:5173
 # Rate Limiting (Optional)
 # =============================================================================
 # Requires: pip install slowapi
-# Protects API from abuse by limiting requests per IP address
-# RATE_LIMIT_ENABLED=false
-# RATE_LIMIT_PER_MINUTE=100
+# Defaults are configured in fastapi_template/main.py: 100 requests/minute and
+# 2000 requests/hour per remote address and URL path. With the locked FastAPI
+# and SlowAPI versions, defaults cover directly registered routes the
+# middleware resolves, not included-router or mounted-app routes. Verify
+# intended public route coverage and arrange edge enforcement where needed.
+# REDIS_URL selects shared Redis storage; when unset, limits use per-worker
+# in-process memory.
 
 # =============================================================================
 # Cross-service Communication (Optional)
