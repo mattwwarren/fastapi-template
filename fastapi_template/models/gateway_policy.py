@@ -14,6 +14,8 @@ from sqlmodel import Field
 
 from fastapi_template.models.base import TimestampedTable
 
+DEFAULT_GATEWAY_ROLE = "member"
+
 
 class GatewaySubjectState(StrEnum):
     """Lifecycle state of an invited gateway identity."""
@@ -43,6 +45,36 @@ class GatewayIntentStatus(StrEnum):
     SUPERSEDED = "superseded"
 
 
+class GatewayIntentOperation(StrEnum):
+    """Operator action that owns a remote intent."""
+
+    INVITE = "invite"
+    REINVITE = "reinvite"
+    RECOVER = "recover"
+    DEACTIVATE = "deactivate"
+    REACTIVATE = "reactivate"
+    CORRECT = "correct"
+
+
+class GatewayIntentStep(StrEnum):
+    """One bounded Kratos call."""
+
+    CREATE_IDENTITY = "create_identity"
+    SET_IDENTITY_STATE = "set_identity_state"
+    REVOKE_SESSIONS = "revoke_sessions"
+    ISSUE_RECOVERY_CODE = "issue_recovery_code"
+
+
+class GatewayRemoteState(StrEnum):
+    """Effect one remote intent is meant to have in Kratos."""
+
+    ACTIVE = "active"
+    ACTIVE_UNVERIFIED = "active_unverified"
+    INACTIVE = "inactive"
+    SESSIONS_REVOKED = "sessions_revoked"
+    RECOVERY_ISSUED = "recovery_issued"
+
+
 class GatewaySubject(TimestampedTable, table=True):
     """Operator-managed identity and service-role policy, independent of tenants."""
 
@@ -61,7 +93,7 @@ class GatewaySubject(TimestampedTable, table=True):
     )
     invitation_expires_at: datetime = Field(sa_type=sa.DateTime(timezone=True), nullable=False)
     roles: list[str] = Field(
-        default_factory=lambda: ["member"],
+        default_factory=lambda: [DEFAULT_GATEWAY_ROLE],
         sa_type=JSONB,
         sa_column_kwargs={"nullable": False, "server_default": sa.text("'[\"member\"]'::jsonb")},
     )
@@ -92,7 +124,7 @@ class GatewayService(TimestampedTable, table=True):
     __tablename__ = "gateway_service"
 
     service_id: str = Field(sa_type=sa.String(length=63), nullable=False, unique=True, index=True)
-    required_role: str = Field(default="member", sa_type=sa.String(length=63), nullable=False)
+    required_role: str = Field(default=DEFAULT_GATEWAY_ROLE, sa_type=sa.String(length=63), nullable=False)
     enabled: bool = Field(
         default=True,
         sa_column=sa.Column(sa.Boolean(), nullable=False, server_default=sa.true()),

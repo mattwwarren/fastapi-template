@@ -13,11 +13,10 @@ import socketio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from fastapi_template.core.config import Settings
-from fastapi_template.services.gateway_policy import check_service_access
+from fastapi_template.services.gateway_policy import API_SERVICE_ID, check_service_access
 from fastapi_template.services.identity_service import IdentityResolver
 
 LOGGER = logging.getLogger(__name__)
-SERVICE_ID = "api"
 RENEWAL_INTERVAL_SECONDS = 20.0
 MAX_STALE_SECONDS = 45.0
 POLICY_CHECK_TIMEOUT_SECONDS = 5.0
@@ -91,7 +90,7 @@ class SocketRevocationWatcher:
                 session,
                 self.configuration,
                 snapshot.subject_id,
-                SERVICE_ID,
+                API_SERVICE_ID,
             )
             if not decision.allowed:
                 return False
@@ -141,7 +140,7 @@ class SocketRevocationWatcher:
     async def _evict(self, sid: str, reason: str, elapsed: float) -> None:
         LOGGER.warning(
             "socketio_policy_revoked",
-            extra={"reason": reason, "service_id": SERVICE_ID, "elapsed_ms": round(elapsed * 1000)},
+            extra={"reason": reason, "service_id": API_SERVICE_ID, "elapsed_ms": round(elapsed * 1000)},
         )
         deadline = asyncio.get_running_loop().time() + CLEANUP_TIMEOUT_SECONDS
         try:
@@ -160,7 +159,7 @@ class SocketRevocationWatcher:
                 except Exception:
                     LOGGER.warning(
                         "socketio_policy_disconnect_failed",
-                        extra={"reason": "transport_close_failed", "service_id": SERVICE_ID},
+                        extra={"reason": "transport_close_failed", "service_id": API_SERVICE_ID},
                     )
         finally:
             await self.unwatch(sid)

@@ -15,10 +15,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
 from fastapi_template.core.config import Settings
-from fastapi_template.models.gateway_policy import GatewayDeny, GatewayService, GatewaySubject
+from fastapi_template.models.gateway_policy import (
+    DEFAULT_GATEWAY_ROLE,
+    GatewayDeny,
+    GatewayService,
+    GatewaySubject,
+    GatewaySubjectState,
+    GatewaySyncStatus,
+)
 from fastapi_template.services.kratos_admin import get_identity_evidence
 
 LOGGER = logging.getLogger(__name__)
+# The service this application itself is enrolled as.
+API_SERVICE_ID = "api"
 POLICY_DECISION_TIMEOUT_SECONDS = 5.0
 SERVICE_SLUG_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
@@ -73,16 +82,16 @@ def _policy_refusal(row: PolicyRow) -> GatewayPolicyDecision | None:
     reason: str | None = None
     if not service.enabled:
         reason = "service_disabled"
-    elif subject.state != "active":
+    elif subject.state != GatewaySubjectState.ACTIVE:
         reason = "subject_inactive"
-    elif subject.remote_sync_status != "resolved":
+    elif subject.remote_sync_status != GatewaySyncStatus.RESOLVED:
         reason = "remote_state_unresolved"
     elif deny is not None and deny.denied:
         reason = "explicit_deny"
     elif (
         not isinstance(subject.roles, list)
         or not all(isinstance(role, str) and ROLE_PATTERN.fullmatch(role) for role in subject.roles)
-        or "member" not in subject.roles
+        or DEFAULT_GATEWAY_ROLE not in subject.roles
         or len(set(subject.roles)) != len(subject.roles)
     ):
         reason = "invalid_policy"

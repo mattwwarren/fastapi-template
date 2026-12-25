@@ -16,9 +16,13 @@ from sqlmodel import col
 from fastapi_template.core.config import Settings
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.gateway_policy import (
+    DEFAULT_GATEWAY_ROLE,
     GatewayDeny,
+    GatewayIntentOperation,
     GatewayIntentStatus,
+    GatewayIntentStep,
     GatewayRemoteIntent,
+    GatewayRemoteState,
     GatewayService,
     GatewaySubject,
     GatewaySubjectState,
@@ -307,8 +311,8 @@ async def _advance_subject_revision_preserving_work(
     await _supersede_pending_intents(session, subject, operator_id)
     for intent in active_intents:
         safe_to_carry = intent.status == GatewayIntentStatus.PENDING or intent.step in {
-            "set_identity_state",
-            "revoke_sessions",
+            GatewayIntentStep.SET_IDENTITY_STATE,
+            GatewayIntentStep.REVOKE_SESSIONS,
         }
         if not safe_to_carry:
             continue
@@ -440,7 +444,7 @@ async def update_subject_role(session: AsyncSession, subject_id: UUID, role: str
     subject = await _locked_subject(session, subject_id)
     roles = set(subject.roles)
     updated = roles | {role} if grant else roles - {role}
-    if "member" in roles and role == "member" and not grant:
+    if DEFAULT_GATEWAY_ROLE in roles and role == DEFAULT_GATEWAY_ROLE and not grant:
         msg = "default member role cannot be removed"
         raise GatewayOperationRejected(msg)
     if updated != roles:
@@ -542,7 +546,7 @@ async def invite_subject(
     if expiration <= datetime.now(UTC):
         msg = "invitation expiry must be a future UTC timestamp"
         raise GatewayOperationRejected(msg)
-    normalized_roles = {"member"}
+    normalized_roles = {DEFAULT_GATEWAY_ROLE}
     for role in roles or []:
         normalized_roles.add(_validated_slug(role, "role", ROLE_PATTERN))
     await _lock_email(session, normalized_email)
@@ -580,9 +584,9 @@ async def invite_subject(
         subject,
         RemoteIntentSpec(
             operator_id=operator_id,
-            operation="invite",
-            step="create_identity",
-            intended_remote_state="active_unverified",
+            operation=GatewayIntentOperation.INVITE,
+            step=GatewayIntentStep.CREATE_IDENTITY,
+            intended_remote_state=GatewayRemoteState.ACTIVE_UNVERIFIED,
         ),
     )
     return subject, intent
@@ -604,7 +608,7 @@ async def adopt_identity(
         msg = "identity must be active, verified and password-enabled"
         raise GatewayOperationRejected(msg)
     email = evidence.email.strip()
-    normalized_roles = {"member"}
+    normalized_roles = {DEFAULT_GATEWAY_ROLE}
     for role in roles or []:
         normalized_roles.add(_validated_slug(role, "role", ROLE_PATTERN))
     await _lock_email(session, email)
@@ -733,7 +737,7 @@ async def _deactivation_recorded(session: AsyncSession, subject: GatewaySubject)
         select(col(GatewayRemoteIntent.id))
         .where(
             col(GatewayRemoteIntent.subject_id) == subject.id,
-            col(GatewayRemoteIntent.operation) == "deactivate",
+            col(GatewayRemoteIntent.operation) == GatewayIntentOperation.DEACTIVATE,
             col(GatewayRemoteIntent.expected_subject_revision) == subject.revision,
             col(GatewayRemoteIntent.status) != GatewayIntentStatus.SUPERSEDED,
         )
@@ -792,10 +796,19 @@ async def transition_subject(
             outcome="remote_sync_pending",
         ),
     )
-    operation = "deactivate" if target == GatewaySubjectState.DISABLED else "reactivate"
-    steps = [("set_identity_state", "inactive" if target == GatewaySubjectState.DISABLED else "active")]
+    operation = (
+        GatewayIntentOperation.DEACTIVATE
+        if target == GatewaySubjectState.DISABLED
+        else GatewayIntentOperation.REACTIVATE
+    )
+    steps = [
+        (
+            GatewayIntentStep.SET_IDENTITY_STATE,
+            GatewayRemoteState.INACTIVE if target == GatewaySubjectState.DISABLED else GatewayRemoteState.ACTIVE,
+        )
+    ]
     if target == GatewaySubjectState.DISABLED:
-        steps.append(("revoke_sessions", "sessions_revoked"))
+        steps.append((GatewayIntentStep.REVOKE_SESSIONS, GatewayRemoteState.SESSIONS_REVOKED))
     return [
         await _new_intent(
             session,
@@ -880,9 +893,9 @@ async def recover_subject(session: AsyncSession, subject_id: UUID) -> GatewayRem
         subject,
         RemoteIntentSpec(
             operator_id=operator_id,
-            operation="recover",
-            step="issue_recovery_code",
-            intended_remote_state="recovery_issued",
+            operation=GatewayIntentOperation.RECOVER,
+            step=GatewayIntentStep.ISSUE_RECOVERY_CODE,
+            intended_remote_state=GatewayRemoteState.RECOVERY_ISSUED,
             identity_binding=subject.kratos_identity_id,
         ),
     )
@@ -918,9 +931,9 @@ async def reinvite_subject(session: AsyncSession, subject_id: UUID) -> GatewayRe
         subject,
         RemoteIntentSpec(
             operator_id=operator_id,
-            operation="reinvite",
-            step="issue_recovery_code",
-            intended_remote_state="recovery_issued",
+            operation=GatewayIntentOperation.REINVITE,
+            step=GatewayIntentStep.ISSUE_RECOVERY_CODE,
+            intended_remote_state=GatewayRemoteState.RECOVERY_ISSUED,
             identity_binding=subject.kratos_identity_id,
         ),
     )
@@ -1081,14 +1094,14 @@ async def _claim_remote_intent(
                 ),
             )
             return {"status": "superseded", "intent_id": str(intent_id)}
-        if intent.step == "revoke_sessions":
+        if intent.step == GatewayIntentStep.REVOKE_SESSIONS:
             # Only the newest state change counts: an earlier deactivation that
             # was since reversed says nothing about the identity today.
             latest_state = await session.scalar(
                 select(GatewayRemoteIntent)
                 .where(
                     col(GatewayRemoteIntent.subject_id) == intent.subject_id,
-                    col(GatewayRemoteIntent.step) == "set_identity_state",
+                    col(GatewayRemoteIntent.step) == GatewayIntentStep.SET_IDENTITY_STATE,
                     col(GatewayRemoteIntent.identity_binding) == intent.identity_binding,
                     col(GatewayRemoteIntent.status) != GatewayIntentStatus.SUPERSEDED,
                 )
@@ -1098,7 +1111,7 @@ async def _claim_remote_intent(
             if (
                 latest_state is None
                 or latest_state.status != GatewayIntentStatus.COMPLETED
-                or latest_state.intended_remote_state != "inactive"
+                or latest_state.intended_remote_state != GatewayRemoteState.INACTIVE
             ):
                 msg = "identity state update must complete before session revocation"
                 raise GatewayOperationRejected(msg)
@@ -1138,7 +1151,7 @@ async def _claim_remote_intent(
 
 async def _perform_remote_step(configuration: Settings, attempt: RemoteAttempt) -> dict[str, str]:
     """Perform one bounded Kratos operation outside every database transaction."""
-    if attempt.step == "create_identity":
+    if attempt.step == GatewayIntentStep.CREATE_IDENTITY:
         identity_id = await kratos_admin.create_identity(configuration, attempt.email)
         return {"identity_id": str(identity_id)}
     if attempt.identity_binding is None:
@@ -1151,16 +1164,16 @@ async def _perform_remote_step(configuration: Settings, attempt: RemoteAttempt) 
     ):
         msg = "current Kratos identity evidence does not match the remote intent"
         raise GatewayOperationRejected(msg)
-    if attempt.step == "set_identity_state":
-        if attempt.intended_remote_state == "active" and (
+    if attempt.step == GatewayIntentStep.SET_IDENTITY_STATE:
+        if attempt.intended_remote_state == GatewayRemoteState.ACTIVE and (
             not evidence.email_verified or not evidence.password_enrolled
         ):
             msg = "reactivation requires current verified password evidence"
             raise GatewayOperationRejected(msg)
         await kratos_admin.set_identity_state(configuration, attempt.identity_binding, attempt.intended_remote_state)
-    elif attempt.step == "revoke_sessions":
+    elif attempt.step == GatewayIntentStep.REVOKE_SESSIONS:
         await kratos_admin.revoke_identity_sessions(configuration, attempt.identity_binding)
-    elif attempt.step == "issue_recovery_code":
+    elif attempt.step == GatewayIntentStep.ISSUE_RECOVERY_CODE:
         return await kratos_admin.issue_recovery_code(configuration, attempt.identity_binding)
     else:
         msg = "remote intent step is unsupported"
@@ -1261,7 +1274,7 @@ async def _record_remote_success(
         intent.status = GatewayIntentStatus.COMPLETED
         intent.safe_outcome = "completed"
         intent.claim_expires_at = None
-        if attempt.step == "create_identity":
+        if attempt.step == GatewayIntentStep.CREATE_IDENTITY:
             created_identity = UUID(result["identity_id"])
             if subject.kratos_identity_id is not None and subject.kratos_identity_id != created_identity:
                 msg_0 = "identity binding conflict requires reconciliation"
@@ -1272,9 +1285,9 @@ async def _record_remote_success(
                 subject,
                 RemoteIntentSpec(
                     operator_id=actor,
-                    operation="invite",
-                    step="issue_recovery_code",
-                    intended_remote_state="recovery_issued",
+                    operation=GatewayIntentOperation.INVITE,
+                    step=GatewayIntentStep.ISSUE_RECOVERY_CODE,
+                    intended_remote_state=GatewayRemoteState.RECOVERY_ISSUED,
                     identity_binding=created_identity,
                     initiated_by=attempt.initiated_by,
                 ),
@@ -1348,12 +1361,15 @@ async def reconcile_intent(
     if not _needs_reconciliation(intent):
         msg = "only an uncertain or abandoned remote attempt can be reconciled"
         raise GatewayOperationRejected(msg)
-    if intent.step in {"create_identity", "issue_recovery_code"} or intent.identity_binding is None:
+    if (
+        intent.step in {GatewayIntentStep.CREATE_IDENTITY, GatewayIntentStep.ISSUE_RECOVERY_CODE}
+        or intent.identity_binding is None
+    ):
         msg = "this uncertain step needs manual Kratos evidence and cannot be replayed"
         raise GatewayOperationRejected(msg)
     evidence = await kratos_admin.get_identity_evidence(configuration, intent.identity_binding, subject.invited_email)
-    state_matches = (intent.intended_remote_state == "active" and evidence.active) or (
-        intent.intended_remote_state == "inactive" and not evidence.active
+    state_matches = (intent.intended_remote_state == GatewayRemoteState.ACTIVE and evidence.active) or (
+        intent.intended_remote_state == GatewayRemoteState.INACTIVE and not evidence.active
     )
     async with session_maker() as session, session.begin():
         operator_id = await resolve_operator_id(session)

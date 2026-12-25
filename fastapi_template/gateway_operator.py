@@ -18,7 +18,12 @@ from sqlalchemy.pool import NullPool
 from sqlmodel import col
 
 from fastapi_template.core.config import settings
-from fastapi_template.models.gateway_policy import GatewayRemoteIntent, GatewaySubject, GatewaySubjectState
+from fastapi_template.models.gateway_policy import (
+    GatewayIntentStep,
+    GatewayRemoteIntent,
+    GatewaySubject,
+    GatewaySubjectState,
+)
 from fastapi_template.services import gateway_provisioning
 from fastapi_template.services.gateway_provisioning import GatewayOperationRejected
 from fastapi_template.services.kratos_admin import (
@@ -178,7 +183,7 @@ async def _run_invite(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
         followup = await session.scalar(
             select(GatewayRemoteIntent).where(
                 col(GatewayRemoteIntent.subject_id) == subject_id,
-                col(GatewayRemoteIntent.step) == "issue_recovery_code",
+                col(GatewayRemoteIntent.step) == GatewayIntentStep.ISSUE_RECOVERY_CODE,
             )
         )
     if (

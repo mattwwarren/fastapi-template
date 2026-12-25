@@ -16,12 +16,13 @@ from fastapi_template.core.config import Settings, gateway_trust_configured, set
 
 # COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.realtime.revocation import (
+    POLICY_CHECK_TIMEOUT_SECONDS,
     SocketPolicySnapshot,
     SocketRevocationWatcher,
     check_clock,
     revocation_watchers,
 )
-from fastapi_template.services.gateway_policy import check_service_access
+from fastapi_template.services.gateway_policy import API_SERVICE_ID, check_service_access
 
 # COPIER:PROFILE-ORY-END
 from fastapi_template.services.identity_service import IdentityResolver
@@ -272,10 +273,10 @@ async def _admit_service(
         return None
     check_started = check_clock()
     try:
-        async with asyncio.timeout(5.0):
+        async with asyncio.timeout(POLICY_CHECK_TIMEOUT_SECONDS):
             async with context.session_maker() as session:
                 subject_id = UUID(identity.subject)
-                decision = await check_service_access(session, context.configuration, subject_id, "api")
+                decision = await check_service_access(session, context.configuration, subject_id, API_SERVICE_ID)
     except Exception:
         _log_gateway_rejection(sid, "policy_unavailable", database_error=True)
         return None
