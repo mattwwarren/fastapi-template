@@ -277,12 +277,25 @@ can stay; leave the migrations applied.
 Do not run the previous image's migration step. It does not contain the
 ``157a00000001`` and ``157a00000002`` revisions, so ``alembic upgrade head``
 fails with ``Can't locate revision identified by '157a00000002'``, and an
-application that waits for that step does not start. In Kubernetes, leave out
-the migration Job or init container. With Compose, keep Postgres and Kratos
-running and start only the previous application and gateway, without their
-dependencies, using the previous release's launch command:
-``up --detach --no-deps fastapi-template oathkeeper``. Do not try to downgrade
-with the previous image either; it cannot resolve the newer revision.
+application that waits for that step does not start. Do not try to downgrade
+with the previous image either; it cannot resolve the newer revision. In
+Kubernetes, leave out the migration Job or init container.
+
+With Compose, keep Postgres and Kratos running and recreate only the
+application and gateway, without their dependencies. Run this from a checkout
+of the previous release, which has the old gateway settings. Both releases tag
+the application ``fastapi-kratos-api:local`` by default and the cut-over build
+overwrote that tag, so ``--build`` is required. With the stack's runtime inputs
+exported:
+
+```bash
+./scripts/prepare-kratos.sh
+docker compose --project-name fastapi-ory --file compose.kratos.yaml \
+  up --build --detach --no-deps fastapi-template oathkeeper
+```
+
+If you recorded the previous release's image tag or digest, you can instead set
+``FASTAPI_IMAGE`` to it and leave out ``--build``.
 
 ``adopt`` enrolls exactly the identity you name and makes it active at once.
 It refuses an identity that is inactive, has no verified email address or no
