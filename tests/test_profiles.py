@@ -669,6 +669,31 @@ def _assert_kubernetes_jwt_key(destination: Path, profile: str) -> None:
     assert "literally" in section, f"{where}: env file quoting"
 
 
+def _assert_upload_examples_await(destination: Path, profile: str) -> None:
+    """Check that the testing guide's examples compile and await every client request."""
+    if profile == "minimal":
+        return
+    where = f"{profile}: docs/testing_external_services.md"
+    guide = (destination / "docs/testing_external_services.md").read_text(encoding="utf-8")
+    fences = re.findall(r"(?ms)^```python\n(.*?)^```", guide)
+    assert fences, f"{where}: no python examples"
+    for fence in fences:
+        # compile rejects await outside an async function; ast.parse accepts it.
+        module = compile(fence, where, "exec", ast.PyCF_ONLY_AST)
+        compile(fence, where, "exec")
+        for function in ast.walk(module):
+            if isinstance(function, ast.AsyncFunctionDef) and function.name.startswith("test_"):
+                marks = [ast.unparse(mark) for mark in function.decorator_list]
+                assert "pytest.mark.asyncio" in marks, f"{where}: {function.name} has no asyncio mark"
+        awaited = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Await)}
+        returned = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Return)}
+        for node in ast.walk(module):
+            if isinstance(node, ast.Call) and re.match(
+                r"(client\.(get|post|delete)|authenticated_s3_client)\(", ast.unparse(node)
+            ):
+                assert id(node) in awaited | returned, f"{where}: not awaited: {ast.unparse(node)}"
+
+
 def _assert_testing_guide(destination: Path, profile: str) -> None:
     """Check that the testing guide names only tests, routes and models this profile ships."""
     guide = (destination / "TESTING_GUIDE.md").read_text(encoding="utf-8")
@@ -774,6 +799,7 @@ def _assert_provider_auth_guides(destination: Path, profile: str) -> None:
     shared = profile == "standalone"
     assert ("PUBLIC_SINGLE_TENANT=true" in isolation) is shared, f"{profile}: docs/TENANT_ISOLATION.md: shared mode"
     _assert_shared_workspace_guides(destination, profile)
+    _assert_upload_examples_await(destination, profile)
 
 
 def _assert_shared_workspace_guides(destination: Path, profile: str) -> None:
