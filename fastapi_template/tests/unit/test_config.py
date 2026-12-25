@@ -13,7 +13,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from pydantic import SecretStr, ValidationError
+from pydantic import (
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    SecretStr,
+    # COPIER:PROFILE-INTEGRATION-END
+    ValidationError,
+)
 
 from fastapi_template.core.config import ConfigurationError, Settings
 
