@@ -14,11 +14,13 @@ from fastapi_template.core.http_client import http_client
 
 KRATOS_HTTP_TIMEOUT_SECONDS = 3.0
 RECOVERY_CODE_LIFETIME = timedelta(hours=1)
+# Every identity request URL and the log filter below are built from this.
+IDENTITIES_PATH = "/admin/identities"
 
 
 def _omit_identity_urls(record: logging.LogRecord) -> bool:
     """Drop httpx request lines for identity URLs, which carry the external subject ID."""
-    return "/admin/identities" not in record.getMessage()
+    return IDENTITIES_PATH not in record.getMessage()
 
 
 logging.getLogger("httpx").addFilter(_omit_identity_urls)
@@ -112,7 +114,7 @@ async def get_identity_evidence(
     try:
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
             response = await client.get(
-                _admin_url(configuration, f"/admin/identities/{identity_id}"),
+                _admin_url(configuration, f"{IDENTITIES_PATH}/{identity_id}"),
                 params={"include_credential": "password"},
             )
             response.raise_for_status()
@@ -128,7 +130,7 @@ async def create_identity(configuration: Settings, email: str) -> UUID:
     try:
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
             response = await client.post(
-                _admin_url(configuration, "/admin/identities"),
+                _admin_url(configuration, IDENTITIES_PATH),
                 json={"schema_id": "default", "traits": {"email": email}},
             )
             response.raise_for_status()
@@ -184,7 +186,7 @@ async def set_identity_state(configuration: Settings, identity_id: UUID, state: 
     try:
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
             response = await client.patch(
-                _admin_url(configuration, f"/admin/identities/{identity_id}"),
+                _admin_url(configuration, f"{IDENTITIES_PATH}/{identity_id}"),
                 json=[{"op": "replace", "path": "/state", "value": state}],
             )
             response.raise_for_status()
@@ -197,7 +199,7 @@ async def delete_identity(configuration: Settings, identity_id: UUID) -> None:
     """Delete one identity. Callers must first prove it was never enrolled."""
     try:
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
-            response = await client.delete(_admin_url(configuration, f"/admin/identities/{identity_id}"))
+            response = await client.delete(_admin_url(configuration, f"{IDENTITIES_PATH}/{identity_id}"))
             response.raise_for_status()
     except httpx.HTTPError as error:
         msg = "Kratos identity deletion failed"
@@ -208,7 +210,7 @@ async def revoke_identity_sessions(configuration: Settings, identity_id: UUID) -
     """Invalidate all sessions for an identity using the pinned admin endpoint."""
     try:
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
-            response = await client.delete(_admin_url(configuration, f"/admin/identities/{identity_id}/sessions"))
+            response = await client.delete(_admin_url(configuration, f"{IDENTITIES_PATH}/{identity_id}/sessions"))
             # Kratos answers 404 when there is no session row to delete, which is the
             # state revocation is after. Callers prove the identity exists first.
             if response.status_code != httpx.codes.NOT_FOUND:
