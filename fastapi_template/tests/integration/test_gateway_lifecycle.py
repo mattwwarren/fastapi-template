@@ -1035,3 +1035,19 @@ async def test_a_role_change_cannot_discard_an_unrepeatable_answer(
 
     assert (await running)["recovery_code"]
     await operator.run("grant-role", subject_id, "auditor")
+
+
+async def test_a_late_recovery_answer_releases_no_secret(operator: Operator) -> None:
+    subject_id = await operator.active_subject()
+    await operator.expire_codes(subject_id)
+    async with operator.maker() as session, session.begin():
+        revoke, issue = await gateway_provisioning.recover_subject(session, UUID(subject_id))
+    await operator.run("retry", revoke.id)
+    claim = await _claim(operator, issue)
+    await operator.run("deactivate", subject_id)
+
+    result = await gateway_provisioning._record_remote_success(
+        operator.maker, claim, {"recovery_code": "late-code-canary", "recovery_link": "late-link-canary"}
+    )
+
+    assert result == {"status": "uncertain", "intent_id": str(issue.id)}
