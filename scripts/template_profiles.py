@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ PROFILE_CONDITIONS = {
     "ORY": "profile == 'ory'",
     "STANDALONE": "profile == 'standalone'",
 }
+DATABASE_QUERY_PANEL_ID = 13
 MARKER = re.compile(
     r"^\s*(?:#|<!--|\.\.)\s*COPIER:(?:PROFILE-(?P<group>[A-Z]+)|(?P<public>PUBLIC)(?:-IMPORT)?)"
     r"-(?P<edge>BEGIN|END)(?:\s*-->)?\s*$"
@@ -60,6 +62,47 @@ def _conditionalize_migrations(root: Path) -> None:
     placeholder = versions / ".keep"
     placeholder.write_text("", encoding="utf-8")
     _conditional_name(placeholder, PROFILE_CONDITIONS["MINIMAL"])
+
+
+def _conditionalize_grafana_dashboard(root: Path) -> None:
+    """Keep the database panel only for profiles that register its histogram."""
+    path = root / "k8s" / "grafana-dashboard.json"
+    dashboard = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(dashboard, dict):
+        msg = f"Expected a Grafana dashboard object in {path}"
+        raise TypeError(msg)
+    panels = dashboard.get("panels")
+    if not isinstance(panels, list):
+        msg = f"Expected a Grafana panel list in {path}"
+        raise TypeError(msg)
+    if not all(isinstance(panel, dict) for panel in panels):
+        msg = f"Expected every Grafana panel to be an object in {path}"
+        raise ValueError(msg)
+    database_panels = [
+        panel for panel in panels if isinstance(panel, dict) and panel.get("id") == DATABASE_QUERY_PANEL_ID
+    ]
+    if len(database_panels) != 1:
+        msg = (
+            f"Expected exactly one database query panel (id {DATABASE_QUERY_PANEL_ID}) "
+            f"in {path}, found {len(database_panels)}"
+        )
+        raise ValueError(msg)
+
+    minimal_dashboard = {
+        **dashboard,
+        "panels": [panel for panel in panels if panel.get("id") != DATABASE_QUERY_PANEL_ID],
+    }
+    # Tags stay inline: Copier keeps their newlines, so own-line tags would render extra blank lines.
+    content = (
+        "{% if "
+        + PROFILE_CONDITIONS["DEMO"]
+        + " %}"
+        + json.dumps(dashboard, indent=2)
+        + "{% else %}"
+        + json.dumps(minimal_dashboard, indent=2)
+        + "{% endif %}\n"
+    )
+    path.write_text(content, encoding="utf-8")
 
 
 def _conditionalize_paths(root: Path) -> None:
@@ -427,6 +470,7 @@ def apply_profiles(root: Path) -> None:
     _escape_metadata(root)
     _render_ory_defaults(root)
     _conditionalize_paths(root)
+    _conditionalize_grafana_dashboard(root)
     text_suffixes = {".py", ".md", ".rst", ".yaml", ".yml", ".toml", ".example", ".sh"}
     for path in root.rglob("*"):
         rendered_name = re.sub(r"^\{% if .+? %\}(.*)\{% endif %\}$", r"\1", path.name)
