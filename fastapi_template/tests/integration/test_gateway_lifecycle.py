@@ -349,18 +349,51 @@ async def test_abandoned_claim_is_uncertain_and_live_claim_is_left_alone(operato
     assert (await operator.run("reconcile", intent_id))["status"] == "completed"
 
 
-async def test_policy_change_supersedes_stale_recovery_delivery(operator: Operator) -> None:
+async def test_policy_change_supersedes_stale_recovery_delivery(
+    operator: Operator, gateway_operator_sessions: GatewayOperatorSessions
+) -> None:
     subject_id = await operator.active_subject()
     await operator.expire_codes(subject_id)
     async with operator.maker() as session, session.begin():
         _revoke, issue = await gateway_provisioning.recover_subject(session, UUID(subject_id))
     assert issue.id is not None
-    await operator.run("grant-role", subject_id, "auditor")
+    async with gateway_operator_sessions.operator_b() as session, session.begin():
+        await gateway_provisioning.update_subject_role(session, UUID(subject_id), "auditor", grant=True)
 
     with pytest.raises(GatewayOperationRejectedError, match="not dispatchable"):
         await operator.run("retry", issue.id)
     statuses = {intent.id: intent.status for intent in await operator.intents(subject_id)}
     assert statuses[issue.id] == GatewayIntentStatus.SUPERSEDED
+    operator_a, operator_b = _operator_ids(gateway_operator_sessions)
+    assert await _audit_attribution(operator, issue.id, "superseded") == (
+        "subject_revision_changed",
+        operator_b,
+        operator_a,
+        issue.expected_subject_revision,
+    )
+
+
+async def test_claim_time_supersession_is_audited(
+    operator: Operator, gateway_operator_sessions: GatewayOperatorSessions, configuration: Settings
+) -> None:
+    async with operator.maker() as session, session.begin():
+        subject, intent = await gateway_provisioning.invite_subject(session, "lapsed@example.com")
+    assert intent.id is not None
+    async with operator.maker() as session, session.begin():
+        stale = await session.get(GatewaySubject, subject.id)
+        assert stale is not None
+        stale.invitation_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    result = await gateway_provisioning.dispatch_intent(gateway_operator_sessions.operator_b, configuration, intent.id)
+
+    assert result["status"] == "superseded"
+    operator_a, operator_b = _operator_ids(gateway_operator_sessions)
+    assert await _audit_attribution(operator, intent.id, "superseded") == (
+        "current_policy_mismatch",
+        operator_b,
+        operator_a,
+        intent.expected_subject_revision,
+    )
 
 
 async def test_a_role_change_carries_the_queued_recovery_code_step(operator: Operator) -> None:
@@ -661,6 +694,18 @@ async def _audit_rows(operator: Operator, record_id: str) -> list[ActivityLog]:
     async with operator.maker() as session:
         statement = select(ActivityLog).where(col(ActivityLog.resource_id) == UUID(record_id))
         return list((await session.scalars(statement)).all())
+
+
+def _operator_ids(sessions: GatewayOperatorSessions) -> tuple[str, str]:
+    """The operator IDs behind ``operator_a`` and ``operator_b``."""
+    first, second = (login.removeprefix("gateway_op_") for login in sessions.logins[:2])
+    return first, second
+
+
+async def _audit_attribution(operator: Operator, intent_id: UUID, phase: str) -> tuple[object, ...]:
+    """Outcome, actor, initiator and revision of the one audit row an intent has for a phase."""
+    [row] = [item for item in await _audit_rows(operator, str(intent_id)) if item.details["phase"] == phase]
+    return tuple(row.details[key] for key in ("outcome", "operator_id", "initiated_by", "expected_revision"))
 
 
 async def test_adopt_admits_exactly_the_named_identity_and_is_audited(
@@ -1092,7 +1137,10 @@ async def test_late_enable_after_deactivation_queues_a_correction(operator: Oper
 
 @pytest.mark.parametrize("landed", [True, False], ids=["applied", "not-applied"])
 async def test_reconciling_a_stale_disable_converges_after_reactivation(
-    operator: Operator, configuration: Settings, landed: bool
+    operator: Operator,
+    gateway_operator_sessions: GatewayOperatorSessions,
+    configuration: Settings,
+    landed: bool,
 ) -> None:
     subject_id = await operator.active_subject()
     identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
@@ -1104,9 +1152,19 @@ async def test_reconciling_a_stale_disable_converges_after_reactivation(
     if landed:
         operator.transport.identities[identity_id]["state"] = "inactive"
 
-    result = await operator.run("reconcile", disable.id)
+    assert disable.id is not None
+    result = await gateway_provisioning.reconcile_intent(
+        gateway_operator_sessions.operator_b, configuration, disable.id
+    )
 
     assert result["status"] == "superseded"
+    operator_a, operator_b = _operator_ids(gateway_operator_sessions)
+    assert await _audit_attribution(operator, disable.id, "superseded") == (
+        "current_policy_mismatch",
+        operator_b,
+        operator_a,
+        disable.expected_subject_revision,
+    )
     assert ("corrective_intent_ids" in result) is landed
     if landed:
         await operator.run("retry", result["corrective_intent_ids"])

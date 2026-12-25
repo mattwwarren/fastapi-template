@@ -368,7 +368,7 @@ async def test_late_remote_completion_preserves_current_revision_work(
         await gateway_provisioning.update_subject_role(session, seed.subject_id, "support", grant=True)
 
     result = await gateway_provisioning._record_remote_success(
-        gateway_operator_sessions.operator_a,
+        gateway_operator_sessions.operator_b,
         claim,
         {},
     )
@@ -387,7 +387,23 @@ async def test_late_remote_completion_preserves_current_revision_work(
             ).all()
         )
         old_intent = await session.get(GatewayRemoteIntent, state_intent.id)
+        late_audits = list(
+            await session.scalars(
+                select(ActivityLog).where(
+                    col(ActivityLog.resource_id) == state_intent.id,
+                    col(ActivityLog.details)["phase"].as_string() == "late_result",
+                )
+            )
+        )
 
+    operator_a, operator_b = (login.removeprefix("gateway_op_") for login in gateway_operator_sessions.logins[:2])
+    [late] = [audit.details for audit in late_audits]
+    assert (late["outcome"], late["operator_id"], late["initiated_by"], late["expected_revision"]) == (
+        "late_remote_result",
+        operator_b,
+        operator_a,
+        state_intent.expected_subject_revision,
+    )
     assert current_subject.remote_sync_status == "pending"
     assert old_intent is not None
     assert old_intent.status == GatewayIntentStatus.SUPERSEDED
