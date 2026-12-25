@@ -224,6 +224,7 @@ working tree using a trusted, versioned template. Projects without
    .. rubric:: Feature Flags
 
    - ``ENABLE_METRICS`` - Enable Prometheus metrics (default: ``true``)
+
    .. COPIER:PROFILE-DEMO-BEGIN
 
    - ``ACTIVITY_LOGGING_ENABLED`` - Enable audit logging (default: ``true``)

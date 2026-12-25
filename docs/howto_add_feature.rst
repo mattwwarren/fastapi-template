@@ -19,14 +19,18 @@ Checklist for adding a new resource:
    - Review the migration and ensure constraints/indexes are included.
 
 .. COPIER:PROFILE-DEMO-BEGIN
+
 4. Add services
    - Create CRUD helpers in ``fastapi_template/services/``.
 
 .. COPIER:PROFILE-DEMO-END
+
 .. COPIER:PROFILE-MINIMAL-BEGIN
+
 4. Keep business logic in its own modules
 
 .. COPIER:PROFILE-MINIMAL-END
+
 5. Add API endpoints
    - Define routes in ``fastapi_template/api/``.
    - Use ``fastapi-pagination`` for list endpoints.
@@ -35,9 +39,12 @@ Checklist for adding a new resource:
 6. Add tests
    - Add CRUD tests under ``fastapi_template/tests/``. The repo-root
      ``tests/docker-compose.yml`` provides Postgres.
-.. COPIER:PROFILE-DEMO-BEGIN
+
+   .. COPIER:PROFILE-DEMO-BEGIN
+
    - Ensure pytest-alembic drift checks still pass.
-.. COPIER:PROFILE-DEMO-END
+
+   .. COPIER:PROFILE-DEMO-END
 
 7. Update docs
    - Add endpoints to ``README.md`` and docs if needed.
@@ -73,6 +80,7 @@ flag cannot verify network topology.
 ``X-Selected-Org`` is still checked against database membership.
 
 .. COPIER:PROFILE-INTEGRATION-END
+
 .. COPIER:PROFILE-DEMO-BEGIN
 
 Middleware exemptions

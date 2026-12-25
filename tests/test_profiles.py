@@ -754,6 +754,27 @@ def _assert_provider_auth_guides(destination: Path, profile: str) -> None:
     assert ("PUBLIC_SINGLE_TENANT=true" in isolation) is shared, f"{profile}: docs/TENANT_ISOLATION.md: shared mode"
 
 
+def test_source_rst_markers_do_not_swallow_content() -> None:
+    """A marker comment must stand alone, or reStructuredText absorbs what follows."""
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    problems: list[str] = []
+    names = ("architecture", "configuration", "conventions", "decision_log", "howto_add_feature", "troubleshooting")
+    for name in names:
+        path = docs / f"{name}.rst"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for index, line in enumerate(lines):
+            if not line.lstrip().startswith(".. COPIER:"):
+                continue
+            where = f"{path.name}:{index + 1}"
+            neighbours = lines[max(index - 1, 0) : index] + lines[index + 1 : index + 2]
+            if any(neighbour.strip() for neighbour in neighbours):
+                problems.append(f"{where}: no blank line around marker")
+            following = next((other for other in lines[index + 1 :] if other.strip()), "")
+            if len(following) - len(following.lstrip()) > len(line) - len(line.lstrip()):
+                problems.append(f"{where}: comment absorbs the indented text after it")
+    assert not problems, "\n".join(problems)
+
+
 def _alert_names(guide: Path) -> tuple[str, list[str]]:
     """Parse the Prometheus rules fence and return its text and alert names."""
     fence = re.search(r"(?ms)^### prometheus-rules.yaml\n+```yaml\n(.*?)^```", guide.read_text(encoding="utf-8"))
