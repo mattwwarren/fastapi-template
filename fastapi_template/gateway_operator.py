@@ -77,7 +77,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     enroll = commands.add_parser("enroll", help="enroll service with its intended required role")
     enroll.add_argument("service", type=_service)
-    enroll.add_argument("--required-role", type=_role, default="member")
+    enroll.add_argument("--required-role", type=_role)
     restrict = commands.add_parser("restrict", help="restrict an enrolled service to a role")
     restrict.add_argument("service", type=_service)
     restrict.add_argument("required_role", type=_role)
@@ -231,15 +231,12 @@ async def _run_transition(args: argparse.Namespace, maker: async_sessionmaker[As
 
 
 async def _run_recovery(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
-    issue = (
-        gateway_provisioning.reinvite_subject if args.command == "reinvite" else gateway_provisioning.recover_subject
-    )
     async with maker() as session, session.begin():
-        intent = await issue(session, args.subject_id)
-    if intent.id is None:
-        msg = "recovery intent identifier was not assigned"
-        raise GatewayOperationRejected(msg)
-    return await gateway_provisioning.dispatch_intent(maker, settings, intent.id)
+        if args.command == "reinvite":
+            intents = [await gateway_provisioning.reinvite_subject(session, args.subject_id)]
+        else:
+            intents = await gateway_provisioning.recover_subject(session, args.subject_id)
+    return await _dispatch_all(maker, intents)
 
 
 async def _run_adopt(args: argparse.Namespace, maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
@@ -262,7 +259,12 @@ async def _run_cancel(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
         await delete_identity(settings, args.delete_orphan)
         result["deleted_identity_id"] = str(args.delete_orphan)
     async with maker() as session, session.begin():
-        await gateway_provisioning.cancel_invitation(session, args.subject_id, deleted_identity_id=args.delete_orphan)
+        await gateway_provisioning.cancel_invitation(
+            session,
+            args.subject_id,
+            reference_key=settings.gateway_audit_reference_key,
+            deleted_identity_id=args.delete_orphan,
+        )
     return result
 
 
@@ -291,11 +293,39 @@ async def _execute(args: argparse.Namespace, maker: async_sessionmaker[AsyncSess
     raise GatewayOperationRejected(msg)
 
 
+# Every command that calls the private Kratos admin API, directly or by dispatch.
+KRATOS_COMMANDS = frozenset(
+    {
+        "invite",
+        "adopt",
+        "activate",
+        "deactivate",
+        "reactivate",
+        "recover",
+        "reinvite",
+        "map-user",
+        "retry",
+        "reconcile",
+    }
+)
+
+
+def _require_configuration(args: argparse.Namespace) -> None:
+    """Refuse a command this job cannot finish, before it changes anything."""
+    needs_kratos = args.command in KRATOS_COMMANDS or (args.command == "cancel" and args.delete_orphan is not None)
+    if needs_kratos and not settings.kratos_admin_url:
+        msg = f"KRATOS_ADMIN_URL is required for {args.command}"
+        raise GatewayOperationRejected(msg)
+    if args.command == "cancel":
+        gateway_provisioning.require_reference_key(settings.gateway_audit_reference_key)
+
+
 async def _run(args: argparse.Namespace) -> dict[str, str]:
     database_url = os.environ.get("GATEWAY_OPERATOR_DATABASE_URL")
     if not database_url:
         msg = "GATEWAY_OPERATOR_DATABASE_URL is required"
         raise GatewayOperationRejected(msg)
+    _require_configuration(args)
     engine = create_async_engine(database_url, hide_parameters=True, poolclass=NullPool, pool_pre_ping=True)
     maker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     try:

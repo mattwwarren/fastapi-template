@@ -1333,6 +1333,7 @@ class KratosIdentityTransport:
     templates: dict[str, dict[str, object]]
     identities: dict[str, dict[str, object]]
     requests: list[tuple[str, str]]
+    fail_session_revocation: bool = False
 
     def add_identity(
         self,
@@ -1397,6 +1398,8 @@ class KratosIdentityTransport:
 
     async def _existing(self, request: httpx.Request, identity: dict[str, object]) -> httpx.Response:
         if request.method == "DELETE":
+            if request.url.path.endswith("/sessions") and self.fail_session_revocation:
+                return httpx.Response(503, json={"error": {"id": "unavailable"}})
             if not request.url.path.endswith("/sessions"):
                 del self.identities[str(identity["id"])]
             return httpx.Response(204)
@@ -1487,9 +1490,12 @@ async def gateway_operator_sessions(
             connection.execute(sql.SQL("GRANT DELETE ON TABLE gateway_subject TO {}").format(sql.Identifier(login)))
             connection.execute(
                 sql.SQL(
-                    "GRANT SELECT, INSERT, UPDATE ON TABLE activity_log, app_user, gateway_subject, "
+                    "GRANT SELECT, INSERT, UPDATE ON TABLE app_user, gateway_subject, "
                     "gateway_service, gateway_deny, gateway_remote_intent TO {}"
                 ).format(sql.Identifier(login))
+            )
+            connection.execute(
+                sql.SQL("GRANT SELECT, INSERT ON TABLE activity_log TO {}").format(sql.Identifier(login))
             )
             if index < 2:
                 connection.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(group_name), sql.Identifier(login)))

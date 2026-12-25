@@ -259,6 +259,11 @@ class Settings(
     # COPIER:PROFILE-ORY-BEGIN
     kratos_admin_url: str | None = Field(default=None, alias="KRATOS_ADMIN_URL")
     gateway_policy_token: str | None = Field(default=None, alias="GATEWAY_POLICY_TOKEN")
+    gateway_audit_reference_key: str | None = Field(
+        default=None,
+        alias="GATEWAY_AUDIT_REFERENCE_KEY",
+        description="Operator-job secret for the keyed hash that identifies a cancelled invitation in audit rows",
+    )
     # COPIER:PROFILE-ORY-END
     # COPIER:PUBLIC-BEGIN
     public_single_tenant: bool = Field(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from uuid import UUID
 
 import httpx
@@ -11,6 +12,7 @@ from fastapi_template.core.config import Settings
 from fastapi_template.core.http_client import http_client
 
 KRATOS_HTTP_TIMEOUT_SECONDS = 3.0
+RECOVERY_CODE_LIFETIME = timedelta(hours=1)
 
 
 class KratosAuthorityUnavailableError(RuntimeError):
@@ -141,7 +143,10 @@ async def issue_recovery_code(configuration: Settings, identity_id: UUID) -> dic
         async with http_client(timeout=KRATOS_HTTP_TIMEOUT_SECONDS) as client:
             response = await client.post(
                 _admin_url(configuration, "/admin/recovery/code"),
-                json={"identity_id": str(identity_id), "expires_in": "1h"},
+                json={
+                    "identity_id": str(identity_id),
+                    "expires_in": f"{RECOVERY_CODE_LIFETIME // timedelta(seconds=1)}s",
+                },
             )
             response.raise_for_status()
             payload: object = response.json()
