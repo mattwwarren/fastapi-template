@@ -1,10 +1,9 @@
 # Testing External Services
-<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 Guide for testing code that integrates with external services (auth providers, cloud storage, payment processors, etc.) without requiring live credentials or active infrastructure.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
-
 Guide for testing code that integrates with external services (cloud storage, payment processors, etc.) without requiring live credentials or active infrastructure.
 <!-- COPIER:PROFILE-STANDALONE-END -->
 
@@ -166,8 +165,8 @@ def test_gcs_upload(mock_gcs_storage, client):
 ```
 
 ## Integration Patterns
-<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Composition: Multiple Mocks
 
 ```python
@@ -223,7 +222,6 @@ def test_with_composite_mock(mock_services, client):
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
-
 ### Uploads in Shared Mode
 
 Requests need no token, so a test asks for the storage mock it needs:
@@ -345,8 +343,8 @@ def test_document_delete_calls_storage(mock_s3_storage, client):
     # Verify storage service was called
     assert doc_id in mock_s3_storage['deleted_files']
 ```
-<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### 4. Use Fixtures for Reusability
 
 ```python
@@ -371,7 +369,6 @@ def test_authenticated_upload(authenticated_s3_client):
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
-
 ### 4. Use Fixtures for Reusability
 
 ```python

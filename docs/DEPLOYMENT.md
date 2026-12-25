@@ -3,25 +3,22 @@
 Step-by-step guide for deploying fastapi_template to production environments.
 
 ## Access control by profile
-<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
 
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
 This project has no authentication or tenant isolation. Place exposed
 endpoints behind an access-controlled network edge. It ships no application
 migrations until you add models.
 <!-- COPIER:PROFILE-MINIMAL-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
-
 This project has no sign-in and shares one MEMBER identity. Callers can read
 shared data and upload documents. Restrict access at the network edge.
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-
 Tenant isolation is enabled with no anonymous fallback. Configure the
 authentication middleware, provider settings and trusted gateway boundary
 before deployment; generation does not secure a deployment.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-ORY-BEGIN -->
-
 Block public access to `/_admin` and keep the Ory and Oathkeeper endpoints on
 private networks.
 

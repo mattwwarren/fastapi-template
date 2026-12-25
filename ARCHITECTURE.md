@@ -72,8 +72,8 @@ Postgres 18 (psycopg 3, async)
 
 The dependency direction is strictly downward. Two rules carry most of the
 weight:
-<!-- COPIER:PROFILE-DEMO-BEGIN -->
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 1. **Request code owns the transaction.** Services call `session.flush()` so
    IDs and constraint errors surface early. Undecorated endpoints commit once;
    endpoints with `log_activity_decorator` rely on the wrapper to stage activity
@@ -81,7 +81,6 @@ weight:
    not commit on success and rolls back and re-raises on exceptions.
 <!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
-
 1. **Request code owns the transaction.** Call `session.flush()` when IDs and
    constraint errors must surface early. Endpoints commit once.
    `db/session.py:get_session` does not commit on success and rolls back and
@@ -148,15 +147,14 @@ or module-level settings.
    from `PoolConfig` (a frozen, validated Pydantic model). Connectivity is
    verified with `SELECT 1`; startup aborts if the database is unreachable.
 3. On shutdown: dispose the engine pool.
-<!-- COPIER:PROFILE-DEMO-BEGIN -->
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 After the database check, the lifespan also creates the optional Redis client
 and closes it on shutdown. If `REDIS_URL` is unset or Redis is unreachable,
 cache operations degrade to silent no-ops.
 
 <!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-
 After the database check, the lifespan also mounts
 Socket.IO at `/ws` (`realtime/server.py`).
 
@@ -196,8 +194,8 @@ Verified request flow for the active stack:
    the same default limits after the configured socket timeouts expire.
 3. **CORSMiddleware** — explicit method/header lists, configured origins
 4. Route handler, with dependencies injected
-<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 **AuthMiddleware** (JWT validation for Ory/Auth0/Keycloak/Cognito, populates
 `request.state.user`) and **TenantIsolationMiddleware** (requires auth) are
 documented manual integrations. Beware the reverse-execution rule when placing
@@ -206,7 +204,6 @@ them: the narrative comments in `main.py` describe the intended order (logging
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
-
 ### Standalone shared workspace
 
 The standalone profile sets `PUBLIC_SINGLE_TENANT=true` and
@@ -245,7 +242,6 @@ principal dependencies still require authentication and a real user.
 
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
-
 ### Standard endpoint dependencies
 
 - `SessionDep` — request-scoped `AsyncSession`
@@ -336,8 +332,8 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
   queries (batch functions for lists), not ORM eager-loading.
 
 ## Cross-cutting subsystems
-<!-- COPIER:PROFILE-DEMO-BEGIN -->
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - **Observability** — ECS JSON logging configured solely by
   `core/logging.yaml`; ContextVar-based request context; Prometheus metrics
   as a mounted ASGI app at `/metrics` with custom business metrics
@@ -346,7 +342,6 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
   ship in `k8s/` / `docs/`.
 <!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
-
 - **Observability** — ECS JSON logging configured solely by
   `core/logging.yaml`; ContextVar-based request context; Prometheus metrics
   as a mounted ASGI app at `/metrics` with no business metrics, designed to
@@ -355,7 +350,6 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
   ship in `k8s/` / `docs/`.
 <!-- COPIER:PROFILE-MINIMAL-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
-
 - **Caching** (`cache/`) — Redis with tenant-isolated key building
   (`build_cache_key(..., organization_id=...)`), explicit
   `cache_get`/`cache_set`/`cache_delete`, a `@cached` decorator, and
@@ -363,8 +357,8 @@ storage paths); there is deliberately no ambient/implicit tenant detection.
   Caching is not a data-classification boundary by default — see
   Invariant 10.
 <!-- COPIER:PROFILE-DEMO-END -->
-<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Stack contract
 
 This machine-readable block defines the default contract checked against
@@ -530,7 +524,6 @@ fastapi-template#124.
   the `realtime_schemas` API for frontend codegen.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
-
 - **Storage** (`core/storage.py`, `core/storage_providers.py`) — provider
   abstraction (protocol + factory) over local/S3/Azure/GCS, selected by the
   `STORAGE_PROVIDER` setting; provider SDKs are optional
@@ -543,7 +536,6 @@ fastapi-template#124.
   `org_id` context; staging events do not claim a successful commit.
 <!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-
 - **Background work** (`core/background_tasks.py`) — FastAPI `BackgroundTasks`
   for work that must follow a successful response commit, plus fire-and-forget
   `asyncio.create_task` patterns with logging context; distributed queues
@@ -551,7 +543,6 @@ fastapi-template#124.
   is for.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-
 - **Cross-service HTTP** (`core/http_client.py`) — shared async httpx client
   factory; integration examples live as commented reference implementations
   with docs in `docs/service_integration_patterns.md`.
@@ -611,24 +602,20 @@ infrastructure**, not mocks of our own code:
 ## Invariants (the short list)
 
 See also §7 Principles and §8 Anti-patterns below for the reasoning behind these invariants and additional guidance not captured as hard rules.
-<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 1. Async-only, end to end — API, DB (psycopg 3, async), HTTP client, cache.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
-
 1. Async-only, end to end — API, DB (psycopg 3, async), cache.
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
-
 1. Async-only, end to end — API, DB (psycopg 3, async).
 <!-- COPIER:PROFILE-MINIMAL-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
-
 2. Endpoints commit; services flush; `get_session` rolls back.
 <!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
-
 2. Endpoints commit; `get_session` rolls back.
 <!-- COPIER:PROFILE-MINIMAL-END -->
 3. Every table extends `TimestampedTable`; UUIDs and timestamps are
