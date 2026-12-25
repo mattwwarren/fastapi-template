@@ -44,6 +44,13 @@ def _finish_services(generator: Generator[Services]) -> None:
         next(generator)
 
 
+def _port_collision(command: str) -> RuntimeError:
+    return RuntimeError(
+        f'Command {command} returned 1: """Error response from daemon: '
+        'driver failed programming external connectivity: bind: address already in use""".'
+    )
+
+
 def _set_basetemp(monkeypatch: pytest.MonkeyPatch, basetemp: Path) -> None:
     def getbasetemp(_factory: pytest.TempPathFactory, *, _numbered: bool = True) -> Path:
         return basetemp
@@ -184,12 +191,130 @@ def test_failed_startup_can_retry_and_failed_cleanup_still_invalidates_markers(
         next(generator)
         port_file = coordination_dir / test_conftest.POSTGRES_PORT_FILENAME
         port_file.write_text("54321")
-        executor_class.return_value.execute.side_effect = RuntimeError("cleanup failed")
-        with pytest.raises(RuntimeError, match="cleanup failed"):
+        cleanup_collision = _port_collision("down --volumes")
+        executor_class.return_value.execute.side_effect = cleanup_collision
+        with pytest.raises(RuntimeError, match="address already in use") as exc_info:
             next(generator)
+        assert exc_info.value is cleanup_collision
+        assert executor_class.return_value.execute.call_args_list.count(call("down --volumes")) == 1
         assert not (coordination_dir / "docker_ready.txt").exists()
         assert not (coordination_dir / "docker_refcount.txt").exists()
         assert not port_file.exists()
+
+
+def test_setup_retries_up_collision_before_registering_workers(
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    _set_basetemp(monkeypatch, tmp_path)
+    project_name = _project_name("retry-port-collision")
+    coordination_dir = tmp_path / project_name
+    setup_command = "up --build --wait"
+    attempts = 0
+
+    def execute(command: str) -> None:
+        nonlocal attempts
+        if command == setup_command:
+            attempts += 1
+            if attempts < 3:
+                raise _port_collision(command)
+
+    with patch.object(test_conftest, "DockerComposeExecutor", autospec=True) as executor_class:
+        executor_class.return_value.execute.side_effect = execute
+        first = _services_generator(
+            tmp_path_factory,
+            project_name,
+            docker_setup=("config", setup_command, "ps"),
+        )
+        second = _services_generator(
+            tmp_path_factory,
+            project_name,
+            docker_setup=("config", setup_command, "ps"),
+        )
+
+        next(first)
+        calls = [call("config"), call(setup_command), call(setup_command), call(setup_command), call("ps")]
+        assert executor_class.return_value.execute.call_args_list == calls
+        assert (coordination_dir / "docker_ready.txt").read_text() == "ready"
+        count_file = coordination_dir / "docker_refcount.txt"
+
+        next(second)
+        assert executor_class.return_value.execute.call_args_list == calls
+        assert count_file.read_text() == "2"
+        port_file = coordination_dir / test_conftest.POSTGRES_PORT_FILENAME
+        port_file.write_text("54321")
+
+        _finish_services(first)
+        assert count_file.read_text() == "1"
+
+        _finish_services(second)
+        assert executor_class.return_value.execute.call_args_list == [*calls, call("down --volumes")]
+        assert not (coordination_dir / "docker_ready.txt").exists()
+        assert not count_file.exists()
+        assert not port_file.exists()
+
+
+def test_setup_collision_exhaustion_preserves_final_error_and_does_not_register_worker(
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    _set_basetemp(monkeypatch, tmp_path)
+    project_name = _project_name("exhausted-port-collision")
+    coordination_dir = tmp_path / project_name
+    errors = [_port_collision("up --wait") for _ in range(3)]
+
+    with patch.object(test_conftest, "DockerComposeExecutor", autospec=True) as executor_class:
+        executor_class.return_value.execute.side_effect = errors
+        generator = _services_generator(tmp_path_factory, project_name)
+        with pytest.raises(RuntimeError, match="address already in use") as exc_info:
+            next(generator)
+
+        assert exc_info.value is errors[-1]
+        assert executor_class.return_value.execute.call_args_list == [call("up --wait")] * len(errors)
+        assert not (coordination_dir / "docker_ready.txt").exists()
+        assert not (coordination_dir / "docker_refcount.txt").exists()
+        assert not (coordination_dir / test_conftest.POSTGRES_PORT_FILENAME).exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("up --wait", RuntimeError("daemon unavailable"), "daemon unavailable", [call("up --wait")]),
+        (("ps",), _port_collision("ps"), "address already in use", [call("ps")]),
+        ((" ",), _port_collision(" "), "address already in use", [call(" ")]),
+        (
+            ("up --wait", "ps"),
+            [_port_collision("up --wait"), None, RuntimeError("compose ps failed")],
+            "compose ps failed",
+            [call("up --wait"), call("up --wait"), call("ps")],
+        ),
+    ],
+)
+def test_setup_errors_propagate_without_registering_worker(
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[str | Sequence[str], Exception | list[Exception | None], str, list[object]],
+) -> None:
+    docker_setup, side_effect, expected_message, expected_calls = case
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    _set_basetemp(monkeypatch, tmp_path)
+    project_name = _project_name(f"setup-errors-{docker_setup!r}")
+
+    with patch.object(test_conftest, "DockerComposeExecutor", autospec=True) as executor_class:
+        executor_class.return_value.execute.side_effect = side_effect
+        generator = _services_generator(tmp_path_factory, project_name, docker_setup=docker_setup)
+        with pytest.raises(RuntimeError, match=expected_message):
+            next(generator)
+
+        assert executor_class.return_value.execute.call_args_list == expected_calls
+        coordination_dir = tmp_path / project_name
+        assert not (coordination_dir / "docker_ready.txt").exists()
+        assert not (coordination_dir / "docker_refcount.txt").exists()
 
 
 @pytest.mark.parametrize(

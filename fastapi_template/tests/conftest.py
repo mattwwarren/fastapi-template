@@ -446,6 +446,7 @@ def _coordination_dir(tmp_path_factory: pytest.TempPathFactory, project_name: st
 
 DOCKER_TIMEOUT_SECONDS = 30.0
 DOCKER_PAUSE_SECONDS = 0.5
+DOCKER_SETUP_ATTEMPTS = 3
 # Written by database_url and removed by docker_services' last worker.
 POSTGRES_PORT_FILENAME = "postgres_port.txt"
 
@@ -470,6 +471,24 @@ def docker_compose_project_name(testrun_uid: str) -> str:
     return f"pytest_{run_id_hash[:32]}"
 
 
+def _execute_setup_command(docker_compose: DockerComposeExecutor, setup_command: str) -> None:
+    """Retry Compose ``up`` only when a host port is already in use."""
+    command_tokens = setup_command.split()
+    if not command_tokens or command_tokens[0] != "up":
+        docker_compose.execute(setup_command)
+        return
+
+    for attempt in range(DOCKER_SETUP_ATTEMPTS):
+        try:
+            docker_compose.execute(setup_command)
+        except Exception as error:
+            collision = "address already in use" in str(error).casefold()
+            if not collision or attempt + 1 == DOCKER_SETUP_ATTEMPTS:
+                raise
+        else:
+            return
+
+
 @pytest.fixture(scope="session")
 def docker_services(  # noqa: PLR0913 - pytest fixture params can't be restructured
     *,
@@ -482,8 +501,10 @@ def docker_services(  # noqa: PLR0913 - pytest fixture params can't be restructu
 ) -> Generator[Services]:
     """Start Compose once and reference-count workers in this pytest run.
 
-    Only the first worker starts Docker Compose. Workers register after startup
-    succeeds, and the last worker removes readiness, port and count markers.
+    Only the first worker starts Docker Compose. A host-port collision on an
+    ``up`` command gets up to three attempts; other failures propagate. Workers
+    register after startup succeeds, and the last worker removes readiness,
+    port and count markers.
 
     A failed startup leaves no worker registration. A failed final cleanup still
     invalidates the run's markers so a later run cannot reuse them.
@@ -513,7 +534,7 @@ def docker_services(  # noqa: PLR0913 - pytest fixture params can't be restructu
             if docker_setup:
                 setup_commands = [docker_setup] if isinstance(docker_setup, str) else docker_setup
                 for setup_cmd in setup_commands:
-                    docker_compose.execute(setup_cmd)
+                    _execute_setup_command(docker_compose, setup_cmd)
             ready_file.write_text("ready")
 
         count = int(refcount_file.read_text()) if refcount_file.exists() else 0
