@@ -7,7 +7,12 @@ Complete guide to using Redis caching in this FastAPI template.
 This template provides optional Redis caching with:
 
 - **Cache-aside pattern** for read-heavy endpoints
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - **Multi-tenant isolation** via cache key namespacing
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+- **Tenant-scoped keys** via cache key namespacing
+<!-- COPIER:PROFILE-STANDALONE-END -->
 - **Cross-service compatibility** via JSON serialization
 - **Graceful degradation** if Redis is unavailable
 - **Observability** via Prometheus metrics
@@ -26,7 +31,12 @@ The Socket.IO layer reads the same `REDIS_URL` variable.
 See [CONFIGURATION-GUIDE.md](../CONFIGURATION-GUIDE.md#redis-caching-configuration)
 for environment variables.
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Multi-Tenancy: Explicit Tenant Threading
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+## Explicit Tenant Threading
+<!-- COPIER:PROFILE-STANDALONE-END -->
 
 Cache keys are scoped to a tenant, but the tenant is **always passed
 explicitly** — either as a `TenantContext` or as a bare `organization_id`.

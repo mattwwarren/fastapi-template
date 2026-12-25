@@ -748,13 +748,30 @@ def _assert_provider_auth_guides(destination: Path, profile: str) -> None:
         r"AuthMiddleware|JWT|Bearer|valid token|\"/users\""
         r"|mock_(ory|auth0|keycloak|cognito)|[Aa]uth(entication)? provider"
     )
-    for name in ("docs/TENANT_ISOLATION.md", "docs/testing_external_services.md"):
+    for name in ("docs/TENANT_ISOLATION.md", "docs/testing_external_services.md", "docs/deployment_variants.md"):
         text = (destination / name).read_text(encoding="utf-8")
         found = provider_auth.search(text)
         assert bool(found) is (profile in INTEGRATION_PROFILES), f"{profile}: {name}: {found and found[0]}"
     isolation = (destination / "docs/TENANT_ISOLATION.md").read_text(encoding="utf-8")
     shared = profile == "standalone"
     assert ("PUBLIC_SINGLE_TENANT=true" in isolation) is shared, f"{profile}: docs/TENANT_ISOLATION.md: shared mode"
+    _assert_shared_workspace_guides(destination, profile)
+
+
+def _assert_shared_workspace_guides(destination: Path, profile: str) -> None:
+    """Check that only integration profiles are told about many tenants, sign-in or auth attempts."""
+    integration = profile in INTEGRATION_PROFILES
+    for name, pattern in (
+        ("docs/deployment_variants.md", r"multi-tenant[^.\n]*default"),
+        ("docs/deployment_variants.md", r"/login|current_user|sign(s|ed)? ?in to"),
+        ("docs/caching.md", r"multi-tenan"),
+        ("docs/activity_logging.md", r"auth attempts"),
+    ):
+        text = (destination / name).read_text(encoding="utf-8")
+        found = re.search(pattern, text, re.IGNORECASE)
+        assert bool(found) is integration, f"{profile}: {name}: {pattern}"
+    variants = (destination / "docs/deployment_variants.md").read_text(encoding="utf-8")
+    assert ("shared workspace" in variants.lower()) is not integration, f"{profile}: docs/deployment_variants.md"
 
 
 def test_source_rst_markers_do_not_swallow_content() -> None:

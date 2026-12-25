@@ -443,6 +443,7 @@ async def archive_old_activity_logs(session: AsyncSession) -> None:
     await session.commit()
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Monitoring & Alerts
 
 ### Suspicious Activity Detection
@@ -474,6 +475,7 @@ async def check_suspicious_activity(
         )
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## See Also
 
 - [Testing External Services](testing_external_services.md) - Testing activity logging with mocks

@@ -3,8 +3,14 @@
 Design guide for choosing and implementing deployment variants of the FastAPI template.
 
 ## Overview
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 
 The template is built for **multi-tenant deployments by default**, but can be adapted for single-tenant deployments. Choose the variant that matches your deployment strategy.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
+This project runs as one **shared workspace** without sign-in. Everyone has the same MEMBER access: they can read shared data and upload documents, and other writes are denied. Restrict access at the network edge. The comparison below is background for choosing a different deployment model.
+<!-- COPIER:PROFILE-STANDALONE-END -->
 
 ## Comparison Matrix
 
@@ -18,6 +24,7 @@ The template is built for **multi-tenant deployments by default**, but can be ad
 | **Scalability** | Per-customer | Across all customers |
 | **Customization** | Per-customer code possible | Limited (shared codebase) |
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Multi-Tenant (Default)
 
 The template is configured for multi-tenant by default. All customers use the same codebase and database, but data is isolated by `organization_id`.
@@ -143,6 +150,23 @@ def test_user_cannot_access_other_tenant():
     assert response.status_code in (403, 404)
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+## Shared Workspace (Default)
+
+Startup provisions one reserved actor and one workspace.
+`TenantIsolationMiddleware` gives every request that identity, so endpoints keep
+using `TenantDep` and filter by its `organization_id`.
+
+```bash
+# .env
+PUBLIC_SINGLE_TENANT=true
+ENFORCE_TENANT_ISOLATION=false
+```
+
+See [Tenant Isolation](TENANT_ISOLATION.md) for what shared access permits.
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
 ## Single-Tenant (Alternative)
 
 Deploy one instance per customer with completely separate databases.
@@ -161,6 +185,7 @@ Customer A                Customer B
 └──────────────────┘      └──────────────────┘
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Implementation
 
 #### 1. Disable Tenant Isolation
@@ -264,6 +289,7 @@ class Settings(BaseSettings):
         return self.database_url
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ### Advantages
 
 ✅ **Perfect Isolation**: Separate databases = no data leakage risk
