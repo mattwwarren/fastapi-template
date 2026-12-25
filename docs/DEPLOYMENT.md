@@ -212,15 +212,16 @@ Postgres and to the Kratos admin API. It reads its own environment:
   from the database, or earlier audit rows cannot be matched to an address.
 
 The reference Compose stack publishes neither Postgres nor the admin API, so
-run the CLI inside its network. With the stack's runtime inputs exported,
+run the CLI inside its network. The commands use the ``fastapi-ory`` project
+name from the README. With the stack's runtime inputs exported,
 create the logins above through ``psql`` and then run commands in the
 application container, which already has ``KRATOS_ADMIN_URL``:
 
 ```bash
-./scripts/prepare-kratos.sh --run exec postgres psql -U "$POSTGRES_USER" -d app
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory exec postgres psql -U "$POSTGRES_USER" -d app
 
 export GATEWAY_OPERATOR_DATABASE_URL='postgresql+psycopg://gateway_op_<uuidhex>:<secret>@postgres:5432/app'
-./scripts/prepare-kratos.sh --run exec \
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory exec \
   -e GATEWAY_OPERATOR_DATABASE_URL -e GATEWAY_AUDIT_REFERENCE_KEY \
   fastapi-template /app/.venv/bin/python -m fastapi_template.gateway_operator enroll api
 ```
