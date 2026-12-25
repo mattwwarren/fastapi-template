@@ -461,7 +461,7 @@ def _assert_middleware_steps(destination: Path, profile: str) -> None:
 
 def _assert_gateway_validation_paths(destination: Path, profile: str) -> None:
     """Check that Ory guidance separates gateway validation from direct provider validation."""
-    for name in ("docs/PRODUCTION_CHECKLIST.md", "QUICKSTART.md"):
+    for name in ("docs/PRODUCTION_CHECKLIST.md", "QUICKSTART.md", "CONFIGURATION-GUIDE.md"):
         guide = " ".join((destination / name).read_text(encoding="utf-8").split())
         for term in ("two validation paths", "verify_gateway_token", "Leave `AUTH_PROVIDER_TYPE=none`"):
             assert (term in guide) is (profile == "ory"), f"{profile}: {name}: {term}"

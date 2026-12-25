@@ -58,6 +58,14 @@ The middleware is not enabled by default. Before deployment, uncomment the
 `TenantIsolationMiddleware` call above the `AuthMiddleware` call, so
 authentication runs first.
 
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+These are two validation paths. With complete gateway trust (the three
+`OATHKEEPER_*` values under [Oathkeeper gateway trust](#oathkeeper-gateway-trust)),
+`AuthMiddleware` validates the Oathkeeper token with `verify_gateway_token`, so
+the provider settings below do not apply. Leave `AUTH_PROVIDER_TYPE=none`; the
+middleware step still applies.
+
+<!-- COPIER:PROFILE-ORY-END -->
 Choose one supported `AUTH_PROVIDER_TYPE`: `ory`, `auth0`, `keycloak` or
 `cognito`. Configure the common provider settings:
 
@@ -592,6 +600,14 @@ MAX_FILE_SIZE_BYTES=52428800
 
 **Before deploying to production**, verify:
 
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+These are two validation paths: with complete gateway trust, `AuthMiddleware`
+uses `verify_gateway_token`, so skip the `AUTH_PROVIDER_URL`,
+`AUTH_PROVIDER_ISSUER` and `JWT_PUBLIC_KEY` items. Leave
+`AUTH_PROVIDER_TYPE=none`. See
+[Authentication Configuration](#authentication-configuration).
+
+<!-- COPIER:PROFILE-ORY-END -->
 - [ ] `DATABASE_URL` points to the production database
 - [ ] `ENVIRONMENT=production` and `LOG_LEVEL=info`
 - [ ] `ENABLE_METRICS=true` if Prometheus scraping is required
