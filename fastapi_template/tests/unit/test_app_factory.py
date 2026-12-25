@@ -36,7 +36,12 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from fastapi_pagination import Page
 from httpx import ASGITransport, AsyncClient
-from pydantic import SecretStr, ValidationError
+from pydantic import (
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    SecretStr,
+    # COPIER:PROFILE-INTEGRATION-END
+    ValidationError,
+)
 from slowapi.errors import RateLimitExceeded
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
