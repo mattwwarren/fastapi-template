@@ -154,6 +154,48 @@ and direct group membership on every transaction. It rejects application,
 migration, pooler, superuser, role-admin, unverified, and revoked principals
 before changing policy or contacting Kratos.
 
+#### Rotating credentials and removing an operator
+
+``GATEWAY_POLICY_TOKEN`` is one secret held by both the application and
+Oathkeeper, with no window in which two tokens are accepted. Change both sides
+together. While they differ, every protected request is denied, so expect a
+brief outage while they restart. With the reference stack, export the new token
+with the other runtime inputs and recreate both services:
+
+```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --force-recreate fastapi-template oathkeeper
+```
+
+In Kubernetes, update the application secret and the rendered Oathkeeper
+configuration secret (step 8 of the cut-over below), then restart both
+workloads.
+
+To rotate an operator password, set it with ``\password`` in ``psql``, which
+keeps the new value out of statement logs, and replace it in that operator's
+protected store:
+
+```sql
+\password gateway_op_<32_lowercase_uuid_hex>
+```
+
+When an operator leaves, or a login may be compromised, revoke its group
+membership and disable the login:
+
+```sql
+REVOKE gateway_policy_operators FROM gateway_op_<32_lowercase_uuid_hex>;
+ALTER ROLE gateway_op_<32_lowercase_uuid_hex> NOLOGIN;
+```
+
+Membership is checked in every transaction, so the next command from that login
+is refused. Do not drop and recreate the name or give it to another person:
+audit rows identify the operator by it. Work that operator started keeps them
+as ``initiated_by``; another operator can ``retry`` or ``reconcile`` it.
+
+Do not rotate ``GATEWAY_AUDIT_REFERENCE_KEY`` as routine. Earlier ``cancel``
+audit rows can be matched to an address only with the key that wrote them. If
+it has to change, keep the retired key in the secret manager for those lookups.
+
 #### The operator job
 
 The operator CLI runs in a protected job with private network access to
