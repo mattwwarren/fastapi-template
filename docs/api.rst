@@ -21,6 +21,20 @@ it as ``null``; both return a user with a null link. The field is available in
 user responses as read-only data. Sending any non-null value returns HTTP 422
 with ``VALIDATION_ERROR`` before a user is created.
 
+No HTTP route changes an identity link. Where the registration webhook is not
+deployed, an operator with database access links an existing user after
+verifying that the identity belongs to that person:
+
+.. code-block:: sql
+
+   UPDATE app_user
+   SET kratos_identity_id = '<verified-identity-uuid>'
+   WHERE id = '<user-uuid>' AND kratos_identity_id IS NULL;
+
+The statement must report one updated row. The column is unique, so linking an
+identity that already belongs to another user fails. Until a user is linked,
+requests from that identity that select an organization are rejected with 401.
+
 .. COPIER:PROFILE-INTEGRATION-END
 
 .. COPIER:PROFILE-ORY-BEGIN
