@@ -419,6 +419,42 @@ async def queued_disable(
     return configuration, state.id
 
 
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_a_second_operator_owns_the_retry_attempt_and_its_completion(
+    gateway_operator_sessions: GatewayOperatorSessions,
+    queued_disable: QueuedDisable,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configuration, intent_id = queued_disable
+    change_state = kratos_admin.set_identity_state
+
+    async def failed_state_change(*_args: object) -> None:
+        message = "synthetic transport failure"
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(kratos_admin, "set_identity_state", failed_state_change)
+    with pytest.raises(GatewayOperationRejectedError):
+        await gateway_provisioning.dispatch_intent(gateway_operator_sessions.operator_a, configuration, intent_id)
+    monkeypatch.setattr(kratos_admin, "set_identity_state", change_state)
+
+    # Kratos never changed, so reconciling retries the step as the reconciling operator.
+    result = await gateway_provisioning.reconcile_intent(
+        gateway_operator_sessions.operator_b, configuration, intent_id
+    )
+    assert result["status"] == "completed"
+
+    async with gateway_operator_sessions.operator_b() as session:
+        audits = list(await session.scalars(select(ActivityLog).where(col(ActivityLog.resource_id) == intent_id)))
+    operator_a, operator_b = (login.removeprefix("gateway_op_") for login in gateway_operator_sessions.logins[:2])
+    retried = [audit.details for audit in audits if audit.details.get("attempt_number") == 2]
+    assert sorted(str(details["phase"]) for details in retried) == ["attempt_claimed", "completion"]
+    for details in retried:
+        assert details["operator_id"] == operator_b
+        assert details["initiated_by"] == operator_a
+        assert details["intent_id"] == str(intent_id)
+
+
 POLICY_GRANTS = sql.SQL("GRANT SELECT, INSERT, UPDATE ON TABLE gateway_service, gateway_subject TO {}")
 
 
