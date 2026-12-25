@@ -477,4 +477,3 @@ async def check_suspicious_activity(
 ## See Also
 
 - [Testing External Services](testing_external_services.md) - Testing activity logging with mocks
-- [Storage Provider Setup](storage_provider_setup.md) - Activity logging for file operations
