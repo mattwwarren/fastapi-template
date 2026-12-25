@@ -1161,6 +1161,7 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
         "admin-base": (kratos, ("serve", "admin", "base_url")),
         "cookie-same-site": (kratos, ("session", "cookie", "same_site")),
         "cookie-domain": (kratos, ("session", "cookie", "domain")),
+        "cookie-secure": (kratos, ("session", "cookie", "secure")),
         "password-method": (kratos, ("selfservice", "methods", "password")),
     }
     edits = {
@@ -1187,6 +1188,8 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
         "invalid-public-base": ("public-base", "http://operator:do-not-print@localhost:65536/"),
         "strict-cookie": ("cookie-same-site", "Strict"),
         "cookie-domain": ("cookie-domain", "example.org"),
+        "cookie-secure": ("cookie-secure", False),
+        "credentialed-smtp": ("smtp-uri", "smtp://operator:do-not-print@relay.apps.svc:587"),
         "password-enabled": ("password-method", {"enabled": True, "config": {"haveibeenpwned_enabled": True}}),
     }
     field, value = edits[case]
@@ -1209,14 +1212,14 @@ def _edit_ory_rule_match(match: dict[str, object], url: str, case: str) -> None:
     elif case == "broad-protected-match" and "users|organizations" in url:
         match["url"] = "http://<[^/]+>/<.*>"
     elif (
-        case in {"missing-coverage", "metrics-prefix", "overlapping-prefix", "wildcard-prefix"}
+        case in {"missing-coverage", "metrics-prefix", "repeated-prefix", "wildcard-prefix"}
         and "users|organizations" in url
     ):
         suffixes = {
             "missing-coverage": "users|organizations|memberships|documents|realtime|ws|redoc",
             "wildcard-prefix": "users|organizations|memberships|documents|realtime|ws|redoc|healthz|metric.",
             "metrics-prefix": "users|organizations|memberships|documents|realtime|ws|redoc|healthz|metrics",
-            "overlapping-prefix": "users|users|organizations|memberships|documents|realtime|ws|redoc|healthz",
+            "repeated-prefix": "users|users|organizations|memberships|documents|realtime|ws|redoc|healthz",
         }
         match["url"] = f"http://<[^/]+>/<((?:{suffixes[case]})(?:/.*)?)>"
 
@@ -1235,12 +1238,43 @@ def _edit_ory_rule_authentication(rule: dict[str, object], url: str, case: str) 
         cast(list[object], rule["authenticators"])[0] = {"handler": "cookie_session", "config": {}}
 
 
+def _edit_ory_rule_policy(rule: dict[str, object], url: str, case: str) -> None:
+    methods = cast(list[str], cast(dict[str, object], rule["match"])["methods"])
+    if case == "admin-allow" and "_admin" in url:
+        cast(dict[str, object], rule["authorizer"])["handler"] = "allow"
+    elif (case == "admin-missing-delete" and "_admin" in url) or (
+        case == "protected-missing-delete" and "users|organizations" in url
+    ):
+        methods.remove("DELETE")
+    elif case == "public-post" and url.endswith("/health"):
+        methods.append("POST")
+    elif case == "preserve-host-override" and "users|organizations" in url:
+        cast(dict[str, object], rule["upstream"])["preserve_host"] = True
+    elif case == "strip-path-override" and "users|organizations" in url:
+        cast(dict[str, object], rule["upstream"])["strip_path"] = "/users"
+
+
+def _append_ory_overlapping_rule(rules: list[dict[str, object]]) -> None:
+    """Add a second protected rule, with its own ID, that repeats one prefix."""
+    protected = next(rule for rule in rules if "users|organizations" in str(rule["match"]))
+    match = cast(dict[str, object], protected["match"])
+    overlapping = {
+        **protected,
+        "id": "second-protected",
+        "match": {**match, "url": "http://<[^/]+>/<((?:users)(?:/.*)?)>"},
+    }
+    rules.append(overlapping)
+
+
 def _edit_ory_access_rules_for_case(rules: list[object], case: str) -> None:
     typed = [cast(dict[str, object], rule) for rule in rules]
     if case == "duplicate-id":
         typed[-1]["id"] = typed[0]["id"]
     elif case == "blank-id":
         typed[0]["id"] = " "
+    elif case == "overlapping-rules":
+        _append_ory_overlapping_rule(typed)
+        rules[:] = typed
     else:
         for rule in typed:
             match = cast(dict[str, object], rule["match"])
@@ -1248,6 +1282,7 @@ def _edit_ory_access_rules_for_case(rules: list[object], case: str) -> None:
             _edit_ory_rule_upstream(rule, url, case)
             _edit_ory_rule_match(match, url, case)
             _edit_ory_rule_authentication(rule, url, case)
+            _edit_ory_rule_policy(rule, url, case)
 
 
 def _mutate_rule_preparation_input(destination: Path, case: str) -> None:
@@ -1308,6 +1343,8 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "invalid-public-base",
         "strict-cookie",
         "cookie-domain",
+        "cookie-secure",
+        "credentialed-smtp",
         "password-enabled",
     }:
         _mutate_service_preparation_input(destination, case)
@@ -1319,8 +1356,15 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "broad-protected-match",
         "missing-coverage",
         "metrics-prefix",
-        "overlapping-prefix",
+        "repeated-prefix",
+        "overlapping-rules",
         "wildcard-prefix",
+        "admin-allow",
+        "admin-missing-delete",
+        "protected-missing-delete",
+        "public-post",
+        "preserve-host-override",
+        "strip-path-override",
         "duplicate-id",
         "blank-id",
         "bypassed-membership",
@@ -1493,43 +1537,53 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
 
 
 @pytest.mark.parametrize(
-    "case",
+    ("case", "expected_diagnostic"),
     [
-        "credentialed-webhook",
-        "wrong-webhook-path",
-        "wrong-webhook-method",
-        "wrong-session-path",
-        "malformed-session-url",
-        "invalid-session-port",
-        "wrong-membership-path",
-        "invalid-public-base",
-        "bad-upstream",
-        "disabled-handler",
-        "duplicate-id",
-        "blank-id",
-        "missing-coverage",
-        "broad-public-match",
-        "broad-protected-match",
-        "admin-upstream",
-        "metrics-prefix",
-        "overlapping-prefix",
-        "wildcard-prefix",
-        "bypassed-membership",
-        "reordered-mutators",
-        "unsafe-protected-headers",
-        "per-rule-override",
-        "invalid-jwks-mount",
-        "insecure-remote-smtp",
-        "cookie-domain",
-        "wildcard-secondary-origin",
-        "malformed-secondary-origin",
-        "divergent-returns",
-        "stale-ui",
-        "stale-logout",
+        ("credentialed-webhook", "web_hook URL must not contain credentials"),
+        ("wrong-webhook-path", "web_hook URL must use its required callback path"),
+        ("wrong-webhook-method", "web_hook must use POST"),
+        ("wrong-session-path", "session check URL must use its required callback path"),
+        ("malformed-session-url", "session check URL must not contain credentials"),
+        ("invalid-session-port", "session check URL has an invalid host or port"),
+        ("wrong-membership-path", "membership endpoint must use its required callback path"),
+        ("invalid-public-base", "Kratos public base URL has an invalid host or port"),
+        ("bad-upstream", "upstream URL must not contain whitespace"),
+        ("preserve-host-override", "must preserve the reference host and path behavior"),
+        ("strip-path-override", "must preserve the reference host and path behavior"),
+        ("disabled-handler", "handler cookie_session is disabled"),
+        ("duplicate-id", "rule IDs must be unique nonblank strings"),
+        ("blank-id", "rule IDs must be unique nonblank strings"),
+        ("missing-coverage", "must cover every required application prefix"),
+        ("broad-public-match", "unrecognized or overly broad route match"),
+        ("broad-protected-match", "unrecognized or overly broad route match"),
+        ("public-post", "public routes must be unique GET matches"),
+        ("admin-upstream", "must not forward to the application"),
+        ("admin-allow", "admin authorizer must use the deny handler"),
+        ("admin-missing-delete", "administrative deny rule must cover every supported HTTP method"),
+        ("protected-missing-delete", "protected rules must cover every supported HTTP method"),
+        ("metrics-prefix", "must exclude public, admin, and metrics paths"),
+        ("repeated-prefix", "protected route prefixes must be unique"),
+        ("overlapping-rules", "protected rules overlap on a route prefix"),
+        ("wildcard-prefix", "unrecognized or overly broad route match"),
+        ("bypassed-membership", "protected authorizer must use the remote_json handler"),
+        ("reordered-mutators", "protected token mutator must use the id_token handler"),
+        ("unsafe-protected-headers", "must replace identity headers from the Kratos session"),
+        ("per-rule-override", "protected authenticator must use the cookie_session handler"),
+        ("invalid-jwks-mount", "signing key must use the runtime secret mount"),
+        ("insecure-remote-smtp", "SMTP relay must not contain a query or fragment"),
+        ("credentialed-smtp", "SMTP relay must not contain credentials"),
+        ("cookie-domain", "must be host-only with no secure override"),
+        ("cookie-secure", "must be host-only with no secure override"),
+        ("wildcard-secondary-origin", "browser origin must be a safe absolute URL"),
+        ("malformed-secondary-origin", "browser origin must contain a valid host"),
+        ("divergent-returns", "return allowlist must match its trusted origins"),
+        ("stale-ui", "login UI URL does not match its primary origin"),
+        ("stale-logout", "logout must return to the primary login page"),
     ],
 )
 def test_ory_preparation_rejects_unsafe_service_and_gateway_edits(
     case: str,
+    expected_diagnostic: str,
     template_path: Path,
     tmp_path: Path,
 ) -> None:
@@ -1540,7 +1594,7 @@ def test_ory_preparation_rejects_unsafe_service_and_gateway_edits(
     failed = _run_ory_prepare(destination, env)
     diagnostic = failed.stdout + failed.stderr
     assert failed.returncode != 0, case
-    assert diagnostic.strip(), case
+    assert expected_diagnostic in failed.stderr, diagnostic
     assert "do-not-print" not in diagnostic, case
     assert {path.name for path in config_dir.iterdir()} == existing_names, case
 
@@ -1584,6 +1638,7 @@ def test_ory_reference_preparation_rejects_custom_destinations(
     _mutate_preparation_input(destination, case)
     failed = _run_ory_prepare(destination, env, "--reference")
     assert failed.returncode != 0, case
+    assert "--reference requires the isolated Compose service addresses" in failed.stderr
     assert not (config_dir / "kratos.json").exists()
 
 
@@ -1605,6 +1660,25 @@ def test_ory_password_check_override_tracks_reference_inputs_only(
         )
 
 
+@pytest.mark.parametrize("case", ["reference-courier", "reference-session"])
+def test_ory_one_custom_destination_keeps_the_password_breach_check(
+    case: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """One non-reference destination is enough to leave the breach check enabled."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, case)
+    prepared = _run_ory_prepare(destination, env)
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    for config in (
+        yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8")),
+        json.loads((config_dir / "kratos.json").read_text(encoding="utf-8")),
+    ):
+        password_config = _nested_value(config, ("selfservice", "methods", "password", "config"))
+        assert "haveibeenpwned_enabled" not in cast(dict[str, object], password_config)
+
+
 def test_ory_app_cors_edits_do_not_change_prepared_kratos_allowlists(
     template_path: Path,
     tmp_path: Path,
@@ -1615,6 +1689,8 @@ def test_ory_app_cors_edits_do_not_change_prepared_kratos_allowlists(
     assert before.returncode == 0, before.stdout + before.stderr
     first = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
     dotenv = destination / ".env"
+    # Rendering skips setup tasks, so seed .env the way _tasks.py does.
+    shutil.copyfile(destination / "dotenv.example", dotenv)
     dotenv_text = dotenv.read_text(encoding="utf-8")
     assert "CORS_ALLOWED_ORIGINS=http://localhost:5173" in dotenv_text
     dotenv.write_text(
