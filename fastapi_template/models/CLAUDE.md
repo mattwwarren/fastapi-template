@@ -97,7 +97,7 @@ model_config: ClassVar[ConfigDict] = ConfigDict(from_attributes=True)
 
 ```python
 __table_args__ = (
-    UniqueConstraint("email", name="uq_app_user_email"),
+    UniqueConstraint("slug", name="uq_widget_slug"),
 )
 ```
 

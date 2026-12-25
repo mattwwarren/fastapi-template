@@ -90,12 +90,12 @@ await session.commit()
 On create routes, specify a response model and successful status explicitly.
 For delete routes with no response body, return HTTP 204.
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ## Error Handling
 
 IntegrityError for unique constraint violations should be handled around the
 service call that flushes the constraint:
 
-<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ```python
 try:
     membership = await create_membership(session, payload)
@@ -140,7 +140,12 @@ For delete endpoints, specify the ID parameter:
 ## Pagination
 
 ```python
-page = await apaginate(session, select(Document).order_by(col(Document.created_at).desc()), params)
+statement = (
+    select(Document)
+    .where(col(Document.organization_id) == tenant.organization_id)
+    .order_by(col(Document.created_at).desc())
+)
+page = await apaginate(session, statement, params)
 return create_page(page.items, total=page.total, params=params)
 ```
 <!-- COPIER:PROFILE-DEMO-END -->
@@ -158,7 +163,9 @@ For lists, use batch query functions (see services/CLAUDE.md) to prevent N+1.
 ## Background Tasks
 
 Use FastAPI `BackgroundTasks` when work should run after a successful response.
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 This keeps follow-up work behind the decorated endpoint's commit.
+<!-- COPIER:PROFILE-DEMO-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 
 The user create endpoint queues its welcome email this way:

@@ -404,6 +404,33 @@ def _assert_gateway_identity_header_guidance(destination: Path, profile: str) ->
         assert ("cannot verify network topology" in normalized) is integration, relative_path
 
 
+def _assert_offload_guidance(destination: Path, profile: str) -> None:
+    """Check that every profile told to keep async endpoints is also told to offload blocking calls."""
+    guide = (destination / "CLAUDE.md").read_text(encoding="utf-8")
+    assert "to_thread" in guide, f"{profile}: CLAUDE.md: to_thread"
+
+
+def _assert_minimal_api_sections(destination: Path, profile: str) -> None:
+    """Check that API guidance relying on demo code is absent from other profiles."""
+    api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
+    for term in ("## Error Handling", "decorated endpoint"):
+        assert (term in api) is (profile in DEMO_PROFILES), f"{profile}: test_project/api/CLAUDE.md: {term}"
+
+
+def _assert_tenant_scoped_pagination(destination: Path, profile: str) -> None:
+    """Check that the list query example filters by the caller's organization."""
+    api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
+    term = "col(Document.organization_id) == tenant.organization_id"
+    assert (term in api) is (profile in DEMO_PROFILES), f"{profile}: test_project/api/CLAUDE.md: {term}"
+
+
+def _assert_neutral_constraint(destination: Path, profile: str) -> None:
+    """Check that the minimal models guide names no user table."""
+    if profile == "minimal":
+        models = (destination / "test_project/models/CLAUDE.md").read_text(encoding="utf-8")
+        assert "app_user" not in models, f"{profile}: test_project/models/CLAUDE.md: app_user"
+
+
 def _assert_profile_documentation(destination: Path, profile: str) -> None:
     """Check conditional package references and retained rendered guidance."""
     api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
@@ -468,6 +495,10 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     assert "debug: bool = False" not in getting_started, f"{profile}: GETTING-STARTED.md: debug: bool = False"
     _assert_project_tree(destination / "test_project", profile, project_tree)
     _assert_guide_example_names(destination / "test_project", profile)
+    _assert_offload_guidance(destination, profile)
+    _assert_minimal_api_sections(destination, profile)
+    _assert_tenant_scoped_pagination(destination, profile)
+    _assert_neutral_constraint(destination, profile)
 
     rendered_docs = (
         "CLAUDE.md",
