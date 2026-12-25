@@ -938,16 +938,20 @@ async def _revocation_outstanding(session: AsyncSession, subject_id: UUID) -> bo
 
 
 async def _queue_state_change(
-    session: AsyncSession, subject: GatewaySubject, spec: RemoteIntentSpec
+    session: AsyncSession, subject: GatewaySubject, spec: RemoteIntentSpec, *, reenabling: bool = False
 ) -> list[GatewayRemoteIntent]:
     """Queue the identity state step with any session revocation it needs, in dispatch order.
 
-    A disable always revokes. A re-enable revokes first when an earlier
+    A disable always revokes, and so does re-enabling a disabled subject:
+    recovery leaves the identity active, so someone may have signed in since
+    its revocation completed. Any other restore revokes first when an earlier
     revocation has not completed, which this new step then satisfies.
     """
     steps = [spec]
-    if spec.intended_remote_state == GatewayRemoteState.INACTIVE or await _revocation_outstanding(
-        session, _record_id(subject)
+    if (
+        reenabling
+        or spec.intended_remote_state == GatewayRemoteState.INACTIVE
+        or await _revocation_outstanding(session, _record_id(subject))
     ):
         steps.append(
             replace(
@@ -1043,6 +1047,7 @@ async def transition_subject(
         disabled = target == GatewaySubjectState.DISABLED and bool(recorded)
         if converged or (disabled and not await _revocation_outstanding(session, subject_id)):
             return []
+    reenabling = subject.state == GatewaySubjectState.DISABLED and target == GatewaySubjectState.ACTIVE
     subject.state = target
     subject.revision += 1
     subject.remote_sync_status = GatewaySyncStatus.PENDING
@@ -1078,6 +1083,7 @@ async def transition_subject(
             intended_remote_state=remote_state,
             identity_binding=subject.kratos_identity_id,
         ),
+        reenabling=reenabling,
     )
 
 

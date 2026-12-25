@@ -544,11 +544,16 @@ for an account that has been activated before. It denies access, revokes the
 account's sessions and then issues a code; the account stays denied until
 ``reactivate`` succeeds.
 
-**No access is restored while a session revocation is outstanding.** If the
-revocation that ``deactivate`` or ``recover`` queued did not complete,
-``reactivate`` revokes the sessions first and only then re-enables the identity.
-A recovery code is not issued, and the account is not admitted, until a
-revocation has completed.
+**No access is restored while a session revocation is outstanding.** A recovery
+code is not issued, and the account is not admitted, until a revocation has
+completed.
+
+``reactivate`` of a disabled subject revokes its sessions again before it
+re-enables the identity. ``recover`` leaves the identity active, so someone who
+holds the old password can still sign in after the first revocation; that
+session ends here. The account holder's own session ends too, so they sign in
+again. For a compromised password, reactivate only after the account holder
+has set a new one: reactivation admits whoever can sign in.
 
 Kratos does not revoke an earlier recovery code when it issues another, so
 ``reinvite`` and ``recover`` are refused until every earlier code for that

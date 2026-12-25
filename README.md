@@ -248,8 +248,9 @@ refuses the account, and mapping creates no tenant membership. Public
 registration remains disabled. ``reinvite`` and
 ``recover`` are refused until the previous one-hour recovery code has expired,
 because Kratos does not revoke it. No access is restored while a session
-revocation is outstanding, so ``reactivate`` revokes first when an earlier
-revocation did not complete. The CLI needs ``KRATOS_ADMIN_URL`` for every
+revocation is outstanding. ``reactivate`` of a disabled subject always revokes
+sessions first, so a sign-in made while the account was recovering does not
+survive it. The CLI needs ``KRATOS_ADMIN_URL`` for every
 command that reaches Kratos and ``GATEWAY_AUDIT_REFERENCE_KEY`` for ``cancel``.
 ``reconcile`` with no intent ID lists unfinished remote work. Results go to
 stdout and ECS log events to stderr.

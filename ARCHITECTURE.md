@@ -319,7 +319,9 @@ and remote state converge.
 One precondition guards every restoration of access: the newest session
 revocation any command recorded must be completed. Re-enabling an identity,
 issuing a recovery code and marking a subject admissible all check it, rather
-than each command checking the operations it knows about.
+than each command checking the operations it knows about. Re-enabling a
+disabled subject records a fresh revocation even when the last one completed:
+recovery leaves the identity active, so a sign-in can follow that revocation.
 
 Each Ory Socket.IO replica renews the same `api` decision with a fresh session
 and rechecks the unchanged application mapping and tenant membership. Checks

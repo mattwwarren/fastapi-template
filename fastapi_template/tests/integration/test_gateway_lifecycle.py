@@ -300,10 +300,8 @@ async def test_failed_remote_step_keeps_access_denied_until_reconciled(
     subject_id = await operator.active_subject()
     identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
     await operator.run("deactivate", subject_id)
-    working = dict(operator.transport.identities)
-    operator.transport.identities.clear()
     async with operator.maker() as session, session.begin():
-        intents = await gateway_provisioning.transition_subject(
+        revoke, state_change = await gateway_provisioning.transition_subject(
             session,
             UUID(subject_id),
             target=GatewaySubjectState.ACTIVE,
@@ -311,7 +309,10 @@ async def test_failed_remote_step_keeps_access_denied_until_reconciled(
                 UUID(identity_id), False, "ignored@example.com", email_verified=True, password_enrolled=True
             ),
         )
-    intent_id = intents[0].id
+    await operator.run("retry", revoke.id)
+    working = dict(operator.transport.identities)
+    operator.transport.identities.clear()
+    intent_id = state_change.id
     with pytest.raises(GatewayOperationRejectedError, match="only an uncertain"):
         await operator.run("reconcile", intent_id)
 
@@ -986,6 +987,22 @@ async def test_reactivate_revokes_before_it_restores_an_unrevoked_recovery(
     assert identity_id not in operator.transport.live_sessions
 
 
+async def test_reactivate_revokes_a_sign_in_made_after_the_recovery_revocation(
+    operator: Operator, configuration: Settings
+) -> None:
+    subject_id = await operator.active_subject()
+    identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
+    await operator.expire_codes(subject_id)
+    await operator.run("recover", subject_id)
+    # Recovery leaves the identity active, so the old password still signs in.
+    operator.transport.live_sessions.add(identity_id)
+
+    await operator.run("reactivate", subject_id)
+
+    assert await operator.admitted(subject_id, configuration) == "allowed"
+    assert identity_id not in operator.transport.live_sessions
+
+
 async def test_an_unanswered_code_request_is_retired_once_its_code_has_expired(operator: Operator) -> None:
     subject_id = await operator.active_subject()
     await operator.expire_codes(subject_id)
@@ -1244,7 +1261,8 @@ async def test_late_enable_after_deactivation_queues_a_correction(operator: Oper
     subject_id = await operator.active_subject()
     identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
     await operator.run("deactivate", subject_id)
-    [enable] = await _queue(operator, subject_id, GatewaySubjectState.ACTIVE)
+    revoke, enable = await _queue(operator, subject_id, GatewaySubjectState.ACTIVE)
+    await operator.run("retry", revoke.id)
     claim = await _claim(operator, enable)
     await operator.run("deactivate", subject_id)
     operator.transport.identities[identity_id]["state"] = "active"

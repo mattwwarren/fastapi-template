@@ -268,8 +268,10 @@ def _exercise_recovery(invitation: Invitation, cookie: str, run_password: str) -
     with api_client(KRATOS_PUBLIC) as browser:
         if not _redeem(browser, _text(result, "recovery_link"), _text(result, "recovery_code")):
             fail("The recovery code did not produce a session")
-        _expect(_session_cookie(browser), "/users", HTTP_FORBIDDEN, "recovered but not yet reactivated")
+        recovering_cookie = _session_cookie(browser)
+        _expect(recovering_cookie, "/users", HTTP_FORBIDDEN, "recovered but not yet reactivated")
     _operator("reactivate", invitation.subject_id)
+    _expect(recovering_cookie, "/users", HTTP_UNAUTHORIZED, "session opened before reactivation")
     with api_client(KRATOS_PUBLIC) as browser:
         login(browser, invitation.email, run_password)
         _expect(_session_cookie(browser), "/users", HTTP_OK, "reactivated account")

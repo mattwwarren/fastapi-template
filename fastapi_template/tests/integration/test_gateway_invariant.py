@@ -8,7 +8,7 @@ account can be brought back by operator commands alone.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from itertools import product
 from uuid import UUID, uuid4
@@ -84,9 +84,17 @@ class Case:
     disruption: str
     outcome: str
     next_command: str
+    # Someone holding the old password signs in while recovery keeps access denied.
+    signs_in: bool = False
 
 
 CASES = [Case(*row) for row in product(DISRUPTIONS, OUTCOMES, NEXT_COMMANDS)]
+CASES += [replace(case, signs_in=True) for case in CASES if case.disruption.startswith("recover-")]
+
+
+def _case_id(case: Case) -> str:
+    suffix = "-signs-in" if case.signs_in else ""
+    return f"{case.disruption}-{case.outcome}-{case.next_command}{suffix}"
 
 
 async def _attempt(operator: Operator, *argv: object) -> bool:
@@ -178,7 +186,7 @@ def _inject(
     monkeypatch.setattr(kratos_admin, name, faulty)
 
 
-@pytest.mark.parametrize("case", CASES, ids=lambda case: f"{case.disruption}-{case.outcome}-{case.next_command}")
+@pytest.mark.parametrize("case", CASES, ids=_case_id)
 async def test_access_stays_closed_and_recoverable(
     operator: Operator,
     configuration: Settings,
@@ -207,6 +215,10 @@ async def test_access_stays_closed_and_recoverable(
     except ProcessDiedError:
         await _expire_claims(operator, subject_id)
     await _assert_invariant(operator, configuration, subject_id)
+
+    # Once reactivated the account accepts sign-ins again, so only these must die.
+    if case.signs_in and (await operator.subject(subject_id)).state == GatewaySubjectState.DISABLED:
+        operator.transport.live_sessions.add(identity_id)
 
     if not fault.delayed:
         await meanwhile()
