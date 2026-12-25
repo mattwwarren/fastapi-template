@@ -91,7 +91,7 @@ To enable authentication:
 1. Set `AUTH_PROVIDER_TYPE` to `ory`, `auth0`, `keycloak` or `cognito`.
 2. Set `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` for that provider.
 3. Set `JWT_ALGORITHM` to the provider's signing algorithm. `JWT_PUBLIC_KEY` is
-   optional when remote validation is acceptable.
+   optional when remote validation is acceptable; Keycloak needs it.
 4. In `fastapi_template/main.py`, uncomment the `tenant_isolation` and `AuthMiddleware` imports at the top
    and both `application.add_middleware(...)` calls inside `create_app()`. Keep the
    `TenantIsolationMiddleware` call above the `AuthMiddleware` call, so authentication runs first.
@@ -237,13 +237,13 @@ registered by the default application metrics.
 uv run pytest -v
 
 # Run the common app-factory tests
-uv run pytest fastapi_template/tests/unit/test_app_factory.py -v
+uv run pytest fastapi_template/tests/unit/test_app_factory.py -v --no-cov
 
 # Run with an HTML coverage report
 uv run pytest --cov-report=html
 ```
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-For user endpoint coverage, run `uv run pytest fastapi_template/tests/integration/test_users.py -v`.
+For user endpoint coverage, run `uv run pytest fastapi_template/tests/integration/test_users.py -v --no-cov`.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 
 After running tests, open `htmlcov/index.html` to view coverage report.

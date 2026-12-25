@@ -75,12 +75,17 @@ AUTH_PROVIDER_URL=https://your-provider.example.com
 AUTH_PROVIDER_ISSUER=https://your-provider.example.com/
 JWT_ALGORITHM=RS256
 # Optional when remote key validation is acceptable:
-# JWT_PUBLIC_KEY=<public key from the provider JWKS endpoint>
+# JWT_PUBLIC_KEY="<PEM public key of the provider>"
 ```
 
 `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` are required when a provider is
-enabled. `JWT_PUBLIC_KEY` is optional; without it, the app uses remote
-validation, which adds network calls. Set `JWT_ALGORITHM` to the provider's
+enabled. `JWT_PUBLIC_KEY` is a PEM public key for local validation. A JWKS
+endpoint serves keys as JSON (JWK), so convert the key to PEM first, and in
+`.env` put it in double quotes with `\n` between lines. Without it, the app
+validates against the provider, which adds network calls. Keycloak needs the key:
+the app sends no client credentials to Keycloak introspection, which requires
+them. Local validation rejects tokens that carry an `aud` claim, because the app
+configures no audience. Set `JWT_ALGORITHM` to the provider's
 signing algorithm. Cognito validation through JWKS accepts only RS256.
 
 Set `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` in these shapes. The issuer
@@ -564,7 +569,8 @@ Leave provider and gateway-trust settings unset for shared mode.
 ### External provider
 
 Enable both middleware in `fastapi_template/main.py`, then set the provider URL
-and issuer. `JWT_PUBLIC_KEY` is optional when remote validation is acceptable.
+and issuer. `JWT_PUBLIC_KEY` is optional when remote validation is acceptable,
+except for Keycloak (see [Authentication Configuration](#authentication-configuration)).
 
 ```bash
 AUTH_PROVIDER_TYPE=auth0
@@ -572,7 +578,7 @@ AUTH_PROVIDER_URL=https://your-tenant.auth0.com
 AUTH_PROVIDER_ISSUER=https://your-tenant.auth0.com/
 JWT_ALGORITHM=RS256
 # Optional local key validation:
-# JWT_PUBLIC_KEY=<public key from the provider JWKS endpoint>
+# JWT_PUBLIC_KEY="<PEM public key of the provider>"
 ENFORCE_TENANT_ISOLATION=true
 ```
 <!-- COPIER:PROFILE-INTEGRATION-END -->
@@ -629,7 +635,7 @@ uses `verify_gateway_token`, so skip the `AUTH_PROVIDER_URL`,
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - [ ] Both middleware are enabled, with the `TenantIsolationMiddleware` call above the `AuthMiddleware` call
 - [ ] `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` are set
-- [ ] `JWT_PUBLIC_KEY` is configured for local validation or remote validation is acceptable
+- [ ] `JWT_PUBLIC_KEY` is configured for local validation or remote validation is acceptable (Keycloak needs the key)
 - [ ] `ENFORCE_TENANT_ISOLATION=true`
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-ORY-BEGIN -->

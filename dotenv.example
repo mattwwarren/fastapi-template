@@ -67,7 +67,7 @@ STORAGE_LOCAL_PATH=./uploads
 # Requires: pip install .[aws]
 # AWS credentials from ~/.aws/credentials or IAM role (EC2, ECS, Lambda)
 # Or set: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY environment variables
-# STORAGE_PROVIDER=s3
+# STORAGE_PROVIDER=aws_s3
 # STORAGE_AWS_BUCKET=my-document-bucket
 # STORAGE_AWS_REGION=us-east-1
 
@@ -113,7 +113,9 @@ TRUST_GATEWAY_IDENTITY_HEADERS=false
 # AUTH_PROVIDER_URL=https://your-auth-provider.com
 # AUTH_PROVIDER_ISSUER=https://your-auth-provider.com/
 # JWT_ALGORITHM=RS256
-# JWT_PUBLIC_KEY=-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA...\n-----END PUBLIC KEY-----
+# Optional PEM public key for local validation. Keep the double quotes so \n
+# becomes a line break. A JWKS endpoint serves JSON (JWK); convert it to PEM first.
+# JWT_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA...\n-----END PUBLIC KEY-----"
 
 # Socket.IO also requires auth: { org_id }; membership is checked in Postgres.
 # Direct non-browser clients can continue using auth.token.
@@ -123,28 +125,28 @@ TRUST_GATEWAY_IDENTITY_HEADERS=false
 # AUTH_PROVIDER_URL=https://your-ory-instance.com
 # AUTH_PROVIDER_ISSUER=https://your-ory-instance.com/
 # JWT_ALGORITHM=RS256
-# JWT_PUBLIC_KEY=<fetch from /.well-known/jwks.json>
+# JWT_PUBLIC_KEY="<PEM converted from /.well-known/jwks.json>"
 
 # --- Auth0 Configuration ---
 # AUTH_PROVIDER_TYPE=auth0
 # AUTH_PROVIDER_URL=https://your-tenant.auth0.com
 # AUTH_PROVIDER_ISSUER=https://your-tenant.auth0.com/
 # JWT_ALGORITHM=RS256
-# JWT_PUBLIC_KEY=<fetch from /.well-known/jwks.json>
+# JWT_PUBLIC_KEY="<PEM converted from /.well-known/jwks.json>"
 
 # --- Keycloak Configuration ---
 # AUTH_PROVIDER_TYPE=keycloak
 # AUTH_PROVIDER_URL=https://keycloak.example.com/realms/your-realm
 # AUTH_PROVIDER_ISSUER=https://keycloak.example.com/realms/your-realm
 # JWT_ALGORITHM=RS256
-# JWT_PUBLIC_KEY=<fetch from /protocol/openid-connect/certs>
+# JWT_PUBLIC_KEY="<PEM converted from /protocol/openid-connect/certs>"
 
 # --- AWS Cognito Configuration ---
 # AUTH_PROVIDER_TYPE=cognito
 # AUTH_PROVIDER_URL=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX
 # AUTH_PROVIDER_ISSUER=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX
 # JWT_ALGORITHM=RS256
-# JWT_PUBLIC_KEY=<fetch from /.well-known/jwks.json>
+# JWT_PUBLIC_KEY="<PEM converted from /.well-known/jwks.json>"
 # COPIER:PROFILE-INTEGRATION-END
 
 # =============================================================================

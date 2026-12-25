@@ -68,8 +68,21 @@ authentication or tenant isolation, otherwise `standalone`.
 Warning: Selecting standalone for a legacy public demo project can delete
 template-managed files and directories such as `core/auth.py`, `api/users.py`
 and `realtime/` if present. Commit or back up your work first. Preview the
-update with `copier update --pretend --data profile=standalone` and review the
-proposed deletions before applying the update.
+deletions first. With everything committed, run these commands in the project
+directory to update a throwaway clone:
+
+```bash
+preview="$(mktemp -d)"
+prefix="$(git rev-parse --show-prefix)"
+git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"
+cd "$preview/$prefix"
+copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone
+git diff --name-only --diff-filter=D --relative
+```
+
+The last command lists the files the update deletes. After reviewing them, delete
+the clone, return to your project and apply the update with
+`copier update --trust --defaults --vcs-ref copier --data profile=standalone`.
 <!-- COPIER:MAINTAINER-END -->
 
 ## Quick Start
@@ -243,7 +256,7 @@ uv run pytest
 uv run pytest --cov=fastapi_template --cov-report=term-missing
 
 # Run specific test file
-uv run pytest fastapi_template/tests/integration/test_health.py
+uv run pytest fastapi_template/tests/integration/test_health.py --no-cov
 ```
 
 ### Code Quality
@@ -273,19 +286,29 @@ legacy public demo projects, select `standalone`.
 Warning: Selecting standalone for a legacy public demo project can delete
 template-managed files and directories such as `core/auth.py`, `api/users.py`
 and `realtime/` if present. Commit or back up your work first. Preview the
-update with `copier update --pretend --data profile=standalone` and review the
-proposed deletions before applying the update.
+deletions first. With everything committed, run these commands in the project
+directory to update a throwaway clone:
+
+```bash
+preview="$(mktemp -d)"
+prefix="$(git rev-parse --show-prefix)"
+git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"
+cd "$preview/$prefix"
+copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone
+git diff --name-only --diff-filter=D --relative
+```
+
+The last command lists the files the update deletes. After reviewing them, delete
+the clone, return to your project and apply the update with
+`copier update --trust --defaults --vcs-ref copier --data profile=standalone`.
 
 When the template receives improvements, update your project:
 
 ```bash
 cd my-new-service
 
-# Preview changes
-copier update --pretend
-
 # Apply updates (interactive merge)
-copier update
+copier update --trust --vcs-ref copier
 
 # Review and resolve any conflicts
 git diff

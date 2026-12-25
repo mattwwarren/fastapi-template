@@ -46,19 +46,36 @@ INVALID_METRICS = (
     "http_requests_duration_seconds",
     "users_updated_total",
 )
+LEGACY_PREVIEW_COMMANDS = (
+    'preview="$(mktemp -d)"',
+    'prefix="$(git rev-parse --show-prefix)"',
+    'git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"',
+    'cd "$preview/$prefix"',
+    "copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone",
+    "git diff --name-only --diff-filter=D --relative",
+)
+LEGACY_APPLY_COMMAND = "copier update --trust --defaults --vcs-ref copier --data profile=standalone"
+LEGACY_PREVIEW_INTRO = (
+    "Preview the deletions first. With everything committed, run these commands "
+    "in the project directory to update a throwaway clone:"
+)
+LEGACY_PREVIEW_OUTRO = (
+    "The last command lists the files the update deletes. After reviewing them, "
+    "delete the clone, return to your project and apply the update with"
+)
 LEGACY_WARNING_TEXT = (
     "Warning: Selecting standalone for a legacy public demo project can delete "
     "template-managed files and directories such as core/auth.py, api/users.py "
-    "and realtime/ if present. Commit or back up your work first. Preview the "
-    "update with copier update --pretend --data profile=standalone and review "
-    "the proposed deletions before applying the update."
+    "and realtime/ if present. Commit or back up your work first. "
+    f"{LEGACY_PREVIEW_INTRO} {' '.join(LEGACY_PREVIEW_COMMANDS)} "
+    f"{LEGACY_PREVIEW_OUTRO} {LEGACY_APPLY_COMMAND}."
 )
 LEGACY_WARNING_MARKDOWN = (
     "Warning: Selecting standalone for a legacy public demo project can delete "
     "template-managed files and directories such as `core/auth.py`, `api/users.py` "
-    "and `realtime/` if present. Commit or back up your work first. Preview the "
-    "update with `copier update --pretend --data profile=standalone` and review "
-    "the proposed deletions before applying the update."
+    "and `realtime/` if present. Commit or back up your work first. "
+    f"{LEGACY_PREVIEW_INTRO} ```bash {' '.join(LEGACY_PREVIEW_COMMANDS)} ``` "
+    f"{LEGACY_PREVIEW_OUTRO} `{LEGACY_APPLY_COMMAND}`."
 )
 EXPECTED_BEFORE_UPDATE = (
     "Profiles cannot be changed by an update. If your project was generated before "
@@ -1027,7 +1044,7 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
 def test_legacy_update_warning_matches_source_guidance(template_path: Path) -> None:
     """Keep the Copier update message, source selection guides and staged update guidance aligned."""
     config = read_yaml(template_path / "copier.yaml")
-    assert config["_message_before_update"] == EXPECTED_BEFORE_UPDATE
+    assert " ".join(str(config["_message_before_update"]).split()) == EXPECTED_BEFORE_UPDATE
 
     # Staging strips the maintainer blocks that hold the selection paragraphs.
     source_root = Path(__file__).resolve().parents[1]
@@ -2304,7 +2321,12 @@ def commit_project(destination: Path) -> None:
         git(destination, *arguments)
 
 
-def legacy_project(template_path: Path, destination: Path, answers: Mapping[str, bool | str]) -> Path:
+def legacy_project(
+    template_path: Path,
+    destination: Path,
+    answers: Mapping[str, bool | str],
+    legacy_files: tuple[str, ...] = (),
+) -> Path:
     """Generate from a pre-profile revision whose successor is the current template.
 
     The legacy revision asks the retired questions, so ``copier update`` runs
@@ -2322,16 +2344,25 @@ def legacy_project(template_path: Path, destination: Path, answers: Mapping[str,
     (source / "{{_copier_conf.answers_file}}.jinja").write_text(
         "{{ _copier_answers|to_nice_yaml -}}\n", encoding="utf-8"
     )
+    for name in legacy_files:
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_text("legacy\n", encoding="utf-8")
     commit_project(source)
     git(source, "tag", "v1.0.0")
 
     for child in source.iterdir():
-        if child.name != ".git":
+        if child.name == ".git":
+            continue
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
             child.unlink()
     shutil.copytree(template_path, source, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
     git(source, "add", "--all")
     git(source, "commit", "--quiet", "--message", "profiles")
     git(source, "tag", "v2.0.0")
+    # The published template lives on this branch, which the documented commands name.
+    git(source, "branch", "copier")
 
     copier = shutil.which("copier")
     assert copier is not None
@@ -2342,6 +2373,50 @@ def legacy_project(template_path: Path, destination: Path, answers: Mapping[str,
     )
     commit_project(destination)
     return destination
+
+
+@pytest.mark.parametrize("subdirectory", ["", "services/api"])
+def test_legacy_preview_commands_list_what_the_update_deletes(
+    subdirectory: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Run the commands the legacy warning prints and compare them with the real update."""
+    answers: dict[str, bool | str] = {"auth_enabled": False, "multi_tenant": False}
+    repository = tmp_path / "repository"
+    destination = repository / subdirectory
+    project = legacy_project(
+        template_path, tmp_path / "legacy", answers, legacy_files=("{{project_slug}}/core/auth.py",)
+    )
+    shutil.copytree(project, destination, ignore=shutil.ignore_patterns(".git"))
+    commit_project(repository)
+
+    bash = shutil.which("bash")
+    assert bash is not None
+    preview_root = tmp_path / "preview"
+    preview_root.mkdir()
+    preview = subprocess.run(
+        [bash, "-ec", "\n".join(LEGACY_PREVIEW_COMMANDS)],
+        cwd=destination,
+        env={**os.environ, "TMPDIR": str(preview_root)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert preview.returncode == 0, preview.stdout + preview.stderr
+    assert git(repository, "status", "--porcelain") == ""
+
+    applied = subprocess.run(
+        [bash, "-ec", f"{LEGACY_APPLY_COMMAND} --skip-tasks"],
+        cwd=destination,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    deleted = git(destination, "diff", "--name-only", "--diff-filter=D", "--relative").splitlines()
+    assert deleted == ["test_project/core/auth.py"]
+    assert preview.stdout.splitlines()[-len(deleted) :] == deleted
 
 
 def test_fresh_render_rejects_obsolete_auth_inputs(template_path: Path, tmp_path: Path) -> None:

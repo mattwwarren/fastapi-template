@@ -134,9 +134,18 @@ _message_before_update: >-
   authentication or tenant isolation, or standalone for a legacy public demo project.
   Warning: Selecting standalone for a legacy public demo project can delete
   template-managed files and directories such as core/auth.py, api/users.py and
-  realtime/ if present. Commit or back up your work first. Preview the update with
-  copier update --pretend --data profile=standalone and review the proposed
-  deletions before applying the update.
+  realtime/ if present. Commit or back up your work first. Preview the deletions
+  first. With everything committed, run these commands in the project directory to
+  update a throwaway clone:
+    preview="$(mktemp -d)"
+    prefix="$(git rev-parse --show-prefix)"
+    git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"
+    cd "$preview/$prefix"
+    copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone
+    git diff --name-only --diff-filter=D --relative
+  The last command lists the files the update deletes. After reviewing them, delete
+  the clone, return to your project and apply the update with
+  copier update --trust --defaults --vcs-ref copier --data profile=standalone.
 
 _tasks:
   - [python3, "{{ _copier_conf.src_path }}/_tasks.py"]

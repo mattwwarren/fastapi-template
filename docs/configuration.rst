@@ -95,7 +95,7 @@ for local development.
    - ``AUTH_PROVIDER_URL`` - Auth provider base URL
    - ``AUTH_PROVIDER_ISSUER`` - Expected JWT issuer
    - ``JWT_ALGORITHM`` - JWT signing algorithm (default: ``RS256``)
-   - ``JWT_PUBLIC_KEY`` - Public key for JWT validation
+   - ``JWT_PUBLIC_KEY`` - PEM public key for local JWT validation
 
    .. COPIER:PROFILE-INTEGRATION-END
 

@@ -400,7 +400,7 @@ End-to-end tests run against real Docker Redis and are marked `integration`
 the Postgres-autouse opt-out pattern:
 
 ```bash
-uv run pytest fastapi_template/tests/integration/test_cache_e2e.py -m integration
+uv run pytest fastapi_template/tests/integration/test_cache_e2e.py -m integration --no-cov
 ```
 
 `test_cache_lifespan_integration.py` additionally runs a probe app through the

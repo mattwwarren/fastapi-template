@@ -193,14 +193,16 @@ async def test_list_users_respects_page_size(client: AsyncClient) -> None:
 uv run pytest
 ```
 
+A partial run cannot meet the coverage threshold, so it turns coverage off with `--no-cov`.
+
 ### Run specific file
 ```bash
-uv run pytest fastapi_template/tests/test_users.py
+uv run pytest fastapi_template/tests/integration/test_health.py --no-cov
 ```
 
 ### Run specific test
 ```bash
-uv run pytest fastapi_template/tests/test_users.py::TestUserCRUD::test_create_user_success
+uv run pytest fastapi_template/tests/integration/test_health.py::TestHealthErrorPaths::test_health_returns_503_on_timeout --no-cov
 ```
 
 ### Run with coverage
@@ -210,7 +212,7 @@ uv run pytest --cov=fastapi_template --cov-report=html
 
 ### Run specific test class
 ```bash
-uv run pytest fastapi_template/tests/test_users.py::TestUserCRUD
+uv run pytest fastapi_template/tests/integration/test_health.py::TestHealthErrorPaths --no-cov
 ```
 
 ### Watch mode (requires pytest-watch)
@@ -322,7 +324,7 @@ async def test_endpoint_behavior(client: AsyncClient) -> None:
 
 ### See detailed output
 ```bash
-uv run pytest -vv fastapi_template/tests/test_file.py::test_name
+uv run pytest -vv --no-cov fastapi_template/tests/integration/test_health.py::test_ping
 ```
 
 ### Print debug info
@@ -336,7 +338,7 @@ async def test_something(client: AsyncClient) -> None:
 
 ### Run with database echo
 ```bash
-SQLALCHEMY_ECHO=true uv run pytest fastapi_template/tests/test_users.py
+SQLALCHEMY_ECHO=true uv run pytest fastapi_template/tests/integration/test_health.py --no-cov
 ```
 
 ### Check database state during test

@@ -40,7 +40,7 @@ isolation items still apply.
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - [ ] Set `AUTH_PROVIDER_TYPE` to the configured provider.
 - [ ] Set `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` to the provider values.
-- [ ] Set `JWT_PUBLIC_KEY` for local key validation, or confirm remote validation is acceptable.
+- [ ] Set `JWT_PUBLIC_KEY` for local key validation, or confirm remote validation is acceptable (Keycloak needs the key).
 - [ ] Enable the middleware, which ships commented out in `fastapi_template/main.py`: uncomment the
   `tenant_isolation` and `AuthMiddleware` imports and both `application.add_middleware(...)` calls. Keep the
   `TenantIsolationMiddleware` call above the `AuthMiddleware` call, so authentication runs first.
@@ -216,7 +216,7 @@ uv run mypy .                    # Expected: 0 errors; pyproject.toml enables st
 uv run pytest -v
 
 # Security tests specifically
-uv run pytest -v -k "security or sql_injection or xss or auth"
+uv run pytest -v --no-cov -k "security or sql_injection or xss or auth"
 
 # Configuration validation
 uv run python -c "from fastapi_template.core.config import settings; print(settings.validate_config())"
