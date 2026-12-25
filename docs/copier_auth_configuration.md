@@ -53,6 +53,17 @@ requires both client fields above and an HTTPS realm URL. Store the secret in
 your deployment secret manager. Cognito can omit ``JWT_PUBLIC_KEY`` and fetch
 its JWKS from ``AUTH_PROVIDER_URL``.
 
+For Cognito, ``AUTH_PROVIDER_AUDIENCE`` checks only the ``aud`` claim. ID tokens
+carry the app client ID there. Access tokens have no ``aud`` unless resource
+binding is used, and then it holds the resource URL. Ordinary access tokens
+carry ``client_id`` instead, so every one gets 401 once an audience is set.
+Deployments that accept plain access tokens should leave it unset:
+
+```bash
+AUTH_PROVIDER_TYPE=cognito
+# AUTH_PROVIDER_AUDIENCE=<Cognito app client ID>  # ID tokens only
+```
+
 ### Trusting HTTP identity headers
 
 Users routes require `X-User-ID` and `X-Email`, and reject them unless

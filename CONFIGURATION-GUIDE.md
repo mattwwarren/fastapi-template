@@ -249,9 +249,17 @@ AWS Cognito is managed by Amazon, ideal if you're already in AWS ecosystem.
 AUTH_PROVIDER_TYPE=cognito
 AUTH_PROVIDER_URL=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_xxxxxxxxx
 AUTH_PROVIDER_ISSUER=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_xxxxxxxxx
-AUTH_PROVIDER_AUDIENCE=<Cognito app client ID>
+# Leave unset if you accept plain access tokens (see below).
+# AUTH_PROVIDER_AUDIENCE=<Cognito app client ID>
 # JWT_PUBLIC_KEY is optional; Cognito JWKS is fetched from AUTH_PROVIDER_URL when omitted.
 ```
+
+`AUTH_PROVIDER_AUDIENCE` checks only the `aud` claim. Cognito ID tokens carry
+the app client ID there. Cognito access tokens have no `aud` unless resource
+binding is used, and then it holds the resource URL. Ordinary access tokens
+carry `client_id` instead, which this setting does not read, so every one gets
+401 once an audience is set. Deployments that accept plain access tokens should
+leave it unset.
 
 **Enable middleware** in `fastapi_template/main.py` by uncommenting the
 [authentication lines](#enabling-the-authentication-middleware).

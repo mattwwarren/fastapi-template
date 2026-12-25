@@ -152,7 +152,11 @@ TRUST_GATEWAY_IDENTITY_HEADERS=false
 # AUTH_PROVIDER_TYPE=cognito
 # AUTH_PROVIDER_URL=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX
 # AUTH_PROVIDER_ISSUER=https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX
-# AUTH_PROVIDER_AUDIENCE=<Cognito app client ID>
+# AUTH_PROVIDER_AUDIENCE checks only aud. ID tokens carry the app client ID there.
+# Access tokens have no aud unless resource binding is used (then it is the
+# resource URL). Leave it unset if you accept plain access tokens, or every one
+# gets 401.
+# # AUTH_PROVIDER_AUDIENCE=<Cognito app client ID>
 # JWT_ALGORITHM=RS256
 # JWT_PUBLIC_KEY=<optional PEM public key; otherwise Cognito JWKS is used>
 # COPIER:PROFILE-INTEGRATION-END
