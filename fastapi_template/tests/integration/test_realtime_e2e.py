@@ -12,6 +12,7 @@ Requires Docker Redis (started by tests/docker-compose.yml).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket as stdlib_socket
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping
 from contextlib import (
@@ -24,7 +25,14 @@ from contextlib import (
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol, cast
-from unittest.mock import ANY, AsyncMock, patch
+from unittest.mock import (
+    ANY,
+    AsyncMock,
+    # COPIER:PROFILE-ORY-BEGIN
+    MagicMock,
+    # COPIER:PROFILE-ORY-END
+    patch,
+)
 from uuid import UUID, uuid4
 
 import pytest
@@ -59,6 +67,12 @@ from fastapi_template.realtime.contracts import (
 )
 
 # COPIER:PROFILE-ORY-BEGIN
+from fastapi_template.realtime.revocation import (
+    SocketPolicySnapshot,
+    SocketRevocationWatcher,
+    SocketRevocationWatcherClosedError,
+    check_clock,
+)
 from fastapi_template.services import gateway_policy, gateway_provisioning
 from fastapi_template.services.kratos_admin import (
     KratosAuthorityUnavailableError,
@@ -1642,16 +1656,29 @@ class TestGatewayRealtime:
         assert unmapped_counts == {"kratos": 1, "provider": 0, "membership": 0}
 
     # COPIER:PROFILE-ORY-BEGIN
-    @pytest.mark.parametrize("revocation", ["deny", "deactivate", "role_loss", "authority_outage"])
+    @pytest.mark.parametrize(
+        ("revocation", "fanout"),
+        [
+            ("deny", "local"),
+            ("deny", "redis"),
+            ("deactivate", "local"),
+            ("role_loss", "local"),
+            ("authority_outage", "local"),
+        ],
+    )
     @pytest.mark.asyncio
     async def test_idle_gateway_sockets_revoke_across_replicas_within_bound(
         self,
         gateway_revocation_case: _GatewayRevocationCase,
         monkeypatch: pytest.MonkeyPatch,
+        redis_url: str,
         revocation: str,
+        fanout: str,
     ) -> None:
         """Idle clients lose rooms on both replicas and require a fresh handshake."""
         case = gateway_revocation_case
+        if fanout == "redis":
+            case = replace(case, configuration=case.configuration.model_copy(update={"redis_url": redis_url}))
         org_a, user_a, org_b, _user_b = case.tenants
         assert org_a.id is not None
         assert org_b.id is not None
@@ -1664,7 +1691,9 @@ class TestGatewayRealtime:
             port_b, sio_b = await stacks.enter_async_context(_gateway_stack(case.session_maker, case.configuration))
             active = await _connect_revocation_clients(self._connect_gateway, case, port_a, port_b)
             await sio_a.emit("policy-probe", {"phase": "before"}, room=f"org:{org_a.id}")
-            await sio_b.emit("policy-probe", {"phase": "before"}, room=f"org:{org_a.id}")
+            # Over Redis one publish already reaches the sockets of both replicas.
+            if fanout == "local":
+                await sio_b.emit("policy-probe", {"phase": "before"}, room=f"org:{org_a.id}")
             await sio_b.emit("policy-probe", {"phase": "before"}, room=f"org:{org_b.id}")
             await asyncio.wait_for(
                 asyncio.gather(*(collector._got_event.wait() for collector in active.collectors)),
@@ -1685,6 +1714,15 @@ class TestGatewayRealtime:
             assert f"org:{org_a.id}" not in _tenant_rooms(sio_a, active.sids[0])
             assert f"org:{org_a.id}" not in _tenant_rooms(sio_b, active.sids[1])
             assert f"org:{org_b.id}" in _tenant_rooms(sio_b, active.sids[2])
+            await sio_a.emit("policy-probe", {"phase": "after"}, room=f"org:{org_a.id}")
+            await sio_a.emit("policy-probe", {"phase": "after"}, room=f"org:{org_b.id}")
+            await sio_b.emit("policy-probe", {"phase": "after"}, room=f"org:{org_b.id}")
+            async with asyncio.timeout(EVENT_TIMEOUT):
+                while ("policy-probe", {"phase": "after"}) not in active.collectors[2].events:
+                    await asyncio.sleep(0.05)
+            await asyncio.sleep(NO_EVENT_WAIT)
+            for evicted in active.collectors[:2]:
+                assert ("policy-probe", {"phase": "after"}) not in evicted.events
             await self._assert_namespace_rejected(
                 port_a,
                 sio_a,
@@ -1835,3 +1873,151 @@ class TestGatewayRealtime:
             direct_verify.assert_not_awaited()
         finally:
             await client.disconnect()
+
+    # COPIER:PROFILE-ORY-BEGIN
+    async def _renewal_case(
+        self, case: _GatewayRevocationCase
+    ) -> tuple[SocketRevocationWatcher, SocketPolicySnapshot]:
+        """A watcher and the snapshot a fresh admission of user A would hold."""
+        org_a, user_a, _org_b, _user_b = case.tenants
+        assert org_a.id is not None
+        assert user_a.id is not None
+        assert user_a.kratos_identity_id is not None
+        async with case.session_maker() as session:
+            decision = await gateway_policy.check_service_access(
+                session, case.configuration, user_a.kratos_identity_id, "api"
+            )
+        assert decision.allowed, decision.reason
+        snapshot = SocketPolicySnapshot(
+            subject_id=user_a.kratos_identity_id,
+            user_id=user_a.id,
+            org_id=org_a.id,
+            revisions=(decision.subject_revision, decision.service_revision, decision.pair_revision),
+            successful_check_started=check_clock(),
+        )
+        watcher = SocketRevocationWatcher(MagicMock(), case.session_maker, case.configuration)
+        return watcher, snapshot
+
+    @pytest.mark.parametrize("change", ["none", "deny_restore", "other_service_deny", "membership", "mapping"])
+    @pytest.mark.asyncio
+    async def test_renewal_revalidates_revisions_mapping_and_membership(
+        self, gateway_revocation_case: _GatewayRevocationCase, change: str
+    ) -> None:
+        case = gateway_revocation_case
+        org_a, user_a, _org_b, _user_b = case.tenants
+        assert user_a.kratos_identity_id is not None
+        watcher, snapshot = await self._renewal_case(case)
+        subject_id = await _gateway_subject_record_id(case, user_a.kratos_identity_id)
+        if change in {"deny_restore", "other_service_deny"}:
+            service = "api" if change == "deny_restore" else "reports"
+            async with case.operators.operator_a() as session, session.begin():
+                await gateway_provisioning.enroll_service(session, service)
+                await gateway_provisioning.set_subject_service_deny(session, subject_id, service, denied=True)
+                await gateway_provisioning.set_subject_service_deny(session, subject_id, service, denied=False)
+        elif change == "membership":
+            async with case.session_maker.begin() as session:
+                membership = await session.scalar(
+                    select(Membership).where(
+                        col(Membership.user_id) == user_a.id, col(Membership.organization_id) == org_a.id
+                    )
+                )
+                assert membership is not None
+                await session.delete(membership)
+        elif change == "mapping":
+            async with case.session_maker.begin() as session:
+                previous = await session.get(User, user_a.id)
+                assert previous is not None
+                previous.kratos_identity_id = None
+                await session.flush()
+                session.add(
+                    User(email="relinked@example.com", name="Relinked", kratos_identity_id=user_a.kratos_identity_id)
+                )
+
+        assert await watcher._still_authorized(snapshot) is (change in {"none", "other_service_deny"})
+
+    @pytest.mark.usefixtures("gateway_jwks_http")
+    @pytest.mark.asyncio
+    async def test_client_disconnect_cancels_its_policy_checker(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        gateway_signer: GatewayTokenSigner,
+    ) -> None:
+        port, sio = gateway_server_stack
+        org_a, user_a, _org_b, _user_b = gateway_tenants
+        assert user_a.kratos_identity_id is not None
+        watcher = realtime_server.get_revocation_watcher(sio)
+        assert watcher is not None
+        client = await self._connect_gateway(
+            port, gateway_signer.sign(subject=user_a.kratos_identity_id), str(org_a.id)
+        )
+        [task] = watcher._tasks.values()
+
+        await client.disconnect()
+
+        async with asyncio.timeout(EVENT_TIMEOUT):
+            while not task.done():
+                await asyncio.sleep(0.05)
+        assert task.cancelled()
+        assert not watcher._tasks
+
+    @pytest.mark.usefixtures("gateway_jwks_http")
+    @pytest.mark.asyncio
+    async def test_failed_watcher_registration_leaves_no_room_or_checker(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        gateway_signer: GatewayTokenSigner,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        port, sio = gateway_server_stack
+        org_a, user_a, _org_b, _user_b = gateway_tenants
+        assert user_a.kratos_identity_id is not None
+        watcher = realtime_server.get_revocation_watcher(sio)
+        assert watcher is not None
+
+        async def refuse(*_args: object) -> None:
+            raise SocketRevocationWatcherClosedError
+
+        monkeypatch.setattr(watcher, "watch", refuse)
+
+        with pytest.raises(SocketIOConnectionError):
+            await self._connect_gateway(port, gateway_signer.sign(subject=user_a.kratos_identity_id), str(org_a.id))
+
+        assert not watcher._tasks
+        assert not [room for room in sio.manager.rooms.get("/", {}) if str(room).startswith("org:")]
+
+    @pytest.mark.usefixtures("gateway_jwks_http")
+    @pytest.mark.asyncio
+    async def test_disconnect_during_admission_leaves_no_room_or_checker(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        gateway_signer: GatewayTokenSigner,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        port, sio = gateway_server_stack
+        org_a, user_a, _org_b, _user_b = gateway_tenants
+        assert user_a.kratos_identity_id is not None
+        watcher = realtime_server.get_revocation_watcher(sio)
+        assert watcher is not None
+        check = gateway_policy.check_service_access
+
+        async def disconnect_meanwhile(
+            session: AsyncSession, configuration: Settings, subject_id: UUID, service_id: str
+        ) -> gateway_policy.GatewayPolicyDecision:
+            decision = await check(session, configuration, subject_id, service_id)
+            [pending] = [sid for sid, _eio_sid in sio.manager.get_participants("/", None)]
+            await sio.disconnect(pending)
+            return decision
+
+        monkeypatch.setattr(realtime_server, "check_service_access", disconnect_meanwhile)
+
+        with contextlib.suppress(SocketIOConnectionError):
+            await self._connect_gateway(port, gateway_signer.sign(subject=user_a.kratos_identity_id), str(org_a.id))
+        await asyncio.sleep(NO_EVENT_WAIT)
+
+        assert not watcher._tasks
+        assert not [room for room in sio.manager.rooms.get("/", {}) if str(room).startswith("org:")]
+
+    # COPIER:PROFILE-ORY-END

@@ -55,7 +55,10 @@ class SocketRevocationWatcher:
         self.session_maker = session_maker
         self.configuration = configuration
         self._tasks: dict[str, asyncio.Task[None]] = {}
-        self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_RENEWALS)
+        # Renewals never ask for more connections at once than the pool can lend.
+        pool_capacity = configuration.db_pool_size + configuration.db_max_overflow
+        self.renewal_limit = max(1, min(MAX_CONCURRENT_RENEWALS, pool_capacity))
+        self._semaphore = asyncio.Semaphore(self.renewal_limit)
         self._closed = False
 
     async def watch(self, sid: str, snapshot: SocketPolicySnapshot) -> None:

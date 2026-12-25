@@ -10,7 +10,8 @@ from uuid import uuid4
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from fastapi_template.api.admin import check_service
 from fastapi_template.core.config import Settings
@@ -205,3 +206,39 @@ async def test_policy_authority_timeout_fails_closed(
             )
     assert not decision.allowed
     assert decision.reason == "authority_unavailable"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_policy_check_holds_no_database_connection_during_the_kratos_call(
+    database_url: str,
+    gateway_policy_factory: GatewayPolicyFactory,
+    test_settings_factory: Callable[..., Settings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed = await gateway_policy_factory()
+    engine = create_async_engine(database_url, pool_size=1, max_overflow=0, pool_timeout=2)
+    maker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    asked = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked(*_args: object) -> KratosIdentityEvidence:
+        asked.set()
+        await release.wait()
+        return KratosIdentityEvidence(seed.identity_id, True, seed.email, True, True)
+
+    monkeypatch.setattr(gateway_policy, "get_identity_evidence", blocked)
+    try:
+        async with maker() as session:
+            check = asyncio.create_task(
+                check_service_access(session, _configuration(test_settings_factory), seed.identity_id, "api")
+            )
+            await asyncio.wait_for(asked.wait(), timeout=5)
+            try:
+                async with maker() as other:
+                    assert await other.scalar(text("SELECT 1")) == 1
+            finally:
+                release.set()
+            assert (await check).allowed
+    finally:
+        await engine.dispose()

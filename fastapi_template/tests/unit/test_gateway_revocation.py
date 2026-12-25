@@ -35,7 +35,7 @@ def _server() -> MagicMock:
 
 
 def _watcher(server: MagicMock) -> SocketRevocationWatcher:
-    return SocketRevocationWatcher(server, MagicMock(), Settings.model_construct())
+    return SocketRevocationWatcher(server, MagicMock(), Settings.model_construct(db_pool_size=5, db_max_overflow=10))
 
 
 async def _until_evicted(server: MagicMock) -> None:
@@ -101,3 +101,37 @@ async def test_closed_watcher_refuses_new_sockets() -> None:
 
     with pytest.raises(SocketRevocationWatcherClosedError):
         await watcher.watch("sid", _snapshot(time.monotonic()))
+
+
+def test_renewal_concurrency_is_bounded_by_the_connection_pool() -> None:
+    small = Settings.model_construct(db_pool_size=2, db_max_overflow=3)
+    large = Settings.model_construct(db_pool_size=500, db_max_overflow=0)
+
+    assert SocketRevocationWatcher(_server(), MagicMock(), small).renewal_limit == 5
+    assert SocketRevocationWatcher(_server(), MagicMock(), large).renewal_limit == revocation.MAX_CONCURRENT_RENEWALS
+
+
+@pytest.mark.asyncio
+async def test_rewatching_a_sid_cancels_the_earlier_checker() -> None:
+    watcher = _watcher(_server())
+    await watcher.watch("sid", _snapshot(time.monotonic()))
+    first = watcher._tasks["sid"]
+
+    await watcher.watch("sid", _snapshot(time.monotonic()))
+
+    assert first.cancelled()
+    assert watcher._tasks["sid"] is not first
+    await watcher.close()
+
+
+@pytest.mark.asyncio
+async def test_close_drains_every_checker() -> None:
+    watcher = _watcher(_server())
+    await watcher.watch("one", _snapshot(time.monotonic()))
+    await watcher.watch("two", _snapshot(time.monotonic()))
+    tasks = list(watcher._tasks.values())
+
+    await watcher.close()
+
+    assert all(task.done() for task in tasks)
+    assert not watcher._tasks

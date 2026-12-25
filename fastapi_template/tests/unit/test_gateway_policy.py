@@ -31,6 +31,8 @@ from fastapi_template.services.kratos_admin import KratosIdentityEvidence
 
 CANONICAL_SUBJECT = "1e3e4567-e89b-42d3-a456-426614174000"
 POLICY_TEST_TIMEOUT_SECONDS = 0.02
+# The application default is 100 requests a minute for one client address.
+REQUESTS_OVER_DEFAULT_LIMIT = 101
 
 
 @dataclass(frozen=True)
@@ -217,20 +219,17 @@ async def test_internal_route_authenticates_before_policy_and_is_not_public_sche
             "/_admin/internal/check-service",
             json={"subject": CANONICAL_SUBJECT, "service_id": "api"},
         )
-        duplicate = await client.post(
+        body = f'{{"subject":"{CANONICAL_SUBJECT}","subject":"{CANONICAL_SUBJECT}","service_id":"api"}}'
+        json_type = ("content-type", "application/json")
+        duplicate_key = await client.post(
             "/_admin/internal/check-service",
-            content=(
-                '{"subject":"'
-                + str(CANONICAL_SUBJECT)
-                + '","subject":"'
-                + str(CANONICAL_SUBJECT)
-                + '","service_id":"api"}'
-            ),
-            headers=[
-                ("content-type", "application/json"),
-                ("x-gateway-policy", policy_token),
-                ("x-gateway-policy", policy_token),
-            ],
+            content=body,
+            headers=[json_type, ("x-gateway-policy", policy_token)],
+        )
+        duplicate_header = await client.post(
+            "/_admin/internal/check-service",
+            json={"subject": CANONICAL_SUBJECT, "service_id": "api"},
+            headers=[("x-gateway-policy", policy_token), ("x-gateway-policy", policy_token)],
         )
         accepted = await client.post(
             "/_admin/internal/check-service",
@@ -254,8 +253,46 @@ async def test_internal_route_authenticates_before_policy_and_is_not_public_sche
         )
 
     assert denied.status_code == 403
-    assert duplicate.status_code == 403
+    assert duplicate_key.status_code == 422
+    assert duplicate_header.status_code == 403
     assert accepted.status_code == 200
     assert accepted.json() == {"allowed": True}
     assert service_unavailable.status_code == 503
     assert checked == [(UUID(CANONICAL_SUBJECT), "api")]
+
+
+@pytest.mark.asyncio
+async def test_policy_route_is_not_capped_by_the_per_address_rate_limit(
+    test_settings_factory: Callable[..., Settings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oathkeeper is the only caller: its address must not cap every user together.
+
+    Today the default limit never matches an included router's route. This fails
+    if an upgrade changes that, and the route then needs an explicit exemption.
+    """
+    policy_token = "a" * 40 + "bcdefghijk"
+    configuration = test_settings_factory(kratos_admin_url="http://kratos.test", gateway_policy_token=policy_token)
+    application = create_app(configuration)
+
+    async def fake_session() -> AsyncGenerator[AsyncSession]:
+        yield cast(AsyncSession, object())
+
+    async def allowed(*_args: object) -> gateway_policy.GatewayPolicyDecision:
+        return gateway_policy.GatewayPolicyDecision(True, "allowed", 1, 1, 0)
+
+    application.dependency_overrides[get_session] = fake_session
+    monkeypatch.setattr(admin_api, "check_service_access", allowed)
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
+        statuses = [
+            (
+                await client.post(
+                    "/_admin/internal/check-service",
+                    json={"subject": CANONICAL_SUBJECT, "service_id": "api"},
+                    headers={"x-gateway-policy": policy_token},
+                )
+            ).status_code
+            for _ in range(REQUESTS_OVER_DEFAULT_LIMIT)
+        ]
+
+    assert set(statuses) == {200}

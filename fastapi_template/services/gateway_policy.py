@@ -135,6 +135,9 @@ async def _decide(
     if not configuration.kratos_admin_url or not configuration.gateway_policy_token:
         return _refused("policy_not_configured")
     row = await _load_policy_row(session, subject_id, service_id)
+    # Give the pooled connection back before the Kratos call. The loaded rows stay
+    # readable after close, and the session reconnects if the caller queries again.
+    await session.close()
     if row is None:
         return _refused("missing_policy")
     return await _decide_from_row(configuration, subject_id, row)
