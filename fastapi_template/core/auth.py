@@ -107,6 +107,22 @@ class GatewayTokenFailure(StrEnum):
     INVALID_SUBJECT = "invalid_subject"
 
 
+class IdentityNamespace(StrEnum):
+    """Which identity mapping a verified subject belongs to."""
+
+    KRATOS = "kratos"
+    DIRECT = "provider"
+
+
+class RefusalReason(StrEnum):
+    """Why a verified identity was refused access."""
+
+    UNKNOWN_IDENTITY = "unknown_identity"
+    IDENTITY_MISMATCH = "identity_mismatch"
+    NOT_MEMBER = "not_member"
+    CONFLICTING_ORG = "conflicting_org"
+
+
 class TokenValidationError(Exception):
     """Raised when token validation fails."""
 
@@ -150,7 +166,7 @@ class _VerifiedIdentity:
     issuer: str | None
     email: str | None
     organization_id: UUID | None
-    namespace: str
+    namespace: IdentityNamespace
     auth_source: str
 
 
@@ -195,7 +211,7 @@ def _auth_logging_context() -> dict[str, str | None]:
 
 
 def _log_access_refusal(
-    reason: str,
+    reason: RefusalReason,
     *,
     auth_source: str,
     user_id: UUID | None = None,
@@ -1033,7 +1049,7 @@ def _extract_verified_identity(
             raise TokenValidationError(msg) from err
         issuer = configuration.oathkeeper_issuer
         auth_source = "gateway"
-        namespace = "kratos"
+        namespace = IdentityNamespace.KRATOS
         organization_id = None
     else:
         subject = subject_value
@@ -1050,7 +1066,7 @@ def _extract_verified_identity(
         else:
             issuer = expected_issuer
         auth_source = str(configuration.auth_provider_type)
-        namespace = "provider"
+        namespace = IdentityNamespace.DIRECT
 
         organization_id = _extract_provider_organization(claims)
 
@@ -1084,16 +1100,16 @@ async def _resolve_middleware_identity(
 
     resolver: IdentityResolver = request.state.identity_resolver
     async with request.app.state.async_session_maker() as session:
-        if identity.namespace == "kratos":
+        if identity.namespace == IdentityNamespace.KRATOS:
             user_id = await resolver.resolve_kratos(session, identity.subject, identity.issuer)
         elif identity.issuer is None:
             user_id = None
         else:
             user_id = await resolver.resolve_provider(session, identity.issuer, identity.subject)
         if user_id is None:
-            _log_access_refusal("unknown_identity", auth_source=identity.auth_source)
+            _log_access_refusal(RefusalReason.UNKNOWN_IDENTITY, auth_source=identity.auth_source)
             msg = "Unknown user identity"
-            raise TokenValidationError(msg, reason="unknown_identity")
+            raise TokenValidationError(msg, reason=RefusalReason.UNKNOWN_IDENTITY)
 
         current_user = CurrentUser(
             id=user_id,
@@ -1106,7 +1122,7 @@ async def _resolve_middleware_identity(
             role = await resolver.membership_role(session, user_id, current_user.organization_id)
             if role is None:
                 _log_access_refusal(
-                    "not_member",
+                    RefusalReason.NOT_MEMBER,
                     auth_source=identity.auth_source,
                     user_id=user_id,
                     organization_id=current_user.organization_id,
@@ -1223,7 +1239,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 )
         except TokenValidationError as err:
             # An unmapped identity is already recorded where it was resolved.
-            if err.reason != "unknown_identity":
+            if err.reason != RefusalReason.UNKNOWN_IDENTITY:
                 context = _auth_logging_context()
                 if gateway_mode:
                     context["validation_reason"] = "invalid_principal"
@@ -1384,18 +1400,18 @@ async def get_user_from_headers(
     middleware_user: CurrentUser | None = getattr(request.state, "user", None)
     injected = injected_settings(request, None)
     configuration = injected if injected is not None else settings
-    if getattr(request.state, "identity_namespace", None) == "kratos" and middleware_user is not None:
+    if getattr(request.state, "identity_namespace", None) == IdentityNamespace.KRATOS and middleware_user is not None:
         issuer = middleware_user.issuer
     else:
         issuer = configuration.oathkeeper_issuer if gateway_trust_configured(configuration) else None
     # Disagreeing Kratos credentials are refused before any lookup.
     if (
         middleware_user is not None
-        and getattr(request.state, "identity_namespace", None) == "kratos"
+        and getattr(request.state, "identity_namespace", None) == IdentityNamespace.KRATOS
         and middleware_user.subject != str(subject_id)
     ):
         _log_access_refusal(
-            "identity_mismatch",
+            RefusalReason.IDENTITY_MISMATCH,
             auth_source=TRUSTED_HEADER_SOURCE,
             user_id=middleware_user.id,
             organization_id=middleware_user.organization_id,
@@ -1408,13 +1424,13 @@ async def get_user_from_headers(
         request.state.identity_resolver = resolver
     user_id = await resolver.resolve_kratos(session, str(subject_id), issuer)
     if user_id is None:
-        _log_access_refusal("unknown_identity", auth_source=TRUSTED_HEADER_SOURCE)
+        _log_access_refusal(RefusalReason.UNKNOWN_IDENTITY, auth_source=TRUSTED_HEADER_SOURCE)
         msg = "Unknown user identity"
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
 
     if middleware_user is not None and middleware_user.id != user_id:
         _log_access_refusal(
-            "identity_mismatch",
+            RefusalReason.IDENTITY_MISMATCH,
             auth_source=TRUSTED_HEADER_SOURCE,
             user_id=middleware_user.id,
             organization_id=middleware_user.organization_id,
@@ -1425,7 +1441,7 @@ async def get_user_from_headers(
     middleware_org = middleware_user.organization_id if middleware_user is not None else None
     if selected_org_id is not None and middleware_org is not None and selected_org_id != middleware_org:
         _log_access_refusal(
-            "conflicting_org",
+            RefusalReason.CONFLICTING_ORG,
             auth_source=TRUSTED_HEADER_SOURCE,
             user_id=user_id,
             organization_id=selected_org_id,
@@ -1437,7 +1453,7 @@ async def get_user_from_headers(
         role = await resolver.membership_role(session, user_id, organization_id)
         if role is None:
             _log_access_refusal(
-                "not_member",
+                RefusalReason.NOT_MEMBER,
                 auth_source=TRUSTED_HEADER_SOURCE,
                 user_id=user_id,
                 organization_id=organization_id,

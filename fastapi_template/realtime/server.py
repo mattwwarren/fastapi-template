@@ -199,13 +199,15 @@ async def _resolve_gateway_user(
         async with context.session_maker() as session:
             user_id = await resolver.resolve_kratos(session, identity.subject, identity.issuer)
             if user_id is None:
-                _log_gateway_rejection(sid, "unknown_identity", identity=GatewayRejectionContext(org_id=org_id))
+                _log_gateway_rejection(
+                    sid, auth_core.RefusalReason.UNKNOWN_IDENTITY, identity=GatewayRejectionContext(org_id=org_id)
+                )
                 return None
             role = await resolver.membership_role(session, user_id, org_id)
             if role is None:
                 _log_gateway_rejection(
                     sid,
-                    "not_member",
+                    auth_core.RefusalReason.NOT_MEMBER,
                     identity=GatewayRejectionContext(user_id=user_id, org_id=org_id),
                 )
                 return None
@@ -319,7 +321,11 @@ async def _resolve_direct_user(
             if user_id is None:
                 LOGGER.warning(
                     "socketio_connect_rejected",
-                    extra={"sid": sid, "auth_source": identity.auth_source, "reason": "unknown_identity"},
+                    extra={
+                        "sid": sid,
+                        "auth_source": identity.auth_source,
+                        "reason": auth_core.RefusalReason.UNKNOWN_IDENTITY,
+                    },
                 )
                 return None
             if token_org_id is not None:
@@ -332,7 +338,7 @@ async def _resolve_direct_user(
                             "auth_source": identity.auth_source,
                             "user_id": str(user_id),
                             "org_id": str(token_org_id),
-                            "reason": "not_member",
+                            "reason": auth_core.RefusalReason.NOT_MEMBER,
                         },
                     )
                     return None
