@@ -649,6 +649,24 @@ def _assert_deployment_settings(destination: Path, profile: str) -> None:
     for fence in re.findall(r"(?ms)^```bash\n(.*?)^```", guide):
         broken = re.search(r"\\\n[ \t]*(?:#|<!--|\n|\Z)", fence)
         assert not broken, f"{profile}: docs/DEPLOYMENT.md: broken line continuation in {fence[:60]!r}"
+    _assert_kubernetes_jwt_key(destination, profile)
+
+
+def _assert_kubernetes_jwt_key(destination: Path, profile: str) -> None:
+    """Check that the key reaches the pod from a PEM file, in a command kubectl accepts."""
+    if profile not in INTEGRATION_PROFILES:
+        return
+    where = f"{profile}: docs/DEPLOYMENT.md"
+    guide = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    section = guide.split("## Kubernetes Deployment", 1)[1].split("## Manual Deployment", 1)[0]
+    commands = re.sub(r"\\\n\s*", " ", section).splitlines()
+    (keyed,) = [line for line in commands if "--from-file=JWT_PUBLIC_KEY=" in line]
+    # kubectl rejects --from-env-file together with --from-file or --from-literal.
+    assert "--from-env-file" not in keyed, f"{where}: {keyed}"
+    secret = keyed.split("create secret generic ", 1)[1].split()[0]
+    assert f"name: {secret}\n" in section, f"{where}: deployment does not load {secret}"
+    assert "--from-literal=JWT_PUBLIC_KEY" not in section, f"{where}: inline PEM"
+    assert "literally" in section, f"{where}: env file quoting"
 
 
 def _assert_testing_guide(destination: Path, profile: str) -> None:

@@ -304,9 +304,18 @@ kubectl create secret generic fastapi_template-secrets \
 ```
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 
-With an identity provider, also pass
-`--from-literal=JWT_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----...'` to the manual
-command.
+With an identity provider, keep `JWT_PUBLIC_KEY` out of `.env.prod` for this
+step: kubectl keeps the quotes and `\n` escapes in an env file literally, so the
+pod would get an invalid PEM. Whichever command you used above, also create a
+second secret from the multi-line PEM file. It is separate because kubectl
+rejects `--from-file` together with `--from-env-file`; the deployment below loads
+both secrets.
+
+```bash
+kubectl create secret generic fastapi_template-jwt \
+  --from-file=JWT_PUBLIC_KEY=jwt_public_key.pem \
+  --namespace fastapi_template
+```
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 
 ### 3. Create Deployment Manifest
@@ -343,6 +352,10 @@ spec:
           envFrom:
             - secretRef:
                 name: fastapi_template-secrets
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+            - secretRef:
+                name: fastapi_template-jwt
+<!-- COPIER:PROFILE-INTEGRATION-END -->
           env:
             - name: ENVIRONMENT
               value: "production"
