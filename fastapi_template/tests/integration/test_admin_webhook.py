@@ -26,6 +26,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
+from fastapi_template import services
+from fastapi_template.api import admin
+from fastapi_template.core import auth
 from fastapi_template.core.config import Settings
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
@@ -221,6 +224,8 @@ async def test_internal_membership_post_uses_session_subject_and_has_no_callback
         "X-Email": "caller@example.com",
     }
     app.state.settings = test_settings_factory(trust_gateway_identity_headers=False)
+    caplog.set_level(logging.DEBUG)
+    caplog.clear()
     with count_identity_queries() as untrusted_counts:
         untrusted = await client.post(
             "/_admin/internal/check-org-membership",
@@ -232,8 +237,6 @@ async def test_internal_membership_post_uses_session_subject_and_has_no_callback
     assert untrusted_counts == {"kratos": 0, "provider": 0, "membership": 0}
 
     app.state.settings = test_settings_factory(trust_gateway_identity_headers=True)
-    caplog.set_level(logging.DEBUG)
-    caplog.clear()
     selected = await client.post(
         "/_admin/internal/check-org-membership",
         json={"subject": str(member.kratos_identity_id), "org_id": str(organization.id)},
@@ -275,3 +278,9 @@ async def test_internal_membership_post_uses_session_subject_and_has_no_callback
     assert malformed_selector.status_code == HTTPStatus.FORBIDDEN
     assert nonmember_response.status_code == HTTPStatus.FORBIDDEN
     assert not [record for record in caplog.records if record.message in {"organization_selected", "access_refused"}]
+    # Any message from the callback's own modules counts; request lifecycle loggers stay allowed.
+    assert not [
+        record
+        for record in caplog.records
+        if record.name in {admin.__name__, auth.__name__} or record.name.startswith(f"{services.__name__}.")
+    ]
