@@ -305,6 +305,7 @@ class Settings(BaseSettings):
 ❌ **Scaling**: New instance per customer
 ❌ **Deployment**: More complex CI/CD
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Hybrid Approach
 
 Some deployments use hybrid models:
@@ -351,6 +352,7 @@ async def migrate_customer_to_single_tenant(
     await archive_old_data(customer_id)
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Decision Framework
 
 Choose deployment variant based on:
@@ -380,6 +382,7 @@ Choose deployment variant based on:
 - ✅ Can manage multi-tier infrastructure
 - ✅ Want to upgrade customers over time
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Configuration Examples
 
 ### Multi-Tenant Configuration
@@ -434,6 +437,7 @@ def test_single_tenant_no_org_filtering():
     assert retrieved.id == doc.id
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## See Also
 
 - [Activity Logging](activity_logging.md) - Audit trails for compliance

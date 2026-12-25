@@ -816,6 +816,13 @@ def _assert_shared_workspace_guides(destination: Path, profile: str) -> None:
         ("docs/deployment_variants.md", r"/login|current_user|sign(s|ed)? ?in to"),
         ("docs/caching.md", r"multi-tenan"),
         ("docs/activity_logging.md", r"auth attempts"),
+        # No shipped Settings field declares these, and unknown env-file keys stop startup.
+        ("docs/deployment_variants.md", r"DEPLOYMENT_MODE"),
+        ("docs/deployment_variants.md", r"DEFAULT_ORGANIZATION_ID"),
+        # These need removable tenant filtering or more than one organization.
+        ("docs/deployment_variants.md", r"test_single_tenant_no_org_filtering"),
+        ("docs/deployment_variants.md", r"add_tenant_to_shared_instance"),
+        ("docs/deployment_variants.md", r"migrate_customer_to_single_tenant"),
     ):
         text = (destination / name).read_text(encoding="utf-8")
         found = re.search(pattern, text, re.IGNORECASE)
