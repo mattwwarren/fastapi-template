@@ -35,7 +35,6 @@ DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
 EXPECTED_ORY_RULE_COUNT = 8
 PROTECTED_ORY_RULE_COUNT = 2
-POLICY_ROUTE_DEADLINE_SECONDS = 5
 GATEWAY_IDENTITY_HEADERS = ("X-User-ID", "X-Email", "X-Name-First", "X-Name-Last", "X-User-Role", "X-Service-ID")
 ORY_CONFIG_DIR_MODE = 0o755
 LEGACY_METADATA = {"project_name": "Test Project", "project_slug": "test_project"}
@@ -730,9 +729,8 @@ def _assert_ory_oathkeeper_contract(destination: Path) -> None:
     remote = cast(dict[str, object], authorizers["remote_json"])
     remote_config = cast(dict[str, object], remote["config"])
     assert remote_config["payload"] == "{}"
-    # The gateway must wait longer than the policy route's five-second deadline.
-    retry = cast(dict[str, str], remote_config["retry"])
-    assert int(retry["give_up_after"].removesuffix("s")) > POLICY_ROUTE_DEADLINE_SECONDS
+    # A longer retry pause only delays the refusal while the policy host is down.
+    assert remote_config["retry"] == {"max_delay": "100ms", "give_up_after": "500ms"}
     mutators = cast(dict[str, object], oathkeeper_config["mutators"])
     id_token = cast(dict[str, object], mutators["id_token"])
     id_token_config = cast(dict[str, object], id_token["config"])

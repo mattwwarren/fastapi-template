@@ -49,8 +49,11 @@ data:
           forward_response_headers_to_upstream: []
           retry:
             max_delay: 100ms
-            # Above the policy route's own five-second decision deadline.
-            give_up_after: 6s
+            # Not a deadline: in Oathkeeper v26.2.0 this is the longest pause between
+            # four retries of a 5xx answer. A slow policy call is not cut off; the
+            # policy route bounds itself at five seconds. Raising this only delays
+            # the refusal during an outage (6s makes it take 13s).
+            give_up_after: 500ms
 
     mutators:
       id_token:
