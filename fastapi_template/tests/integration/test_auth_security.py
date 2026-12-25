@@ -1330,6 +1330,17 @@ def _header_identity_middleware_app(
             "organization_id": str(current_user.organization_id) if current_user.organization_id else None,
         }
 
+    @header_app.get("/combined-optional")
+    async def combined_optional_principal(current_user: OptionalUserFromHeaders) -> dict[str, str | None]:
+        handled.append("combined-optional")
+        assert current_user is not None
+        return {
+            "id": str(current_user.id),
+            "subject": current_user.subject,
+            "issuer": current_user.issuer,
+            "organization_id": str(current_user.organization_id) if current_user.organization_id else None,
+        }
+
     @header_app.get("/redoc")
     async def redoc_probe() -> dict[str, str]:
         handled.append("redoc")
@@ -1797,6 +1808,47 @@ async def test_gateway_bearer_and_headers_for_another_subject_are_refused_withou
     assert _refusals(caplog) == [
         {"reason": "identity_mismatch", "auth_source": "trusted_headers", "user_id": str(first_user.id)}
     ]
+
+
+@pytest.mark.parametrize("path", ["/combined", "/combined-optional"])
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_gateway_bearer_and_headers_share_one_resolution(
+    path: str,
+    session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    gateway_probe: _GatewayProbe,
+) -> None:
+    signer, caplog = gateway_probe.signer, gateway_probe.caplog
+    identity = uuid4()
+    organization, user = await tenant_factory(
+        "Gateway Combined Organization",
+        "Gateway Combined User",
+        "gateway-combined@example.com",
+        kratos_identity_id=identity,
+    )
+    app, handled = _header_identity_middleware_app(session_maker, gateway_probe.configuration)
+    token = signer.sign(subject=identity, claims={"email": user.email})
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-User-ID": str(identity),
+        "X-Email": user.email,
+        "X-Selected-Org": str(organization.id),
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        with gateway_probe.count_identity_queries() as counts:
+            response = await http.get(f"{path}?org_id={organization.id}", headers=headers)
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == {
+        "id": str(user.id),
+        "subject": str(identity),
+        "issuer": signer.issuer,
+        "organization_id": str(organization.id),
+    }
+    assert handled == [path.removeprefix("/")]
+    assert counts == {"kratos": 1, "provider": 0, "membership": 1}
+    assert len(_selection_events(caplog)) == 1
 
 
 @pytest.mark.integration
