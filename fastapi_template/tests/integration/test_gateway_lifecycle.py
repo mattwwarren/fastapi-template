@@ -23,6 +23,7 @@ from fastapi_template.core.config import Settings
 from fastapi_template.models.activity_log import ActivityLog
 from fastapi_template.models.gateway_policy import (
     GatewayIntentStatus,
+    GatewayIntentStep,
     GatewayRemoteIntent,
     GatewayService,
     GatewaySubject,
@@ -406,6 +407,35 @@ async def test_a_role_change_before_identity_creation_names_the_carried_step(
     async with operator.maker() as session:
         subject_id = await session.scalar(
             select(col(GatewaySubject.id)).where(col(GatewaySubject.invited_email) == "carried-create@example.com")
+        )
+    [carried] = await _pending_ids(operator, str(subject_id))
+    assert carried in str(refused.value)
+
+
+async def test_a_role_change_before_recovery_delivery_names_the_carried_step(
+    operator: Operator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dispatch = gateway_provisioning.dispatch_intent
+
+    async def role_changes_before_delivery(
+        maker: async_sessionmaker[AsyncSession], selected: Settings, intent_id: UUID
+    ) -> dict[str, str]:
+        async with maker() as session:
+            intent = await session.get(GatewayRemoteIntent, intent_id)
+        assert intent is not None
+        if intent.step == GatewayIntentStep.ISSUE_RECOVERY_CODE:
+            monkeypatch.setattr(gateway_provisioning, "dispatch_intent", dispatch)
+            await operator.run("grant-role", intent.subject_id, "auditor")
+        return await dispatch(maker, selected, intent_id)
+
+    monkeypatch.setattr(gateway_provisioning, "dispatch_intent", role_changes_before_delivery)
+
+    with pytest.raises(GatewayOperationRejectedError) as refused:
+        await operator.run("invite", "carried-delivery@example.com")
+
+    async with operator.maker() as session:
+        subject_id = await session.scalar(
+            select(col(GatewaySubject.id)).where(col(GatewaySubject.invited_email) == "carried-delivery@example.com")
         )
     [carried] = await _pending_ids(operator, str(subject_id))
     assert carried in str(refused.value)

@@ -205,15 +205,10 @@ async def _run_invite(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
                 col(GatewayRemoteIntent.status) != GatewayIntentStatus.SUPERSEDED,
             )
         )
-    if (
-        refreshed_subject is None
-        or refreshed_subject.kratos_identity_id is None
-        or followup is None
-        or followup.id is None
-    ):
+    if refreshed_subject is None or refreshed_subject.kratos_identity_id is None or followup is None:
         msg = f"recovery delivery intent was not created for subject {subject_id}"
         raise GatewayOperationRejected(msg)
-    result = await gateway_provisioning.dispatch_intent(maker, settings, followup.id)
+    result = await _dispatch_all(maker, [followup])
     result.update({"subject_id": str(subject_id), "identity_id": str(refreshed_subject.kratos_identity_id)})
     return result
 
