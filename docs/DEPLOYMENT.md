@@ -291,26 +291,53 @@ can stay; leave the migrations applied.
 **Rolling back drops every gateway denial.** The previous release enforces none
 of the gateway policy: it never reads ``gateway_subject``, ``gateway_deny`` or
 service roles. It admits every identity that can sign in and is linked to an
-application user, so revoked and recovering accounts get back in, as do
+application user, so revoked, restricted and recovering accounts get back in, as do
 identities you chose not to adopt. Removing organization memberships does not
 keep an account out, because a request that selects no organization needs none.
 
-Stop traffic and, before restoring the old gateway, list the subjects with a
-deny or a state other than ``active``:
+Do the keep-out steps below **before** you restore the previous application
+image. ``deactivate`` and the script after it run in the new application
+container, and the previous image has no ``gateway_operator`` command. Stop
+traffic at the gateway or ingress, leave the new application running, and list
+every subject the gateway policy refuses, one row for each refused service:
 
 ```sql
-SELECT s.id AS subject_id, s.kratos_identity_id, s.invited_email, s.state,
-       v.service_id AS denied_service
-  FROM gateway_subject s
-  LEFT JOIN gateway_deny d ON d.subject_id = s.id AND d.denied
-  LEFT JOIN gateway_service v ON v.id = d.service_id
-  WHERE s.state <> 'active' OR d.id IS NOT NULL
-  ORDER BY s.invited_email;
+WITH judged AS (
+  SELECT s.id AS subject_id, s.kratos_identity_id, s.invited_email, s.state,
+         v.service_id,
+         concat_ws(', ',
+           CASE WHEN NOT v.enabled THEN 'service_disabled' END,
+           CASE WHEN s.state <> 'active' THEN 'subject_inactive' END,
+           CASE WHEN s.remote_sync_status <> 'resolved'
+                THEN 'remote_state_unresolved' END,
+           CASE WHEN d.id IS NOT NULL THEN 'explicit_deny' END,
+           CASE WHEN NOT s.roles ? 'member'
+                  OR EXISTS (
+                       SELECT 1 FROM jsonb_array_elements(s.roles) AS r(role)
+                        WHERE jsonb_typeof(r.role) <> 'string'
+                           OR r.role #>> '{}' !~ '^[a-z][a-z0-9-]{0,62}$')
+                  OR (SELECT count(*) > count(DISTINCT r.role)
+                        FROM jsonb_array_elements(s.roles) AS r(role))
+                THEN 'invalid_policy' END,
+           CASE WHEN NOT s.roles ? v.required_role THEN 'role_required' END
+         ) AS refusals
+    FROM gateway_subject s
+    LEFT JOIN gateway_service v ON true
+    LEFT JOIN gateway_deny d
+      ON d.subject_id = s.id AND d.service_id = v.id AND d.denied
+)
+SELECT * FROM judged WHERE refusals <> '' ORDER BY invited_email, service_id;
 ```
 
-Decide for each one, and for each identity you did not adopt, whether it must
-stay out. A deny covers one service, but the old release can only refuse the
-whole account. For each account that must stay out:
+The query cannot show ``identity_unverified`` or ``password_not_enrolled``,
+which the policy reads from Kratos. Check the remaining identities for them on
+the private admin API.
+
+Every account found this way needs the same decision as a revoked one, as does
+each identity you did not adopt: must it stay out? That includes an ``active``
+account refused only by ``restrict``, ``remove-role`` or a disabled service. A
+refusal covers one service, but the old release can only refuse the whole
+account. For each account that must stay out:
 
 1. If the subject is ``active`` or ``disabled``, run
    ``deactivate <subject-uuid>``. After ``recover``, which leaves the Kratos
