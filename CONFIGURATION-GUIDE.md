@@ -70,8 +70,21 @@ JWT_ALGORITHM=RS256
 
 `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` are required when a provider is
 enabled. `JWT_PUBLIC_KEY` is optional; without it, the app uses remote
-validation, which adds network calls. Follow your provider's guidance for the
-correct URL, issuer and signing algorithm.
+validation, which adds network calls. Set `JWT_ALGORITHM` to the provider's
+signing algorithm. Cognito validation through JWKS accepts only RS256.
+
+Set `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` in these shapes. The issuer
+must match the token's `iss` claim exactly, including any trailing slash.
+
+- **Ory** (`AUTH_PROVIDER_TYPE=ory`): URL `https://your-ory-instance.com`,
+  issuer `https://your-ory-instance.com/`
+- **Auth0** (`auth0`): URL `https://your-tenant.auth0.com`, issuer
+  `https://your-tenant.auth0.com/`
+- **Keycloak** (`keycloak`): URL and issuer
+  `https://keycloak.example.com/realms/your-realm`
+- **AWS Cognito** (`cognito`): URL and issuer
+  `https://cognito-idp.{region}.amazonaws.com/{user_pool_id}`. Without
+  `JWT_PUBLIC_KEY`, keys come from `{AUTH_PROVIDER_URL}/.well-known/jwks.json`.
 
 <!-- COPIER:PROFILE-ORY-BEGIN -->
 ### Oathkeeper gateway trust
@@ -490,6 +503,8 @@ contracts.
 
 Existing installations must change `DATABASE_URL` and the image to one built
 from this version in the same rollout. Never change the URL ahead of the image.
+Rolling back to an earlier image also means restoring the previous
+`DATABASE_URL` value.
 Copier keeps existing `.env` files, so edit a preserved `.env` directly.
 
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
