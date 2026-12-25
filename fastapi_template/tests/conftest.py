@@ -1477,9 +1477,10 @@ async def gateway_operator_sessions(
     engines = []
     makers: list[async_sessionmaker[AsyncSession]] = []
     with psycopg.connect(admin_dsn, autocommit=True) as connection:
+        # Every xdist worker creates this cluster-wide role, so the loser of the race must pass.
         connection.execute(
-            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'gateway_policy_operators') "
-            "THEN CREATE ROLE gateway_policy_operators NOLOGIN; END IF; END $$"
+            "DO $$ BEGIN CREATE ROLE gateway_policy_operators NOLOGIN; "
+            "EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
         )
         for index, (login, password) in enumerate(zip(logins, passwords, strict=True)):
             connection.execute(
