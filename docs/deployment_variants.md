@@ -389,7 +389,9 @@ Choose deployment variant based on:
 
 ```bash
 # .env for multi-tenant SaaS
-DEPLOYMENT_MODE=multi_tenant
+# DEPLOYMENT_MODE is not a shipped setting: add it to Settings first
+# (see "4. Deployment Configuration"), then uncomment.
+# DEPLOYMENT_MODE=multi_tenant
 ENFORCE_TENANT_ISOLATION=true
 DATABASE_URL=postgresql+psycopg://shared-db.example.com:5432/saas
 STORAGE_PROVIDER=aws_s3
@@ -399,8 +401,10 @@ STORAGE_PROVIDER=aws_s3
 
 ```bash
 # .env for customer-specific deployment
-DEPLOYMENT_MODE=single_tenant
-DEFAULT_ORGANIZATION_ID=550e8400-e29b-41d4-a716-446655440000
+# DEPLOYMENT_MODE is not a shipped setting, and neither is DEFAULT_ORGANIZATION_ID:
+# add both to Settings first (see "4. Deployment Configuration"), then uncomment.
+# DEPLOYMENT_MODE=single_tenant
+# DEFAULT_ORGANIZATION_ID=550e8400-e29b-41d4-a716-446655440000
 DATABASE_URL=postgresql+psycopg://customer-db.example.com:5432/customer
 STORAGE_PROVIDER=azure
 STORAGE_AZURE_CONTAINER=customer-bucket

@@ -853,6 +853,14 @@ def _assert_shared_workspace_guides(destination: Path, profile: str) -> None:
         assert bool(found) is integration, f"{profile}: {name}: {pattern}"
     variants = (destination / "docs/deployment_variants.md").read_text(encoding="utf-8")
     assert ("shared workspace" in variants.lower()) is not integration, f"{profile}: docs/deployment_variants.md"
+    env_examples = [block for block in re.findall(r"(?ms)^```bash\n(.*?)^```", variants) if "# .env" in block]
+    assert env_examples or not integration, f"{profile}: docs/deployment_variants.md: .env examples"
+    for block in env_examples:
+        for name in ("DEPLOYMENT_MODE", "DEFAULT_ORGANIZATION_ID"):
+            active = re.search(rf"(?m)^\s*(?:export\s+)?{name}\s*=", block)
+            assert not active, f"{profile}: docs/deployment_variants.md: .env example sets {name}"
+            if name in block:
+                assert "not a shipped setting" in block, f"{profile}: docs/deployment_variants.md: {name}"
 
 
 def test_source_rst_markers_do_not_swallow_content() -> None:
