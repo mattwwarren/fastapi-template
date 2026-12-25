@@ -33,6 +33,7 @@ from fastapi_template.services.gateway_policy import check_service_access
 from fastapi_template.services.gateway_provisioning import (
     GatewayIntentBusyError,
     GatewayOperationRejectedError,
+    OperatorIdentityRejectedError,
 )
 from fastapi_template.services.kratos_admin import KratosAuthorityUnavailableError, KratosIdentityEvidence
 from fastapi_template.tests.conftest import (
@@ -1096,3 +1097,31 @@ async def test_a_reactivation_during_deactivation_reports_the_corrections(
     assert result["status"] == "uncertain"
     assert intents[result["corrective_intent_ids"]].intended_remote_state == "active"
     assert intents[result["not_run_intent_ids"]].step == "revoke_sessions"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("adopt", "IDENTITY"),
+        ("map-user", "SUBJECT"),
+        ("activate", "SUBJECT"),
+        ("reactivate", "SUBJECT"),
+        ("cancel", "SUBJECT", "--delete-orphan", "IDENTITY"),
+    ],
+    ids=lambda argv: str(argv[0]),
+)
+async def test_an_unauthorized_login_never_reaches_kratos(
+    operator: Operator,
+    gateway_operator_sessions: GatewayOperatorSessions,
+    gateway_policy_factory: GatewayPolicyFactory,
+    argv: tuple[str, ...],
+) -> None:
+    seed = await gateway_policy_factory()
+    operator.transport.add_identity(seed.identity_id, seed.email, "active", email_verified=True)
+    names = {"SUBJECT": str(seed.subject_id), "IDENTITY": str(seed.identity_id)}
+    operator.maker = gateway_operator_sessions.unauthorized
+
+    with pytest.raises(OperatorIdentityRejectedError):
+        await operator.run(*(names.get(value, value) for value in argv))
+
+    assert operator.transport.requests == []

@@ -317,3 +317,23 @@ async def test_operator_login_requires_scram_authentication_evidence(method: str
     else:
         with pytest.raises(gateway_provisioning.OperatorIdentityRejectedError):
             await gateway_provisioning.resolve_operator_id(session)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "replication", "bypass_rls"),
+    [("0f" * 16, True, False), ("0f" * 16, False, True), ("0" * 32, False, False)],
+    ids=["replication", "bypassrls", "nil-uuid"],
+)
+@pytest.mark.asyncio
+async def test_operator_login_rejects_privileged_and_nil_identities(
+    suffix: str, replication: bool, bypass_rls: bool
+) -> None:
+    login = f"gateway_op_{suffix}"
+    session = MagicMock(spec=AsyncSession)
+    # login, current user, evidence, can login, five privilege flags, direct member
+    session.execute.return_value.one_or_none = MagicMock(
+        return_value=(login, login, f"scram-sha-256:{login}", True, False, False, False, replication, bypass_rls, True)
+    )
+
+    with pytest.raises(gateway_provisioning.OperatorIdentityRejectedError):
+        await gateway_provisioning.resolve_operator_id(session)
