@@ -259,9 +259,12 @@ Then, in one maintenance window with traffic stopped:
 
 7. Set ``KRATOS_ADMIN_URL``, ``GATEWAY_POLICY_TOKEN`` and
    ``OATHKEEPER_AUDIENCE=api`` on the application and deploy the new image.
-8. Put the same token in place of ``__GATEWAY_POLICY_TOKEN__`` in the
-   ``oathkeeper-config`` ConfigMap, from your secret manager, before applying
-   it. Never commit the substituted file.
+8. Render Oathkeeper's ``config.yaml`` with the same token in place of
+   ``__GATEWAY_POLICY_TOKEN__``, taking the token from your secret manager. Put
+   the rendered file in a Kubernetes Secret, or a secret-manager mount, and
+   point Oathkeeper's ``--config`` at that mount. The ``oathkeeper-config``
+   ConfigMap keeps only the placeholder: never write the token into it, and
+   never commit the rendered file.
 9. Apply the new Oathkeeper configuration and access rules together.
 10. Confirm that an adopted account is admitted, that an account without a
     subject gets 403, and that ``/_admin`` is refused at the gateway. Then
