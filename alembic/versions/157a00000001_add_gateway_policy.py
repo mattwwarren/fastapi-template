@@ -2,7 +2,7 @@
 
 Revision ID: 157a00000001
 Revises: 156a00000002
-Create Date: 2026-12-24 23:08:17.055552
+Create Date: 2026-12-25 10:02:23.297667
 
 """
 import sqlalchemy as sa
@@ -50,9 +50,11 @@ def upgrade() -> None:
     sa.Column('invitation_generation', sa.Integer(), nullable=False),
     sa.CheckConstraint("jsonb_typeof(roles) = 'array'", name='ck_gateway_subject_roles_array'),
     sa.CheckConstraint("remote_sync_status IN ('resolved', 'pending', 'uncertain', 'failed')", name='ck_gateway_subject_sync_status'),
+    sa.CheckConstraint("state = 'pending' OR kratos_identity_id IS NOT NULL", name='ck_gateway_subject_bound'),
     sa.CheckConstraint("state IN ('pending', 'active', 'disabled')", name='ck_gateway_subject_state'),
     sa.CheckConstraint('invitation_generation > 0', name='ck_gateway_subject_generation_positive'),
     sa.CheckConstraint('revision > 0', name='ck_gateway_subject_revision_positive'),
+    sa.CheckConstraint('roles @> \'["member"]\'::jsonb', name='ck_gateway_subject_roles_member'),
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index(op.f('ix_gateway_subject_created_at'), 'gateway_subject', ['created_at'], unique=False)
@@ -85,6 +87,7 @@ def upgrade() -> None:
     sa.Column('intended_remote_state', sa.String(length=32), nullable=False),
     sa.Column('identity_binding', sa.UUID(), nullable=True),
     sa.Column('invitation_generation', sa.Integer(), nullable=False),
+    sa.Column('invitation_expires_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('initiated_by', sa.String(length=41), nullable=False),
     sa.Column('status', sa.String(length=16), server_default='pending', nullable=False),
     sa.Column('attempt_number', sa.Integer(), nullable=False),

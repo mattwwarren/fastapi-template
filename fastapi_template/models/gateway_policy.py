@@ -9,8 +9,12 @@ from typing import ClassVar
 from uuid import UUID
 
 import sqlalchemy as sa
+from sqlalchemy import event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import Mapper
+from sqlalchemy.orm.attributes import get_history
 from sqlmodel import Field
 
 from fastapi_template.models.base import TimestampedTable
@@ -117,6 +121,9 @@ class GatewaySubject(TimestampedTable, table=True):
         sa.CheckConstraint("revision > 0", name="ck_gateway_subject_revision_positive"),
         sa.CheckConstraint("invitation_generation > 0", name="ck_gateway_subject_generation_positive"),
         sa.CheckConstraint("jsonb_typeof(roles) = 'array'", name="ck_gateway_subject_roles_array"),
+        sa.CheckConstraint(f"roles @> '[\"{DEFAULT_GATEWAY_ROLE}\"]'::jsonb", name="ck_gateway_subject_roles_member"),
+        # Only an invitation that is still being created may lack an identity.
+        sa.CheckConstraint("state = 'pending' OR kratos_identity_id IS NOT NULL", name="ck_gateway_subject_bound"),
     )
 
     pii: ClassVar[bool] = True
@@ -193,6 +200,8 @@ class GatewayRemoteIntent(TimestampedTable, table=True):
     intended_remote_state: str = Field(sa_type=sa.String(length=32), nullable=False)
     identity_binding: UUID | None = Field(default=None, sa_type=PGUUID(as_uuid=True), nullable=True)
     invitation_generation: int = Field(nullable=False, ge=1)
+    # Set only for work on a pending invitation, whose window bounds it.
+    invitation_expires_at: datetime | None = Field(default=None, sa_type=sa.DateTime(timezone=True), nullable=True)
     initiated_by: str = Field(sa_type=sa.String(length=41), nullable=False)
     status: GatewayIntentStatus = Field(
         default=GatewayIntentStatus.PENDING,
@@ -228,3 +237,39 @@ class GatewayRemoteIntent(TimestampedTable, table=True):
         sa.CheckConstraint("attempt_number >= 0", name="ck_gateway_remote_intent_attempt_nonnegative"),
         sa.CheckConstraint("expected_subject_revision > 0", name="ck_gateway_remote_intent_revision_positive"),
     )
+
+
+# Completed, failed and superseded work is final. An answer that arrives for it is
+# audited, never allowed to reopen it.
+INTENT_TRANSITIONS: dict[str, frozenset[str]] = {
+    GatewayIntentStatus.PENDING: frozenset({GatewayIntentStatus.IN_FLIGHT, GatewayIntentStatus.SUPERSEDED}),
+    GatewayIntentStatus.IN_FLIGHT: frozenset(
+        {
+            GatewayIntentStatus.PENDING,
+            GatewayIntentStatus.UNCERTAIN,
+            GatewayIntentStatus.COMPLETED,
+            GatewayIntentStatus.FAILED,
+            GatewayIntentStatus.SUPERSEDED,
+        }
+    ),
+    GatewayIntentStatus.UNCERTAIN: frozenset(
+        {
+            GatewayIntentStatus.PENDING,
+            GatewayIntentStatus.COMPLETED,
+            GatewayIntentStatus.FAILED,
+            GatewayIntentStatus.SUPERSEDED,
+        }
+    ),
+}
+
+
+@event.listens_for(GatewayRemoteIntent, "before_update")
+def _require_valid_transition(
+    _mapper: Mapper[GatewayRemoteIntent], _connection: Connection, target: GatewayRemoteIntent
+) -> None:
+    history = get_history(target, "status")
+    for old in history.deleted or ():
+        for new in history.added or ():
+            if new != old and new not in INTENT_TRANSITIONS.get(old, frozenset()):
+                msg = f"gateway intent cannot move from {old} to {new}"
+                raise ValueError(msg)

@@ -86,7 +86,8 @@ class AuditEvent:
     attempt_number: int | None = None
     expected_revision: int | None = None
     intended_state: str | None = None
-    identity_id: UUID | None = None
+    # Keyed hash of an external identity that no row will name after this operation.
+    identity_reference: str | None = None
     # What changed: roles, required roles, user IDs. Never an email address.
     changes: Mapping[str, object] = field(default_factory=dict)
 
@@ -215,8 +216,8 @@ def _audit(session: AsyncSession, event: AuditEvent) -> None:
         details["intent_id"] = str(event.record_id)
     if event.subject_id is not None:
         details["subject_id"] = str(event.subject_id)
-    if event.identity_id is not None:
-        details["identity_id"] = str(event.identity_id)
+    if event.identity_reference is not None:
+        details["identity_reference"] = event.identity_reference
     if event.service_id is not None:
         details["service_id"] = event.service_id
     if event.attempt_id is not None:
@@ -274,6 +275,15 @@ def _record_id(record: GatewaySubject | GatewayService | GatewayDeny | GatewayRe
     return record.id
 
 
+def _log_unresolved(intent_id: UUID, reason: str) -> None:
+    LOGGER.warning("gateway_remote_intent_unresolved", extra={"reason": reason, "intent_id": str(intent_id)})
+
+
+def _log_completed(intent_id: UUID, step: str) -> None:
+    """Call only after the completion has committed."""
+    LOGGER.info("gateway_operator_operation_completed", extra={"intent_id": str(intent_id), "operation": step})
+
+
 def _log_superseded(intent_id: UUID, reason: str) -> None:
     LOGGER.warning("gateway_remote_intent_superseded", extra={"reason": reason, "intent_id": str(intent_id)})
 
@@ -306,6 +316,8 @@ async def _supersede_pending_intents(session: AsyncSession, subject: GatewaySubj
                 operation=intent.operation,
                 phase="superseded",
                 outcome="subject_revision_changed",
+                attempt_id=intent.attempt_id,
+                attempt_number=intent.attempt_number,
                 expected_revision=intent.expected_subject_revision,
                 intended_state=intent.intended_remote_state,
             ),
@@ -376,6 +388,7 @@ async def _new_intent(
         intended_remote_state=spec.intended_remote_state,
         identity_binding=spec.identity_binding,
         invitation_generation=subject.invitation_generation,
+        invitation_expires_at=subject.invitation_expires_at if subject.state == GatewaySubjectState.PENDING else None,
         initiated_by=spec.initiated_by if spec.initiated_by is not None else spec.operator_id,
     )
     session.add(intent)
@@ -706,7 +719,6 @@ async def adopt_identity(
             operation="adopt",
             phase="mutation",
             outcome="active",
-            identity_id=evidence.identity_id,
             changes={"roles": subject.roles},
         ),
     )
@@ -736,6 +748,8 @@ async def authorize_orphan_deletion(
     session: AsyncSession,
     subject_id: UUID,
     evidence: KratosIdentityEvidence,
+    *,
+    reference_key: str | None,
 ) -> None:
     """Allow deleting only the never-enrolled leftover of this failed invitation."""
     operator_id = await resolve_operator_id(session)
@@ -763,7 +777,7 @@ async def authorize_orphan_deletion(
             operation="delete_orphan_identity",
             phase="requested",
             outcome="pending",
-            identity_id=evidence.identity_id,
+            identity_reference=_keyed_reference(reference_key, str(evidence.identity_id)),
         ),
     )
 
@@ -776,10 +790,10 @@ def require_reference_key(reference_key: str | None) -> str:
     return reference_key
 
 
-def _invitation_reference(reference_key: str | None, email: str) -> str:
-    """Keyed hash that lets a holder of the key match an address to a cancellation."""
+def _keyed_reference(reference_key: str | None, value: str) -> str:
+    """Keyed hash that lets a holder of the key match an address or identity to an audit row."""
     reference_key = require_reference_key(reference_key)
-    return hmac.new(reference_key.encode(), email.strip().casefold().encode(), hashlib.sha256).hexdigest()
+    return hmac.new(reference_key.encode(), value.strip().casefold().encode(), hashlib.sha256).hexdigest()
 
 
 async def cancel_invitation(
@@ -808,11 +822,13 @@ async def cancel_invitation(
             operation="cancel",
             phase="mutation",
             outcome="cancelled",
-            identity_id=deleted_identity_id,
+            identity_reference=None
+            if deleted_identity_id is None
+            else _keyed_reference(reference_key, str(deleted_identity_id)),
             changes={
                 "removed_roles": subject.roles,
                 "denied_services": list(denied_services),
-                "invitation_reference": _invitation_reference(reference_key, subject.invited_email),
+                "invitation_reference": _keyed_reference(reference_key, subject.invited_email),
             },
         ),
     )
@@ -1210,7 +1226,7 @@ async def bind_user(
     if user is None:
         collision = await session.scalar(
             select(col(User.id))
-            .where(func.lower(col(User.email)) == subject.invited_email.casefold())
+            .where(func.lower(col(User.email)) == func.lower(subject.invited_email))
             .with_for_update()
         )
         if collision is not None:
@@ -1285,20 +1301,30 @@ async def dispatch_intent(
     intent_id: UUID,
 ) -> dict[str, str]:
     """Claim a current intent, call one bounded remote step, and audit completion."""
+    intent, subject = await _read_intent_and_subject(session_maker, intent_id)
+    # A retry of an obsolete attempt must still find out what that attempt did.
+    if (
+        intent.step in {GatewayIntentStep.SET_IDENTITY_STATE, GatewayIntentStep.REVOKE_SESSIONS}
+        and _needs_reconciliation(intent)
+        and (subject.revision != intent.expected_subject_revision or subject.state != intent.expected_local_state)
+    ):
+        return await reconcile_intent(session_maker, configuration, intent_id)
     claim = await _claim_remote_intent(session_maker, intent_id)
     if isinstance(claim, dict):
         return claim
     try:
         result = await _perform_remote_step(configuration, claim)
     except Exception as error:
+        _log_unresolved(claim.intent_id, "remote_error")
         await _record_remote_failure(session_maker, claim)
-        LOGGER.warning(
-            "gateway_remote_intent_unresolved",
-            extra={"reason": "remote_error", "intent_id": str(claim.intent_id)},
-        )
         msg = f"remote step {claim.step} failed for subject {claim.subject_id}; {_failed_step_advice(claim)}"
         raise GatewayOperationRejected(msg) from error
-    return await _record_remote_success(session_maker, claim, result)
+    try:
+        return await _record_remote_success(session_maker, claim, result)
+    except Exception:
+        # The committed claim stays behind for reconciliation.
+        _log_unresolved(claim.intent_id, "completion_not_recorded")
+        raise
 
 
 async def _require_prerequisites(session: AsyncSession, intent: GatewayRemoteIntent) -> None:
@@ -1334,6 +1360,19 @@ async def _require_prerequisites(session: AsyncSession, intent: GatewayRemoteInt
     ):
         msg = "identity state update must complete before session revocation"
         raise GatewayOperationRejected(msg)
+
+
+def _policy_matches(intent: GatewayRemoteIntent, subject: GatewaySubject) -> bool:
+    """Whether the policy an intent was recorded for is still the current one."""
+    pending = subject.state == GatewaySubjectState.PENDING
+    return (
+        subject.revision == intent.expected_subject_revision
+        and subject.state == intent.expected_local_state
+        and subject.invitation_generation == intent.invitation_generation
+        and subject.kratos_identity_id == intent.identity_binding
+        and intent.invitation_expires_at == (subject.invitation_expires_at if pending else None)
+        and (not pending or subject.invitation_expires_at > datetime.now(UTC))
+    )
 
 
 async def _claim_remote_intent(
@@ -1378,21 +1417,12 @@ async def _claim_remote_intent(
                     intended_state=intent.intended_remote_state,
                 ),
             )
-            LOGGER.warning(
-                "gateway_remote_intent_unresolved",
-                extra={"reason": "claim_expired_requires_reconcile", "intent_id": str(intent_id)},
-            )
+            _log_unresolved(intent_id, "claim_expired_requires_reconcile")
             return {"status": GatewayIntentStatus.UNCERTAIN, "intent_id": str(intent_id)}
         if intent.status == GatewayIntentStatus.UNCERTAIN:
             msg = "uncertain remote attempt requires reconciliation"
             raise GatewayOperationRejected(msg)
-        if (
-            subject.revision != intent.expected_subject_revision
-            or subject.state != intent.expected_local_state
-            or subject.invitation_generation != intent.invitation_generation
-            or subject.kratos_identity_id != intent.identity_binding
-            or (subject.state == GatewaySubjectState.PENDING and subject.invitation_expires_at <= now)
-        ):
+        if not _policy_matches(intent, subject):
             intent.status = GatewayIntentStatus.SUPERSEDED
             intent.safe_outcome = "current_policy_mismatch"
             _audit(
@@ -1407,6 +1437,8 @@ async def _claim_remote_intent(
                     operation=intent.operation,
                     phase="superseded",
                     outcome="current_policy_mismatch",
+                    attempt_id=intent.attempt_id,
+                    attempt_number=intent.attempt_number,
                     expected_revision=intent.expected_subject_revision,
                     intended_state=intent.intended_remote_state,
                 ),
@@ -1502,7 +1534,27 @@ async def _record_remote_failure(session_maker: async_sessionmaker[AsyncSession]
         if locked is None:
             return
         intent, subject = locked
-        if intent.attempt_id == attempt.attempt_id:
+        open_statuses = {GatewayIntentStatus.IN_FLIGHT, GatewayIntentStatus.UNCERTAIN}
+        if intent.attempt_id != attempt.attempt_id or intent.status not in open_statuses:
+            _audit(
+                session,
+                AuditEvent(
+                    action=ActivityAction.UPDATE,
+                    resource_type="gateway_remote_intent",
+                    record_id=attempt.intent_id,
+                    subject_id=intent.subject_id,
+                    operator_id=actor,
+                    initiated_by=attempt.initiated_by,
+                    operation=intent.operation,
+                    phase="late_result",
+                    outcome="late_remote_error",
+                    attempt_id=attempt.attempt_id,
+                    attempt_number=attempt.attempt_number,
+                    expected_revision=intent.expected_subject_revision,
+                    intended_state=intent.intended_remote_state,
+                ),
+            )
+        else:
             intent.status = GatewayIntentStatus.UNCERTAIN
             intent.safe_outcome = "remote_error"
             subject.remote_sync_status = GatewaySyncStatus.UNCERTAIN
@@ -1526,8 +1578,21 @@ async def _record_remote_failure(session_maker: async_sessionmaker[AsyncSession]
             )
 
 
+async def _stale_state_attempts(session: AsyncSession, subject: GatewaySubject) -> list[UUID]:
+    """Identity state changes of an older revision that Kratos may still apply."""
+    attempts = await session.scalars(
+        select(col(GatewayRemoteIntent.id)).where(
+            col(GatewayRemoteIntent.subject_id) == subject.id,
+            col(GatewayRemoteIntent.expected_subject_revision) != subject.revision,
+            col(GatewayRemoteIntent.step) == GatewayIntentStep.SET_IDENTITY_STATE,
+            col(GatewayRemoteIntent.status).in_([GatewayIntentStatus.IN_FLIGHT, GatewayIntentStatus.UNCERTAIN]),
+        )
+    )
+    return [item for item in attempts if item is not None]
+
+
 async def _has_unresolved_work(session: AsyncSession, subject: GatewaySubject) -> bool:
-    """Whether the current revision still has remote work to finish."""
+    """Whether admission must stay closed for remote work that has not finished."""
     unresolved = await session.scalar(
         select(col(GatewayRemoteIntent.id))
         .where(
@@ -1537,7 +1602,7 @@ async def _has_unresolved_work(session: AsyncSession, subject: GatewaySubject) -
         )
         .limit(1)
     )
-    return unresolved is not None
+    return unresolved is not None or bool(await _stale_state_attempts(session, subject))
 
 
 async def _record_late_result(
@@ -1552,6 +1617,7 @@ async def _record_late_result(
     if late.current_claim:
         intent.status = GatewayIntentStatus.SUPERSEDED
         intent.safe_outcome = "late_remote_result"
+        _log_superseded(attempt.intent_id, "late_remote_result")
     if await _has_unresolved_work(session, subject):
         subject.remote_sync_status = GatewaySyncStatus.PENDING
     elif late.current_claim:
@@ -1568,8 +1634,6 @@ async def _record_late_result(
             operation=intent.operation,
             phase="late_result",
             outcome="late_remote_result",
-            # An identity Kratos created for a superseded invitation is bound nowhere else.
-            identity_id=late.created_identity,
             attempt_id=attempt.attempt_id,
             attempt_number=attempt.attempt_number,
             expected_revision=intent.expected_subject_revision,
@@ -1577,16 +1641,16 @@ async def _record_late_result(
         ),
     )
     outcome = {"status": GatewayIntentStatus.UNCERTAIN, "intent_id": str(attempt.intent_id)}
+    if late.created_identity is not None:
+        # Bound nowhere else: the operator needs it to clean up.
+        outcome["identity_id"] = str(late.created_identity)
     if attempt.step == GatewayIntentStep.SET_IDENTITY_STATE:
         corrections = await _correct_divergence(
             session, subject, _stale_spec(intent, actor), attempt.intended_remote_state
         )
         if corrections:
             outcome["corrective_intent_ids"] = ",".join(str(item.id) for item in corrections)
-    LOGGER.warning(
-        "gateway_remote_intent_unresolved",
-        extra={"reason": "late_remote_result", "intent_id": str(attempt.intent_id)},
-    )
+    _log_unresolved(attempt.intent_id, "late_remote_result")
     return outcome
 
 
@@ -1606,14 +1670,7 @@ async def _record_remote_success(
             _record_code_bound(intent)
         created_identity = UUID(result["identity_id"]) if attempt.step == GatewayIntentStep.CREATE_IDENTITY else None
         current_claim = intent.attempt_id == attempt.attempt_id and intent.status == GatewayIntentStatus.IN_FLIGHT
-        current_policy = (
-            subject.revision == intent.expected_subject_revision
-            and subject.state == intent.expected_local_state
-            and subject.invitation_generation == intent.invitation_generation
-            and subject.kratos_identity_id == intent.identity_binding
-            and (subject.state != GatewaySubjectState.PENDING or subject.invitation_expires_at > datetime.now(UTC))
-        )
-        if not current_claim or not current_policy:
+        if not current_claim or not _policy_matches(intent, subject):
             return await _record_late_result(
                 session,
                 (intent, subject),
@@ -1624,12 +1681,13 @@ async def _record_remote_success(
         intent.status = GatewayIntentStatus.COMPLETED
         intent.safe_outcome = "completed"
         intent.claim_expires_at = None
+        followup: dict[str, str] = {}
         if created_identity is not None:
             if subject.kratos_identity_id is not None and subject.kratos_identity_id != created_identity:
                 msg_0 = "identity binding conflict requires reconciliation"
                 raise GatewayOperationRejected(msg_0)
             subject.kratos_identity_id = created_identity
-            await _new_intent(
+            queued = await _new_intent(
                 session,
                 subject,
                 RemoteIntentSpec(
@@ -1641,8 +1699,11 @@ async def _record_remote_success(
                     initiated_by=attempt.initiated_by,
                 ),
             )
+            followup["queued_intent_id"] = str(_record_id(queued))
         if not await _has_unresolved_work(session, subject):
             subject.remote_sync_status = GatewaySyncStatus.RESOLVED
+        elif blocking := await _stale_state_attempts(session, subject):
+            followup["blocking_intent_ids"] = ",".join(str(item) for item in blocking)
         _audit(
             session,
             AuditEvent(
@@ -1655,18 +1716,14 @@ async def _record_remote_success(
                 operation=intent.operation,
                 phase="completion",
                 outcome="completed",
-                identity_id=created_identity,
                 attempt_id=attempt.attempt_id,
                 attempt_number=attempt.attempt_number,
                 expected_revision=intent.expected_subject_revision,
                 intended_state=intent.intended_remote_state,
             ),
         )
-    LOGGER.info(
-        "gateway_operator_operation_completed",
-        extra={"intent_id": str(attempt.intent_id), "operation": attempt.step},
-    )
-    return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(attempt.intent_id), **result}
+    _log_completed(attempt.intent_id, attempt.step)
+    return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(attempt.intent_id), **result, **followup}
 
 
 def _stale_spec(intent: GatewayRemoteIntent, operator_id: str) -> RemoteIntentSpec:
@@ -1730,6 +1787,8 @@ async def _supersede_reconciled(
             operation=intent.operation,
             phase="superseded",
             outcome="current_policy_mismatch",
+            attempt_id=intent.attempt_id,
+            attempt_number=intent.attempt_number,
             expected_revision=intent.expected_subject_revision,
             intended_state=intent.intended_remote_state,
         ),
@@ -1748,29 +1807,14 @@ async def _supersede_reconciled(
     return outcome
 
 
-async def reconcile_intent(
+async def _apply_reconciliation(
     session_maker: async_sessionmaker[AsyncSession],
-    configuration: Settings,
     intent_id: UUID,
-) -> dict[str, str]:
-    """Resolve a remote state attempt from fresh Kratos evidence before retry."""
-    intent, subject = await _read_intent_and_subject(session_maker, intent_id)
-    if intent.status == GatewayIntentStatus.COMPLETED:
-        return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(intent_id)}
-    if not _needs_reconciliation(intent):
-        msg = "only an uncertain or abandoned remote attempt can be reconciled"
-        raise GatewayOperationRejected(msg)
-    if (
-        intent.step in {GatewayIntentStep.CREATE_IDENTITY, GatewayIntentStep.ISSUE_RECOVERY_CODE}
-        or intent.identity_binding is None
-    ):
-        msg = "this uncertain step needs manual Kratos evidence and cannot be replayed"
-        raise GatewayOperationRejected(msg)
-    expected_email = _bound_email(intent.intended_remote_state, subject.invited_email)
-    evidence = await kratos_admin.get_identity_evidence(configuration, intent.identity_binding, expected_email)
-    state_matches = (intent.intended_remote_state == GatewayRemoteState.ACTIVE and evidence.active) or (
-        intent.intended_remote_state == GatewayRemoteState.INACTIVE and not evidence.active
-    )
+    *,
+    observed_active: bool,
+    state_matches: bool,
+) -> dict[str, str] | None:
+    """Commit what fresh evidence says about an attempt; None means retry it now."""
     async with session_maker() as session, session.begin():
         operator_id = await resolve_operator_id(session)
         current_pair = await _locked_intent_and_subject(session, intent_id)
@@ -1786,7 +1830,7 @@ async def reconcile_intent(
             or current_subject.state != current.expected_local_state
         ):
             return await _supersede_reconciled(
-                session, (current, current_subject), operator_id, observed_active=evidence.active
+                session, (current, current_subject), operator_id, observed_active=observed_active
             )
         if state_matches:
             current.status = GatewayIntentStatus.COMPLETED
@@ -1834,4 +1878,61 @@ async def reconcile_intent(
                 intended_state=current.intended_remote_state,
             ),
         )
-    return await dispatch_intent(session_maker, configuration, intent_id)
+    return None
+
+
+async def reconcile_intent(
+    session_maker: async_sessionmaker[AsyncSession],
+    configuration: Settings,
+    intent_id: UUID,
+) -> dict[str, str]:
+    """Resolve a remote state attempt from fresh Kratos evidence before retry."""
+    intent, subject = await _read_intent_and_subject(session_maker, intent_id)
+    if intent.status == GatewayIntentStatus.COMPLETED:
+        return {"status": GatewayIntentStatus.COMPLETED, "intent_id": str(intent_id)}
+    if not _needs_reconciliation(intent):
+        msg = "only an uncertain or abandoned remote attempt can be reconciled"
+        raise GatewayOperationRejected(msg)
+    if (
+        intent.step in {GatewayIntentStep.CREATE_IDENTITY, GatewayIntentStep.ISSUE_RECOVERY_CODE}
+        or intent.identity_binding is None
+    ):
+        _log_unresolved(intent_id, "manual_evidence_required")
+        msg = "this uncertain step needs manual Kratos evidence and cannot be replayed"
+        raise GatewayOperationRejected(msg)
+    expected_email = _bound_email(intent.intended_remote_state, subject.invited_email)
+    try:
+        evidence = await kratos_admin.get_identity_evidence(configuration, intent.identity_binding, expected_email)
+    except Exception:
+        _log_unresolved(intent_id, "reconcile_evidence_unavailable")
+        raise
+    state_matches = (intent.intended_remote_state == GatewayRemoteState.ACTIVE and evidence.active) or (
+        intent.intended_remote_state == GatewayRemoteState.INACTIVE and not evidence.active
+    )
+    outcome = await _apply_reconciliation(
+        session_maker, intent_id, observed_active=evidence.active, state_matches=state_matches
+    )
+    if outcome is None:
+        return await dispatch_intent(session_maker, configuration, intent_id)
+    _log_completed(intent_id, "reconcile")
+    return outcome
+
+
+async def outstanding_work(session_maker: async_sessionmaker[AsyncSession]) -> dict[str, str]:
+    """Every unfinished intent, keyed by its ID, with what an operator needs to act on it."""
+    async with session_maker() as session, session.begin():
+        await resolve_operator_id(session)
+        rows = await session.execute(
+            select(GatewayRemoteIntent, col(GatewaySubject.revision))
+            .join(GatewaySubject, col(GatewaySubject.id) == col(GatewayRemoteIntent.subject_id))
+            .where(col(GatewayRemoteIntent.status).in_([*UNRESOLVED_STATUSES, GatewayIntentStatus.FAILED]))
+            .order_by(col(GatewayRemoteIntent.created_at))
+        )
+        return {
+            str(intent.id): (
+                f"subject={intent.subject_id} operation={intent.operation} step={intent.step} "
+                f"status={intent.status} revision={intent.expected_subject_revision} "
+                f"current_revision={revision} initiated_by={intent.initiated_by}"
+            )
+            for intent, revision in rows.tuples()
+        }

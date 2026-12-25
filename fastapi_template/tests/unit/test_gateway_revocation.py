@@ -175,3 +175,21 @@ async def test_close_drains_every_checker() -> None:
 
     assert all(task.done() for task in tasks)
     assert not watcher._tasks
+
+
+@pytest.mark.asyncio
+async def test_a_dead_checker_is_still_evicted_at_the_stale_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _server()
+    watcher = _watcher(server)
+
+    async def crash(*_args: object) -> None:
+        raise RuntimeError
+
+    monkeypatch.setattr(watcher, "_run", crash)
+    monkeypatch.setattr(revocation, "MAX_STALE_SECONDS", SHORT_SECONDS)
+
+    await watcher.watch("sid", _snapshot(time.monotonic()))
+    await _until_evicted(server)
+    await watcher.close()
+
+    server.disconnect.assert_awaited_once_with("sid", namespace="/")

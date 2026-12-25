@@ -7,6 +7,8 @@ import hashlib
 import hmac
 import json
 import logging
+import os
+import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -15,6 +17,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
@@ -726,7 +729,7 @@ async def test_adopt_admits_exactly_the_named_identity_and_is_audited(
     assert not decision.allowed
     [audit] = await _audit_rows(operator, adopted["subject_id"])
     assert audit.details["operation"] == "adopt"
-    assert audit.details["identity_id"] == str(identity_id)
+    assert str(identity_id) not in json.dumps(audit.details)
     assert audit.details["operator_id"]
     # Only the lookup by ID reached Kratos: nothing was created, changed or searched.
     assert {method for method, _ in operator.transport.requests} == {"GET"}
@@ -807,8 +810,12 @@ async def test_cancel_deletes_only_the_named_empty_leftover(operator: Operator) 
 
     assert result["deleted_identity_id"] == str(orphan)
     assert set(operator.transport.identities) == {str(unrelated)}
-    operations = {row.details["operation"] for row in await _audit_rows(operator, subject_id)}
-    assert {"delete_orphan_identity", "cancel"} <= operations
+    rows = await _audit_rows(operator, subject_id)
+    assert {"delete_orphan_identity", "cancel"} <= {row.details["operation"] for row in rows}
+    reference = hmac.new(REFERENCE_KEY.encode(), str(orphan).encode(), hashlib.sha256).hexdigest()
+    references = [row.details["identity_reference"] for row in rows if "identity_reference" in row.details]
+    assert references == [reference, reference]
+    assert str(orphan) not in json.dumps([row.details for row in rows])
     assert (await operator.run("invite", "orphan@example.com"))["subject_id"] != subject_id
 
 
@@ -1212,7 +1219,7 @@ async def test_audit_rows_name_the_subject_after_cancel_removes_the_live_rows(op
 
 
 @pytest.mark.parametrize("superseded", [False, True], ids=["completed", "late"])
-async def test_audit_rows_keep_the_identity_kratos_created(operator: Operator, superseded: bool) -> None:
+async def test_late_and_completed_creation_audits_omit_the_identity(operator: Operator, superseded: bool) -> None:
     async with operator.maker() as session, session.begin():
         subject, intent = await gateway_provisioning.invite_subject(session, "traced@example.com")
     assert intent.id is not None
@@ -1224,11 +1231,15 @@ async def test_audit_rows_keep_the_identity_kratos_created(operator: Operator, s
             stale.invitation_expires_at = datetime.now(UTC) - timedelta(seconds=1)
     identity_id = uuid4()
 
-    await gateway_provisioning._record_remote_success(operator.maker, claim, {"identity_id": str(identity_id)})
+    result = await gateway_provisioning._record_remote_success(
+        operator.maker, claim, {"identity_id": str(identity_id)}
+    )
 
+    # A late identity is bound nowhere, so the operator still learns it from the command.
+    assert result.get("identity_id") == str(identity_id)
     phase = "late_result" if superseded else "completion"
     [row] = [item for item in await _audit_rows(operator, str(intent.id)) if item.details["phase"] == phase]
-    assert row.details["identity_id"] == str(identity_id)
+    assert str(identity_id) not in json.dumps(row.details)
     assert row.details["subject_id"] == str(subject.id)
 
 
@@ -1482,6 +1493,184 @@ async def test_logs_and_audit_details_carry_no_secret_or_external_identity(
     assert [canary for canary in canaries if canary in logged] == []
     async with session_maker() as session:
         rows = list((await session.scalars(select(ActivityLog))).all())
-    # identity_id is the one external ID the audit trail records on purpose.
-    details = json.dumps([{key: value for key, value in row.details.items() if key != "identity_id"} for row in rows])
+    details = json.dumps([row.details for row in rows])
     assert [canary for canary in canaries if canary in details] == []
+
+
+async def _update_row(
+    operator: Operator,
+    model: type[GatewaySubject | GatewayRemoteIntent],
+    row_id: UUID | None,
+    changes: dict[str, object],
+) -> None:
+    async with operator.maker() as session, session.begin():
+        row = await session.get(model, row_id)
+        assert row is not None
+        for name, value in changes.items():
+            setattr(row, name, value)
+
+
+async def _run_module(database_url: str, *argv: str) -> tuple[int, str, list[dict[str, object]]]:
+    """Run the CLI as deployed, in its own process with no test logging handlers."""
+    environment = os.environ | {
+        "GATEWAY_OPERATOR_DATABASE_URL": database_url,
+        "KRATOS_ADMIN_URL": "http://kratos.invalid",
+        "GATEWAY_POLICY_TOKEN": "policy-test-token-3e62113f-8bca-4fc0-9fe4",
+    }
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        gateway_operator.__name__,
+        *argv,
+        env=environment,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    output, errors = await asyncio.wait_for(process.communicate(), timeout=60)
+    assert process.returncode is not None
+    events = [json.loads(line) for line in errors.decode().splitlines() if line.startswith("{")]
+    return process.returncode, output.decode(), events
+
+
+async def test_cli_process_prints_ecs_events_on_stderr_and_only_the_result_on_stdout(
+    operator: Operator,
+) -> None:
+    async with operator.maker() as session, session.begin():
+        subject, intent = await gateway_provisioning.invite_subject(session, "process@example.com")
+    async with operator.maker() as session, session.begin():
+        stale = await session.get(GatewaySubject, subject.id)
+        assert stale is not None
+        stale.invitation_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    bind = operator.maker.kw["bind"]
+    database_url = bind.url.render_as_string(hide_password=False)
+
+    code, output, events = await _run_module(database_url, "retry", str(intent.id))
+
+    assert code == 0
+    assert json.loads(output) == {"intent_id": str(intent.id), "status": "superseded"}
+    [retired] = [event for event in events if event["message"] == "gateway_remote_intent_superseded"]
+    assert (retired["reason"], retired["intent_id"]) == ("current_policy_mismatch", str(intent.id))
+    assert "ecs" in retired or "ecs.version" in retired
+
+    code, output, events = await _run_module(database_url, "enroll", "api")
+
+    assert code == 0
+    assert json.loads(output)["status"] == "enrolled"
+    [completed] = [event for event in events if event["message"] == "gateway_operator_operation_completed"]
+    assert completed["operation"] == "enroll"
+
+
+async def _fail_state_change(operator: Operator, monkeypatch: pytest.MonkeyPatch, *argv: object) -> None:
+    async def timed_out(*_args: object) -> None:
+        msg = "ambiguous timeout"
+        raise KratosAuthorityUnavailableError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(kratos_admin, "set_identity_state", timed_out)
+        with pytest.raises(GatewayOperationRejectedError, match="set_identity_state failed"):
+            await operator.run(*argv)
+
+
+async def test_retrying_an_obsolete_uncertain_disable_supersedes_it_without_sending_it(
+    operator: Operator, configuration: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subject_id = await operator.active_subject()
+    identity_id = str((await operator.subject(subject_id)).kratos_identity_id)
+    await _fail_state_change(operator, monkeypatch, "deactivate", subject_id)
+    [disable] = [item for item in await operator.intents(subject_id) if item.status == GatewayIntentStatus.UNCERTAIN]
+    reactivated = await operator.run("reactivate", subject_id)
+    # The old attempt may still reach Kratos, so admission stays closed.
+    assert reactivated["blocking_intent_ids"] == str(disable.id)
+    assert await operator.admitted(subject_id, configuration) == "remote_state_unresolved"
+    operator.transport.requests.clear()
+
+    result = await operator.run("retry", disable.id)
+
+    assert result["status"] == "superseded"
+    assert [method for method, _path in operator.transport.requests if method != "GET"] == []
+    assert operator.transport.identities[identity_id]["state"] == "active"
+    assert await operator.admitted(subject_id, configuration) == "allowed"
+    assert "superseded" in {row.details["phase"] for row in await _audit_rows(operator, str(disable.id))}
+
+
+async def test_a_failed_reconciliation_stays_listed_and_denied(
+    operator: Operator,
+    configuration: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    subject_id = await operator.active_subject()
+    await _fail_state_change(operator, monkeypatch, "deactivate", subject_id)
+    await operator.run("reactivate", subject_id)
+    [disable] = [item for item in await operator.intents(subject_id) if item.status == GatewayIntentStatus.UNCERTAIN]
+
+    async def unavailable(*_args: object) -> KratosIdentityEvidence:
+        msg = "down"
+        raise KratosAuthorityUnavailableError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(kratos_admin, "get_identity_evidence", unavailable)
+        with pytest.raises(KratosAuthorityUnavailableError):
+            await operator.run("reconcile", disable.id)
+
+    assert "reconcile_evidence_unavailable" in [getattr(record, "reason", None) for record in caplog.records]
+    listed = await operator.run("reconcile")
+    assert "status=uncertain" in listed[str(disable.id)]
+    assert f"subject={subject_id}" in listed[str(disable.id)]
+    assert await operator.admitted(subject_id, configuration) == "remote_state_unresolved"
+
+
+async def test_a_late_failure_never_reopens_retired_work(operator: Operator) -> None:
+    subject_id = await operator.active_subject()
+    [disable, _revoke] = await _queue(operator, subject_id, GatewaySubjectState.DISABLED)
+    claim = await _claim(operator, disable)
+    await _queue(operator, subject_id, GatewaySubjectState.ACTIVE)
+    await gateway_provisioning._record_remote_failure(operator.maker, claim)
+    await operator.run("reconcile", disable.id)
+
+    await gateway_provisioning._record_remote_failure(operator.maker, claim)
+
+    [row] = [item for item in await operator.intents(subject_id) if item.id == disable.id]
+    assert row.status == GatewayIntentStatus.SUPERSEDED
+    assert "late_remote_error" in {item.details["outcome"] for item in await _audit_rows(operator, str(disable.id))}
+    with pytest.raises(ValueError, match="cannot move from superseded to uncertain"):
+        await _update_row(operator, GatewayRemoteIntent, disable.id, {"status": GatewayIntentStatus.UNCERTAIN})
+
+
+async def test_retrying_identity_creation_names_the_queued_recovery_step(operator: Operator) -> None:
+    async with operator.maker() as session, session.begin():
+        subject, intent = await gateway_provisioning.invite_subject(session, "queued@example.com")
+
+    result = await operator.run("retry", intent.id)
+
+    [queued] = [item for item in await operator.intents(str(subject.id)) if item.id != intent.id]
+    assert result["queued_intent_id"] == str(queued.id)
+    assert queued.step == "issue_recovery_code"
+
+
+async def test_work_recorded_for_another_invitation_window_is_superseded(operator: Operator) -> None:
+    async with operator.maker() as session, session.begin():
+        subject, intent = await gateway_provisioning.invite_subject(session, "window@example.com")
+    assert intent.invitation_expires_at == subject.invitation_expires_at
+    async with operator.maker() as session, session.begin():
+        moved = await session.get(GatewaySubject, subject.id)
+        assert moved is not None
+        moved.invitation_expires_at += timedelta(hours=1)
+
+    assert (await operator.run("retry", intent.id))["status"] == "superseded"
+
+
+@pytest.mark.parametrize(
+    ("changes", "constraint"),
+    [
+        ({"kratos_identity_id": None}, "ck_gateway_subject_bound"),
+        ({"roles": ["operator"]}, "ck_gateway_subject_roles_member"),
+    ],
+)
+async def test_the_database_refuses_an_unbound_account_or_one_without_member(
+    operator: Operator, changes: dict[str, object], constraint: str
+) -> None:
+    subject_id = await operator.active_subject()
+
+    with pytest.raises(IntegrityError, match=constraint):
+        await _update_row(operator, GatewaySubject, UUID(subject_id), changes)

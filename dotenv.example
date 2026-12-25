@@ -94,7 +94,7 @@ ENFORCE_TENANT_ISOLATION=true
 # This also disables the standalone shared-actor path when configured.
 # OATHKEEPER_JWKS_URL=https://oathkeeper.example.com/.well-known/jwks.json
 # OATHKEEPER_ISSUER=https://oathkeeper.example.com/
-# OATHKEEPER_AUDIENCE=fastapi-template
+# OATHKEEPER_AUDIENCE=api
 # COPIER:PROFILE-DEMO-END
 
 # COPIER:PROFILE-INTEGRATION-BEGIN

@@ -55,6 +55,9 @@ class SocketRevocationWatcher:
         self.session_maker = session_maker
         self.configuration = configuration
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        # The stale bound does not depend on the checker task staying alive.
+        self._deadlines: dict[str, asyncio.TimerHandle] = {}
+        self._expiries: set[asyncio.Task[None]] = set()
         # Not sized from the DB pool: a check releases its connection for the Kratos
         # call, and the pool itself queues the short database phases.
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_RENEWALS)
@@ -67,9 +70,11 @@ class SocketRevocationWatcher:
             message = "Socket.IO revocation watcher is closed"
             raise SocketRevocationWatcherClosedError(message)
         self._tasks[sid] = asyncio.create_task(self._run(sid, snapshot), name="socketio-policy-renewal")
+        self._arm(sid, snapshot.successful_check_started)
 
     async def unwatch(self, sid: str) -> None:
         """Cancel a disconnected SID without awaiting the current checker itself."""
+        self._disarm(sid)
         task = self._tasks.pop(sid, None)
         if task is None or task is asyncio.current_task():
             return
@@ -79,12 +84,36 @@ class SocketRevocationWatcher:
     async def close(self) -> None:
         """Drain every watcher before the application disposes its database engine."""
         self._closed = True
-        tasks = list(self._tasks.values())
+        for sid in list(self._deadlines):
+            self._disarm(sid)
+        tasks = [*self._tasks.values(), *self._expiries]
         self._tasks.clear()
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _arm(self, sid: str, last_success_started: float) -> None:
+        self._disarm(sid)
+        delay = max(0.0, last_success_started + MAX_STALE_SECONDS - time.monotonic())
+        self._deadlines[sid] = asyncio.get_running_loop().call_later(delay, self._expire, sid, last_success_started)
+
+    def _disarm(self, sid: str) -> None:
+        deadline = self._deadlines.pop(sid, None)
+        if deadline is not None:
+            deadline.cancel()
+
+    def _expire(self, sid: str, last_success_started: float) -> None:
+        """Evict a socket whose checker is hung or dead."""
+        checker = self._tasks.pop(sid, None)
+        if checker is not None:
+            checker.cancel()
+        eviction = asyncio.create_task(
+            self._evict(sid, "renewal_expired", time.monotonic() - last_success_started),
+            name="socketio-policy-expiry",
+        )
+        self._expiries.add(eviction)
+        eviction.add_done_callback(self._expiries.discard)
 
     async def _still_authorized(self, snapshot: SocketPolicySnapshot) -> bool:
         async with self.session_maker() as session:
@@ -149,9 +178,11 @@ class SocketRevocationWatcher:
                 await self._evict(sid, "policy_changed", time.monotonic() - last_success_started)
                 return
             last_success_started = check_started
+            self._arm(sid, check_started)
             next_start = check_started + RENEWAL_INTERVAL_SECONDS
 
     async def _evict(self, sid: str, reason: str, elapsed: float) -> None:
+        self._disarm(sid)
         LOGGER.warning(
             "socketio_policy_revoked",
             extra={"reason": reason, "service_id": API_SERVICE_ID, "elapsed_ms": round(elapsed * 1000)},

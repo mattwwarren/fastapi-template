@@ -5,11 +5,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from uuid import UUID
 
+import ecs_logging
 from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -34,6 +38,45 @@ from fastapi_template.services.kratos_admin import (
     delete_identity,
     get_identity_evidence,
 )
+
+# Run as a module this file is __main__, so name the logger after the package.
+PACKAGE_NAME = __package__ or "fastapi_template"
+LOGGER = logging.getLogger(f"{PACKAGE_NAME}.gateway_operator")
+# Commands that finish with their database commit. Remote steps log their own completion.
+LOCAL_COMMANDS = frozenset(
+    {
+        "enroll",
+        "restrict",
+        "grant-role",
+        "remove-role",
+        "revoke",
+        "restore",
+        "map-user",
+        "activate",
+        "adopt",
+        "cancel",
+    }
+)
+
+
+@contextmanager
+def _operator_logging() -> Iterator[None]:
+    """Send this application's events to stderr as ECS; stdout carries only the result.
+
+    Only the application logger gets the handler, so dependency request lines that
+    name identity URLs are not printed.
+    """
+    logger = logging.getLogger(PACKAGE_NAME)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(ecs_logging.StdlibFormatter())
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
 
 
 def _service(value: str) -> str:
@@ -104,9 +147,10 @@ def _parser() -> argparse.ArgumentParser:
     mapping = commands.add_parser("map-user")
     mapping.add_argument("subject_id", type=UUID)
     mapping.add_argument("--user-id", type=UUID)
-    for name in ("retry", "reconcile"):
-        command = commands.add_parser(name)
-        command.add_argument("intent_id", type=UUID)
+    retry = commands.add_parser("retry")
+    retry.add_argument("intent_id", type=UUID)
+    reconcile = commands.add_parser("reconcile", help="resolve one intent, or list unfinished ones")
+    reconcile.add_argument("intent_id", type=UUID, nargs="?")
     return parser
 
 
@@ -196,7 +240,8 @@ async def _run_invite(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
         msg = "gateway invitation identifiers were not assigned"
         raise GatewayOperationRejected(msg)
     await _dispatch_all(maker, [intent])
-    async with maker() as session:
+    async with maker() as session, session.begin():
+        await gateway_provisioning.resolve_operator_id(session)
         refreshed_subject = await session.scalar(select(GatewaySubject).where(col(GatewaySubject.id) == subject_id))
         followup = await session.scalar(
             select(GatewayRemoteIntent).where(
@@ -270,7 +315,9 @@ async def _run_cancel(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
             await gateway_provisioning.resolve_operator_id(session)
         evidence = await get_identity_evidence(settings, args.delete_orphan, None)
         async with maker() as session, session.begin():
-            await gateway_provisioning.authorize_orphan_deletion(session, args.subject_id, evidence)
+            await gateway_provisioning.authorize_orphan_deletion(
+                session, args.subject_id, evidence, reference_key=settings.gateway_audit_reference_key
+            )
         await delete_identity(settings, args.delete_orphan)
         result["deleted_identity_id"] = str(args.delete_orphan)
     async with maker() as session, session.begin():
@@ -287,6 +334,8 @@ async def _run_remote(args: argparse.Namespace, maker: async_sessionmaker[AsyncS
     if args.command == "retry":
         return await gateway_provisioning.dispatch_intent(maker, settings, args.intent_id)
     if args.command == "reconcile":
+        if args.intent_id is None:
+            return {"status": "listed", **await gateway_provisioning.outstanding_work(maker)}
         return await gateway_provisioning.reconcile_intent(maker, settings, args.intent_id)
     msg = "unsupported remote command"
     raise GatewayOperationRejected(msg)
@@ -328,6 +377,8 @@ KRATOS_COMMANDS = frozenset(
 def _require_configuration(args: argparse.Namespace) -> None:
     """Refuse a command this job cannot finish, before it changes anything."""
     needs_kratos = args.command in KRATOS_COMMANDS or (args.command == "cancel" and args.delete_orphan is not None)
+    if args.command == "reconcile" and args.intent_id is None:
+        needs_kratos = False
     if needs_kratos and not settings.kratos_admin_url:
         msg = f"KRATOS_ADMIN_URL is required for {args.command}"
         raise GatewayOperationRejected(msg)
@@ -344,22 +395,30 @@ async def _run(args: argparse.Namespace) -> dict[str, str]:
     engine = create_async_engine(database_url, hide_parameters=True, poolclass=NullPool, pool_pre_ping=True)
     maker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     try:
-        return await _execute(args, maker)
+        result = await _execute(args, maker)
     finally:
         await engine.dispose()
+    if args.command in LOCAL_COMMANDS:
+        subject_id = result.get("subject_id")
+        LOGGER.info(
+            "gateway_operator_operation_completed",
+            extra={"operation": args.command, **({"subject_id": subject_id} if subject_id else {})},
+        )
+    return result
 
 
 def main() -> int:
     """Run a command using only the authenticated database identity as actor."""
     args = _parser().parse_args()
-    try:
-        result = asyncio.run(_run(args))
-    except (GatewayOperationRejected, KratosAuthorityUnavailableError) as error:
-        print(str(error), file=sys.stderr)
-        return 1
-    except Exception:
-        print("gateway operator operation failed", file=sys.stderr)
-        return 1
+    with _operator_logging():
+        try:
+            result = asyncio.run(_run(args))
+        except (GatewayOperationRejected, KratosAuthorityUnavailableError) as error:
+            print(str(error), file=sys.stderr)
+            return 1
+        except Exception:
+            print("gateway operator operation failed", file=sys.stderr)
+            return 1
     print(json.dumps(result, sort_keys=True))
     return 0
 

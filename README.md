@@ -245,6 +245,8 @@ registration remains disabled. ``reinvite`` and
 ``recover`` are refused until the previous one-hour recovery code has expired,
 because Kratos does not revoke it. The CLI needs ``KRATOS_ADMIN_URL`` for every
 command that reaches Kratos and ``GATEWAY_AUDIT_REFERENCE_KEY`` for ``cancel``.
+``reconcile`` with no intent ID lists unfinished remote work. Results go to
+stdout and ECS log events to stderr.
 
 Every request and Socket.IO handshake checks current policy. Revocation closes
 existing reference-stack sockets on each replica within 60 seconds, including

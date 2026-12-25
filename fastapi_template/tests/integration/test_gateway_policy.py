@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Callable
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from fastapi_template.api.admin import check_service
 from fastapi_template.core.config import Settings
@@ -242,3 +244,50 @@ async def test_policy_check_holds_no_database_connection_during_the_kratos_call(
             assert (await check).allowed
     finally:
         await engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_subjects_are_independent_and_a_database_failure_denies_until_recovery(
+    database_url: str,
+    session_maker: async_sessionmaker[AsyncSession],
+    gateway_policy_factory: GatewayPolicyFactory,
+    kratos_identity_transport: KratosIdentityTransport,
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    denied = await gateway_policy_factory(GatewayPolicySeedOptions(denied=True))
+    allowed = await gateway_policy_factory()
+    for seed in (denied, allowed):
+        kratos_identity_transport.add_identity(seed.identity_id, seed.email, "active", email_verified=True)
+    configuration = _configuration(test_settings_factory)
+    unreachable = create_async_engine(make_url(database_url).set(port=1), poolclass=NullPool)
+
+    async def reason(maker: async_sessionmaker[AsyncSession], identity_id: UUID) -> str:
+        async with maker() as session:
+            return (await check_service_access(session, configuration, identity_id, "api")).reason
+
+    try:
+        assert await reason(session_maker, denied.identity_id) == "explicit_deny"
+        assert await reason(async_sessionmaker(unreachable), allowed.identity_id) == "authority_unavailable"
+        assert await reason(session_maker, allowed.identity_id) == "allowed"
+    finally:
+        await unreachable.dispose()
+
+    del kratos_identity_transport.identities[str(allowed.identity_id)]
+    assert await reason(session_maker, allowed.identity_id) == "authority_unavailable"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_a_non_ascii_caller_credential_is_refused(test_settings_factory: Callable[..., Settings]) -> None:
+    application = FastAPI()
+    application.state.settings = _configuration(test_settings_factory)
+    application.dependency_overrides[get_session] = lambda: None
+    application.add_api_route("/_admin/internal/check-service", check_service, methods=["POST"])
+
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
+        response = await client.post(
+            "/_admin/internal/check-service", content=b"{}", headers=[(b"X-Gateway-Policy", b"caf\xe9")]
+        )
+
+    assert response.status_code == 403

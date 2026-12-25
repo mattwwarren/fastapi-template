@@ -213,7 +213,8 @@ it has to change, keep the retired key in the secret manager for those lookups.
 #### The operator job
 
 The operator CLI runs in a protected job with private network access to
-Postgres and to the Kratos admin API. It reads its own environment:
+Postgres and to the Kratos admin API. It prints the command result on stdout and
+ECS log events on stderr. It reads its own environment:
 
 - ``GATEWAY_OPERATOR_DATABASE_URL``: the personal login, for every command.
 - ``KRATOS_ADMIN_URL``: the private admin origin, for ``invite``, ``adopt``,
@@ -221,8 +222,8 @@ Postgres and to the Kratos admin API. It reads its own environment:
   ``map-user``, ``retry``, ``reconcile`` and ``cancel --delete-orphan``. The
   CLI refuses these commands before changing anything when it is missing.
 - ``GATEWAY_AUDIT_REFERENCE_KEY``: a secret of at least 32 characters, for
-  ``cancel``. The audit row stores a keyed hash of the cancelled address under
-  it. Keep it in the secret manager, the same for every operator and apart
+  ``cancel``. The audit row stores a keyed hash of the cancelled address, and
+  of a deleted orphan identity ID, under it. Keep it in the secret manager, the same for every operator and apart
   from the database, or earlier audit rows cannot be matched to an address.
 
 The reference Compose stack publishes neither Postgres nor the admin API, so
@@ -329,9 +330,11 @@ WITH judged AS (
 SELECT * FROM judged WHERE refusals <> '' ORDER BY invited_email, service_id;
 ```
 
-The query cannot show ``identity_unverified`` or ``password_not_enrolled``,
-which the policy reads from Kratos. Check the remaining identities for them on
-the private admin API.
+The query cannot show ``identity_unverified``, ``password_not_enrolled`` or an
+email address that is blank or no longer matches ``invited_email``. The policy
+reads all three from Kratos and refuses such an account, but the previous
+release admits it. Check the remaining identities for them on the private admin
+API.
 
 Every account found this way needs the same decision as a revoked one, as does
 each identity you did not adopt: must it stay out? That includes an ``active``
@@ -405,7 +408,8 @@ It refuses an identity that is inactive, has no verified email address or no
 password hash, or whose identity or address already has a gateway subject. It
 never searches by email and there is no bulk mode. Identities that sign in
 only through a social or single sign-on provider have no password and cannot
-be adopted. The audit row records the operator, subject and identity IDs.
+be adopted. The audit row records the operator and subject IDs. Audit details
+never carry the Kratos identity ID; the subject row holds it.
 
 #### Invitations whose identity was never created
 
@@ -546,8 +550,10 @@ ORDER BY created_at;
 ```
 
 After a process interruption, timeout, late Kratos response, or failed
-completion commit, inspect unresolved ``gateway_remote_intent`` rows and their
-audit trail. Use the private ``retry <intent-uuid>`` only for a still-current
+completion commit, list the unfinished intents with ``reconcile`` and no ID.
+Each line names the subject, step, status, the revision the work was recorded
+for, the subject's current revision and ``initiated_by``; the audit query above
+shows which operator executed each attempt. Then read their audit trail. Use the private ``retry <intent-uuid>`` only for a still-current
 pending intent. For an uncertain state change use ``reconcile <intent-uuid>``;
 it reads current Kratos evidence and retries only a current safe effect. When a
 late or earlier call left Kratos in the wrong state, the result lists
@@ -559,7 +565,10 @@ pending for the subject, in the order to ``retry`` them: in
 ``not_run_intent_ids`` when it returns a result, or in the error message when
 the step fails or is refused. Resolve the failed step first. Never
 copy or reconstruct recovery codes from logs or database rows. Keep admission
-denied while account synchronization is pending or uncertain. Confirm the
+denied while account synchronization is pending or uncertain. That includes an
+older deactivation or reactivation whose answer never arrived: a newer command
+then reports ``blocking_intent_ids``, and ``retry`` or ``reconcile`` on each one
+reads Kratos and retires it. Confirm the
 intent's expected revision still equals the subject's latest revision and
 verify Kratos state before declaring convergence.
 
@@ -572,6 +581,19 @@ notifications are unavailable. This guarantee covers the reference Socket.IO
 server only. Every long-lived upstream must run an equivalent bounded local
 renewal on every replica, or its ingress must deny upgrades and streams. A
 300-second JWT TTL alone does not satisfy the revocation bound.
+
+The reference stack has these limits:
+
+- Nothing retries remote work on its own; an operator runs ``retry`` or
+  ``reconcile``.
+- One ``GATEWAY_POLICY_TOKEN`` is accepted at a time, so rotating it causes a
+  short outage.
+- Private traffic is plain HTTP inside the Compose network. TLS to Postgres and
+  Kratos is the deployment's job.
+- The operator CLI writes its events to the operator job's stderr. Collect that
+  stream if you need them after the job ends. The audit rows do not depend on it.
+- Kratos admin access is all or nothing: anyone who reaches that API can change
+  identities without a gateway audit row.
 <!-- COPIER:PROFILE-ORY-END -->
 
 ## Prerequisites

@@ -30,6 +30,7 @@ from ory_flows import (
     fail,
     flow_id_from_location,
     json_response,
+    load_json,
     login,
     object_value,
     password,
@@ -84,8 +85,19 @@ def _database(query: str, parameters: tuple[str, ...]) -> list[tuple[object, ...
         return cast(list[tuple[object, ...]], cursor.fetchall() if cursor.description else [])
 
 
+def _require_configured_page(location: str, flow_name: str) -> None:
+    """Delivered and redirected links must stay on the configured UI page for the flow."""
+    node: object = load_json("/etc/ory-config/kratos.json", "Kratos config")
+    for key in ("selfservice", "flows", flow_name):
+        node = object_value(node, "Kratos config").get(key)
+    ui_url = object_value(node, "Kratos flow config").get("ui_url")
+    if not isinstance(ui_url, str) or location.split("?", 1)[0] != ui_url:
+        fail(f"The {flow_name} link does not point at the configured UI page")
+
+
 def _redeem(browser: httpx.Client, recovery_link: str, recovery_code: str) -> bool:
     """Redeem an operator-delivered code; report whether it produced a session."""
+    _require_configured_page(recovery_link, "recovery")
     flow_id = flow_id_from_location(recovery_link)
     response = browser.get("/self-service/recovery/flows", params={"id": flow_id})
     if response.status_code != HTTP_OK:
@@ -103,6 +115,7 @@ def _redeem(browser: httpx.Client, recovery_link: str, recovery_code: str) -> bo
     settings_url = redirect.get("redirect_browser_to")
     if not isinstance(settings_url, str):
         fail("Kratos recovery did not continue to the settings flow")
+    _require_configured_page(settings_url, "settings")
     browser.headers["X-Harness-Settings-Flow"] = flow_id_from_location(settings_url)
     return browser.get("/sessions/whoami").status_code == HTTP_OK
 
@@ -211,6 +224,9 @@ def _invite_and_activate(prefix: str, run_password: str) -> tuple[Invitation, st
     _verify_email(invitation.email)
     _expect(cookie, "/users", HTTP_FORBIDDEN, "verified but inactive invitee")
     _operator("activate", invitation.subject_id)
+    # No registration hook ran: only the explicit mapping may create an application user.
+    if _database("SELECT 1 FROM app_user WHERE email = %s", (invitation.email,)):
+        fail("Invitation or activation created an application user")
     _operator("map-user", invitation.subject_id)
     _expect(cookie, "/users", HTTP_OK, "activated invitee")
     _expect(cookie, SOCKET_HANDSHAKE, HTTP_OK, "activated invitee handshake")

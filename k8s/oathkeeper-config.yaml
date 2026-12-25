@@ -49,7 +49,8 @@ data:
           forward_response_headers_to_upstream: []
           retry:
             max_delay: 100ms
-            give_up_after: 500ms
+            # Above the policy route's own five-second decision deadline.
+            give_up_after: 6s
 
     mutators:
       id_token:

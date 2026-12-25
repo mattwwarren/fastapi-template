@@ -22,9 +22,13 @@ report_services() {
     log_output="$("${compose[@]}" logs --tail=50 oathkeeper 2>&1 || true)"
     printf '%s' "$log_output" | python3 -c '
 import os
+import re
 import sys
 
 output = sys.stdin.read()
+# Proxy log lines name identities; keep them out of test diagnostics.
+output = re.sub(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", "<uuid>", output)
+output = re.sub(r"[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9.-]+", "<email>", output)
 for name in ("GATEWAY_POLICY_TOKEN", "GATEWAY_AUDIT_REFERENCE_KEY", "OATHKEEPER_JWKS", "POSTGRES_PASSWORD", "SECRETS_COOKIE", "SECRETS_CIPHER"):
     secret = os.environ.get(name, "")
     if secret:
@@ -125,6 +129,15 @@ services:
       - 0.0.0.0
       - --port
       - "8000"
+YAML
+  compose+=(--file "$compose_override")
+}
+
+# The policy project's second upstream: a private responder with no database or Ory.
+write_policy_override() {
+  compose_override="$config_dir/policy-test.override.yaml"
+  cat > "$compose_override" <<'YAML'
+services:
   reports:
     image: "${FASTAPI_IMAGE:?Set FASTAPI_IMAGE}"
     command: ["/app/.venv/bin/python", "/app/scripts/ory_policy_flows.py", "responder"]
@@ -482,8 +495,6 @@ jq -e 'has("active") and has("inactive") and has("unverified")' <<< "$policy_fix
   exit 1
 }
 printf 'Redacted pinned Kratos policy response shapes: %s\n' "$policy_fixture"
-policy_contract_result="$(run_helper policy-contract)"
-printf 'Pinned gateway policy contract: %s\n' "$policy_contract_result"
 shared_database_before="$(app_user_count)"
 compose_restart
 shared_restart="$(run_helper shared-restart "$shared_identities")"
@@ -505,7 +516,6 @@ config_dir=""
 
 new_project registration
 write_registration_override
-add_second_upstream
 compose_up
 duplicate_result="$(run_helper registration-duplicate)"
 duplicate_identities="$(jq -ce '.identities' <<< "$duplicate_result")"
@@ -520,6 +530,32 @@ assert_registration_rows "$registration_identities"
 registration_database_before="$(database_snapshot "$registration_identities")"
 provision_gateway_operator
 gateway_result="$(run_helper gateway "$registration_identities" "$registration_database_before")"
+compose_restart
+registration_restart_result="$(run_helper registration-restart "$registration_identities")"
+[[ "$(jq -ce '.identities' <<< "$registration_restart_result")" == "$registration_identities" ]] || {
+  echo "Isolated registration identity snapshot changed after restart" >&2
+  exit 1
+}
+registration_database_after="$(database_snapshot "$registration_identities")"
+[[ "$registration_database_after" == "$registration_database_before" ]] || {
+  echo "Registration webhook mappings changed after restart" >&2
+  exit 1
+}
+assert_no_secret_artifacts
+"${compose[@]}" down --volumes --remove-orphans
+compose_started=false
+docker image rm "$image_name" >/dev/null
+rm -rf -- "$config_dir"
+config_dir=""
+
+# Gateway policy: its own disposable project, with registration left disabled.
+new_project policy
+write_policy_override
+add_second_upstream
+compose_up
+policy_contract_result="$(run_helper policy-contract)"
+printf 'Pinned gateway policy contract: %s\n' "$policy_contract_result"
+provision_gateway_operator
 lifecycle_result="$(run_helper gateway-lifecycle)"
 printf 'Pinned gateway lifecycle: %s\n' "$lifecycle_result"
 # Policy storage out of reach: every decision must fail closed, then recover.
@@ -532,16 +568,6 @@ outage_result="$(ORY_EXPECTED_STATUS=500 run_helper gateway-admitted)"
 rename_policy_table gateway_service_unavailable gateway_service
 compose_restart
 persisted_result="$(ORY_EXPECTED_STATUS=200 run_helper gateway-admitted)"
-registration_restart_result="$(run_helper registration-restart "$registration_identities")"
-[[ "$(jq -ce '.identities' <<< "$registration_restart_result")" == "$registration_identities" ]] || {
-  echo "Isolated registration identity snapshot changed after restart" >&2
-  exit 1
-}
-registration_database_after="$(database_snapshot "$registration_identities")"
-[[ "$registration_database_after" == "$registration_database_before" ]] || {
-  echo "Registration webhook mappings changed after restart" >&2
-  exit 1
-}
 assert_no_secret_artifacts
 
-echo "Generated Ory stack validation passed for default and isolated registration profiles"
+echo "Generated Ory stack validation passed for default, isolated registration and gateway policy projects"

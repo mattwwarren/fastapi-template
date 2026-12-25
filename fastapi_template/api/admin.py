@@ -87,7 +87,8 @@ async def check_service(
     if not configuration.kratos_admin_url or not configuration.gateway_policy_token:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Policy authority unavailable")
     values = request.headers.getlist("x-gateway-policy")
-    if len(values) != 1 or not hmac.compare_digest(values[0], configuration.gateway_policy_token):
+    # Compared as bytes: compare_digest raises on non-ASCII text, which a header can carry.
+    if len(values) != 1 or not hmac.compare_digest(values[0].encode(), configuration.gateway_policy_token.encode()):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Policy caller rejected")
 
     try:
