@@ -803,7 +803,7 @@ def _assert_database_secret_handoff(destination: Path, profile: str, kubernetes:
     assert name_match is not None, f"{profile}: ensure-db-secret.sh Secret name"
     keys = re.findall(r"--from-literal=(\w+)=", generator)
     assert sorted(keys) == ["POSTGRES_DB", "POSTGRES_PASSWORD", "POSTGRES_USER"], f"{profile}: Secret keys {keys}"
-    values = {"POSTGRES_USER": "app", "POSTGRES_PASSWORD": "p@:/#w", "POSTGRES_DB": "app"}
+    values = {"POSTGRES_USER": "db@user", "POSTGRES_PASSWORD": "p@:/#w", "POSTGRES_DB": "app db"}
     block = next(
         fence
         for fence in re.findall(r"(?ms)^```bash\n(.*?)^```", kubernetes)
@@ -847,7 +847,7 @@ else:
         assert result.returncode == 0, f"{profile}: {result.stderr}"
         assert (root / "created.env").read_text(encoding="utf-8") == (
             "LOG_LEVEL=info\n"
-            f"DATABASE_URL=postgresql+psycopg://app:p%40%3A%2F%23w@postgres:{POSTGRES_SERVICE_PORT}/app\n"
+            f"DATABASE_URL=postgresql+psycopg://db%40user:p%40%3A%2F%23w@postgres:{POSTGRES_SERVICE_PORT}/app%20db\n"
         ), f"{profile}: application Secret input"
         assert (root / "created.args").read_text(encoding="utf-8") == (
             f"create secret generic {namespace}-secrets --namespace {namespace}"
