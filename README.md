@@ -106,22 +106,8 @@ authentication or tenant isolation, otherwise `standalone`.
 
 Warning: Selecting standalone for a legacy public demo project can delete
 template-managed files and directories such as `core/auth.py`, `api/users.py`
-and `realtime/` if present. Commit or back up your work first. Preview the
-deletions first. With everything committed, run these commands in the project
-directory to update a throwaway clone:
-
-```bash
-preview="$(mktemp -d)"
-prefix="$(git rev-parse --show-prefix)"
-git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"
-cd "$preview/$prefix"
-copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone
-git diff --name-only --diff-filter=D --relative
-```
-
-The last command lists the files the update deletes. After reviewing them, delete
-the clone, return to your project and apply the update with
-`copier update --trust --defaults --vcs-ref copier --data profile=standalone`.
+and `realtime/` if present. Commit or back up your work first. For the published
+snapshot workflow, follow [Updating from Template](GETTING-STARTED.md#updating-from-template).
 
 ### Troubleshooting Template Generation
 
@@ -562,4 +548,6 @@ Key docs live in `docs/`:
   identity flow.
 <!-- COPIER:PROFILE-STANDALONE-END -->
 - `scripts/ensure-db-secret.sh` creates the `postgres-secret` Kubernetes Secret
-  with a generated password and leaves an existing Secret unchanged.
+  with a generated password and leaves an existing Secret unchanged. See the
+  [Kubernetes deployment guide](docs/DEPLOYMENT.md#2-create-kubernetes-secret)
+  for placing that credential in the application Secret used by migrations and pods.

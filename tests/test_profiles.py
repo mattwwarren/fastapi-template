@@ -7,7 +7,11 @@ tests. This module does not extract a shared helper. Generated app fixtures live
 in ``fastapi_template/tests/conftest.py``: every profile keeps the plain ASGI
 ``client``; demo profiles keep ``tenant_factory``; integration profiles keep
 authenticated clients and user/org seeding; standalone keeps public-context
-configuration without auth header injection.
+configuration without auth header injection. Snapshot tests reuse ``read_yaml``,
+``keep_env``, ``rendered_files``, and ``offline_setup_tasks``. ``rendered_files``
+omits ``.copier-answers.yml`` and ``.env``, so snapshot coverage compares those
+bytes separately. The module-local ``isolated_git`` fixture shadows the opt-in
+fixture in ``tests/conftest.py``.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import tomllib
 from collections.abc import Callable, Mapping
@@ -32,10 +37,21 @@ from typing import NamedTuple, cast
 
 import pytest
 import yaml
+from sqlalchemy.engine import make_url
 
 PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
+POSTGRES_SERVICE_PORT = 5432
+APPLICATION_SECRET_CONSUMER_COUNT = 2
+# The in-cluster URL comes from postgres-secret; this placeholder names no real Service or credentials.
+STALE_DATABASE_URL = "postgresql+psycopg://user:pass@db:5432/app"
+UPDATE_GUIDANCE_BASH_BLOCK_COUNT = 6
+STORAGE_OVERRIDE = "dependency_overrides[get_storage_service]"
+STORAGE_OVERRIDE_FIXTURE = "recording_storage"
+# These fixtures patch core.storage.get_storage_service, which the route never looks up.
+PATCHED_STORAGE_MOCKS = {"mock_s3_storage", "mock_azure_storage", "mock_gcs_storage"}
+GuideFunction = ast.FunctionDef | ast.AsyncFunctionDef
 DEMO_METRICS = {
     "users_created_total",
     "organizations_created_total",
@@ -51,36 +67,28 @@ INVALID_METRICS = (
     "users_updated_total",
     *UNRECORDED_METRICS,
 )
-LEGACY_PREVIEW_COMMANDS = (
-    'preview="$(mktemp -d)"',
-    'prefix="$(git rev-parse --show-prefix)"',
-    'git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"',
-    'cd "$preview/$prefix"',
-    "copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone",
-    "git diff --name-only --diff-filter=D --relative",
-)
-LEGACY_APPLY_COMMAND = "copier update --trust --defaults --vcs-ref copier --data profile=standalone"
-LEGACY_PREVIEW_INTRO = (
-    "Preview the deletions first. With everything committed, run these commands "
-    "in the project directory to update a throwaway clone:"
-)
-LEGACY_PREVIEW_OUTRO = (
-    "The last command lists the files the update deletes. After reviewing them, "
-    "delete the clone, return to your project and apply the update with"
-)
 LEGACY_WARNING_TEXT = (
     "Warning: Selecting standalone for a legacy public demo project can delete "
     "template-managed files and directories such as core/auth.py, api/users.py "
-    "and realtime/ if present. Commit or back up your work first. "
-    f"{LEGACY_PREVIEW_INTRO} {' '.join(LEGACY_PREVIEW_COMMANDS)} "
-    f"{LEGACY_PREVIEW_OUTRO} {LEGACY_APPLY_COMMAND}."
+    "and realtime/ if present. Commit or back up your work first. Review the "
+    "template before using --trust. Preview all changes and deletions from a "
+    "clean working tree. The published copier ref is a replaceable snapshot. "
+    "If the previous revision is unavailable or Copier rejects a downgrade, stop "
+    "the in-place update. Follow Updating from Template in GETTING-STARTED.md to "
+    "run copier recopy in a separate temporary directory using your committed "
+    ".copier-answers.yml. Never run forced regeneration in your working project. "
+    "Verify the candidate source, revision, project slug and compatible profile "
+    "before adopting changes. Stop if the target lacks profiles. Review removals "
+    "individually and port only the changes you approve from that candidate. If "
+    "your project HEAD changes or the working tree becomes dirty, regenerate and "
+    "review the comparison before adopting anything. Use copier update only with "
+    "a trusted, versioned source, reachable history and the same pinned target for "
+    "preview and application."
 )
 LEGACY_WARNING_MARKDOWN = (
     "Warning: Selecting standalone for a legacy public demo project can delete "
     "template-managed files and directories such as `core/auth.py`, `api/users.py` "
-    "and `realtime/` if present. Commit or back up your work first. "
-    f"{LEGACY_PREVIEW_INTRO} ```bash {' '.join(LEGACY_PREVIEW_COMMANDS)} ``` "
-    f"{LEGACY_PREVIEW_OUTRO} `{LEGACY_APPLY_COMMAND}`."
+    "and `realtime/` if present. Commit or back up your work first."
 )
 # The part of the warning that any guide naming the legacy selection has to carry.
 LEGACY_DELETION_RST = (
@@ -89,11 +97,28 @@ LEGACY_DELETION_RST = (
     "and ``realtime/`` if present. Commit or back up your work first."
 )
 EXPECTED_BEFORE_UPDATE = (
-    "Profiles cannot be changed by an update. If your project was generated before "
-    "profiles existed, select a compatible profile explicitly with --data profile=NAME. "
-    "Choose ory if your provider was Ory, external or ory if you otherwise used "
-    "authentication or tenant isolation, or standalone for a legacy public demo project. "
-    f"{LEGACY_WARNING_TEXT}"
+    "Profiles cannot be changed by an update. Keep the recorded profile. If your "
+    "project was generated before profiles existed, select a compatible profile "
+    "explicitly with --data profile=NAME. Choose ory if your provider was Ory, "
+    "external or ory if you otherwise used authentication or tenant isolation, "
+    "or standalone for a legacy public demo project. Create a new minimal project "
+    "separately. If you cannot determine the compatible profile, stop and restore "
+    "the original answers or generate a separate project. Warning: Selecting "
+    "standalone for a legacy public demo project can delete template-managed files "
+    "and directories such as core/auth.py, api/users.py and realtime/ if present. "
+    "Commit or back up your work first. Review the template before using --trust. "
+    "Preview all changes and deletions from a clean working tree. The published "
+    "copier ref is a replaceable snapshot. If the previous revision is unavailable "
+    "or Copier rejects a downgrade, stop the in-place update. Follow Updating from "
+    "Template in GETTING-STARTED.md to run copier recopy in a separate temporary "
+    "directory using your committed .copier-answers.yml. Never run forced "
+    "regeneration in your working project. Verify the candidate source, revision, "
+    "project slug and compatible profile before adopting changes. Stop if the target "
+    "lacks profiles. Review removals individually and port only the changes you "
+    "approve from that candidate. If your project HEAD changes or the working tree "
+    "becomes dirty, regenerate and review the comparison before adopting anything. "
+    "Use copier update only with a trusted, versioned source, reachable history and "
+    "the same pinned target for preview and application."
 )
 # Environment names the production guides may use that no settings alias or dotenv.example key declares.
 NON_ALIAS_SETTINGS = frozenset({"APP_NAME", "GOOGLE_APPLICATION_CREDENTIALS"})
@@ -544,6 +569,56 @@ def _assert_configuration_reference(destination: Path, profile: str) -> None:
         assert (term in text) is (profile in INTEGRATION_PROFILES), f"{where}: {term}"
 
 
+def _assert_snapshot_guidance(text: str, where: str) -> None:
+    """Keep isolated snapshot review, pinning, and stale-baseline checks rendered."""
+    normalized = " ".join(text.split())
+    for term in (
+        "git ls-remote --exit-code",
+        "template_sha",
+        "fetched_sha",
+        'archive "$tree" | tar -x -C "$preview/current"',
+        'copier recopy --trust --skip-tasks --force --vcs-ref "$template_sha"',
+        "git diff --no-index --no-renames --name-status",
+        "reviewed_head",
+        "git status --porcelain --untracked-files=all",
+        "same pinned tag or commit",
+    ):
+        assert term in normalized, f"{where}: missing snapshot recovery detail {term}"
+    _assert_update_commands_pinned(text, where)
+
+
+def _copier_update_commands(text: str) -> list[str]:
+    """Collect every runnable ``copier update`` from Markdown or reStructuredText."""
+    joined = re.sub(r"\\\n[ \t]*", " ", text)
+    fences = re.findall(r"(?ms)^[ \t]*```[\w-]*\n(.*?)^[ \t]*```", joined)
+    lines = [line for fence in fences for line in fence.splitlines()]
+    lines += [line for line in joined.splitlines() if line.startswith("   ")]
+    commands = [
+        match.group(0)
+        for line in lines
+        if not line.lstrip().startswith("#")
+        for match in re.finditer(r"copier\s+update\b[^`]*", line)
+    ]
+    # Inline code that carries flags is a command too; a bare name is prose.
+    commands += re.findall(r"`(copier\s+update\s+-[^`]*)`", joined)
+    return commands
+
+
+def _assert_update_commands_pinned(text: str, where: str) -> None:
+    """Reject an update that names the moving published ref or names no ref."""
+    for command in _copier_update_commands(text):
+        ref = re.search(r"--vcs-ref[= ]+(\S+)", command)
+        value = ref.group(1).strip("\"'") if ref else "copier"
+        assert value != "copier", f"{where}: unpinned update against the published ref: {command}"
+
+
+def _assert_update_guides_pinned(root: Path, where: str) -> None:
+    """Check every guide that can tell a user to update."""
+    for name in ("GETTING-STARTED.md", "README.md", "INSTANCES.md", "docs/configuration.rst"):
+        if (root / name).is_file():
+            _assert_update_commands_pinned((root / name).read_text(encoding="utf-8"), f"{where} {name}")
+
+
 def _assert_profile_documentation(destination: Path, profile: str) -> None:
     """Check conditional package references and retained rendered guidance."""
     api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
@@ -605,12 +680,8 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     missing_links = [link for link in package_links if not (destination / link).is_file()]
     assert not missing_links, f"{profile}: CLAUDE.md: links to missing files {missing_links}"
 
-    update_section = getting_started.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
-    assert LEGACY_WARNING_MARKDOWN in " ".join(update_section.split()), (
-        f"{profile}: GETTING-STARTED.md: legacy update warning"
-    )
-    for term in ("Existing profiles cannot be changed in place", "no recorded profile"):
-        assert term in update_section, f"{profile}: GETTING-STARTED.md: {term}"
+    _assert_template_update_guidance(getting_started, profile)
+    _assert_update_guides_pinned(destination, profile)
     assert "debug: bool = False" not in getting_started, f"{profile}: GETTING-STARTED.md: debug: bool = False"
     _assert_project_tree(destination / "test_project", profile, project_tree)
     _assert_guide_example_names(destination / "test_project", profile)
@@ -632,7 +703,6 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_provider_auth_guides(destination, profile)
     _assert_absent_code_guidance(destination, profile)
     _assert_guide_file_references(destination, profile)
-
     rendered_docs = (
         "TESTING_GUIDE.md",
         "CLAUDE.md",
@@ -653,6 +723,17 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
         assert "COPIER:PROFILE-" not in text, f"{profile}: {name}: leaked profile marker"
         empty = _empty_headings(text)
         assert not empty, f"{profile}: {name}: empty conditional headings {empty}"
+
+
+def _assert_template_update_guidance(getting_started: str, profile: str) -> None:
+    """Keep the generated project update section safe and complete."""
+    update_section = getting_started.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    assert LEGACY_WARNING_MARKDOWN in " ".join(update_section.split()), (
+        f"{profile}: GETTING-STARTED.md: legacy update warning"
+    )
+    _assert_snapshot_guidance(update_section, f"{profile}: GETTING-STARTED.md")
+    for term in ("Existing profiles cannot be changed in place", "no recorded profile"):
+        assert term in update_section, f"{profile}: GETTING-STARTED.md: {term}"
 
 
 def _assert_socketio_mentions(destination: Path, profile: str) -> None:
@@ -682,7 +763,122 @@ def _assert_deployment_settings(destination: Path, profile: str) -> None:
     for fence in re.findall(r"(?ms)^```bash\n(.*?)^```", guide):
         broken = re.search(r"\\\n[ \t]*(?:#|<!--|\n|\Z)", fence)
         assert not broken, f"{profile}: docs/DEPLOYMENT.md: broken line continuation in {fence[:60]!r}"
+    kubernetes = guide.split("## Kubernetes Deployment", 1)[1].split("## Manual Deployment", 1)[0]
+    assert STALE_DATABASE_URL not in kubernetes, f"{profile}: placeholder database URL in the in-cluster path"
+    namespace_match = re.search(r"(?m)^kubectl create namespace (\S+)$", kubernetes)
+    assert namespace_match is not None, f"{profile}: namespace creation command"
+    namespace = namespace_match.group(1)
+    application_secret = f"{namespace}-secrets"
+    namespace_index = namespace_match.start()
+    generator_index = kubernetes.index(f"./scripts/ensure-db-secret.sh {namespace}")
+    application_secret_index = kubernetes.index(f"kubectl create secret generic {application_secret}")
+    assert namespace_index < generator_index < application_secret_index, f"{profile}: Secret preparation order"
+    assert kubernetes.count(f"./scripts/ensure-db-secret.sh {namespace}") == 1, (
+        f"{profile}: duplicate database Secret generation"
+    )
+    external = kubernetes.split("#### External database", 1)[1].split("\n```\n", 1)[0]
+    assert f"kubectl create secret generic {application_secret} \\\n  --from-env-file=.env.prod" in external, (
+        f"{profile}: external database has no application Secret command"
+    )
+    assert f"kubectl create namespace {namespace}" in external, f"{profile}: external database namespace"
+    service = read_yaml(destination / "k8s/postgres-service.yaml")
+    service_metadata = cast(dict[str, object], service["metadata"])
+    service_spec = cast(dict[str, object], service["spec"])
+    assert service_metadata["name"] == "postgres", f"{profile}: PostgreSQL Service name"
+    ports = cast(list[dict[str, object]], service_spec["ports"])
+    assert any(port["port"] == POSTGRES_SERVICE_PORT for port in ports), f"{profile}: PostgreSQL Service port"
+    _assert_database_secret_handoff(destination, profile, kubernetes, namespace)
+    assert guide.count(f"name: {application_secret}") >= APPLICATION_SECRET_CONSUMER_COUNT, (
+        f"{profile}: application deployment and migration Job do not share the Secret"
+    )
+    assert f"--env-from=secret/{application_secret}" in kubernetes, (
+        f"{profile}: migration command does not use application Secret"
+    )
     _assert_kubernetes_jwt_key(destination, profile)
+
+
+def _assert_database_secret_handoff(destination: Path, profile: str, kubernetes: str, namespace: str) -> None:
+    """Run the documented helper against a stub cluster holding the script's Secret."""
+    generator = (destination / "scripts/ensure-db-secret.sh").read_text(encoding="utf-8")
+    name_match = re.search(r'(?m)^SECRET_NAME="([^"]+)"$', generator)
+    assert name_match is not None, f"{profile}: ensure-db-secret.sh Secret name"
+    keys = re.findall(r"--from-literal=(\w+)=", generator)
+    assert sorted(keys) == ["POSTGRES_DB", "POSTGRES_PASSWORD", "POSTGRES_USER"], f"{profile}: Secret keys {keys}"
+    values = {"POSTGRES_USER": "db@user", "POSTGRES_PASSWORD": "p@:/#w", "POSTGRES_DB": "app db"}
+    block = next(
+        fence
+        for fence in re.findall(r"(?ms)^```bash\n(.*?)^```", kubernetes)
+        if f"python3 - {namespace} .env.prod" in fence
+    )
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        scratch = root / "scratch"
+        scratch.mkdir()
+        (root / ".env.prod").write_text("LOG_LEVEL=info\nDATABASE_URL=first\nDATABASE_URL =second\n", encoding="utf-8")
+        encoded = {key: base64.b64encode(values[key].encode()).decode() for key in keys}
+        (root / "secret.json").write_text(json.dumps({"data": encoded}), encoding="utf-8")
+        stub = root / "kubectl"
+        stub.write_text(
+            f"""#!{sys.executable}
+import pathlib, sys
+root = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+if args[:2] == ["get", "secret"]:
+    expected = [{name_match.group(1)!r}, "--namespace", {namespace!r}, "--output=json"]
+    if (root / "fail-get").exists() or args[2:] != expected:
+        sys.exit(1)
+    print((root / "secret.json").read_text())
+else:
+    source = next(a.partition("=")[2] for a in args if a.startswith("--from-env-file="))
+    (root / "created.env").write_text(pathlib.Path(source).read_text())
+    (root / "created.args").write_text(" ".join(a for a in args if not a.startswith("--from-env-file=")))
+""",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(scratch)}
+
+        def run() -> subprocess.CompletedProcess[str]:
+            return subprocess.run([bash, "-c", block], cwd=root, env=env, capture_output=True, text=True, check=False)
+
+        result = run()
+        assert result.returncode == 0, f"{profile}: {result.stderr}"
+        # kubectl --from-env-file takes the rest of the line literally, so the space needs no quoting.
+        database_url = f"postgresql+psycopg://db%40user:p%40%3A%2F%23w@postgres:{POSTGRES_SERVICE_PORT}/app db"
+        assert (root / "created.env").read_text(encoding="utf-8") == (
+            f"LOG_LEVEL=info\nDATABASE_URL={database_url}\n"
+        ), f"{profile}: application Secret input"
+        # SQLAlchemy percent-decodes the user and password, not the database name.
+        parsed = make_url(database_url)
+        assert {
+            "POSTGRES_USER": parsed.username,
+            "POSTGRES_PASSWORD": parsed.password,
+            "POSTGRES_DB": parsed.database,
+        } == values, f"{profile}: application reads other credentials than the Secret holds"
+        assert (root / "created.args").read_text(encoding="utf-8") == (
+            f"create secret generic {namespace}-secrets --namespace {namespace}"
+        ), f"{profile}: application Secret command"
+        assert values["POSTGRES_PASSWORD"] not in result.stdout + result.stderr, f"{profile}: password printed"
+        assert not list(scratch.iterdir()), f"{profile}: plaintext file left behind"
+
+        (root / "created.env").unlink()
+        valid_secret = (root / "secret.json").read_text(encoding="utf-8")
+        unusable = {**encoded, "POSTGRES_DB": base64.b64encode(b"app?db").decode()}
+        (root / "secret.json").write_text(json.dumps({"data": unusable}), encoding="utf-8")
+        rejected = run()
+        assert rejected.returncode != 0, f"{profile}: database name with '?' accepted"
+        assert "POSTGRES_DB" in rejected.stderr, f"{profile}: unclear rejection: {rejected.stderr}"
+        assert not (root / "created.env").exists(), f"{profile}: Secret created for an unusable database name"
+        assert not list(scratch.iterdir()), f"{profile}: plaintext file left behind after rejection"
+        (root / "secret.json").write_text(valid_secret, encoding="utf-8")
+
+        (root / "fail-get").touch()
+        assert run().returncode != 0, f"{profile}: helper failure ignored"
+        assert not (root / "created.env").exists(), f"{profile}: Secret created after the helper failed"
+        assert not list(scratch.iterdir()), f"{profile}: plaintext file left behind after failure"
 
 
 def _assert_kubernetes_jwt_key(destination: Path, profile: str) -> None:
@@ -708,11 +904,15 @@ def _assert_kubernetes_jwt_key(destination: Path, profile: str) -> None:
 def _assert_upload_examples_await(destination: Path, profile: str) -> None:
     """Check that the testing guide's examples compile and await every client request."""
     if profile == "minimal":
+        assert not (destination / "docs/testing_external_services.md").exists(), (
+            f"{profile}: external-services guide should not be rendered"
+        )
         return
     where = f"{profile}: docs/testing_external_services.md"
     guide = (destination / "docs/testing_external_services.md").read_text(encoding="utf-8")
     fences = re.findall(r"(?ms)^```python\n(.*?)^```", guide)
     assert fences, f"{where}: no python examples"
+    document_uploads = 0
     for fence in fences:
         # compile rejects await outside an async function; ast.parse accepts it.
         module = compile(fence, where, "exec", ast.PyCF_ONLY_AST)
@@ -721,13 +921,192 @@ def _assert_upload_examples_await(destination: Path, profile: str) -> None:
             if isinstance(function, ast.AsyncFunctionDef) and function.name.startswith("test_"):
                 marks = [ast.unparse(mark) for mark in function.decorator_list]
                 assert "pytest.mark.asyncio" in marks, f"{where}: {function.name} has no asyncio mark"
-        awaited = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Await)}
-        returned = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Return)}
-        for node in ast.walk(module):
-            if isinstance(node, ast.Call) and re.match(
-                r"(client\.(get|post|delete)|authenticated_s3_client)\(", ast.unparse(node)
-            ):
-                assert id(node) in awaited | returned, f"{where}: not awaited: {ast.unparse(node)}"
+        _assert_async_requests_are_awaited(module, where)
+        document_uploads += sum(
+            _assert_document_upload_call(node, where) for node in ast.walk(module) if isinstance(node, ast.Call)
+        )
+    assert document_uploads, f"{where}: no POST /documents upload example"
+    _assert_download_examples_select_provider(fences, where)
+    _assert_upload_examples_install_storage_override(fences, where)
+    _assert_failure_examples_match_api(guide, profile, where)
+    assert "/documents/upload" not in guide, f"{where}: obsolete document upload route"
+    assert "/files/upload" not in guide, f"{where}: obsolete file upload route"
+
+
+def _assert_download_examples_select_provider(fences: list[str], where: str) -> None:
+    """A redirect is only real once the example selects a cloud provider itself."""
+    redirects = 0
+    for fence in fences:
+        for function in ast.parse(fence).body:
+            if not isinstance(function, ast.AsyncFunctionDef):
+                continue
+            body = ast.unparse(function)
+            if "status_code == 302" not in body:
+                continue
+            redirects += 1
+            assert "settings.storage_provider" in body, (
+                f"{where}: {function.name} expects a redirect without settings.storage_provider"
+            )
+            downloads = [
+                node.lineno
+                for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and any(ast.unparse(keyword) == "follow_redirects=False" for keyword in node.keywords)
+            ]
+            assert downloads, f"{where}: {function.name} follows the redirect"
+            assert _installs_storage_override_before(function, min(downloads)), (
+                f"{where}: {function.name} expects a redirect without installing {STORAGE_OVERRIDE}"
+            )
+    assert redirects, f"{where}: no cloud redirect download example"
+
+
+def _storage_override_installs(function: GuideFunction) -> list[int]:
+    """Return the lines that assign a double's factory to the storage override.
+
+    Reading the override with ``.get`` or restoring a saved one in ``finally``
+    mentions the same subscript without routing the API anywhere.
+    """
+    return [
+        node.lineno
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Lambda)
+        and any(ast.unparse(target).endswith(STORAGE_OVERRIDE) for target in node.targets)
+    ]
+
+
+def _installs_storage_override_before(function: GuideFunction, line: int) -> bool:
+    """An install after the request leaves that request on the real storage service."""
+    return any(installed < line for installed in _storage_override_installs(function))
+
+
+def _guide_functions(fences: list[str]) -> list[GuideFunction]:
+    """Return every top-level function the guide's Python examples define."""
+    return [
+        node
+        for fence in fences
+        for node in ast.parse(fence).body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    ]
+
+
+def _argument_names(function: GuideFunction) -> set[str]:
+    return {argument.arg for argument in function.args.args}
+
+
+def _is_fixture(function: GuideFunction) -> bool:
+    return any(ast.unparse(mark).startswith("pytest.fixture") for mark in function.decorator_list)
+
+
+def _is_storage_double(name: str) -> bool:
+    return "storage" in name and name != "get_storage_service"
+
+
+def _fixtures_built_on(fixtures: list[GuideFunction], names: set[str]) -> set[str]:
+    """Add the fixtures that request any of the names, directly or through another fixture."""
+    built = set(names)
+    while True:
+        dependents = {fixture.name for fixture in fixtures if built & _argument_names(fixture)} - built
+        if not dependents:
+            return built
+        built |= dependents
+
+
+def _assert_upload_examples_install_storage_override(fences: list[str], where: str) -> None:
+    """An upload example that inspects a storage double must route the API to it.
+
+    The documents route binds ``get_storage_service`` when it is imported, so a
+    double only receives the upload through ``app.dependency_overrides``.
+    """
+    functions = _guide_functions(fences)
+    fixtures = [function for function in functions if _is_fixture(function)]
+    installers = _fixtures_built_on(
+        fixtures,
+        {fixture.name for fixture in fixtures if _storage_override_installs(fixture)},
+    )
+    assert STORAGE_OVERRIDE_FIXTURE in installers, f"{where}: {STORAGE_OVERRIDE_FIXTURE} does not install the override"
+    storage_fixtures = _fixtures_built_on(
+        fixtures,
+        {
+            name
+            for fixture in fixtures
+            for name in _argument_names(fixture) | {fixture.name}
+            if _is_storage_double(name)
+        },
+    )
+    checked = 0
+    for function in functions:
+        calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)]
+        uploads = [call.lineno for call in calls if _assert_document_upload_call(call, where)]
+        if not uploads:
+            continue
+        arguments = _argument_names(function)
+        names = arguments | {node.id for node in ast.walk(function) if isinstance(node, ast.Name)}
+        patched = sorted(names & PATCHED_STORAGE_MOCKS)
+        assert not patched, f"{where}: {function.name} uploads with {patched}, which the route never calls"
+        doubles = {name for name in names if _is_storage_double(name)} | (names & storage_fixtures)
+        if not doubles:
+            continue
+        installed = _installs_storage_override_before(function, min(uploads)) or bool(arguments & installers)
+        assert installed, f"{where}: {function.name} uploads without installing {sorted(doubles)}"
+        checked += 1
+    assert checked, f"{where}: no upload example inspects a storage double"
+
+
+def _assert_failure_examples_match_api(guide: str, profile: str, where: str) -> None:
+    """Keep the cross-tenant example on the API's real status and two tenants."""
+    if profile == "standalone":
+        fixture = guide.split("def failing_s3_storage(app):", 1)[1].split("\n```", 1)[0]
+        assert "dependency_overrides[get_storage_service] = lambda: storage" in fixture, (
+            f"{where}: failing storage mock is never installed"
+        )
+    if profile not in INTEGRATION_PROFILES:
+        return
+    example = guide.split("async def test_cross_tenant_storage_access", 1)[1].split("\n```", 1)[0]
+    for term in (
+        "upload_response.status_code == 201",
+        "response.status_code == 404",
+        "X-User-ID",
+        "X-Selected-Org",
+        "acting_as(org_a_with_user_a)",
+        "acting_as(org_b_with_user_b)",
+    ):
+        assert term in example, f"{where}: cross-tenant example missing {term}"
+
+
+def _assert_async_requests_are_awaited(module: ast.AST, where: str) -> None:
+    """Require example client calls to be awaited or returned by their helper."""
+    awaited = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Await)}
+    returned = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Return)}
+    request_pattern = r"(client\.(get|post|delete)|authenticated_s3_client)\("
+    for node in ast.walk(module):
+        if isinstance(node, ast.Call) and re.match(request_pattern, ast.unparse(node)):
+            assert id(node) in awaited | returned, f"{where}: not awaited: {ast.unparse(node)}"
+
+
+def _assert_document_upload_call(node: ast.Call, where: str) -> bool:
+    """Validate a concrete upload route and return whether it targets documents."""
+    call_name = ast.unparse(node.func)
+    route_index = {"client.post": 0, "authenticated_s3_client": 1}.get(call_name)
+    if route_index is None or len(node.args) <= route_index:
+        return False
+    route_node = node.args[route_index]
+    if not isinstance(route_node, ast.Constant) or not isinstance(route_node.value, str):
+        return False
+    route = route_node.value
+    assert route != "/documents/upload", f"{where}: obsolete document upload route"
+    assert route != "/files/upload", f"{where}: obsolete file upload route"
+    assert not route.startswith("/files"), f"{where}: invalid document upload route {route}"
+    assert not (route.startswith("/documents/") and "upload" in route), (
+        f"{where}: invalid document upload route {route}"
+    )
+    if route != "/documents":
+        return False
+    files = next((keyword.value for keyword in node.keywords if keyword.arg == "files"), None)
+    if isinstance(files, ast.Dict) and files.keys:
+        has_file_field = any(isinstance(key, ast.Constant) and key.value == "file" for key in files.keys)
+        assert has_file_field, f"{where}: multipart field must be file: {ast.unparse(node)}"
+    return True
 
 
 def _assert_testing_guide(destination: Path, profile: str) -> None:
@@ -1726,6 +2105,207 @@ def test_legacy_update_warning_matches_source_guidance(template_path: Path) -> N
 
     staged = " ".join((template_path / "GETTING-STARTED.md").read_text(encoding="utf-8").split())
     assert staged.count(LEGACY_WARNING_MARKDOWN) == 1, "staged GETTING-STARTED.md: legacy update warning"
+    staged_getting = (template_path / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    staged_section = staged_getting.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    _assert_snapshot_guidance(staged_section, "staged GETTING-STARTED.md")
+
+    _assert_update_guides_pinned(source_root, "source")
+    _assert_update_guides_pinned(template_path, "staged")
+
+    source_getting = (source_root / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    source_section = source_getting.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    _assert_snapshot_guidance(source_section, "source GETTING-STARTED.md")
+    configuration = " ".join((source_root / "docs/configuration.rst").read_text(encoding="utf-8").split())
+    assert "<../GETTING-STARTED.md#updating-from-template>" in configuration
+    assert "published ``copier`` ref is a replaceable snapshot" in configuration
+    instances = " ".join((source_root / "INSTANCES.md").read_text(encoding="utf-8").split())
+    assert "Updating from Template" in instances
+    assert "never force regeneration" in instances
+
+
+@pytest.mark.parametrize(
+    "guidance",
+    [
+        "```bash\ncopier update --trust --defaults --vcs-ref copier\n```",
+        "```bash\ncopier update --vcs-ref=copier --trust\n```",
+        "```bash\ncopier update --trust \\\n  --vcs-ref 'copier'\n```",
+        "```bash\ncd project && copier update --trust\n```",
+        "```\ncopier update\n```",
+        "Run `copier update --trust` to update.",
+        ".. code-block:: bash\n\n   copier update --defaults --vcs-ref copier --trust\n",
+    ],
+)
+def test_update_guard_rejects_moving_or_missing_ref(guidance: str) -> None:
+    """The guard holds for any flag order and for an omitted ref."""
+    with pytest.raises(AssertionError, match="unpinned update"):
+        _assert_update_commands_pinned(guidance, "sample")
+
+
+RECORDING_STORAGE_FIXTURE = """
+@pytest.fixture
+def recording_storage(app):
+    storage = AsyncMock()
+    app.dependency_overrides[get_storage_service] = lambda: storage
+    yield storage
+"""
+
+
+@pytest.mark.parametrize(
+    ("example", "message"),
+    [
+        (
+            "async def test_upload(mock_s3_storage, client):\n"
+            "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    assert len(mock_s3_storage['uploaded_files']) == 1\n",
+            "which the route never calls",
+        ),
+        (
+            "async def test_upload(client):\n"
+            "    storage = AsyncMock()\n"
+            "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    storage.upload.assert_awaited_once()\n",
+            "uploads without installing",
+        ),
+        (
+            "@pytest.fixture\n"
+            "def authenticated_s3_client(mock_s3_storage, client):\n"
+            "    return lambda method, path, **kwargs: getattr(client, method)(path, **kwargs)\n"
+            "\n"
+            "async def test_upload(authenticated_s3_client):\n"
+            "    await authenticated_s3_client('post', '/documents', files={'file': ('a.pdf', b'a')})\n",
+            "uploads without installing",
+        ),
+        (
+            "async def test_upload(client, app):\n"
+            "    mock_storage = AsyncMock()\n"
+            "    original_override = app.dependency_overrides.get(get_storage_service)\n"
+            "    try:\n"
+            "        await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    finally:\n"
+            "        if original_override:\n"
+            "            app.dependency_overrides[get_storage_service] = original_override\n"
+            "        else:\n"
+            "            app.dependency_overrides.pop(get_storage_service, None)\n",
+            "uploads without installing",
+        ),
+        (
+            "async def test_upload(client, app):\n"
+            "    mock_storage = AsyncMock()\n"
+            "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    app.dependency_overrides[get_storage_service] = lambda: mock_storage\n",
+            "uploads without installing",
+        ),
+    ],
+)
+def test_storage_override_check_rejects_uninstalled_doubles(example: str, message: str) -> None:
+    """An upload example fails the guide check unless its double reaches the route."""
+    with pytest.raises(AssertionError, match=message):
+        _assert_upload_examples_install_storage_override([RECORDING_STORAGE_FIXTURE, example], "sample")
+
+
+REDIRECT_DOWNLOAD_EXAMPLE = """
+async def test_download(client, app):
+    mock_storage = AsyncMock()
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: mock_storage
+    try:
+        with patch("fastapi_template.api.documents.settings.storage_provider", StorageProvider.AZURE):
+            response = await client.get("/documents/1", follow_redirects=False)
+    finally:
+        if original_override:
+            app.dependency_overrides[get_storage_service] = original_override
+        else:
+            app.dependency_overrides.pop(get_storage_service, None)
+    assert response.status_code == 302
+"""
+STORAGE_INSTALL_LINE = "    app.dependency_overrides[get_storage_service] = lambda: mock_storage\n"
+
+
+def test_download_check_accepts_installed_double() -> None:
+    """The redirect example passes while it installs its double before the download."""
+    _assert_download_examples_select_provider([REDIRECT_DOWNLOAD_EXAMPLE], "sample")
+
+
+@pytest.mark.parametrize(
+    "example",
+    [
+        REDIRECT_DOWNLOAD_EXAMPLE.replace(STORAGE_INSTALL_LINE, ""),
+        REDIRECT_DOWNLOAD_EXAMPLE.replace(STORAGE_INSTALL_LINE, "").replace(
+            "    assert response.status_code == 302\n",
+            "    assert response.status_code == 302\n" + STORAGE_INSTALL_LINE,
+        ),
+    ],
+    ids=["restore-only", "installed-after-download"],
+)
+def test_download_check_rejects_uninstalled_doubles(example: str) -> None:
+    """Reading and restoring the override does not route the download to a double."""
+    assert "dependency_overrides.get(get_storage_service)" in example
+    assert "dependency_overrides[get_storage_service] = original_override" in example
+    with pytest.raises(AssertionError, match="expects a redirect without installing"):
+        _assert_download_examples_select_provider([example], "sample")
+
+
+def _guide_without_install(guide: str, example: str) -> str:
+    """Drop the override install line from one named example of the guide."""
+    head, marker, tail = guide.partition(f"async def {example}(")
+    assert marker, f"{example}: not in the guide"
+    assert STORAGE_INSTALL_LINE in tail.split("\n```", 1)[0], f"{example}: no inline install to remove"
+    return head + marker + tail.replace(STORAGE_INSTALL_LINE, "", 1)
+
+
+def _guide_fences(guide: str) -> list[str]:
+    return re.findall(r"(?ms)^```python\n(.*?)^```", guide)
+
+
+@pytest.mark.parametrize(
+    ("example", "check", "message"),
+    [
+        (name, check, message)
+        for name, downloads in (
+            ("test_document_upload_s3_failure", False),
+            ("test_blob_download_azure", True),
+            ("test_storage_unavailable", False),
+            ("test_download_document", True),
+            ("test_storage_failure_handling", False),
+        )
+        for check, message in (
+            (_assert_upload_examples_install_storage_override, "uploads without installing"),
+            (_assert_download_examples_select_provider, "expects a redirect without installing"),
+        )
+        if downloads or check is _assert_upload_examples_install_storage_override
+    ],
+)
+def test_storage_checks_fail_when_a_guide_example_loses_its_install(
+    example: str,
+    check: Callable[[list[str], str], None],
+    message: str,
+) -> None:
+    """Each inline example of the source guide is held to its own install line."""
+    guide = (Path(__file__).resolve().parents[1] / "docs/testing_external_services.md").read_text(encoding="utf-8")
+    check(_guide_fences(guide), "source")
+    mutated = _guide_without_install(guide, example)
+    assert mutated.count(STORAGE_OVERRIDE) == guide.count(STORAGE_OVERRIDE) - 1
+    with pytest.raises(AssertionError, match=f"{example} {message}"):
+        check(_guide_fences(mutated), "source")
+
+
+def test_storage_override_check_accepts_fixture_and_direct_override() -> None:
+    """The check accepts the fixture, a fixture built on it, and an inline override."""
+    examples = [
+        RECORDING_STORAGE_FIXTURE,
+        "@pytest.fixture\n"
+        "def mock_services(recording_storage):\n"
+        "    return {'storage': recording_storage}\n"
+        "\n"
+        "async def test_composite(mock_services, client):\n"
+        "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+        "    mock_services['storage'].upload.assert_awaited_once()\n",
+        "async def test_inline(client, app):\n"
+        "    mock_storage = AsyncMock()\n"
+        "    app.dependency_overrides[get_storage_service] = lambda: mock_storage\n"
+        "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n",
+    ]
+    _assert_upload_examples_install_storage_override(examples, "sample")
 
 
 TOCTREE_ENTRIES = (
@@ -3179,13 +3759,355 @@ def legacy_project(
     return destination
 
 
+def _reset_snapshot_source(source: Path, template_path: Path | None) -> str:
+    """Replace prior template history with one untagged publication-shaped commit."""
+    for child in source.iterdir():
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    if template_path is not None:
+        shutil.copytree(template_path, source, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
+    else:
+        config = {"project_name": "Test Project", "project_slug": "test_project", "auth_enabled": False}
+        (source / "copier.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+        (source / "{{_copier_conf.answers_file}}.jinja").write_text(
+            "{{ _copier_answers|to_nice_yaml -}}\n", encoding="utf-8"
+        )
+    commit_project(source)
+    git(source, "branch", "--move", "copier")
+    git(source, "remote", "add", "origin", str(source))
+    revision = git(source, "rev-parse", "refs/heads/copier").strip()
+    assert git(source, "rev-list", "--count", "refs/heads/copier").strip() == "1"
+    assert git(source, "rev-list", "--parents", "-n", "1", "refs/heads/copier").split() == [revision]
+    return revision
+
+
+def _snapshot_guidance_blocks(template_path: Path) -> tuple[str, ...]:
+    """Read the runnable blocks from the staged update procedure."""
+    getting_started = (template_path / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    update_section = getting_started.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    blocks = tuple(re.findall(r"(?ms)^```bash\n(.*?)^```", update_section))
+    assert len(blocks) == UPDATE_GUIDANCE_BASH_BLOCK_COUNT, (
+        f"expected {UPDATE_GUIDANCE_BASH_BLOCK_COUNT} update-procedure Bash blocks, found {len(blocks)}"
+    )
+    return blocks
+
+
+def _run_guidance_bash(
+    script: str,
+    cwd: Path,
+    environment: Mapping[str, str],
+) -> subprocess.CompletedProcess[str]:
+    """Run one copied guidance block with only its documented shell state."""
+    bash = shutil.which("bash")
+    assert bash is not None
+    env = dict(os.environ)
+    env.update(environment)
+    return subprocess.run([bash, "-ec", script], cwd=cwd, env=env, capture_output=True, text=True, check=False)
+
+
+def _run_snapshot_preview(
+    blocks: tuple[str, ...],
+    source: Path,
+    destination: Path,
+    preview_root: Path,
+) -> Path:
+    """Run the documented exact-revision capture and isolated recopy blocks."""
+    source_url = 'template_url="https://github.com/mattwwarren/fastapi-template.git"'
+    local_source = f"template_url={shlex.quote(str(source))}"
+    capture = blocks[0].replace(source_url, local_source)
+    assert capture != blocks[0], "snapshot guidance source URL changed"
+    result = _run_guidance_bash(capture, destination, {"TMPDIR": str(preview_root)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    preview_match = re.search(r"(?m)^Preview: (.+)$", result.stdout)
+    revision_match = re.search(r"(?m)^Template revision: ([0-9a-f]{40,64})$", result.stdout)
+    assert preview_match is not None, result.stdout + result.stderr
+    assert revision_match is not None, result.stdout + result.stderr
+    preview = Path(preview_match.group(1))
+    assert revision_match.group(1) == git(source, "rev-parse", "refs/heads/copier").strip()
+    recopy = _run_guidance_bash(blocks[1], destination, {"preview": str(preview)})
+    assert recopy.returncode == 0, recopy.stdout + recopy.stderr
+    comparison = _run_guidance_bash(blocks[2], destination, {"preview": str(preview)})
+    assert comparison.returncode == 0, comparison.stdout + comparison.stderr
+    removal = f"D\t{preview}/current/test_project/core/auth.py"
+    assert removal in comparison.stdout.splitlines(), comparison.stdout
+    return preview
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expanded"),
+    [
+        ("gh:owner/repo", "https://github.com/owner/repo.git"),
+        ("gh:owner/repo.git", "https://github.com/owner/repo.git"),
+        ("gl:owner/repo", "https://gitlab.com/owner/repo.git"),
+        ("https://example.invalid/repo.git", "https://example.invalid/repo.git"),
+    ],
+)
+def test_snapshot_guidance_expands_copier_source_shorthand(
+    recorded: str,
+    expanded: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Turn the recorded Copier shorthand into a URL plain Git can resolve."""
+    capture = _snapshot_guidance_blocks(template_path)[0]
+    expansion = re.search(r'(?ms)^case "\$template_url" in\n.*?^esac$', capture)
+    assert expansion is not None, "snapshot guidance no longer expands source shorthand"
+    assert capture.index(expansion.group(0)) < capture.index("git ls-remote")
+    script = expansion.group(0) + "\nprintf '%s' \"$template_url\""
+    result = _run_guidance_bash(script, tmp_path, {"template_url": recorded})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expanded
+
+
+class _SnapshotWorkspace(NamedTuple):
+    """Paths for a generated project copied into a clean Git repository."""
+
+    source: Path
+    repository: Path
+    destination: Path
+    edited_file: Path
+    project_only: Path
+    answers_path: Path
+    env_file: Path
+
+
+class _SnapshotBaseline(NamedTuple):
+    """Byte snapshots of files outside the published template candidate."""
+
+    project: dict[str, bytes]
+    answers: bytes
+    env: bytes
+
+
+def _create_snapshot_workspace(
+    template_path: Path,
+    tmp_path: Path,
+    subdirectory: str,
+) -> _SnapshotWorkspace:
+    """Create a legacy project with committed local changes and a private env file."""
+    project = legacy_project(
+        template_path,
+        tmp_path / "legacy-project",
+        {"auth_enabled": False, "multi_tenant": False},
+        legacy_files=("test_project/core/auth.py", "test_project/main.py"),
+    )
+    source = project.with_name(f"{project.name}-source")
+    repository = tmp_path / "repository"
+    destination = repository / subdirectory if subdirectory else repository
+    if subdirectory:
+        repository.mkdir()
+        destination.parent.mkdir(parents=True)
+    shutil.copytree(project, destination, ignore=shutil.ignore_patterns(".git"))
+    commit_project(repository)
+
+    edited_file = destination / "test_project/main.py"
+    edited_file.write_text("locally edited and committed\n", encoding="utf-8")
+    project_only = destination / "test_project/local_work.py"
+    project_only.write_text("project-owned file\n", encoding="utf-8")
+    git(repository, "add", "--all")
+    git(repository, "commit", "--quiet", "--message", "local project edits")
+    answers_path = destination / ".copier-answers.yml"
+    env_file = keep_env(destination, b"DATABASE_URL=postgresql+psycopg://local:local@db:5432/local\n")
+    assert git(repository, "status", "--porcelain", "--untracked-files=all") == ""
+    return _SnapshotWorkspace(source, repository, destination, edited_file, project_only, answers_path, env_file)
+
+
+def _capture_snapshot_baseline(workspace: _SnapshotWorkspace) -> _SnapshotBaseline:
+    """Capture project files plus files omitted by rendered_files()."""
+    return _SnapshotBaseline(
+        rendered_files(workspace.destination),
+        workspace.answers_path.read_bytes(),
+        workspace.env_file.read_bytes(),
+    )
+
+
+def _assert_snapshot_candidate(
+    preview: Path,
+    workspace: _SnapshotWorkspace,
+    target_revision: str,
+    baseline: _SnapshotBaseline,
+) -> None:
+    """Verify the candidate records the pinned source and leaves the real project untouched."""
+    project_head = (preview / "project-head").read_text(encoding="utf-8").strip()
+    assert project_head == git(workspace.repository, "rev-parse", "HEAD").strip()
+    assert (preview / "template-sha").read_text(encoding="utf-8").strip() == target_revision
+    assert (preview / "current/.copier-answers.yml").read_bytes() == baseline.answers
+    candidate_answers = read_yaml(preview / "candidate/.copier-answers.yml")
+    assert Path(str(candidate_answers["_src_path"])).resolve() == workspace.source.resolve()
+    candidate_revision = str(candidate_answers["_commit"])
+    assert target_revision.startswith(candidate_revision), "candidate does not record the pinned template revision"
+    assert git(workspace.source, "rev-parse", f"{candidate_revision}^{{commit}}").strip() == target_revision
+    assert candidate_answers["project_slug"] == LEGACY_METADATA["project_slug"]
+    assert candidate_answers["profile"] == "standalone"
+    assert rendered_files(workspace.destination) == baseline.project
+    assert workspace.answers_path.read_bytes() == baseline.answers
+    assert workspace.env_file.read_bytes() == baseline.env
+
+
+def _assert_preview_rejected_without_changes(
+    result: subprocess.CompletedProcess[str],
+    workspace: _SnapshotWorkspace,
+    project_before: dict[str, bytes],
+    answers_before: bytes,
+    env_before: bytes,
+) -> None:
+    """Check the stale guard rejects and preserves all project-owned bytes."""
+    assert result.returncode != 0
+    assert "project changed since preview" in result.stderr
+    assert rendered_files(workspace.destination) == project_before
+    assert workspace.answers_path.read_bytes() == answers_before
+    assert workspace.env_file.read_bytes() == env_before
+
+
+def _assert_clean_head_advance_is_rejected(
+    blocks: tuple[str, ...],
+    preview: Path,
+    workspace: _SnapshotWorkspace,
+) -> None:
+    """Reject a stale review even when the changed project tree is clean."""
+    (workspace.repository / "post-preview.txt").write_text("committed after preview\n", encoding="utf-8")
+    git(workspace.repository, "add", "--", "post-preview.txt")
+    git(workspace.repository, "commit", "--quiet", "--message", "advance project after preview")
+    assert git(workspace.repository, "status", "--porcelain", "--untracked-files=all") == ""
+    expected_project = rendered_files(workspace.destination)
+    expected_answers = workspace.answers_path.read_bytes()
+    expected_env = workspace.env_file.read_bytes()
+    result = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(preview)})
+    _assert_preview_rejected_without_changes(result, workspace, expected_project, expected_answers, expected_env)
+
+
+def _assert_dirty_tree_is_rejected(
+    blocks: tuple[str, ...],
+    preview: Path,
+    workspace: _SnapshotWorkspace,
+) -> None:
+    """Reject tracked and untracked edits made after a successful preview."""
+    clean_edit = workspace.edited_file.read_bytes()
+    workspace.edited_file.write_text("uncommitted edit after preview\n", encoding="utf-8")
+    untracked_file = workspace.destination / "local-untracked.txt"
+    untracked_file.write_text("untracked after preview\n", encoding="utf-8")
+    expected_project = rendered_files(workspace.destination)
+    expected_answers = workspace.answers_path.read_bytes()
+    expected_env = workspace.env_file.read_bytes()
+    project_head = git(workspace.repository, "rev-parse", "HEAD").strip()
+    assert git(workspace.repository, "status", "--porcelain", "--untracked-files=all")
+    result = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(preview)})
+    _assert_preview_rejected_without_changes(result, workspace, expected_project, expected_answers, expected_env)
+    assert git(workspace.repository, "rev-parse", "HEAD").strip() == project_head
+    workspace.edited_file.write_bytes(clean_edit)
+    untracked_file.unlink()
+    assert git(workspace.repository, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def _selectively_adopt_snapshot(preview: Path, workspace: _SnapshotWorkspace) -> None:
+    """Port only reviewed generated answers and one selected deletion."""
+    obsolete_file = workspace.destination / "test_project/core/auth.py"
+    assert obsolete_file.is_file()
+    candidate_answers = (preview / "candidate/.copier-answers.yml").read_bytes()
+    edited_bytes = workspace.edited_file.read_bytes()
+    project_only_bytes = workspace.project_only.read_bytes()
+    obsolete_file.unlink()
+    workspace.answers_path.write_bytes(candidate_answers)
+    assert read_yaml(workspace.answers_path)["profile"] == "standalone"
+    assert workspace.answers_path.read_bytes() == candidate_answers
+    assert workspace.edited_file.read_bytes() == edited_bytes
+    assert workspace.project_only.read_bytes() == project_only_bytes
+    assert workspace.env_file.read_bytes() == b"DATABASE_URL=postgresql+psycopg://local:local@db:5432/local\n"
+    assert not obsolete_file.exists()
+
+
 @pytest.mark.parametrize("subdirectory", ["", "services/api"])
-def test_legacy_preview_commands_list_what_the_update_deletes(
+@pytest.mark.usefixtures("offline_setup_tasks")
+def test_snapshot_preview_rejects_stale_project_and_selectively_adopts(
     subdirectory: str,
     template_path: Path,
     tmp_path: Path,
 ) -> None:
-    """Run the commands the legacy warning prints and compare them with the real update."""
+    """Pin a one-commit source and reject changed project baselines in both layouts."""
+    workspace = _create_snapshot_workspace(template_path, tmp_path, subdirectory)
+    old_revision = str(read_yaml(workspace.answers_path)["_commit"])
+    target_revision = _reset_snapshot_source(workspace.source, template_path)
+    unavailable = subprocess.run(
+        [
+            shutil.which("git") or "git",
+            "-C",
+            str(workspace.source),
+            "cat-file",
+            "-e",
+            f"{old_revision}^{{commit}}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unavailable.returncode != 0, "replaced snapshot unexpectedly retained the old revision"
+
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    blocks = _snapshot_guidance_blocks(template_path)
+    baseline = _capture_snapshot_baseline(workspace)
+    preview = _run_snapshot_preview(blocks, workspace.source, workspace.destination, preview_root)
+    _assert_snapshot_candidate(preview, workspace, target_revision, baseline)
+    accepted = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(preview)})
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+
+    _assert_clean_head_advance_is_rejected(blocks, preview, workspace)
+    fresh_preview = _run_snapshot_preview(blocks, workspace.source, workspace.destination, preview_root)
+    accepted = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(fresh_preview)})
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    _assert_dirty_tree_is_rejected(blocks, fresh_preview, workspace)
+
+    final_preview = _run_snapshot_preview(blocks, workspace.source, workspace.destination, preview_root)
+    accepted = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(final_preview)})
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    _selectively_adopt_snapshot(final_preview, workspace)
+
+
+@pytest.mark.usefixtures("offline_setup_tasks")
+def test_snapshot_preview_stops_before_recopy_without_profile_question(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """A source without the profile question fails before candidate generation."""
+    project = legacy_project(
+        template_path,
+        tmp_path / "legacy-no-profile",
+        {"auth_enabled": False, "multi_tenant": False},
+    )
+    source = project.with_name(f"{project.name}-source")
+    revision = _reset_snapshot_source(source, None)
+    assert "profile:" not in (source / "copier.yaml").read_text(encoding="utf-8")
+    assert git(source, "rev-parse", "refs/heads/copier").strip() == revision
+
+    blocks = _snapshot_guidance_blocks(template_path)
+    source_url = 'template_url="https://github.com/mattwwarren/fastapi-template.git"'
+    capture = blocks[0].replace(source_url, f"template_url={shlex.quote(str(source))}")
+    assert capture != blocks[0]
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    answers_path = project / ".copier-answers.yml"
+    answers_before = answers_path.read_bytes()
+    project_before = rendered_files(project)
+    result = _run_guidance_bash(capture, project, {"TMPDIR": str(preview_root)})
+    assert result.returncode != 0
+    assert "this template revision has no profile question" in result.stderr
+    assert rendered_files(project) == project_before
+    assert answers_path.read_bytes() == answers_before
+    candidates = [path / "candidate" for path in preview_root.iterdir()]
+    assert candidates
+    assert all(not list(candidate.iterdir()) for candidate in candidates)
+
+
+@pytest.mark.parametrize("subdirectory", ["", "services/api"])
+@pytest.mark.usefixtures("offline_setup_tasks")
+def test_versioned_update_blocks_preview_then_apply_the_same_target(
+    subdirectory: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Run the guide's versioned preview and apply blocks on the tagged fixture."""
     answers: dict[str, bool | str] = {"auth_enabled": False, "multi_tenant": False}
     repository = tmp_path / "repository"
     destination = repository / subdirectory
@@ -3194,33 +4116,19 @@ def test_legacy_preview_commands_list_what_the_update_deletes(
     )
     shutil.copytree(project, destination, ignore=shutil.ignore_patterns(".git"))
     commit_project(repository)
+    preview_block, apply_block = _snapshot_guidance_blocks(template_path)[4:]
 
-    bash = shutil.which("bash")
-    assert bash is not None
     preview_root = tmp_path / "preview"
     preview_root.mkdir()
-    preview = subprocess.run(
-        [bash, "-ec", "\n".join(LEGACY_PREVIEW_COMMANDS)],
-        cwd=destination,
-        env={**os.environ, "TMPDIR": str(preview_root)},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    preview = _run_guidance_bash(preview_block, destination, {"TMPDIR": str(preview_root)})
     assert preview.returncode == 0, preview.stdout + preview.stderr
     assert git(repository, "status", "--porcelain") == ""
 
-    applied = subprocess.run(
-        [bash, "-ec", f"{LEGACY_APPLY_COMMAND} --skip-tasks"],
-        cwd=destination,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    applied = _run_guidance_bash(apply_block, destination, {"target": "v2.0.0", "profile": "standalone"})
     assert applied.returncode == 0, applied.stdout + applied.stderr
     deleted = git(destination, "diff", "--name-only", "--diff-filter=D", "--relative").splitlines()
     assert deleted == ["test_project/core/auth.py"]
-    assert preview.stdout.splitlines()[-len(deleted) :] == deleted
+    assert deleted[0] in preview.stdout.splitlines(), preview.stdout
 
 
 def test_fresh_render_rejects_obsolete_auth_inputs(template_path: Path, tmp_path: Path) -> None:
@@ -3305,8 +4213,12 @@ def update_project(
 
 def keep_env(destination: Path, content: bytes) -> Path:
     """Write an untracked ``.env`` the way a developer's project holds one."""
-    (destination / ".git/info").mkdir(exist_ok=True)
-    (destination / ".git/info/exclude").write_text(".env\n", encoding="utf-8")
+    git_dir = Path(git(destination, "rev-parse", "--absolute-git-dir").strip())
+    (git_dir / "info").mkdir(exist_ok=True)
+    exclude = git_dir / "info/exclude"
+    old_excludes = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    if ".env" not in old_excludes.splitlines():
+        exclude.write_text(f"{old_excludes}.env\n", encoding="utf-8")
     env_file = destination / ".env"
     env_file.write_bytes(content)
     return env_file
