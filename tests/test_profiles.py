@@ -28,6 +28,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import tomllib
 from collections.abc import Callable, Mapping
@@ -771,25 +772,13 @@ def _assert_deployment_settings(destination: Path, profile: str) -> None:
         f"{profile}: external database has no application Secret command"
     )
     assert f"kubectl create namespace {namespace}" in external, f"{profile}: external database namespace"
-    secret_script = kubernetes.split(f"python3 - {namespace} .env.prod", 1)[1].split("\nPY", 1)[0]
-    for key in ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"):
-        assert key in secret_script, f"{profile}: does not read {key} from postgres-secret"
-    assert "base64.b64decode" in secret_script, f"{profile}: database Secret is not decoded"
-    assert "quote(secret_text(" in secret_script, f"{profile}: URL component encoding call"
-    assert 'safe=""' in secret_script, f"{profile}: URL encoding leaves reserved characters"
-    assert '"postgresql+psycopg://' in secret_script, f"{profile}: psycopg URL scheme"
-    assert f"@postgres:{POSTGRES_SERVICE_PORT}/" in secret_script, f"{profile}: PostgreSQL Service host"
-    assert 'f"DATABASE_URL={database_url}"' in secret_script, f"{profile}: resolved DATABASE_URL"
-    assert 'line.partition("=")[0].strip() != "DATABASE_URL"' in secret_script, (
-        f"{profile}: preserves duplicate DATABASE_URL entries"
-    )
-    assert "postgresql+psycopg://user:pass@db:5432/app" not in kubernetes, f"{profile}: stale placeholder database URL"
     service = read_yaml(destination / "k8s/postgres-service.yaml")
     service_metadata = cast(dict[str, object], service["metadata"])
     service_spec = cast(dict[str, object], service["spec"])
     assert service_metadata["name"] == "postgres", f"{profile}: PostgreSQL Service name"
     ports = cast(list[dict[str, object]], service_spec["ports"])
     assert any(port["port"] == POSTGRES_SERVICE_PORT for port in ports), f"{profile}: PostgreSQL Service port"
+    _assert_database_secret_handoff(destination, profile, kubernetes, namespace)
     assert guide.count(f"name: {application_secret}") >= APPLICATION_SECRET_CONSUMER_COUNT, (
         f"{profile}: application deployment and migration Job do not share the Secret"
     )
@@ -797,6 +786,72 @@ def _assert_deployment_settings(destination: Path, profile: str) -> None:
         f"{profile}: migration command does not use application Secret"
     )
     _assert_kubernetes_jwt_key(destination, profile)
+
+
+def _assert_database_secret_handoff(destination: Path, profile: str, kubernetes: str, namespace: str) -> None:
+    """Run the documented helper against a stub cluster holding the script's Secret."""
+    generator = (destination / "scripts/ensure-db-secret.sh").read_text(encoding="utf-8")
+    name_match = re.search(r'(?m)^SECRET_NAME="([^"]+)"$', generator)
+    assert name_match is not None, f"{profile}: ensure-db-secret.sh Secret name"
+    keys = re.findall(r"--from-literal=(\w+)=", generator)
+    assert sorted(keys) == ["POSTGRES_DB", "POSTGRES_PASSWORD", "POSTGRES_USER"], f"{profile}: Secret keys {keys}"
+    values = {"POSTGRES_USER": "app", "POSTGRES_PASSWORD": "p@:/#w", "POSTGRES_DB": "app"}
+    block = next(
+        fence
+        for fence in re.findall(r"(?ms)^```bash\n(.*?)^```", kubernetes)
+        if f"python3 - {namespace} .env.prod" in fence
+    )
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        scratch = root / "scratch"
+        scratch.mkdir()
+        (root / ".env.prod").write_text("LOG_LEVEL=info\nDATABASE_URL=first\nDATABASE_URL =second\n", encoding="utf-8")
+        encoded = {key: base64.b64encode(values[key].encode()).decode() for key in keys}
+        (root / "secret.json").write_text(json.dumps({"data": encoded}), encoding="utf-8")
+        stub = root / "kubectl"
+        stub.write_text(
+            f"""#!{sys.executable}
+import pathlib, sys
+root = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+if args[:2] == ["get", "secret"]:
+    expected = [{name_match.group(1)!r}, "--namespace", {namespace!r}, "--output=json"]
+    if (root / "fail-get").exists() or args[2:] != expected:
+        sys.exit(1)
+    print((root / "secret.json").read_text())
+else:
+    source = next(a.partition("=")[2] for a in args if a.startswith("--from-env-file="))
+    (root / "created.env").write_text(pathlib.Path(source).read_text())
+    (root / "created.args").write_text(" ".join(a for a in args if not a.startswith("--from-env-file=")))
+""",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(scratch)}
+
+        def run() -> subprocess.CompletedProcess[str]:
+            return subprocess.run([bash, "-c", block], cwd=root, env=env, capture_output=True, text=True, check=False)
+
+        result = run()
+        assert result.returncode == 0, f"{profile}: {result.stderr}"
+        assert (root / "created.env").read_text(encoding="utf-8") == (
+            "LOG_LEVEL=info\n"
+            f"DATABASE_URL=postgresql+psycopg://app:p%40%3A%2F%23w@postgres:{POSTGRES_SERVICE_PORT}/app\n"
+        ), f"{profile}: application Secret input"
+        assert (root / "created.args").read_text(encoding="utf-8") == (
+            f"create secret generic {namespace}-secrets --namespace {namespace}"
+        ), f"{profile}: application Secret command"
+        assert values["POSTGRES_PASSWORD"] not in result.stdout + result.stderr, f"{profile}: password printed"
+        assert not list(scratch.iterdir()), f"{profile}: plaintext file left behind"
+
+        (root / "created.env").unlink()
+        (root / "fail-get").touch()
+        assert run().returncode != 0, f"{profile}: helper failure ignored"
+        assert not (root / "created.env").exists(), f"{profile}: Secret created after the helper failed"
+        assert not list(scratch.iterdir()), f"{profile}: plaintext file left behind after failure"
 
 
 def _assert_kubernetes_jwt_key(destination: Path, profile: str) -> None:
