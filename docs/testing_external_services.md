@@ -463,14 +463,26 @@ async def test_authenticated_upload(authenticated_s3_client):
 
 ```python
 @pytest.fixture
-def failing_s3_storage(mock_s3_storage):
-    """Provide a storage mock whose upload raises the endpoint's StorageError."""
+def failing_s3_storage(app):
+    """Install a storage mock whose upload raises the endpoint's StorageError."""
     from unittest.mock import AsyncMock
-    from fastapi_template.core.storage import StorageError
+    from fastapi_template.core.storage import StorageError, get_storage_service
 
     storage = AsyncMock()
     storage.upload.side_effect = StorageError("Access Denied")
-    return storage
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: storage
+    yield storage
+    if original_override:
+        app.dependency_overrides[get_storage_service] = original_override
+    else:
+        app.dependency_overrides.pop(get_storage_service, None)
+
+@pytest.mark.asyncio
+async def test_upload_reports_storage_failure(failing_s3_storage, client):
+    response = await client.post("/documents", files={"file": ("doc.pdf", b"content")})
+    assert response.status_code == 503
+    failing_s3_storage.upload.assert_awaited_once()
 ```
 
 <!-- COPIER:PROFILE-STANDALONE-END -->

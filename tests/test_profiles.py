@@ -851,6 +851,11 @@ def _assert_download_examples_select_provider(fences: list[str], where: str) -> 
 
 def _assert_failure_examples_match_api(guide: str, profile: str, where: str) -> None:
     """Keep the cross-tenant example on the API's real status and two tenants."""
+    if profile == "standalone":
+        fixture = guide.split("def failing_s3_storage(app):", 1)[1].split("\n```", 1)[0]
+        assert "dependency_overrides[get_storage_service] = lambda: storage" in fixture, (
+            f"{where}: failing storage mock is never installed"
+        )
     if profile not in INTEGRATION_PROFILES:
         return
     example = guide.split("async def test_cross_tenant_storage_access", 1)[1].split("\n```", 1)[0]
