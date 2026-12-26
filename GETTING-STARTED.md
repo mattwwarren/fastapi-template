@@ -288,7 +288,9 @@ same commit does not fix version ordering. Stop the in-place update if its old
 revision is unavailable or Copier rejects the downgrade. Start from the
 intended clean project branch with `.copier-answers.yml` and all relevant files
 committed, and keep a backup. Set `template_url` below to the source recorded in
-your answers file; this example uses the published FastAPI template.
+your answers file; this example uses the published FastAPI template. A recorded
+`gh:OWNER/REPO` or `gl:OWNER/REPO` can be pasted as is: plain Git cannot resolve
+those Copier shorthands, so the block expands them to the GitHub or GitLab URL.
 
 Capture the project commit and published template commit once. Fetch the exact
 published commit into a scratch directory, confirm it has the `profile`
@@ -304,6 +306,10 @@ status="$(git -C "$repo" status --porcelain --untracked-files=all)"
 test -z "$status"
 project_head="$(git -C "$repo" rev-parse --verify HEAD)"
 template_url="https://github.com/mattwwarren/fastapi-template.git"
+case "$template_url" in
+  gh:*) template_url="${template_url#gh:}"; template_url="https://github.com/${template_url%.git}.git" ;;
+  gl:*) template_url="${template_url#gl:}"; template_url="https://gitlab.com/${template_url%.git}.git" ;;
+esac
 template_sha="$(git ls-remote --exit-code "$template_url" refs/heads/copier | awk 'NR == 1 {print $1}')"
 if [[ ! "$template_sha" =~ ^[0-9a-f]{40,64}$ ]]; then
   printf '%s\n' 'Stop: could not capture one published template commit.' >&2

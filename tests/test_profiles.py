@@ -3397,6 +3397,32 @@ def _run_snapshot_preview(
     return preview
 
 
+@pytest.mark.parametrize(
+    ("recorded", "expanded"),
+    [
+        ("gh:owner/repo", "https://github.com/owner/repo.git"),
+        ("gh:owner/repo.git", "https://github.com/owner/repo.git"),
+        ("gl:owner/repo", "https://gitlab.com/owner/repo.git"),
+        ("https://example.invalid/repo.git", "https://example.invalid/repo.git"),
+    ],
+)
+def test_snapshot_guidance_expands_copier_source_shorthand(
+    recorded: str,
+    expanded: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Turn the recorded Copier shorthand into a URL plain Git can resolve."""
+    capture = _snapshot_guidance_blocks(template_path)[0]
+    expansion = re.search(r'(?ms)^case "\$template_url" in\n.*?^esac$', capture)
+    assert expansion is not None, "snapshot guidance no longer expands source shorthand"
+    assert capture.index(expansion.group(0)) < capture.index("git ls-remote")
+    script = expansion.group(0) + "\nprintf '%s' \"$template_url\""
+    result = _run_guidance_bash(script, tmp_path, {"template_url": recorded})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expanded
+
+
 class _SnapshotWorkspace(NamedTuple):
     """Paths for a generated project copied into a clean Git repository."""
 
