@@ -43,6 +43,8 @@ DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
 POSTGRES_SERVICE_PORT = 5432
 APPLICATION_SECRET_CONSUMER_COUNT = 2
+# The in-cluster URL comes from postgres-secret; this placeholder names no real Service or credentials.
+STALE_DATABASE_URL = "postgresql+psycopg://user:pass@db:5432/app"
 UPDATE_GUIDANCE_BASH_BLOCK_COUNT = 6
 STORAGE_OVERRIDE = "dependency_overrides[get_storage_service]"
 STORAGE_OVERRIDE_FIXTURE = "recording_storage"
@@ -761,6 +763,7 @@ def _assert_deployment_settings(destination: Path, profile: str) -> None:
         broken = re.search(r"\\\n[ \t]*(?:#|<!--|\n|\Z)", fence)
         assert not broken, f"{profile}: docs/DEPLOYMENT.md: broken line continuation in {fence[:60]!r}"
     kubernetes = guide.split("## Kubernetes Deployment", 1)[1].split("## Manual Deployment", 1)[0]
+    assert STALE_DATABASE_URL not in kubernetes, f"{profile}: placeholder database URL in the in-cluster path"
     namespace_match = re.search(r"(?m)^kubectl create namespace (\S+)$", kubernetes)
     assert namespace_match is not None, f"{profile}: namespace creation command"
     namespace = namespace_match.group(1)
