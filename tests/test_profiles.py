@@ -3532,6 +3532,8 @@ def _run_snapshot_preview(
     assert recopy.returncode == 0, recopy.stdout + recopy.stderr
     comparison = _run_guidance_bash(blocks[2], destination, {"preview": str(preview)})
     assert comparison.returncode == 0, comparison.stdout + comparison.stderr
+    removal = f"D\t{preview}/current/test_project/core/auth.py"
+    assert removal in comparison.stdout.splitlines(), comparison.stdout
     return preview
 
 
@@ -3646,29 +3648,6 @@ def _assert_snapshot_candidate(
     assert workspace.env_file.read_bytes() == baseline.env
 
 
-def _assert_snapshot_deletion_candidates(preview: Path, destination: Path) -> None:
-    """Show expected removal candidates without applying them to the project."""
-    deletion_preview = subprocess.run(
-        [
-            shutil.which("git") or "git",
-            "diff",
-            "--no-index",
-            "--no-renames",
-            "--name-status",
-            "--diff-filter=D",
-            str(preview / "current"),
-            str(preview / "candidate"),
-        ],
-        cwd=destination,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert deletion_preview.returncode in (0, 1), deletion_preview.stdout + deletion_preview.stderr
-    deleted = [line.partition("\t")[2] for line in deletion_preview.stdout.splitlines() if line.startswith("D\t")]
-    assert any(path.endswith("test_project/core/auth.py") for path in deleted), deletion_preview.stdout
-
-
 def _assert_preview_rejected_without_changes(
     result: subprocess.CompletedProcess[str],
     workspace: _SnapshotWorkspace,
@@ -3773,7 +3752,6 @@ def test_snapshot_preview_rejects_stale_project_and_selectively_adopts(
     baseline = _capture_snapshot_baseline(workspace)
     preview = _run_snapshot_preview(blocks, workspace.source, workspace.destination, preview_root)
     _assert_snapshot_candidate(preview, workspace, target_revision, baseline)
-    _assert_snapshot_deletion_candidates(preview, workspace.destination)
     accepted = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(preview)})
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
 
