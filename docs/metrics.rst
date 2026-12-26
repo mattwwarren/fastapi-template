@@ -80,13 +80,6 @@ Counters
    - Location: ``services/membership_service.py``
    - Recorded: After successful membership creation
 
-**activity_log_entries_created**
-   Total number of activity log entries created
-
-   - Labels: ``resource_type`` (user, organization, document), ``action`` (create, read, update, delete)
-   - Location: ``core/activity_logging.py``
-   - Recorded: By activity logging decorator
-
 Gauges
 ^^^^^^
 

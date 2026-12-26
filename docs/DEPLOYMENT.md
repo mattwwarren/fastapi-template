@@ -735,7 +735,6 @@ Demo business metrics:
 - `active_memberships_gauge` - Current active memberships
 - `document_upload_size_bytes` - Uploaded document sizes, in bytes
 - `database_query_duration_seconds` - Database query latency, in seconds
-- `activity_log_entries_created` - Activity log entries created
 - `cache_hits_total` - Cache hits
 - `cache_misses_total` - Cache misses
 - `cache_errors_total` - Cache backend and serialization errors

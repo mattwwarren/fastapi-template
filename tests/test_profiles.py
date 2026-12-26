@@ -47,6 +47,7 @@ INVALID_METRICS = (
     "db_query_duration_seconds",
     "http_requests_duration_seconds",
     "users_updated_total",
+    "activity_log_entries_created",
 )
 LEGACY_PREVIEW_COMMANDS = (
     'preview="$(mktemp -d)"',
@@ -1100,6 +1101,10 @@ def _assert_profile_guide_metrics(destination: Path, profile: str) -> None:
 
     metrics_rst = (destination / "docs/metrics.rst").read_text(encoding="utf-8")
     alert_rules = (destination / "docs/alerting_rules.md").read_text(encoding="utf-8")
+    deployment = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    assert "activity_log_entries_created" not in deployment, (
+        f"{profile}: docs/DEPLOYMENT.md: activity_log_entries_created"
+    )
     for name, text in (("docs/metrics.rst", metrics_rst), ("docs/alerting_rules.md", alert_rules)):
         for metric in INVALID_METRICS:
             assert metric not in text, f"{profile}: {name}: {metric}"
