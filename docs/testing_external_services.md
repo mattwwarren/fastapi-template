@@ -339,25 +339,34 @@ async def test_auth_token_expired(mock_ory_provider, client):
 
 ```python
 @pytest.mark.asyncio
-async def test_cross_tenant_storage_access(mock_s3_storage, client):
+async def test_cross_tenant_storage_access(client, org_a_with_user_a, org_b_with_user_b):
     """Test that users cannot access other organizations' files."""
-    # User A's token
-    headers_a = {"Authorization": f"Bearer token_user_a"}
-    headers_b = {"Authorization": f"Bearer token_user_b"}
+
+    def acting_as(seed):
+        organization, user = seed
+        return {
+            "X-User-ID": str(user.id),
+            "X-Selected-Org": str(organization.id),
+            # The test client builds its tenant context from these two.
+            "X-Test-User-ID": str(user.id),
+            "X-Test-Org-ID": str(organization.id),
+        }
 
     # Use the UUID returned when User B uploads the document.
     upload_response = await client.post(
         "/documents",
-        headers=headers_b,
+        headers=acting_as(org_b_with_user_b),
         files={"file": ("private.pdf", b"content", "application/pdf")},
     )
+    assert upload_response.status_code == 201
     document_id = upload_response.json()["id"]
 
-    # Try to download User B's file
-    response = await client.get(f"/documents/{document_id}", headers=headers_a)
+    # Try to download User B's file as User A
+    response = await client.get(f"/documents/{document_id}", headers=acting_as(org_a_with_user_a))
 
-    # Should be denied
-    assert response.status_code == 403
+    # Another organization's document is reported as missing, not forbidden
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Document not found"
 ```
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->

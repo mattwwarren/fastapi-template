@@ -827,6 +827,7 @@ def _assert_upload_examples_await(destination: Path, profile: str) -> None:
         )
     assert document_uploads, f"{where}: no POST /documents upload example"
     _assert_download_examples_select_provider(fences, where)
+    _assert_failure_examples_match_api(guide, profile, where)
     assert "/documents/upload" not in guide, f"{where}: obsolete document upload route"
     assert "/files/upload" not in guide, f"{where}: obsolete file upload route"
 
@@ -846,6 +847,22 @@ def _assert_download_examples_select_provider(fences: list[str], where: str) -> 
                 assert term in body, f"{where}: {function.name} expects a redirect without {term}"
             assert "follow_redirects=False" in body, f"{where}: {function.name} follows the redirect"
     assert redirects, f"{where}: no cloud redirect download example"
+
+
+def _assert_failure_examples_match_api(guide: str, profile: str, where: str) -> None:
+    """Keep the cross-tenant example on the API's real status and two tenants."""
+    if profile not in INTEGRATION_PROFILES:
+        return
+    example = guide.split("async def test_cross_tenant_storage_access", 1)[1].split("\n```", 1)[0]
+    for term in (
+        "upload_response.status_code == 201",
+        "response.status_code == 404",
+        "X-User-ID",
+        "X-Selected-Org",
+        "acting_as(org_a_with_user_a)",
+        "acting_as(org_b_with_user_b)",
+    ):
+        assert term in example, f"{where}: cross-tenant example missing {term}"
 
 
 def _assert_async_requests_are_awaited(module: ast.AST, where: str) -> None:
