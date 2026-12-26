@@ -42,12 +42,14 @@ DEMO_METRICS = {
     "document_upload_size_bytes",
     "database_query_duration_seconds",
 }
+# Declared in core/metrics.py, but no application code increments it.
+UNRECORDED_METRICS = frozenset({"activity_log_entries_created"})
 INVALID_METRICS = (
     "documents_uploaded_total",
     "db_query_duration_seconds",
     "http_requests_duration_seconds",
     "users_updated_total",
-    "activity_log_entries_created",
+    *UNRECORDED_METRICS,
 )
 LEGACY_PREVIEW_COMMANDS = (
     'preview="$(mktemp -d)"',
@@ -789,7 +791,7 @@ def _assert_deployment_metrics(destination: Path, profile: str) -> None:
     section = guide.split("### Prometheus Metrics", 1)[1].split("### Log Aggregation", 1)[0]
     declared = _declared_metrics(destination / "test_project")
     named = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", section))
-    assert named == declared, f"{profile}: docs/DEPLOYMENT.md: metrics {sorted(named)}"
+    assert named == declared - UNRECORDED_METRICS, f"{profile}: docs/DEPLOYMENT.md: metrics {sorted(named)}"
     for term in ("/metrics", "OpenTelemetry"):
         assert term in section, f"{profile}: docs/DEPLOYMENT.md: {term}"
     for term in re.findall(r"/metrics \| grep (\S+)", guide):
@@ -1102,9 +1104,8 @@ def _assert_profile_guide_metrics(destination: Path, profile: str) -> None:
     metrics_rst = (destination / "docs/metrics.rst").read_text(encoding="utf-8")
     alert_rules = (destination / "docs/alerting_rules.md").read_text(encoding="utf-8")
     deployment = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
-    assert "activity_log_entries_created" not in deployment, (
-        f"{profile}: docs/DEPLOYMENT.md: activity_log_entries_created"
-    )
+    for metric in UNRECORDED_METRICS:
+        assert metric not in deployment, f"{profile}: docs/DEPLOYMENT.md: {metric}"
     for name, text in (("docs/metrics.rst", metrics_rst), ("docs/alerting_rules.md", alert_rules)):
         for metric in INVALID_METRICS:
             assert metric not in text, f"{profile}: {name}: {metric}"
