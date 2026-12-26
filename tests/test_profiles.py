@@ -575,9 +575,39 @@ def _assert_snapshot_guidance(text: str, where: str) -> None:
         "same pinned tag or commit",
     ):
         assert term in normalized, f"{where}: missing snapshot recovery detail {term}"
-    assert "copier update --trust --defaults --vcs-ref copier" not in normalized, (
-        f"{where}: unpinned update against the published ref"
-    )
+    _assert_update_commands_pinned(text, where)
+
+
+def _copier_update_commands(text: str) -> list[str]:
+    """Collect every runnable ``copier update`` from Markdown or reStructuredText."""
+    joined = re.sub(r"\\\n[ \t]*", " ", text)
+    fences = re.findall(r"(?ms)^[ \t]*```[\w-]*\n(.*?)^[ \t]*```", joined)
+    lines = [line for fence in fences for line in fence.splitlines()]
+    lines += [line for line in joined.splitlines() if line.startswith("   ")]
+    commands = [
+        match.group(0)
+        for line in lines
+        if not line.lstrip().startswith("#")
+        for match in re.finditer(r"copier\s+update\b[^`]*", line)
+    ]
+    # Inline code that carries flags is a command too; a bare name is prose.
+    commands += re.findall(r"`(copier\s+update\s+-[^`]*)`", joined)
+    return commands
+
+
+def _assert_update_commands_pinned(text: str, where: str) -> None:
+    """Reject an update that names the moving published ref or names no ref."""
+    for command in _copier_update_commands(text):
+        ref = re.search(r"--vcs-ref[= ]+(\S+)", command)
+        value = ref.group(1).strip("\"'") if ref else "copier"
+        assert value != "copier", f"{where}: unpinned update against the published ref: {command}"
+
+
+def _assert_update_guides_pinned(root: Path, where: str) -> None:
+    """Check every guide that can tell a user to update."""
+    for name in ("GETTING-STARTED.md", "README.md", "INSTANCES.md", "docs/configuration.rst"):
+        if (root / name).is_file():
+            _assert_update_commands_pinned((root / name).read_text(encoding="utf-8"), f"{where} {name}")
 
 
 def _assert_profile_documentation(destination: Path, profile: str) -> None:
@@ -642,6 +672,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     assert not missing_links, f"{profile}: CLAUDE.md: links to missing files {missing_links}"
 
     _assert_template_update_guidance(getting_started, profile)
+    _assert_update_guides_pinned(destination, profile)
     assert "debug: bool = False" not in getting_started, f"{profile}: GETTING-STARTED.md: debug: bool = False"
     _assert_project_tree(destination / "test_project", profile, project_tree)
     _assert_guide_example_names(destination / "test_project", profile)
@@ -1892,6 +1923,9 @@ def test_legacy_update_warning_matches_source_guidance(template_path: Path) -> N
     staged_section = staged_getting.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
     _assert_snapshot_guidance(staged_section, "staged GETTING-STARTED.md")
 
+    _assert_update_guides_pinned(source_root, "source")
+    _assert_update_guides_pinned(template_path, "staged")
+
     source_getting = (source_root / "GETTING-STARTED.md").read_text(encoding="utf-8")
     source_section = source_getting.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
     _assert_snapshot_guidance(source_section, "source GETTING-STARTED.md")
@@ -1901,6 +1935,24 @@ def test_legacy_update_warning_matches_source_guidance(template_path: Path) -> N
     instances = " ".join((source_root / "INSTANCES.md").read_text(encoding="utf-8").split())
     assert "Updating from Template" in instances
     assert "never force regeneration" in instances
+
+
+@pytest.mark.parametrize(
+    "guidance",
+    [
+        "```bash\ncopier update --trust --defaults --vcs-ref copier\n```",
+        "```bash\ncopier update --vcs-ref=copier --trust\n```",
+        "```bash\ncopier update --trust \\\n  --vcs-ref 'copier'\n```",
+        "```bash\ncd project && copier update --trust\n```",
+        "```\ncopier update\n```",
+        "Run `copier update --trust` to update.",
+        ".. code-block:: bash\n\n   copier update --defaults --vcs-ref copier --trust\n",
+    ],
+)
+def test_update_guard_rejects_moving_or_missing_ref(guidance: str) -> None:
+    """The guard holds for any flag order and for an omitted ref."""
+    with pytest.raises(AssertionError, match="unpinned update"):
+        _assert_update_commands_pinned(guidance, "sample")
 
 
 TOCTREE_ENTRIES = (
