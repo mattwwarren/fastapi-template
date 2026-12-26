@@ -104,12 +104,45 @@ async def test_cognito_user_pool(mock_cognito_provider, client):
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 ### Storage Provider Mocks
 
-Storage mocks track uploads/downloads and allow simulating errors:
+Storage mocks track uploads/downloads and allow simulating errors.
+
+The documents API receives its storage service through the `get_storage_service`
+dependency, and the route holds that function from the moment it is imported.
+Patching `fastapi_template.core.storage.get_storage_service` therefore never
+reaches the route. Install the double with `app.dependency_overrides` instead.
+
+No shipped conftest provides this fixture. Define it once in
+`fastapi_template/tests/conftest.py`, or in the test module that uses it. The
+upload examples in this guide request it by name:
+
+```python
+from unittest.mock import AsyncMock
+
+import pytest
+
+from fastapi_template.core.storage import get_storage_service
+
+@pytest.fixture
+def recording_storage(app):
+    """Route the documents API to a storage double that records every call."""
+    storage = AsyncMock()
+    storage.upload.return_value = "s3://test-bucket/document"
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: storage
+    yield storage
+    if original_override:
+        app.dependency_overrides[get_storage_service] = original_override
+    else:
+        app.dependency_overrides.pop(get_storage_service, None)
+```
+
+The route never selects a provider SDK once the override is installed, so the
+same double stands in for S3, Azure and GCS.
 
 #### S3 Storage
 ```python
 @pytest.mark.asyncio
-async def test_document_upload_s3(mock_s3_storage, client):
+async def test_document_upload_s3(recording_storage, client):
     """Test document upload to S3."""
     response = await client.post(
         "/documents",
@@ -117,9 +150,9 @@ async def test_document_upload_s3(mock_s3_storage, client):
     )
     assert response.status_code == 201
 
-    # Verify mock tracked the upload
-    assert len(mock_s3_storage['uploaded_files']) == 1
-    assert mock_s3_storage['uploaded_files'][0]['content_type'] == 'application/pdf'
+    # Verify the double received the upload
+    recording_storage.upload.assert_awaited_once()
+    assert recording_storage.upload.await_args.kwargs["content_type"] == "application/pdf"
 
 @pytest.mark.asyncio
 async def test_document_upload_s3_failure(client, app):
@@ -150,14 +183,14 @@ async def test_document_upload_s3_failure(client, app):
 #### Azure Storage
 ```python
 @pytest.mark.asyncio
-async def test_blob_upload_azure(mock_azure_storage, client):
+async def test_blob_upload_azure(recording_storage, client):
     """Test file upload to Azure Blob Storage."""
     response = await client.post(
         "/documents",
         files={"file": ("test.txt", b"content")}
     )
     assert response.status_code == 201
-    assert len(mock_azure_storage['uploaded_files']) == 1
+    recording_storage.upload.assert_awaited_once()
 
 @pytest.mark.asyncio
 async def test_blob_download_azure(client, app):
@@ -195,14 +228,14 @@ async def test_blob_download_azure(client, app):
 #### GCS Storage
 ```python
 @pytest.mark.asyncio
-async def test_gcs_upload(mock_gcs_storage, client):
+async def test_gcs_upload(recording_storage, client):
     """Test upload to Google Cloud Storage."""
     response = await client.post(
         "/documents",
         files={"file": ("doc.pdf", b"content", "application/pdf")}
     )
     assert response.status_code == 201
-    assert mock_gcs_storage['bucket_name'] == 'test-bucket'
+    assert recording_storage.upload.await_args.kwargs["file_data"] == b"content"
 ```
 
 ## Integration Patterns
@@ -210,11 +243,19 @@ async def test_gcs_upload(mock_gcs_storage, client):
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Composition: Multiple Mocks
 
+The auth provider fixtures live in
+`fastapi_template/tests/mocks/auth_providers.py` and no conftest registers them.
+Import the ones a test module uses, as
+`fastapi_template/tests/unit/test_auth_unit.py` does. `recording_storage` is the
+fixture defined under [Storage Provider Mocks](#storage-provider-mocks).
+
 ```python
+from fastapi_template.tests.mocks.auth_providers import mock_auth0_provider
+
 @pytest.mark.asyncio
-async def test_user_creation_with_auth_and_storage(
+async def test_upload_with_auth_and_storage(
     mock_auth0_provider,
-    mock_s3_storage,
+    recording_storage,
     client
 ):
     """Test endpoint using multiple mocked services."""
@@ -222,29 +263,30 @@ async def test_user_creation_with_auth_and_storage(
     token = mock_auth0_provider["test_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
-    # Create user (which uploads avatar to S3)
+    # Upload a document, which reaches the storage double
     response = await client.post(
-        "/users",
+        "/documents",
         headers=headers,
-        files={"avatar": ("avatar.jpg", b"JPEG data")},
-        json={"name": "Test User", "email": "test@example.com"}
+        files={"file": ("avatar.jpg", b"JPEG data", "image/jpeg")}
     )
 
     assert response.status_code == 201
-    # Verify both services were used
-    assert len(mock_s3_storage['uploaded_files']) == 1
+    # Verify the storage double was used
+    recording_storage.upload.assert_awaited_once()
 ```
 
 ### Dependency Injection
 
 ```python
-# In tests/mocks/__init__.py
+# In the test file, or in fastapi_template/tests/conftest.py
+from fastapi_template.tests.mocks.auth_providers import mock_ory_provider
+
 @pytest.fixture
-def mock_services(mock_ory_provider, mock_s3_storage):
+def mock_services(mock_ory_provider, recording_storage):
     """Composite fixture providing all mocked services."""
     return {
         "auth": mock_ory_provider,
-        "storage": mock_s3_storage,
+        "storage": recording_storage,
     }
 
 # In test file
@@ -260,24 +302,25 @@ async def test_with_composite_mock(mock_services, client):
         files={"file": ("doc.pdf", b"content")}
     )
     assert response.status_code == 201
-    assert len(mock_services["storage"]['uploaded_files']) == 1
+    mock_services["storage"].upload.assert_awaited_once()
 ```
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
 ### Uploads in Shared Mode
 
-Requests need no token, so a test asks for the storage mock it needs:
+Requests need no token, so a test asks only for the `recording_storage` fixture
+defined under [Storage Provider Mocks](#storage-provider-mocks):
 
 ```python
 @pytest.mark.asyncio
-async def test_document_upload(mock_s3_storage, client):
+async def test_document_upload(recording_storage, client):
     response = await client.post(
         "/documents",
         files={"file": ("doc.pdf", b"content")}
     )
     assert response.status_code == 201
-    assert len(mock_s3_storage['uploaded_files']) == 1
+    recording_storage.upload.assert_awaited_once()
 ```
 
 <!-- COPIER:PROFILE-STANDALONE-END -->
@@ -377,7 +420,7 @@ async def test_cross_tenant_storage_access(client, org_a_with_user_a, org_b_with
 ```python
 # GOOD: Test is isolated and fast
 @pytest.mark.asyncio
-async def test_upload(mock_s3_storage, client):
+async def test_upload(recording_storage, client):
     response = await client.post("/documents", files={...})
     assert response.status_code == 201
 
@@ -391,11 +434,12 @@ async def test_upload_real_s3(client):
 
 ```python
 @pytest.mark.asyncio
-async def test_upload_and_error_scenarios(mock_s3_storage, client, app):
+async def test_upload_and_error_scenarios(recording_storage, client, app):
     """Test both success and failure paths."""
     # Success path
     response = await client.post("/documents", files={...})
     assert response.status_code == 201
+    recording_storage.upload.assert_awaited_once()
 
     # Failure path: make the storage dependency raise StorageError.
     from unittest.mock import AsyncMock
@@ -419,27 +463,30 @@ async def test_upload_and_error_scenarios(mock_s3_storage, client, app):
 
 ```python
 @pytest.mark.asyncio
-async def test_document_delete_calls_storage(mock_s3_storage, client):
+async def test_document_delete_calls_storage(recording_storage, client):
     """Verify that delete endpoint calls storage service."""
     # Upload a document first
-    await client.post("/documents", files={"file": ("test.pdf", b"content")})
-    doc_id = mock_s3_storage['uploaded_files'][0]['document_id']
+    upload_response = await client.post("/documents", files={"file": ("test.pdf", b"content")})
+    doc_id = upload_response.json()["id"]
 
     # Delete it
     response = await client.delete(f"/documents/{doc_id}")
     assert response.status_code == 204
 
-    # Verify storage service was called
-    assert doc_id in mock_s3_storage['deleted_files']
+    # Verify storage service was called for that document
+    recording_storage.delete.assert_awaited_once()
+    assert str(recording_storage.delete.await_args.kwargs["document_id"]) == doc_id
 ```
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### 4. Use Fixtures for Reusability
 
 ```python
-# Create a composite fixture for tests needing multiple mocks
+# Create a composite fixture for tests needing multiple mocks.
+# mock_ory_provider is imported from fastapi_template.tests.mocks.auth_providers;
+# recording_storage installs the storage dependency override.
 @pytest.fixture
-def authenticated_s3_client(mock_ory_provider, mock_s3_storage, client):
+def authenticated_s3_client(mock_ory_provider, recording_storage, client):
     """Provide client with both auth and storage mocked."""
     def _client_with_auth(method, path, **kwargs):
         token = mock_ory_provider["test_token"]
@@ -452,9 +499,10 @@ def authenticated_s3_client(mock_ory_provider, mock_s3_storage, client):
 
 # Use in tests
 @pytest.mark.asyncio
-async def test_authenticated_upload(authenticated_s3_client):
+async def test_authenticated_upload(authenticated_s3_client, recording_storage):
     response = await authenticated_s3_client("post", "/documents", files={...})
     assert response.status_code == 201
+    recording_storage.upload.assert_awaited_once()
 ```
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
@@ -509,11 +557,30 @@ def test_document_with_mock_limitation():
 ```python
 # tests/test_documents_with_mocks.py
 
+from unittest.mock import AsyncMock
+
 import pytest
 from httpx import AsyncClient
 
+from fastapi_template.core.storage import get_storage_service
+
+# No conftest registers this fixture, so the file defines it. Move it to
+# fastapi_template/tests/conftest.py to share it between test files.
+@pytest.fixture
+def recording_storage(app):
+    """Route the documents API to a storage double that records every call."""
+    storage = AsyncMock()
+    storage.upload.return_value = "s3://test-bucket/document"
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: storage
+    yield storage
+    if original_override:
+        app.dependency_overrides[get_storage_service] = original_override
+    else:
+        app.dependency_overrides.pop(get_storage_service, None)
+
 @pytest.mark.asyncio
-async def test_upload_document(mock_s3_storage, client):
+async def test_upload_document(recording_storage, client):
     """Test successful document upload."""
     response = await client.post(
         "/documents",
@@ -521,7 +588,7 @@ async def test_upload_document(mock_s3_storage, client):
     )
 
     assert response.status_code == 201
-    assert len(mock_s3_storage['uploaded_files']) == 1
+    recording_storage.upload.assert_awaited_once()
     data = response.json()
     assert data['filename'] == 'document.pdf'
 
@@ -591,7 +658,7 @@ async def test_delete_nonexistent_document(client):
     assert response.status_code == 404
 
 @pytest.mark.asyncio
-async def test_concurrent_uploads(mock_s3_storage, client):
+async def test_concurrent_uploads(recording_storage, client):
     """Test multiple concurrent uploads."""
     import asyncio
 
@@ -604,7 +671,7 @@ async def test_concurrent_uploads(mock_s3_storage, client):
     results = await asyncio.gather(upload(), upload(), upload())
 
     assert all(r.status_code == 201 for r in results)
-    assert len(mock_s3_storage['uploaded_files']) == 3
+    assert recording_storage.upload.await_count == 3
 ```
 
 ## See Also

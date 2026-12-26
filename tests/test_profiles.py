@@ -44,6 +44,11 @@ INTEGRATION_PROFILES = {"external", "ory"}
 POSTGRES_SERVICE_PORT = 5432
 APPLICATION_SECRET_CONSUMER_COUNT = 2
 UPDATE_GUIDANCE_BASH_BLOCK_COUNT = 6
+STORAGE_OVERRIDE = "dependency_overrides[get_storage_service]"
+STORAGE_OVERRIDE_FIXTURE = "recording_storage"
+# These fixtures patch core.storage.get_storage_service, which the route never looks up.
+PATCHED_STORAGE_MOCKS = {"mock_s3_storage", "mock_azure_storage", "mock_gcs_storage"}
+GuideFunction = ast.FunctionDef | ast.AsyncFunctionDef
 DEMO_METRICS = {
     "users_created_total",
     "organizations_created_total",
@@ -900,6 +905,7 @@ def _assert_upload_examples_await(destination: Path, profile: str) -> None:
         )
     assert document_uploads, f"{where}: no POST /documents upload example"
     _assert_download_examples_select_provider(fences, where)
+    _assert_upload_examples_install_storage_override(fences, where)
     _assert_failure_examples_match_api(guide, profile, where)
     assert "/documents/upload" not in guide, f"{where}: obsolete document upload route"
     assert "/files/upload" not in guide, f"{where}: obsolete file upload route"
@@ -920,6 +926,78 @@ def _assert_download_examples_select_provider(fences: list[str], where: str) -> 
                 assert term in body, f"{where}: {function.name} expects a redirect without {term}"
             assert "follow_redirects=False" in body, f"{where}: {function.name} follows the redirect"
     assert redirects, f"{where}: no cloud redirect download example"
+
+
+def _guide_functions(fences: list[str]) -> list[GuideFunction]:
+    """Return every top-level function the guide's Python examples define."""
+    return [
+        node
+        for fence in fences
+        for node in ast.parse(fence).body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    ]
+
+
+def _argument_names(function: GuideFunction) -> set[str]:
+    return {argument.arg for argument in function.args.args}
+
+
+def _is_fixture(function: GuideFunction) -> bool:
+    return any(ast.unparse(mark).startswith("pytest.fixture") for mark in function.decorator_list)
+
+
+def _is_storage_double(name: str) -> bool:
+    return "storage" in name and name != "get_storage_service"
+
+
+def _fixtures_built_on(fixtures: list[GuideFunction], names: set[str]) -> set[str]:
+    """Add the fixtures that request any of the names, directly or through another fixture."""
+    built = set(names)
+    while True:
+        dependents = {fixture.name for fixture in fixtures if built & _argument_names(fixture)} - built
+        if not dependents:
+            return built
+        built |= dependents
+
+
+def _assert_upload_examples_install_storage_override(fences: list[str], where: str) -> None:
+    """An upload example that inspects a storage double must route the API to it.
+
+    The documents route binds ``get_storage_service`` when it is imported, so a
+    double only receives the upload through ``app.dependency_overrides``.
+    """
+    functions = _guide_functions(fences)
+    fixtures = [function for function in functions if _is_fixture(function)]
+    installers = _fixtures_built_on(
+        fixtures,
+        {fixture.name for fixture in fixtures if f"{STORAGE_OVERRIDE} = lambda: " in ast.unparse(fixture)},
+    )
+    assert STORAGE_OVERRIDE_FIXTURE in installers, f"{where}: {STORAGE_OVERRIDE_FIXTURE} does not install the override"
+    storage_fixtures = _fixtures_built_on(
+        fixtures,
+        {
+            name
+            for fixture in fixtures
+            for name in _argument_names(fixture) | {fixture.name}
+            if _is_storage_double(name)
+        },
+    )
+    checked = 0
+    for function in functions:
+        calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)]
+        if not any(_assert_document_upload_call(call, where) for call in calls):
+            continue
+        arguments = _argument_names(function)
+        names = arguments | {node.id for node in ast.walk(function) if isinstance(node, ast.Name)}
+        patched = sorted(names & PATCHED_STORAGE_MOCKS)
+        assert not patched, f"{where}: {function.name} uploads with {patched}, which the route never calls"
+        doubles = {name for name in names if _is_storage_double(name)} | (names & storage_fixtures)
+        if not doubles:
+            continue
+        installed = STORAGE_OVERRIDE in ast.unparse(function) or bool(arguments & installers)
+        assert installed, f"{where}: {function.name} uploads without installing {sorted(doubles)}"
+        checked += 1
+    assert checked, f"{where}: no upload example inspects a storage double"
 
 
 def _assert_failure_examples_match_api(guide: str, profile: str, where: str) -> None:
@@ -2008,6 +2086,67 @@ def test_update_guard_rejects_moving_or_missing_ref(guidance: str) -> None:
     """The guard holds for any flag order and for an omitted ref."""
     with pytest.raises(AssertionError, match="unpinned update"):
         _assert_update_commands_pinned(guidance, "sample")
+
+
+RECORDING_STORAGE_FIXTURE = """
+@pytest.fixture
+def recording_storage(app):
+    storage = AsyncMock()
+    app.dependency_overrides[get_storage_service] = lambda: storage
+    yield storage
+"""
+
+
+@pytest.mark.parametrize(
+    ("example", "message"),
+    [
+        (
+            "async def test_upload(mock_s3_storage, client):\n"
+            "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    assert len(mock_s3_storage['uploaded_files']) == 1\n",
+            "which the route never calls",
+        ),
+        (
+            "async def test_upload(client):\n"
+            "    storage = AsyncMock()\n"
+            "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    storage.upload.assert_awaited_once()\n",
+            "uploads without installing",
+        ),
+        (
+            "@pytest.fixture\n"
+            "def authenticated_s3_client(mock_s3_storage, client):\n"
+            "    return lambda method, path, **kwargs: getattr(client, method)(path, **kwargs)\n"
+            "\n"
+            "async def test_upload(authenticated_s3_client):\n"
+            "    await authenticated_s3_client('post', '/documents', files={'file': ('a.pdf', b'a')})\n",
+            "uploads without installing",
+        ),
+    ],
+)
+def test_storage_override_check_rejects_uninstalled_doubles(example: str, message: str) -> None:
+    """An upload example fails the guide check unless its double reaches the route."""
+    with pytest.raises(AssertionError, match=message):
+        _assert_upload_examples_install_storage_override([RECORDING_STORAGE_FIXTURE, example], "sample")
+
+
+def test_storage_override_check_accepts_fixture_and_direct_override() -> None:
+    """The check accepts the fixture, a fixture built on it, and an inline override."""
+    examples = [
+        RECORDING_STORAGE_FIXTURE,
+        "@pytest.fixture\n"
+        "def mock_services(recording_storage):\n"
+        "    return {'storage': recording_storage}\n"
+        "\n"
+        "async def test_composite(mock_services, client):\n"
+        "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+        "    mock_services['storage'].upload.assert_awaited_once()\n",
+        "async def test_inline(client, app):\n"
+        "    mock_storage = AsyncMock()\n"
+        "    app.dependency_overrides[get_storage_service] = lambda: mock_storage\n"
+        "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n",
+    ]
+    _assert_upload_examples_install_storage_override(examples, "sample")
 
 
 TOCTREE_ENTRIES = (
