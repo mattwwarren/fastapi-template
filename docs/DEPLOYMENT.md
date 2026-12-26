@@ -299,9 +299,9 @@ docker push your-registry.com/fastapi_template:v1.0.0
 
 Create the namespace before its database Secret. For in-cluster PostgreSQL,
 `ensure-db-secret.sh` creates `postgres-secret` once and leaves an existing
-Secret unchanged, so rerunning it reuses the same credentials. Skip this step
-when connecting to an external database; use that provider's connection details
-in the application Secret instead.
+Secret unchanged, so rerunning it reuses the same credentials. For an external
+database, create the namespace but skip `ensure-db-secret.sh` and the helper
+below; use [the external-database block](#external-database) instead.
 
 ```bash
 # Create namespace
@@ -359,6 +359,18 @@ Path(output_path).write_text(
 )
 PY
 kubectl create secret generic fastapi_template-secrets --from-env-file="$secret_env" \
+  --namespace fastapi_template
+```
+
+#### External database
+
+Skip only `ensure-db-secret.sh` and the helper above. The namespace is still
+required, so run `kubectl create namespace fastapi_template` first. Put the
+provider's `DATABASE_URL` in `.env.prod`, then create the application Secret:
+
+```bash
+kubectl create secret generic fastapi_template-secrets \
+  --from-env-file=.env.prod \
   --namespace fastapi_template
 ```
 

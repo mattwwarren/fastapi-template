@@ -748,7 +748,11 @@ def _assert_deployment_settings(destination: Path, profile: str) -> None:
     assert kubernetes.count(f"./scripts/ensure-db-secret.sh {namespace}") == 1, (
         f"{profile}: duplicate database Secret generation"
     )
-    assert "external database" in kubernetes, f"{profile}: external database path"
+    external = kubernetes.split("#### External database", 1)[1].split("\n```\n", 1)[0]
+    assert f"kubectl create secret generic {application_secret} \\\n  --from-env-file=.env.prod" in external, (
+        f"{profile}: external database has no application Secret command"
+    )
+    assert f"kubectl create namespace {namespace}" in external, f"{profile}: external database namespace"
     secret_script = kubernetes.split(f"python3 - {namespace} .env.prod", 1)[1].split("\nPY", 1)[0]
     for key in ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"):
         assert key in secret_script, f"{profile}: does not read {key} from postgres-secret"
