@@ -67,22 +67,8 @@ authentication or tenant isolation, otherwise `standalone`.
 
 Warning: Selecting standalone for a legacy public demo project can delete
 template-managed files and directories such as `core/auth.py`, `api/users.py`
-and `realtime/` if present. Commit or back up your work first. Preview the
-deletions first. With everything committed, run these commands in the project
-directory to update a throwaway clone:
-
-```bash
-preview="$(mktemp -d)"
-prefix="$(git rev-parse --show-prefix)"
-git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"
-cd "$preview/$prefix"
-copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone
-git diff --name-only --diff-filter=D --relative
-```
-
-The last command lists the files the update deletes. After reviewing them, delete
-the clone, return to your project and apply the update with
-`copier update --trust --defaults --vcs-ref copier --data profile=standalone`.
+and `realtime/` if present. Commit or back up your work first. For the published
+snapshot workflow, follow [Updating from Template](#updating-from-template).
 <!-- COPIER:MAINTAINER-END -->
 
 ## Quick Start
@@ -284,38 +270,152 @@ pre-commit run --all-files
 Existing profiles cannot be changed in place. Keep the recorded profile when
 updating a project that already has one. A project generated before profiles
 existed has no recorded profile; choose a compatible profile explicitly. For
-legacy public demo projects, select `standalone`.
+legacy public demo projects, select `standalone`. Choose `ory` if the provider
+was Ory, or `external` or `ory` if the project otherwise used authentication or
+tenant isolation. Create a separate minimal project. If the compatible profile
+is unknown, stop and restore the original answers or migrate into a separate
+project.
 
 Warning: Selecting standalone for a legacy public demo project can delete
 template-managed files and directories such as `core/auth.py`, `api/users.py`
-and `realtime/` if present. Commit or back up your work first. Preview the
-deletions first. With everything committed, run these commands in the project
-directory to update a throwaway clone:
+and `realtime/` if present. Commit or back up your work first. Review the
+template before using `--trust`.
+
+The published `copier` ref is replaced with an untagged snapshot. The previous
+template commit in `.copier-answers.yml` can disappear, and Copier can reject a
+downgrade before it prints the template's warning. Renaming or repinning the
+same commit does not fix version ordering. Stop the in-place update if its old
+revision is unavailable or Copier rejects the downgrade. Start from the
+intended clean project branch with `.copier-answers.yml` and all relevant files
+committed, and keep a backup. Set `template_url` below to the source recorded in
+your answers file; this example uses the published FastAPI template.
+
+Capture the project commit and published template commit once. Fetch the exact
+published commit into a scratch directory, confirm it has the `profile`
+question, and inspect that exact source before running trusted template code.
+The fetch check stops if the published branch moved between lookup and review.
+The saved project commit is separate from the template revision.
 
 ```bash
-preview="$(mktemp -d)"
+set -euo pipefail
+repo="$(git rev-parse --show-toplevel)"
 prefix="$(git rev-parse --show-prefix)"
-git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"
-cd "$preview/$prefix"
-copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone
-git diff --name-only --diff-filter=D --relative
+status="$(git -C "$repo" status --porcelain --untracked-files=all)"
+test -z "$status"
+project_head="$(git -C "$repo" rev-parse --verify HEAD)"
+template_url="https://github.com/mattwwarren/fastapi-template.git"
+template_sha="$(git ls-remote --exit-code "$template_url" refs/heads/copier | awk 'NR == 1 {print $1}')"
+if [[ ! "$template_sha" =~ ^[0-9a-f]{40,64}$ ]]; then
+  printf '%s\n' 'Stop: could not capture one published template commit.' >&2
+  exit 1
+fi
+preview="$(mktemp -d)"
+mkdir "$preview/current" "$preview/candidate" "$preview/template-source"
+printf '%s\n' "$project_head" > "$preview/project-head"
+printf '%s\n' "$template_sha" > "$preview/template-sha"
+git init --quiet "$preview/template-source"
+git -C "$preview/template-source" remote add origin "$template_url"
+git -C "$preview/template-source" fetch --quiet --depth=1 origin refs/heads/copier
+fetched_sha="$(git -C "$preview/template-source" rev-parse FETCH_HEAD)"
+if [ "$fetched_sha" != "$template_sha" ]; then
+  printf '%s\n' 'Stop: published template changed during review. Start a new preview.' >&2
+  exit 1
+fi
+git -C "$preview/template-source" checkout --quiet --detach "$template_sha"
+if ! grep -q '^profile:' "$preview/template-source/copier.yaml"; then
+  printf '%s\n' 'Stop: this template revision has no profile question.' >&2
+  exit 1
+fi
+tree="$project_head"
+if [ -n "$prefix" ]; then
+  tree="$project_head:${prefix%/}"
+fi
+git -C "$repo" archive "$tree" | tar -x -C "$preview/current"
+cp "$preview/current/.copier-answers.yml" "$preview/candidate/.copier-answers.yml"
+printf 'Preview: %s\nTemplate revision: %s\n' "$preview" "$template_sha"
 ```
 
-The last command lists the files the update deletes. After reviewing them, delete
-the clone, return to your project and apply the update with
-`copier update --trust --defaults --vcs-ref copier --data profile=standalone`.
-
-When the template receives improvements, update your project:
+Inspect the complete source at `$preview/template-source` and review it before
+using `--trust`. If the source is acceptable, regenerate only the candidate.
+This example selects `standalone` for a legacy public demo; use the recorded or
+compatible profile for other projects. Never force regeneration in the working
+project. Keep the same shell session so `preview` remains set, or set it to the
+printed preview path before continuing.
 
 ```bash
-cd my-new-service
+set -euo pipefail
+template_sha="$(cat "$preview/template-sha")"
+copier recopy --trust --skip-tasks --force --vcs-ref "$template_sha" \
+  --data profile=standalone "$preview/candidate"
+```
 
-# Apply updates (interactive merge)
-copier update --trust --vcs-ref copier
+Open `$preview/candidate/.copier-answers.yml` and verify `_src_path` is the
+expected source, `project_slug` matches the project, and `profile` is the
+compatible choice. Set `candidate_commit` to its `_commit` value and resolve it
+with `git -C "$preview/template-source" rev-parse "${candidate_commit}^{commit}"`.
+Copier may store an abbreviated commit, but it must resolve to the full SHA in
+`$preview/template-sha`. Stop if validation fails, the selected profile differs,
+or the exact revision became unavailable.
+Review the candidate again, then compare it with the captured project tree. A
+missing path is only a removal candidate because it may be project-owned.
 
-# Review and resolve any conflicts
-git diff
-git add -A && git commit -m "chore: update from template"
+```bash
+set -euo pipefail
+set +e
+git diff --no-index --no-renames --name-status "$preview/current" "$preview/candidate"
+all_status=$?
+git diff --no-index --no-renames --name-status --diff-filter=D \
+  "$preview/current" "$preview/candidate"
+deletions_status=$?
+set -e
+if [ "$all_status" -gt 1 ] || [ "$deletions_status" -gt 1 ]; then
+  printf '%s\n' 'Stop: comparison failed; regenerate the preview.' >&2
+  exit 1
+fi
+```
+
+Exit 1 from either diff means files differ; exit 0 means no differences. Any
+larger exit code is an error. Keep the exact candidate and saved project HEAD
+until review and adoption finish.
+
+Immediately before the first edit in the original project, run this check from
+that project directory. It fails closed if HEAD changed, the tree became dirty,
+or the saved baseline is missing. This separate check lets you reject a stale
+comparison after either a clean intervening commit or an uncommitted edit.
+
+```bash
+set -euo pipefail
+reviewed_head="$(cat "$preview/project-head")"
+current_head="$(git rev-parse --verify HEAD)"
+status="$(git status --porcelain --untracked-files=all)"
+if [ -z "$reviewed_head" ] || [ "$current_head" != "$reviewed_head" ] || [ -n "$status" ]; then
+  printf '%s\n' 'Stop. The project changed since preview. Regenerate and review the comparison before adoption.' >&2
+  exit 1
+fi
+```
+
+A failed check invalidates the comparison and deletion list. Preserve
+intervening work, return to the intended clean branch, create a fresh preview
+from its current commit, and repeat source review, candidate validation, and
+comparison. Do not refresh only the saved SHA or apply an earlier deletion
+list. After the check succeeds, selectively port reviewed changes from that
+candidate. Preserve custom files and secrets, review each removal, adopt the
+candidate answers only with the matching template changes, and run setup and
+verification before committing. Do not rerender from a moving ref during
+adoption.
+
+For a trusted, versioned source with reachable history and an ordered target,
+an in-place update can be previewed in a disposable project copy and applied
+with the same pinned tag or commit. Keep the published moving `copier` ref out
+of this path:
+
+```bash
+target="v2.0.0"
+# Run first in a disposable project copy and review its diff.
+copier update --trust --skip-tasks --defaults --vcs-ref "$target"
+
+# After review, apply the same target in the original project.
+copier update --trust --defaults --vcs-ref "$target"
 ```
 
 ## Project Structure

@@ -112,7 +112,7 @@ Storage mocks track uploads/downloads and allow simulating errors:
 async def test_document_upload_s3(mock_s3_storage, client):
     """Test document upload to S3."""
     response = await client.post(
-        "/documents/upload",
+        "/documents",
         files={"file": ("test.pdf", b"PDF content", "application/pdf")}
     )
     assert response.status_code == 201
@@ -122,16 +122,27 @@ async def test_document_upload_s3(mock_s3_storage, client):
     assert mock_s3_storage['uploaded_files'][0]['content_type'] == 'application/pdf'
 
 @pytest.mark.asyncio
-async def test_document_upload_s3_failure(mock_s3_storage, client):
+async def test_document_upload_s3_failure(client, app):
     """Test S3 upload failure handling."""
-    # Configure mock to simulate error
-    mock_s3_storage['should_fail'] = True
-    mock_s3_storage['failure_reason'] = 'Access Denied'
+    # Make the storage dependency raise the error the endpoint handles.
+    from unittest.mock import AsyncMock
+    from fastapi_template.core.storage import StorageError, get_storage_service
 
-    response = await client.post(
-        "/documents/upload",
-        files={"file": ("test.pdf", b"PDF content", "application/pdf")}
-    )
+    mock_storage = AsyncMock()
+    mock_storage.upload.side_effect = StorageError("Access Denied")
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: mock_storage
+
+    try:
+        response = await client.post(
+            "/documents",
+            files={"file": ("test.pdf", b"PDF content", "application/pdf")}
+        )
+    finally:
+        if original_override:
+            app.dependency_overrides[get_storage_service] = original_override
+        else:
+            app.dependency_overrides.pop(get_storage_service, None)
     # Endpoint should handle S3 errors gracefully
     assert response.status_code == 503
 ```
@@ -142,7 +153,7 @@ async def test_document_upload_s3_failure(mock_s3_storage, client):
 async def test_blob_upload_azure(mock_azure_storage, client):
     """Test file upload to Azure Blob Storage."""
     response = await client.post(
-        "/files/upload",
+        "/documents",
         files={"file": ("test.txt", b"content")}
     )
     assert response.status_code == 201
@@ -151,14 +162,14 @@ async def test_blob_upload_azure(mock_azure_storage, client):
 @pytest.mark.asyncio
 async def test_blob_download_azure(mock_azure_storage, client):
     """Test file download from Azure."""
-    # First upload
-    await client.post("/files/upload", files={"file": ("test.txt", b"content")})
+    upload_response = await client.post("/documents", files={"file": ("test.txt", b"content")})
+    assert upload_response.status_code == 201
+    doc_id = upload_response.json()["id"]
 
-    # Then download
-    doc_id = "test-doc-id"
-    response = await client.get(f"/files/{doc_id}/download")
-    assert response.status_code == 200
-    assert len(mock_azure_storage['downloaded_files']) == 1
+    # Cloud storage downloads redirect to a provider URL; app does not stream them.
+    response = await client.get(f"/documents/{doc_id}")
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("https://")
 ```
 
 #### GCS Storage
@@ -256,16 +267,26 @@ async def test_document_upload(mock_s3_storage, client):
 
 ```python
 @pytest.mark.asyncio
-async def test_storage_unavailable(mock_s3_storage, client):
+async def test_storage_unavailable(client, app):
     """Test graceful handling of storage service outage."""
-    # Configure mock to fail
-    mock_s3_storage['should_fail'] = True
-    mock_s3_storage['failure_reason'] = 'Service Unavailable'
+    from unittest.mock import AsyncMock
+    from fastapi_template.core.storage import StorageError, get_storage_service
 
-    response = await client.post(
-        "/documents/upload",
-        files={"file": ("test.pdf", b"content")}
-    )
+    mock_storage = AsyncMock()
+    mock_storage.upload.side_effect = StorageError("Service Unavailable")
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: mock_storage
+
+    try:
+        response = await client.post(
+            "/documents",
+            files={"file": ("test.pdf", b"content")}
+        )
+    finally:
+        if original_override:
+            app.dependency_overrides[get_storage_service] = original_override
+        else:
+            app.dependency_overrides.pop(get_storage_service, None)
 
     # Verify endpoint returns appropriate error
     assert response.status_code == 503
@@ -302,12 +323,18 @@ async def test_cross_tenant_storage_access(mock_s3_storage, client):
     """Test that users cannot access other organizations' files."""
     # User A's token
     headers_a = {"Authorization": f"Bearer token_user_a"}
+    headers_b = {"Authorization": f"Bearer token_user_b"}
+
+    # Use the UUID returned when User B uploads the document.
+    upload_response = await client.post(
+        "/documents",
+        headers=headers_b,
+        files={"file": ("private.pdf", b"content", "application/pdf")},
+    )
+    document_id = upload_response.json()["id"]
 
     # Try to download User B's file
-    response = await client.get(
-        "/documents/user-b-doc-id/download",
-        headers=headers_a
-    )
+    response = await client.get(f"/documents/{document_id}", headers=headers_a)
 
     # Should be denied
     assert response.status_code == 403
@@ -335,15 +362,27 @@ async def test_upload_real_s3(client):
 
 ```python
 @pytest.mark.asyncio
-async def test_upload_and_error_scenarios(mock_s3_storage, client):
+async def test_upload_and_error_scenarios(mock_s3_storage, client, app):
     """Test both success and failure paths."""
     # Success path
     response = await client.post("/documents", files={...})
     assert response.status_code == 201
 
-    # Failure path
-    mock_s3_storage['should_fail'] = True
-    response = await client.post("/documents", files={...})
+    # Failure path: make the storage dependency raise StorageError.
+    from unittest.mock import AsyncMock
+    from fastapi_template.core.storage import StorageError, get_storage_service
+
+    mock_storage = AsyncMock()
+    mock_storage.upload.side_effect = StorageError("Service Unavailable")
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: mock_storage
+    try:
+        response = await client.post("/documents", files={...})
+    finally:
+        if original_override:
+            app.dependency_overrides[get_storage_service] = original_override
+        else:
+            app.dependency_overrides.pop(get_storage_service, None)
     assert response.status_code == 503
 ```
 
@@ -396,9 +435,13 @@ async def test_authenticated_upload(authenticated_s3_client):
 ```python
 @pytest.fixture
 def failing_s3_storage(mock_s3_storage):
-    """Provide an S3 mock that rejects every operation."""
-    mock_s3_storage['should_fail'] = True
-    return mock_s3_storage
+    """Provide a storage mock whose upload raises the endpoint's StorageError."""
+    from unittest.mock import AsyncMock
+    from fastapi_template.core.storage import StorageError
+
+    storage = AsyncMock()
+    storage.upload.side_effect = StorageError("Access Denied")
+    return storage
 ```
 
 <!-- COPIER:PROFILE-STANDALONE-END -->
@@ -432,39 +475,51 @@ from httpx import AsyncClient
 async def test_upload_document(mock_s3_storage, client):
     """Test successful document upload."""
     response = await client.post(
-        "/documents/upload",
+        "/documents",
         files={"file": ("document.pdf", b"%PDF-1.4...", "application/pdf")}
     )
 
     assert response.status_code == 201
     assert len(mock_s3_storage['uploaded_files']) == 1
     data = response.json()
-    assert data['name'] == 'document.pdf'
+    assert data['filename'] == 'document.pdf'
 
 @pytest.mark.asyncio
 async def test_download_document(mock_s3_storage, client):
     """Test document download."""
     # Upload first
     upload_response = await client.post(
-        "/documents/upload",
+        "/documents",
         files={"file": ("test.pdf", b"content")}
     )
     doc_id = upload_response.json()['id']
 
     # Download
-    response = await client.get(f"/documents/{doc_id}/download")
-    assert response.status_code == 200
-    assert len(mock_s3_storage['downloaded_files']) == 1
+    response = await client.get(f"/documents/{doc_id}")
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("https://")
 
 @pytest.mark.asyncio
-async def test_storage_failure_handling(mock_s3_storage, client):
+async def test_storage_failure_handling(client, app):
     """Test graceful handling of storage errors."""
-    mock_s3_storage['should_fail'] = True
+    from unittest.mock import AsyncMock
+    from fastapi_template.core.storage import StorageError, get_storage_service
 
-    response = await client.post(
-        "/documents/upload",
-        files={"file": ("test.pdf", b"content")}
-    )
+    mock_storage = AsyncMock()
+    mock_storage.upload.side_effect = StorageError("Service Unavailable")
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: mock_storage
+
+    try:
+        response = await client.post(
+            "/documents",
+            files={"file": ("test.pdf", b"content")}
+        )
+    finally:
+        if original_override:
+            app.dependency_overrides[get_storage_service] = original_override
+        else:
+            app.dependency_overrides.pop(get_storage_service, None)
 
     assert response.status_code == 503
     assert 'service' in response.json()['detail'].lower()
@@ -482,7 +537,7 @@ async def test_concurrent_uploads(mock_s3_storage, client):
 
     async def upload():
         return await client.post(
-            "/documents/upload",
+        "/documents",
             files={"file": ("test.pdf", b"content")}
         )
 

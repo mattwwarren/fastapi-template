@@ -237,14 +237,16 @@ otherwise ``standalone``.
 Warning: Selecting standalone for a legacy public demo project can delete
 template-managed files and directories such as ``core/auth.py``,
 ``api/users.py`` and ``realtime/`` if present. Commit or back up your work first.
-Before applying the update, preview the deletions with the commands in the
+The published ``copier`` ref is a replaceable snapshot; its old revision can be
+unavailable and Copier can reject a downgrade before displaying this warning.
+Follow the isolated preview and selective adoption steps in the
 `Updating from Template section of GETTING-STARTED.md
 <../GETTING-STARTED.md#updating-from-template>`_.
 
-Commit ``.copier-answers.yml`` with the
-project. Generate from a Git-backed template to track its revision, then run
-``copier update --defaults --trust --vcs-ref <tag-or-commit>`` from a clean
-working tree using a trusted, versioned template. Projects without
+Review template code before using ``--trust``. Use ``copier update`` only for a
+trusted, versioned source with reachable history and an ordered target, and use
+the same pinned tag or commit for preview and application. A published moving
+ref is not an in-place update target. Projects without
 ``.copier-answers.yml`` must be regenerated before they can be updated.
 
    .. rubric:: Feature Flags

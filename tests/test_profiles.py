@@ -7,7 +7,11 @@ tests. This module does not extract a shared helper. Generated app fixtures live
 in ``fastapi_template/tests/conftest.py``: every profile keeps the plain ASGI
 ``client``; demo profiles keep ``tenant_factory``; integration profiles keep
 authenticated clients and user/org seeding; standalone keeps public-context
-configuration without auth header injection.
+configuration without auth header injection. Snapshot tests reuse ``read_yaml``,
+``keep_env``, ``rendered_files``, and ``offline_setup_tasks``. ``rendered_files``
+omits ``.copier-answers.yml`` and ``.env``, so snapshot coverage compares those
+bytes separately. The module-local ``isolated_git`` fixture shadows the opt-in
+fixture in ``tests/conftest.py``.
 """
 
 from __future__ import annotations
@@ -36,6 +40,9 @@ import yaml
 PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
+POSTGRES_SERVICE_PORT = 5432
+APPLICATION_SECRET_CONSUMER_COUNT = 2
+UPDATE_GUIDANCE_BASH_BLOCK_COUNT = 5
 DEMO_METRICS = {
     "users_created_total",
     "organizations_created_total",
@@ -56,31 +63,36 @@ LEGACY_PREVIEW_COMMANDS = (
     'prefix="$(git rev-parse --show-prefix)"',
     'git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"',
     'cd "$preview/$prefix"',
-    "copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone",
+    "copier update --trust --skip-tasks --defaults --vcs-ref v2.0.0 --data profile=standalone",
     "git diff --name-only --diff-filter=D --relative",
 )
-LEGACY_APPLY_COMMAND = "copier update --trust --defaults --vcs-ref copier --data profile=standalone"
-LEGACY_PREVIEW_INTRO = (
-    "Preview the deletions first. With everything committed, run these commands "
-    "in the project directory to update a throwaway clone:"
-)
+LEGACY_APPLY_COMMAND = "copier update --trust --defaults --vcs-ref v2.0.0 --data profile=standalone"
+LEGACY_PREVIEW_INTRO = "Preview the deletions first in a throwaway copy using a trusted versioned source:"
 LEGACY_PREVIEW_OUTRO = (
-    "The last command lists the files the update deletes. After reviewing them, "
-    "delete the clone, return to your project and apply the update with"
+    "The last command lists files the update deletes. Apply the same pinned target in the original project with"
 )
 LEGACY_WARNING_TEXT = (
     "Warning: Selecting standalone for a legacy public demo project can delete "
     "template-managed files and directories such as core/auth.py, api/users.py "
-    "and realtime/ if present. Commit or back up your work first. "
-    f"{LEGACY_PREVIEW_INTRO} {' '.join(LEGACY_PREVIEW_COMMANDS)} "
-    f"{LEGACY_PREVIEW_OUTRO} {LEGACY_APPLY_COMMAND}."
+    "and realtime/ if present. Commit or back up your work first. Review the "
+    "template before using --trust. Preview all changes and deletions from a "
+    "clean working tree. The published copier ref is a replaceable snapshot. "
+    "If the previous revision is unavailable or Copier rejects a downgrade, stop "
+    "the in-place update. Follow Updating from Template in GETTING-STARTED.md to "
+    "run copier recopy in a separate temporary directory using your committed "
+    ".copier-answers.yml. Never run forced regeneration in your working project. "
+    "Verify the candidate source, revision, project slug and compatible profile "
+    "before adopting changes. Stop if the target lacks profiles. Review removals "
+    "individually and port only the changes you approve from that candidate. If "
+    "your project HEAD changes or the working tree becomes dirty, regenerate and "
+    "review the comparison before adopting anything. Use copier update only with "
+    "a trusted, versioned source, reachable history and the same pinned target for "
+    "preview and application."
 )
 LEGACY_WARNING_MARKDOWN = (
     "Warning: Selecting standalone for a legacy public demo project can delete "
     "template-managed files and directories such as `core/auth.py`, `api/users.py` "
-    "and `realtime/` if present. Commit or back up your work first. "
-    f"{LEGACY_PREVIEW_INTRO} ```bash {' '.join(LEGACY_PREVIEW_COMMANDS)} ``` "
-    f"{LEGACY_PREVIEW_OUTRO} `{LEGACY_APPLY_COMMAND}`."
+    "and `realtime/` if present. Commit or back up your work first."
 )
 # The part of the warning that any guide naming the legacy selection has to carry.
 LEGACY_DELETION_RST = (
@@ -89,11 +101,28 @@ LEGACY_DELETION_RST = (
     "and ``realtime/`` if present. Commit or back up your work first."
 )
 EXPECTED_BEFORE_UPDATE = (
-    "Profiles cannot be changed by an update. If your project was generated before "
-    "profiles existed, select a compatible profile explicitly with --data profile=NAME. "
-    "Choose ory if your provider was Ory, external or ory if you otherwise used "
-    "authentication or tenant isolation, or standalone for a legacy public demo project. "
-    f"{LEGACY_WARNING_TEXT}"
+    "Profiles cannot be changed by an update. Keep the recorded profile. If your "
+    "project was generated before profiles existed, select a compatible profile "
+    "explicitly with --data profile=NAME. Choose ory if your provider was Ory, "
+    "external or ory if you otherwise used authentication or tenant isolation, "
+    "or standalone for a legacy public demo project. Create a new minimal project "
+    "separately. If you cannot determine the compatible profile, stop and restore "
+    "the original answers or generate a separate project. Warning: Selecting "
+    "standalone for a legacy public demo project can delete template-managed files "
+    "and directories such as core/auth.py, api/users.py and realtime/ if present. "
+    "Commit or back up your work first. Review the template before using --trust. "
+    "Preview all changes and deletions from a clean working tree. The published "
+    "copier ref is a replaceable snapshot. If the previous revision is unavailable "
+    "or Copier rejects a downgrade, stop the in-place update. Follow Updating from "
+    "Template in GETTING-STARTED.md to run copier recopy in a separate temporary "
+    "directory using your committed .copier-answers.yml. Never run forced "
+    "regeneration in your working project. Verify the candidate source, revision, "
+    "project slug and compatible profile before adopting changes. Stop if the target "
+    "lacks profiles. Review removals individually and port only the changes you "
+    "approve from that candidate. If your project HEAD changes or the working tree "
+    "becomes dirty, regenerate and review the comparison before adopting anything. "
+    "Use copier update only with a trusted, versioned source, reachable history and "
+    "the same pinned target for preview and application."
 )
 # Environment names the production guides may use that no settings alias or dotenv.example key declares.
 NON_ALIAS_SETTINGS = frozenset({"APP_NAME", "GOOGLE_APPLICATION_CREDENTIALS"})
@@ -544,6 +573,26 @@ def _assert_configuration_reference(destination: Path, profile: str) -> None:
         assert (term in text) is (profile in INTEGRATION_PROFILES), f"{where}: {term}"
 
 
+def _assert_snapshot_guidance(text: str, where: str) -> None:
+    """Keep isolated snapshot review, pinning, and stale-baseline checks rendered."""
+    normalized = " ".join(text.split())
+    for term in (
+        "git ls-remote --exit-code",
+        "template_sha",
+        "fetched_sha",
+        'archive "$tree" | tar -x -C "$preview/current"',
+        'copier recopy --trust --skip-tasks --force --vcs-ref "$template_sha"',
+        "git diff --no-index --no-renames --name-status",
+        "reviewed_head",
+        "git status --porcelain --untracked-files=all",
+        "same pinned tag or commit",
+    ):
+        assert term in normalized, f"{where}: missing snapshot recovery detail {term}"
+    assert "copier update --trust --defaults --vcs-ref copier" not in normalized, (
+        f"{where}: unpinned update against the published ref"
+    )
+
+
 def _assert_profile_documentation(destination: Path, profile: str) -> None:
     """Check conditional package references and retained rendered guidance."""
     api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
@@ -605,12 +654,7 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     missing_links = [link for link in package_links if not (destination / link).is_file()]
     assert not missing_links, f"{profile}: CLAUDE.md: links to missing files {missing_links}"
 
-    update_section = getting_started.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
-    assert LEGACY_WARNING_MARKDOWN in " ".join(update_section.split()), (
-        f"{profile}: GETTING-STARTED.md: legacy update warning"
-    )
-    for term in ("Existing profiles cannot be changed in place", "no recorded profile"):
-        assert term in update_section, f"{profile}: GETTING-STARTED.md: {term}"
+    _assert_template_update_guidance(getting_started, profile)
     assert "debug: bool = False" not in getting_started, f"{profile}: GETTING-STARTED.md: debug: bool = False"
     _assert_project_tree(destination / "test_project", profile, project_tree)
     _assert_guide_example_names(destination / "test_project", profile)
@@ -632,7 +676,6 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
     _assert_provider_auth_guides(destination, profile)
     _assert_absent_code_guidance(destination, profile)
     _assert_guide_file_references(destination, profile)
-
     rendered_docs = (
         "TESTING_GUIDE.md",
         "CLAUDE.md",
@@ -653,6 +696,17 @@ def _assert_profile_documentation(destination: Path, profile: str) -> None:
         assert "COPIER:PROFILE-" not in text, f"{profile}: {name}: leaked profile marker"
         empty = _empty_headings(text)
         assert not empty, f"{profile}: {name}: empty conditional headings {empty}"
+
+
+def _assert_template_update_guidance(getting_started: str, profile: str) -> None:
+    """Keep the generated project update section safe and complete."""
+    update_section = getting_started.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    assert LEGACY_WARNING_MARKDOWN in " ".join(update_section.split()), (
+        f"{profile}: GETTING-STARTED.md: legacy update warning"
+    )
+    _assert_snapshot_guidance(update_section, f"{profile}: GETTING-STARTED.md")
+    for term in ("Existing profiles cannot be changed in place", "no recorded profile"):
+        assert term in update_section, f"{profile}: GETTING-STARTED.md: {term}"
 
 
 def _assert_socketio_mentions(destination: Path, profile: str) -> None:
@@ -682,6 +736,44 @@ def _assert_deployment_settings(destination: Path, profile: str) -> None:
     for fence in re.findall(r"(?ms)^```bash\n(.*?)^```", guide):
         broken = re.search(r"\\\n[ \t]*(?:#|<!--|\n|\Z)", fence)
         assert not broken, f"{profile}: docs/DEPLOYMENT.md: broken line continuation in {fence[:60]!r}"
+    kubernetes = guide.split("## Kubernetes Deployment", 1)[1].split("## Manual Deployment", 1)[0]
+    namespace_match = re.search(r"(?m)^kubectl create namespace (\S+)$", kubernetes)
+    assert namespace_match is not None, f"{profile}: namespace creation command"
+    namespace = namespace_match.group(1)
+    application_secret = f"{namespace}-secrets"
+    namespace_index = namespace_match.start()
+    generator_index = kubernetes.index(f"./scripts/ensure-db-secret.sh {namespace}")
+    application_secret_index = kubernetes.index(f"kubectl create secret generic {application_secret}")
+    assert namespace_index < generator_index < application_secret_index, f"{profile}: Secret preparation order"
+    assert kubernetes.count(f"./scripts/ensure-db-secret.sh {namespace}") == 1, (
+        f"{profile}: duplicate database Secret generation"
+    )
+    assert "external database" in kubernetes, f"{profile}: external database path"
+    secret_script = kubernetes.split(f"python3 - {namespace} .env.prod", 1)[1].split("\nPY", 1)[0]
+    for key in ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"):
+        assert key in secret_script, f"{profile}: does not read {key} from postgres-secret"
+    assert "base64.b64decode" in secret_script, f"{profile}: database Secret is not decoded"
+    assert "quote(secret_text(" in secret_script, f"{profile}: URL component encoding call"
+    assert 'safe=""' in secret_script, f"{profile}: URL encoding leaves reserved characters"
+    assert '"postgresql+psycopg://' in secret_script, f"{profile}: psycopg URL scheme"
+    assert f"@postgres:{POSTGRES_SERVICE_PORT}/" in secret_script, f"{profile}: PostgreSQL Service host"
+    assert 'f"DATABASE_URL={database_url}"' in secret_script, f"{profile}: resolved DATABASE_URL"
+    assert 'line.partition("=")[0].strip() != "DATABASE_URL"' in secret_script, (
+        f"{profile}: preserves duplicate DATABASE_URL entries"
+    )
+    assert "postgresql+psycopg://user:pass@db:5432/app" not in kubernetes, f"{profile}: stale placeholder database URL"
+    service = read_yaml(destination / "k8s/postgres-service.yaml")
+    service_metadata = cast(dict[str, object], service["metadata"])
+    service_spec = cast(dict[str, object], service["spec"])
+    assert service_metadata["name"] == "postgres", f"{profile}: PostgreSQL Service name"
+    ports = cast(list[dict[str, object]], service_spec["ports"])
+    assert any(port["port"] == POSTGRES_SERVICE_PORT for port in ports), f"{profile}: PostgreSQL Service port"
+    assert guide.count(f"name: {application_secret}") >= APPLICATION_SECRET_CONSUMER_COUNT, (
+        f"{profile}: application deployment and migration Job do not share the Secret"
+    )
+    assert f"--env-from=secret/{application_secret}" in kubernetes, (
+        f"{profile}: migration command does not use application Secret"
+    )
     _assert_kubernetes_jwt_key(destination, profile)
 
 
@@ -708,11 +800,15 @@ def _assert_kubernetes_jwt_key(destination: Path, profile: str) -> None:
 def _assert_upload_examples_await(destination: Path, profile: str) -> None:
     """Check that the testing guide's examples compile and await every client request."""
     if profile == "minimal":
+        assert not (destination / "docs/testing_external_services.md").exists(), (
+            f"{profile}: external-services guide should not be rendered"
+        )
         return
     where = f"{profile}: docs/testing_external_services.md"
     guide = (destination / "docs/testing_external_services.md").read_text(encoding="utf-8")
     fences = re.findall(r"(?ms)^```python\n(.*?)^```", guide)
     assert fences, f"{where}: no python examples"
+    document_uploads = 0
     for fence in fences:
         # compile rejects await outside an async function; ast.parse accepts it.
         module = compile(fence, where, "exec", ast.PyCF_ONLY_AST)
@@ -721,13 +817,48 @@ def _assert_upload_examples_await(destination: Path, profile: str) -> None:
             if isinstance(function, ast.AsyncFunctionDef) and function.name.startswith("test_"):
                 marks = [ast.unparse(mark) for mark in function.decorator_list]
                 assert "pytest.mark.asyncio" in marks, f"{where}: {function.name} has no asyncio mark"
-        awaited = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Await)}
-        returned = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Return)}
-        for node in ast.walk(module):
-            if isinstance(node, ast.Call) and re.match(
-                r"(client\.(get|post|delete)|authenticated_s3_client)\(", ast.unparse(node)
-            ):
-                assert id(node) in awaited | returned, f"{where}: not awaited: {ast.unparse(node)}"
+        _assert_async_requests_are_awaited(module, where)
+        document_uploads += sum(
+            _assert_document_upload_call(node, where) for node in ast.walk(module) if isinstance(node, ast.Call)
+        )
+    assert document_uploads, f"{where}: no POST /documents upload example"
+    assert "/documents/upload" not in guide, f"{where}: obsolete document upload route"
+    assert "/files/upload" not in guide, f"{where}: obsolete file upload route"
+
+
+def _assert_async_requests_are_awaited(module: ast.AST, where: str) -> None:
+    """Require example client calls to be awaited or returned by their helper."""
+    awaited = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Await)}
+    returned = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Return)}
+    request_pattern = r"(client\.(get|post|delete)|authenticated_s3_client)\("
+    for node in ast.walk(module):
+        if isinstance(node, ast.Call) and re.match(request_pattern, ast.unparse(node)):
+            assert id(node) in awaited | returned, f"{where}: not awaited: {ast.unparse(node)}"
+
+
+def _assert_document_upload_call(node: ast.Call, where: str) -> bool:
+    """Validate a concrete upload route and return whether it targets documents."""
+    call_name = ast.unparse(node.func)
+    route_index = {"client.post": 0, "authenticated_s3_client": 1}.get(call_name)
+    if route_index is None or len(node.args) <= route_index:
+        return False
+    route_node = node.args[route_index]
+    if not isinstance(route_node, ast.Constant) or not isinstance(route_node.value, str):
+        return False
+    route = route_node.value
+    assert route != "/documents/upload", f"{where}: obsolete document upload route"
+    assert route != "/files/upload", f"{where}: obsolete file upload route"
+    assert not route.startswith("/files"), f"{where}: invalid document upload route {route}"
+    assert not (route.startswith("/documents/") and "upload" in route), (
+        f"{where}: invalid document upload route {route}"
+    )
+    if route != "/documents":
+        return False
+    files = next((keyword.value for keyword in node.keywords if keyword.arg == "files"), None)
+    if isinstance(files, ast.Dict) and files.keys:
+        has_file_field = any(isinstance(key, ast.Constant) and key.value == "file" for key in files.keys)
+        assert has_file_field, f"{where}: multipart field must be file: {ast.unparse(node)}"
+    return True
 
 
 def _assert_testing_guide(destination: Path, profile: str) -> None:
@@ -1726,6 +1857,19 @@ def test_legacy_update_warning_matches_source_guidance(template_path: Path) -> N
 
     staged = " ".join((template_path / "GETTING-STARTED.md").read_text(encoding="utf-8").split())
     assert staged.count(LEGACY_WARNING_MARKDOWN) == 1, "staged GETTING-STARTED.md: legacy update warning"
+    staged_getting = (template_path / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    staged_section = staged_getting.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    _assert_snapshot_guidance(staged_section, "staged GETTING-STARTED.md")
+
+    source_getting = (source_root / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    source_section = source_getting.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    _assert_snapshot_guidance(source_section, "source GETTING-STARTED.md")
+    configuration = " ".join((source_root / "docs/configuration.rst").read_text(encoding="utf-8").split())
+    assert "<../GETTING-STARTED.md#updating-from-template>" in configuration
+    assert "published ``copier`` ref is a replaceable snapshot" in configuration
+    instances = " ".join((source_root / "INSTANCES.md").read_text(encoding="utf-8").split())
+    assert "Updating from Template" in instances
+    assert "never force regeneration" in instances
 
 
 TOCTREE_ENTRIES = (
@@ -3179,13 +3323,350 @@ def legacy_project(
     return destination
 
 
+def _reset_snapshot_source(source: Path, template_path: Path | None) -> str:
+    """Replace prior template history with one untagged publication-shaped commit."""
+    for child in source.iterdir():
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    if template_path is not None:
+        shutil.copytree(template_path, source, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
+    else:
+        config = {"project_name": "Test Project", "project_slug": "test_project", "auth_enabled": False}
+        (source / "copier.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+        (source / "{{_copier_conf.answers_file}}.jinja").write_text(
+            "{{ _copier_answers|to_nice_yaml -}}\n", encoding="utf-8"
+        )
+    commit_project(source)
+    git(source, "branch", "--move", "copier")
+    git(source, "remote", "add", "origin", str(source))
+    revision = git(source, "rev-parse", "refs/heads/copier").strip()
+    assert git(source, "rev-list", "--count", "refs/heads/copier").strip() == "1"
+    assert git(source, "rev-list", "--parents", "-n", "1", "refs/heads/copier").split() == [revision]
+    return revision
+
+
+def _snapshot_guidance_blocks(template_path: Path) -> tuple[str, ...]:
+    """Read the five runnable blocks from the staged update procedure."""
+    getting_started = (template_path / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    update_section = getting_started.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    blocks = tuple(re.findall(r"(?ms)^```bash\n(.*?)^```", update_section))
+    assert len(blocks) == UPDATE_GUIDANCE_BASH_BLOCK_COUNT, (
+        f"expected {UPDATE_GUIDANCE_BASH_BLOCK_COUNT} update-procedure Bash blocks, found {len(blocks)}"
+    )
+    return blocks
+
+
+def _run_guidance_bash(
+    script: str,
+    cwd: Path,
+    environment: Mapping[str, str],
+) -> subprocess.CompletedProcess[str]:
+    """Run one copied guidance block with only its documented shell state."""
+    bash = shutil.which("bash")
+    assert bash is not None
+    env = dict(os.environ)
+    env.update(environment)
+    return subprocess.run([bash, "-ec", script], cwd=cwd, env=env, capture_output=True, text=True, check=False)
+
+
+def _run_snapshot_preview(
+    blocks: tuple[str, ...],
+    source: Path,
+    destination: Path,
+    preview_root: Path,
+) -> Path:
+    """Run the documented exact-revision capture and isolated recopy blocks."""
+    source_url = 'template_url="https://github.com/mattwwarren/fastapi-template.git"'
+    local_source = f"template_url={shlex.quote(str(source))}"
+    capture = blocks[0].replace(source_url, local_source)
+    assert capture != blocks[0], "snapshot guidance source URL changed"
+    result = _run_guidance_bash(capture, destination, {"TMPDIR": str(preview_root)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    preview_match = re.search(r"(?m)^Preview: (.+)$", result.stdout)
+    revision_match = re.search(r"(?m)^Template revision: ([0-9a-f]{40,64})$", result.stdout)
+    assert preview_match is not None, result.stdout + result.stderr
+    assert revision_match is not None, result.stdout + result.stderr
+    preview = Path(preview_match.group(1))
+    assert revision_match.group(1) == git(source, "rev-parse", "refs/heads/copier").strip()
+    recopy = _run_guidance_bash(blocks[1], destination, {"preview": str(preview)})
+    assert recopy.returncode == 0, recopy.stdout + recopy.stderr
+    comparison = _run_guidance_bash(blocks[2], destination, {"preview": str(preview)})
+    assert comparison.returncode == 0, comparison.stdout + comparison.stderr
+    return preview
+
+
+class _SnapshotWorkspace(NamedTuple):
+    """Paths for a generated project copied into a clean Git repository."""
+
+    source: Path
+    repository: Path
+    destination: Path
+    edited_file: Path
+    project_only: Path
+    answers_path: Path
+    env_file: Path
+
+
+class _SnapshotBaseline(NamedTuple):
+    """Byte snapshots of files outside the published template candidate."""
+
+    project: dict[str, bytes]
+    answers: bytes
+    env: bytes
+
+
+def _create_snapshot_workspace(
+    template_path: Path,
+    tmp_path: Path,
+    subdirectory: str,
+) -> _SnapshotWorkspace:
+    """Create a legacy project with committed local changes and a private env file."""
+    project = legacy_project(
+        template_path,
+        tmp_path / "legacy-project",
+        {"auth_enabled": False, "multi_tenant": False},
+        legacy_files=("test_project/core/auth.py", "test_project/main.py"),
+    )
+    source = project.with_name(f"{project.name}-source")
+    repository = tmp_path / "repository"
+    destination = repository / subdirectory if subdirectory else repository
+    if subdirectory:
+        repository.mkdir()
+        destination.parent.mkdir(parents=True)
+    shutil.copytree(project, destination, ignore=shutil.ignore_patterns(".git"))
+    commit_project(repository)
+
+    edited_file = destination / "test_project/main.py"
+    edited_file.write_text("locally edited and committed\n", encoding="utf-8")
+    project_only = destination / "test_project/local_work.py"
+    project_only.write_text("project-owned file\n", encoding="utf-8")
+    git(repository, "add", "--all")
+    git(repository, "commit", "--quiet", "--message", "local project edits")
+    answers_path = destination / ".copier-answers.yml"
+    env_file = keep_env(destination, b"DATABASE_URL=postgresql+psycopg://local:local@db:5432/local\n")
+    assert git(repository, "status", "--porcelain", "--untracked-files=all") == ""
+    return _SnapshotWorkspace(source, repository, destination, edited_file, project_only, answers_path, env_file)
+
+
+def _capture_snapshot_baseline(workspace: _SnapshotWorkspace) -> _SnapshotBaseline:
+    """Capture project files plus files omitted by rendered_files()."""
+    return _SnapshotBaseline(
+        rendered_files(workspace.destination),
+        workspace.answers_path.read_bytes(),
+        workspace.env_file.read_bytes(),
+    )
+
+
+def _assert_snapshot_candidate(
+    preview: Path,
+    workspace: _SnapshotWorkspace,
+    target_revision: str,
+    baseline: _SnapshotBaseline,
+) -> None:
+    """Verify the candidate records the pinned source and leaves the real project untouched."""
+    project_head = (preview / "project-head").read_text(encoding="utf-8").strip()
+    assert project_head == git(workspace.repository, "rev-parse", "HEAD").strip()
+    assert (preview / "template-sha").read_text(encoding="utf-8").strip() == target_revision
+    assert (preview / "current/.copier-answers.yml").read_bytes() == baseline.answers
+    candidate_answers = read_yaml(preview / "candidate/.copier-answers.yml")
+    assert Path(str(candidate_answers["_src_path"])).resolve() == workspace.source.resolve()
+    candidate_revision = str(candidate_answers["_commit"])
+    assert target_revision.startswith(candidate_revision), "candidate does not record the pinned template revision"
+    assert git(workspace.source, "rev-parse", f"{candidate_revision}^{{commit}}").strip() == target_revision
+    assert candidate_answers["project_slug"] == LEGACY_METADATA["project_slug"]
+    assert candidate_answers["profile"] == "standalone"
+    assert rendered_files(workspace.destination) == baseline.project
+    assert workspace.answers_path.read_bytes() == baseline.answers
+    assert workspace.env_file.read_bytes() == baseline.env
+
+
+def _assert_snapshot_deletion_candidates(preview: Path, destination: Path) -> None:
+    """Show expected removal candidates without applying them to the project."""
+    deletion_preview = subprocess.run(
+        [
+            shutil.which("git") or "git",
+            "diff",
+            "--no-index",
+            "--no-renames",
+            "--name-status",
+            "--diff-filter=D",
+            str(preview / "current"),
+            str(preview / "candidate"),
+        ],
+        cwd=destination,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert deletion_preview.returncode in (0, 1), deletion_preview.stdout + deletion_preview.stderr
+    deleted = [line.partition("\t")[2] for line in deletion_preview.stdout.splitlines() if line.startswith("D\t")]
+    assert any(path.endswith("test_project/core/auth.py") for path in deleted), deletion_preview.stdout
+
+
+def _assert_preview_rejected_without_changes(
+    result: subprocess.CompletedProcess[str],
+    workspace: _SnapshotWorkspace,
+    project_before: dict[str, bytes],
+    answers_before: bytes,
+    env_before: bytes,
+) -> None:
+    """Check the stale guard rejects and preserves all project-owned bytes."""
+    assert result.returncode != 0
+    assert "project changed since preview" in result.stderr
+    assert rendered_files(workspace.destination) == project_before
+    assert workspace.answers_path.read_bytes() == answers_before
+    assert workspace.env_file.read_bytes() == env_before
+
+
+def _assert_clean_head_advance_is_rejected(
+    blocks: tuple[str, ...],
+    preview: Path,
+    workspace: _SnapshotWorkspace,
+) -> None:
+    """Reject a stale review even when the changed project tree is clean."""
+    (workspace.repository / "post-preview.txt").write_text("committed after preview\n", encoding="utf-8")
+    git(workspace.repository, "add", "--", "post-preview.txt")
+    git(workspace.repository, "commit", "--quiet", "--message", "advance project after preview")
+    assert git(workspace.repository, "status", "--porcelain", "--untracked-files=all") == ""
+    expected_project = rendered_files(workspace.destination)
+    expected_answers = workspace.answers_path.read_bytes()
+    expected_env = workspace.env_file.read_bytes()
+    result = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(preview)})
+    _assert_preview_rejected_without_changes(result, workspace, expected_project, expected_answers, expected_env)
+
+
+def _assert_dirty_tree_is_rejected(
+    blocks: tuple[str, ...],
+    preview: Path,
+    workspace: _SnapshotWorkspace,
+) -> None:
+    """Reject tracked and untracked edits made after a successful preview."""
+    clean_edit = workspace.edited_file.read_bytes()
+    workspace.edited_file.write_text("uncommitted edit after preview\n", encoding="utf-8")
+    untracked_file = workspace.destination / "local-untracked.txt"
+    untracked_file.write_text("untracked after preview\n", encoding="utf-8")
+    expected_project = rendered_files(workspace.destination)
+    expected_answers = workspace.answers_path.read_bytes()
+    expected_env = workspace.env_file.read_bytes()
+    project_head = git(workspace.repository, "rev-parse", "HEAD").strip()
+    assert git(workspace.repository, "status", "--porcelain", "--untracked-files=all")
+    result = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(preview)})
+    _assert_preview_rejected_without_changes(result, workspace, expected_project, expected_answers, expected_env)
+    assert git(workspace.repository, "rev-parse", "HEAD").strip() == project_head
+    workspace.edited_file.write_bytes(clean_edit)
+    untracked_file.unlink()
+    assert git(workspace.repository, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def _selectively_adopt_snapshot(preview: Path, workspace: _SnapshotWorkspace) -> None:
+    """Port only reviewed generated answers and one selected deletion."""
+    obsolete_file = workspace.destination / "test_project/core/auth.py"
+    assert obsolete_file.is_file()
+    candidate_answers = (preview / "candidate/.copier-answers.yml").read_bytes()
+    edited_bytes = workspace.edited_file.read_bytes()
+    project_only_bytes = workspace.project_only.read_bytes()
+    obsolete_file.unlink()
+    workspace.answers_path.write_bytes(candidate_answers)
+    assert read_yaml(workspace.answers_path)["profile"] == "standalone"
+    assert workspace.answers_path.read_bytes() == candidate_answers
+    assert workspace.edited_file.read_bytes() == edited_bytes
+    assert workspace.project_only.read_bytes() == project_only_bytes
+    assert workspace.env_file.read_bytes() == b"DATABASE_URL=postgresql+psycopg://local:local@db:5432/local\n"
+    assert not obsolete_file.exists()
+
+
+@pytest.mark.parametrize("subdirectory", ["", "services/api"])
+@pytest.mark.usefixtures("offline_setup_tasks")
+def test_snapshot_preview_rejects_stale_project_and_selectively_adopts(
+    subdirectory: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Pin a one-commit source and reject changed project baselines in both layouts."""
+    workspace = _create_snapshot_workspace(template_path, tmp_path, subdirectory)
+    old_revision = str(read_yaml(workspace.answers_path)["_commit"])
+    target_revision = _reset_snapshot_source(workspace.source, template_path)
+    unavailable = subprocess.run(
+        [
+            shutil.which("git") or "git",
+            "-C",
+            str(workspace.source),
+            "cat-file",
+            "-e",
+            f"{old_revision}^{{commit}}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unavailable.returncode != 0, "replaced snapshot unexpectedly retained the old revision"
+
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    blocks = _snapshot_guidance_blocks(template_path)
+    baseline = _capture_snapshot_baseline(workspace)
+    preview = _run_snapshot_preview(blocks, workspace.source, workspace.destination, preview_root)
+    _assert_snapshot_candidate(preview, workspace, target_revision, baseline)
+    _assert_snapshot_deletion_candidates(preview, workspace.destination)
+    accepted = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(preview)})
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+
+    _assert_clean_head_advance_is_rejected(blocks, preview, workspace)
+    fresh_preview = _run_snapshot_preview(blocks, workspace.source, workspace.destination, preview_root)
+    accepted = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(fresh_preview)})
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    _assert_dirty_tree_is_rejected(blocks, fresh_preview, workspace)
+
+    final_preview = _run_snapshot_preview(blocks, workspace.source, workspace.destination, preview_root)
+    accepted = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(final_preview)})
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    _selectively_adopt_snapshot(final_preview, workspace)
+
+
+@pytest.mark.usefixtures("offline_setup_tasks")
+def test_snapshot_preview_stops_before_recopy_without_profile_question(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """A source without the profile question fails before candidate generation."""
+    project = legacy_project(
+        template_path,
+        tmp_path / "legacy-no-profile",
+        {"auth_enabled": False, "multi_tenant": False},
+    )
+    source = project.with_name(f"{project.name}-source")
+    revision = _reset_snapshot_source(source, None)
+    assert "profile:" not in (source / "copier.yaml").read_text(encoding="utf-8")
+    assert git(source, "rev-parse", "refs/heads/copier").strip() == revision
+
+    blocks = _snapshot_guidance_blocks(template_path)
+    source_url = 'template_url="https://github.com/mattwwarren/fastapi-template.git"'
+    capture = blocks[0].replace(source_url, f"template_url={shlex.quote(str(source))}")
+    assert capture != blocks[0]
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    answers_path = project / ".copier-answers.yml"
+    answers_before = answers_path.read_bytes()
+    project_before = rendered_files(project)
+    result = _run_guidance_bash(capture, project, {"TMPDIR": str(preview_root)})
+    assert result.returncode != 0
+    assert "this template revision has no profile question" in result.stderr
+    assert rendered_files(project) == project_before
+    assert answers_path.read_bytes() == answers_before
+    candidates = [path / "candidate" for path in preview_root.iterdir()]
+    assert candidates
+    assert all(not list(candidate.iterdir()) for candidate in candidates)
+
+
 @pytest.mark.parametrize("subdirectory", ["", "services/api"])
 def test_legacy_preview_commands_list_what_the_update_deletes(
     subdirectory: str,
     template_path: Path,
     tmp_path: Path,
 ) -> None:
-    """Run the commands the legacy warning prints and compare them with the real update."""
+    """Preview and apply the same pinned target in the versioned fixture."""
     answers: dict[str, bool | str] = {"auth_enabled": False, "multi_tenant": False}
     repository = tmp_path / "repository"
     destination = repository / subdirectory
@@ -3305,8 +3786,12 @@ def update_project(
 
 def keep_env(destination: Path, content: bytes) -> Path:
     """Write an untracked ``.env`` the way a developer's project holds one."""
-    (destination / ".git/info").mkdir(exist_ok=True)
-    (destination / ".git/info/exclude").write_text(".env\n", encoding="utf-8")
+    git_dir = Path(git(destination, "rev-parse", "--absolute-git-dir").strip())
+    (git_dir / "info").mkdir(exist_ok=True)
+    exclude = git_dir / "info/exclude"
+    old_excludes = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    if ".env" not in old_excludes.splitlines():
+        exclude.write_text(f"{old_excludes}.env\n", encoding="utf-8")
     env_file = destination / ".env"
     env_file.write_bytes(content)
     return env_file
