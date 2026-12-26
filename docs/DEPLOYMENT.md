@@ -321,6 +321,8 @@ with exactly one resolved URL. Shell expressions in an env file are literal;
 not commit the temporary file.
 
 ```bash
+(
+set -euo pipefail
 set +x
 umask 077
 secret_env="$(mktemp)"
@@ -360,7 +362,11 @@ Path(output_path).write_text(
 PY
 kubectl create secret generic fastapi_template-secrets --from-env-file="$secret_env" \
   --namespace fastapi_template
+)
 ```
+
+The subshell stops at the first failure, so a failed helper never creates an
+empty Secret, and it removes the plaintext file when it exits.
 
 #### External database
 
