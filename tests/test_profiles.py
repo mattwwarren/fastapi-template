@@ -42,7 +42,7 @@ DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
 POSTGRES_SERVICE_PORT = 5432
 APPLICATION_SECRET_CONSUMER_COUNT = 2
-UPDATE_GUIDANCE_BASH_BLOCK_COUNT = 5
+UPDATE_GUIDANCE_BASH_BLOCK_COUNT = 6
 DEMO_METRICS = {
     "users_created_total",
     "organizations_created_total",
@@ -57,19 +57,6 @@ INVALID_METRICS = (
     "http_requests_duration_seconds",
     "users_updated_total",
     *UNRECORDED_METRICS,
-)
-LEGACY_PREVIEW_COMMANDS = (
-    'preview="$(mktemp -d)"',
-    'prefix="$(git rev-parse --show-prefix)"',
-    'git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"',
-    'cd "$preview/$prefix"',
-    "copier update --trust --skip-tasks --defaults --vcs-ref v2.0.0 --data profile=standalone",
-    "git diff --name-only --diff-filter=D --relative",
-)
-LEGACY_APPLY_COMMAND = "copier update --trust --defaults --vcs-ref v2.0.0 --data profile=standalone"
-LEGACY_PREVIEW_INTRO = "Preview the deletions first in a throwaway copy using a trusted versioned source:"
-LEGACY_PREVIEW_OUTRO = (
-    "The last command lists files the update deletes. Apply the same pinned target in the original project with"
 )
 LEGACY_WARNING_TEXT = (
     "Warning: Selecting standalone for a legacy public demo project can delete "
@@ -3392,7 +3379,7 @@ def _reset_snapshot_source(source: Path, template_path: Path | None) -> str:
 
 
 def _snapshot_guidance_blocks(template_path: Path) -> tuple[str, ...]:
-    """Read the five runnable blocks from the staged update procedure."""
+    """Read the runnable blocks from the staged update procedure."""
     getting_started = (template_path / "GETTING-STARTED.md").read_text(encoding="utf-8")
     update_section = getting_started.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
     blocks = tuple(re.findall(r"(?ms)^```bash\n(.*?)^```", update_section))
@@ -3731,12 +3718,13 @@ def test_snapshot_preview_stops_before_recopy_without_profile_question(
 
 
 @pytest.mark.parametrize("subdirectory", ["", "services/api"])
-def test_legacy_preview_commands_list_what_the_update_deletes(
+@pytest.mark.usefixtures("offline_setup_tasks")
+def test_versioned_update_blocks_preview_then_apply_the_same_target(
     subdirectory: str,
     template_path: Path,
     tmp_path: Path,
 ) -> None:
-    """Preview and apply the same pinned target in the versioned fixture."""
+    """Run the guide's versioned preview and apply blocks on the tagged fixture."""
     answers: dict[str, bool | str] = {"auth_enabled": False, "multi_tenant": False}
     repository = tmp_path / "repository"
     destination = repository / subdirectory
@@ -3745,33 +3733,19 @@ def test_legacy_preview_commands_list_what_the_update_deletes(
     )
     shutil.copytree(project, destination, ignore=shutil.ignore_patterns(".git"))
     commit_project(repository)
+    preview_block, apply_block = _snapshot_guidance_blocks(template_path)[4:]
 
-    bash = shutil.which("bash")
-    assert bash is not None
     preview_root = tmp_path / "preview"
     preview_root.mkdir()
-    preview = subprocess.run(
-        [bash, "-ec", "\n".join(LEGACY_PREVIEW_COMMANDS)],
-        cwd=destination,
-        env={**os.environ, "TMPDIR": str(preview_root)},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    preview = _run_guidance_bash(preview_block, destination, {"TMPDIR": str(preview_root)})
     assert preview.returncode == 0, preview.stdout + preview.stderr
     assert git(repository, "status", "--porcelain") == ""
 
-    applied = subprocess.run(
-        [bash, "-ec", f"{LEGACY_APPLY_COMMAND} --skip-tasks"],
-        cwd=destination,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    applied = _run_guidance_bash(apply_block, destination, {"target": "v2.0.0", "profile": "standalone"})
     assert applied.returncode == 0, applied.stdout + applied.stderr
     deleted = git(destination, "diff", "--name-only", "--diff-filter=D", "--relative").splitlines()
     assert deleted == ["test_project/core/auth.py"]
-    assert preview.stdout.splitlines()[-len(deleted) :] == deleted
+    assert deleted[0] in preview.stdout.splitlines(), preview.stdout
 
 
 def test_fresh_render_rejects_obsolete_auth_inputs(template_path: Path, tmp_path: Path) -> None:

@@ -417,11 +417,25 @@ of this path:
 
 ```bash
 target="v2.0.0"
-# Run first in a disposable project copy and review its diff.
-copier update --trust --skip-tasks --defaults --vcs-ref "$target"
+profile="standalone" # the recorded profile, or a compatible one
+(
+  set -euo pipefail
+  prefix="$(git rev-parse --show-prefix)"
+  preview="$(mktemp -d)"
+  git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"
+  cd "$preview/$prefix"
+  copier update --trust --skip-tasks --defaults --vcs-ref "$target" --data "profile=$profile"
+  git status --short
+  git diff --name-only --diff-filter=D --relative
+  printf 'Review the disposable copy: %s\n' "$preview"
+)
+```
 
-# After review, apply the same target in the original project.
-copier update --trust --defaults --vcs-ref "$target"
+The last list names the files the update deletes. After reviewing the copy with
+`git diff`, apply the same target and profile from the original project:
+
+```bash
+copier update --trust --defaults --vcs-ref "$target" --data "profile=$profile"
 ```
 
 ## Project Structure
