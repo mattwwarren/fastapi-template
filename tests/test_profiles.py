@@ -794,6 +794,15 @@ def _assert_deployment_metrics(destination: Path, profile: str) -> None:
     assert named == declared - UNRECORDED_METRICS, f"{profile}: docs/DEPLOYMENT.md: metrics {sorted(named)}"
     for term in ("/metrics", "OpenTelemetry"):
         assert term in section, f"{profile}: docs/DEPLOYMENT.md: {term}"
+    prose = " ".join(section.split())
+    standalone_note = (
+        "In shared mode, `users_created_total`, `organizations_created_total`, "
+        "`memberships_created_total` and `active_memberships_gauge` have no samples, "
+        "because shared mode refuses the writes that record them."
+    )
+    assert (standalone_note in prose) is (profile == "standalone"), f"{profile}: docs/DEPLOYMENT.md: shared mode note"
+    cache_note = "The `cache_*` series have samples only after your own code calls the cache helpers."
+    assert (cache_note in prose) is (profile in DEMO_PROFILES), f"{profile}: docs/DEPLOYMENT.md: cache note"
     for term in re.findall(r"/metrics \| grep (\S+)", guide):
         assert any(term in metric for metric in declared), f"{profile}: docs/DEPLOYMENT.md: grep {term}"
 

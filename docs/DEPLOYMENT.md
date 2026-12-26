@@ -740,6 +740,15 @@ Demo business metrics:
 - `cache_errors_total` - Cache backend and serialization errors
 - `cache_operation_duration_seconds` - Cache operation latency, in seconds
 
+The `cache_*` series have samples only after your own code calls the cache
+helpers.
+
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+In shared mode, `users_created_total`, `organizations_created_total`,
+`memberships_created_total` and `active_memberships_gauge` have no samples,
+because shared mode refuses the writes that record them.
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-DEMO-END -->
 HTTP request latency requires optional OpenTelemetry instrumentation; it is
 not registered by the default application metrics.
