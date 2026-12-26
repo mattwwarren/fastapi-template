@@ -654,7 +654,7 @@ async def test_storage_failure_handling(client, app):
 @pytest.mark.asyncio
 async def test_delete_nonexistent_document(client):
     """Test deleting document that doesn't exist."""
-    response = await client.delete("/documents/nonexistent-id")
+    response = await client.delete("/documents/00000000-0000-0000-0000-000000000000")
     assert response.status_code == 404
 
 @pytest.mark.asyncio
