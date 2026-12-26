@@ -33,7 +33,8 @@ AUTH_PROVIDER_URL=https://keycloak.example.com/realms/your-realm
 AUTH_PROVIDER_ISSUER=https://keycloak.example.com/realms/your-realm
 AUTH_PROVIDER_AUDIENCE=your-api-client-id  # Optional, case-sensitive JWT aud
 JWT_ALGORITHM=RS256
-JWT_PUBLIC_KEY=<PEM public key, when validating locally>
+# Needed to validate locally, and whenever an audience is set (except Cognito):
+JWT_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
 KEYCLOAK_CLIENT_ID=api-client
 KEYCLOAK_CLIENT_SECRET=<inject from secret manager>
 
@@ -85,7 +86,7 @@ STORAGE_PROVIDER=local
 STORAGE_LOCAL_PATH=./uploads
 
 # AWS S3 (production)
-STORAGE_PROVIDER=s3
+STORAGE_PROVIDER=aws_s3
 STORAGE_AWS_BUCKET=my-document-bucket
 STORAGE_AWS_REGION=us-east-1
 
@@ -336,7 +337,7 @@ from fastapi_template.tests.mocks.auth_providers import (
 cd fastapi_template
 
 # Copy the example environment file
-cp .env.example .env
+cp dotenv.example .env
 
 # Edit .env with your settings:
 # - Set DATABASE_URL
@@ -363,7 +364,7 @@ uv run fastapi dev fastapi_template/main.py
 open http://localhost:8000/docs
 
 # Run tests
-uv run pytest tests/ -v
+uv run pytest -v
 ```
 
 ## Advanced Configuration
@@ -412,20 +413,11 @@ async def validate_token(token: str) -> dict:
 ## Testing Auth Providers
 
 ```bash
-# Test Ory
-pytest tests/test_auth_ory.py
+# Token validation unit tests
+uv run pytest fastapi_template/tests/unit/test_auth_unit.py --no-cov
 
-# Test Auth0
-pytest tests/test_auth_auth0.py
-
-# Test Keycloak
-pytest tests/test_auth_keycloak.py
-
-# Test Cognito
-pytest tests/test_auth_cognito.py
-
-# Test all
-pytest tests/test_auth_*.py
+# Authentication security tests (needs Docker)
+uv run pytest fastapi_template/tests/integration/test_auth_security.py -m "" --no-cov
 ```
 
 ## See Also

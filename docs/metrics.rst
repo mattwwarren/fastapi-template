@@ -8,10 +8,12 @@ Overview
 --------
 
 The application exposes metrics at ``GET /metrics`` in Prometheus exposition format.
-Metrics are divided into two categories:
+The endpoint is controlled by ``ENABLE_METRICS`` (enabled by default).
+Demo profiles add business metrics; optional OpenTelemetry instrumentation can
+provide HTTP metrics.
 
-1. **HTTP Metrics** - Automatically collected by OpenTelemetry auto-instrumentation
-2. **Business Domain Metrics** - Custom metrics tracking application-specific operations
+1. **HTTP Metrics** - Available with OpenTelemetry auto-instrumentation
+2. **Business Domain Metrics** - Available in demo profiles
 
 Viewing Metrics
 ---------------
@@ -25,7 +27,9 @@ Access metrics locally:
 
    curl http://localhost:8000/metrics
 
-Example output:
+.. COPIER:PROFILE-DEMO-BEGIN
+
+Example output from a demo profile:
 
 .. code-block:: text
 
@@ -39,6 +43,8 @@ Example output:
    database_query_duration_seconds_bucket{query_type="select",le="0.01"} 456
    database_query_duration_seconds_sum{query_type="select"} 12.34
    database_query_duration_seconds_count{query_type="select"} 500
+
+.. COPIER:PROFILE-DEMO-END
 
 Available Metrics
 -----------------
@@ -74,13 +80,6 @@ Counters
    - Location: ``services/membership_service.py``
    - Recorded: After successful membership creation
 
-**activity_log_entries_created**
-   Total number of activity log entries created
-
-   - Labels: ``resource_type`` (user, organization, document), ``action`` (create, read, update, delete)
-   - Location: ``core/activity_logging.py``
-   - Recorded: By activity logging decorator
-
 Gauges
 ^^^^^^
 
@@ -112,10 +111,11 @@ Histograms
 
 .. COPIER:PROFILE-DEMO-END
 
-HTTP Metrics (OpenTelemetry)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+HTTP Metrics (optional OpenTelemetry)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-When using OpenTelemetry auto-instrumentation, these metrics are collected automatically:
+These metrics are available only when optional OpenTelemetry
+auto-instrumentation is configured:
 
 - ``http.server.request.duration`` - Request latency histogram
 - ``http.server.active_requests`` - Active requests gauge
@@ -227,7 +227,7 @@ Metric Recording
    .. code-block:: python
 
       await session.commit()  # May raise exception
-      users_created_total.labels(environment=settings.environment).inc()  # Only if commit succeeds
+      api_calls_total.labels(service=service, environment=settings.environment).inc()  # Only if commit succeeds
 
 2. **Use consistent labels**: Use the same label names across metrics (``environment``, not ``env``)
 
@@ -239,7 +239,7 @@ Metric Recording
       start = time.perf_counter()
       result = await db.execute(query)
       duration = time.perf_counter() - start
-      database_query_duration_seconds.labels(query_type="select").observe(duration)
+      api_response_time_seconds.labels(service=service).observe(duration)
 
       # Bad - expensive operation in timing block
       start = time.perf_counter()
@@ -252,10 +252,10 @@ Metric Recording
    .. code-block:: python
 
       # Good - bounded label values
-      users_created_total.labels(environment=settings.environment).inc()
+      api_calls_total.labels(service=service, environment=settings.environment).inc()
 
       # Bad - unbounded label values (will create millions of time series)
-      users_created_total.labels(email=user.email).inc()  # DON'T DO THIS
+      api_calls_total.labels(service=user.email, environment=settings.environment).inc()  # DON'T DO THIS
 
 Label Usage
 ~~~~~~~~~~~
@@ -289,13 +289,13 @@ Configure Prometheus to scrape the metrics endpoint:
 Example Queries
 ~~~~~~~~~~~~~~~
 
-**Request rate (from OpenTelemetry)**:
+**Request rate (from optional OpenTelemetry instrumentation)**:
 
 .. code-block:: promql
 
    rate(http_server_request_duration_count[5m])
 
-**95th percentile request latency**:
+**95th percentile request latency (optional OpenTelemetry instrumentation)**:
 
 .. code-block:: promql
 
@@ -330,6 +330,8 @@ Example Queries
 
 .. COPIER:PROFILE-DEMO-END
 
+.. COPIER:PROFILE-DEMO-BEGIN
+
 Alerting Rules
 ~~~~~~~~~~~~~~
 
@@ -352,6 +354,7 @@ Example Prometheus alerting rules:
            for: 10m
            annotations:
              summary: "95th percentile database query duration > 1s"
+.. COPIER:PROFILE-DEMO-END
 
 Grafana Dashboards
 ------------------
@@ -364,10 +367,18 @@ Dashboard Setup
    - URL: ``http://prometheus:9090``
    - Access: Server (default)
 
+.. COPIER:PROFILE-DEMO-BEGIN
+
 2. **Import the bundled dashboard** from ``k8s/grafana-dashboard.json``. It
-   includes Service Status in every profile and Database Query Time in the
-   source template and the standalone, external, and ory profiles, which
-   register the database query histogram. The minimal profile omits that panel.
+   includes Service Status and Database Query Time panels.
+
+.. COPIER:PROFILE-DEMO-END
+.. COPIER:PROFILE-MINIMAL-BEGIN
+
+2. **Import the bundled dashboard** from ``k8s/grafana-dashboard.json``. It
+   includes a Service Status panel.
+
+.. COPIER:PROFILE-MINIMAL-END
 
 HTTP Metrics Panel
 ~~~~~~~~~~~~~~~~~~
@@ -477,17 +488,17 @@ If labels aren't showing up:
 
    .. code-block:: python
 
-      users_created_total = Counter(
-          "users_created_total",
-          "Total users created",
-          ["environment"],  # Must declare labels here
+      api_calls_total = Counter(
+          "api_calls_total",
+          "Total number of external API calls",
+          ["service", "environment"],  # Must declare labels here
       )
 
 2. Ensure label is provided when recording:
 
    .. code-block:: python
 
-      users_created_total.labels(environment=settings.environment).inc()
+      api_calls_total.labels(service=service, environment=settings.environment).inc()
 
 Further Reading
 ---------------

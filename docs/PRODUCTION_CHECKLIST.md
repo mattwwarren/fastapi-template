@@ -17,14 +17,39 @@ Pre-deployment verification checklist for fastapi_template. Complete all items b
 
 ## Security
 
-### Authentication & Authorization
+### Access model
 
-- [ ] **Auth provider configured**: `AUTH_PROVIDER_TYPE` is NOT `none`
-- [ ] **JWT algorithm secure**: Using RS256/ES256 (NOT HS256)
-- [ ] **JWT public key set**: `JWT_PUBLIC_KEY` configured correctly
-- [ ] **Issuer validated**: `AUTH_PROVIDER_ISSUER` matches token issuer
-- [ ] **RBAC enforced**: Role-based access control enabled for sensitive operations
-- [ ] **Tenant isolation enabled**: `ENFORCE_TENANT_ISOLATION=true` for multi-tenant deployments
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+These are two validation paths. With complete gateway trust (the three
+`OATHKEEPER_*` values below), `AuthMiddleware` validates the Oathkeeper token
+with `verify_gateway_token`, so the provider items (`AUTH_PROVIDER_TYPE`,
+`AUTH_PROVIDER_URL`, `AUTH_PROVIDER_ISSUER` and `JWT_PUBLIC_KEY`) do not apply.
+Leave `AUTH_PROVIDER_TYPE=none`, because `settings.validate_config()` requires
+the provider URL and issuer for any other value. The middleware and tenant
+isolation items still apply.
+
+<!-- COPIER:PROFILE-ORY-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+- [ ] Protect exposed endpoints at the network edge; this profile has no sign-in or tenant settings.
+<!-- COPIER:PROFILE-MINIMAL-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+- [ ] Restrict the shared workspace at the network edge; every caller has the same MEMBER access.
+- [ ] Keep `PUBLIC_SINGLE_TENANT=true` and `ENFORCE_TENANT_ISOLATION=false` for shared mode.
+- [ ] Leave provider auth unset or set `AUTH_PROVIDER_TYPE=none`; do not configure gateway trust.
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+- [ ] Set `AUTH_PROVIDER_TYPE` to the configured provider.
+- [ ] Set `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` to the provider values.
+- [ ] Set `JWT_PUBLIC_KEY` for local key validation, or confirm remote validation is acceptable and `AUTH_PROVIDER_AUDIENCE` is unset (Cognito checks an audience through its JWKS). Keycloak remote validation also needs `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_CLIENT_SECRET` and an HTTPS realm URL.
+- [ ] Enable the middleware, which ships commented out in `fastapi_template/main.py`: uncomment the
+  `tenant_isolation` and `AuthMiddleware` imports and both `application.add_middleware(...)` calls. Keep the
+  `TenantIsolationMiddleware` call above the `AuthMiddleware` call, so authentication runs first.
+- [ ] Keep `ENFORCE_TENANT_ISOLATION=true` for isolated tenant access.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+- [ ] Configure `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER` and `OATHKEEPER_AUDIENCE` together.
+- [ ] Keep `TRUST_GATEWAY_IDENTITY_HEADERS=true` only behind Oathkeeper, and keep `/_admin` private.
+<!-- COPIER:PROFILE-ORY-END -->
 
 ### Network Security
 
@@ -45,9 +70,7 @@ Pre-deployment verification checklist for fastapi_template. Complete all items b
 
 - [ ] **Dependencies scanned**: No known vulnerabilities (`uv pip audit` or similar)
 - [ ] **Container image scanned**: Docker image passes security scan
-- [ ] **SQL injection tests pass**: All 16 SQL injection tests passing
-- [ ] **XSS tests pass**: All 12 XSS tests passing
-- [ ] **Auth tests pass**: All 28 authentication tests passing
+- [ ] **Security tests pass** for the features included in this profile
 
 ---
 
@@ -60,16 +83,18 @@ Pre-deployment verification checklist for fastapi_template. Complete all items b
 - [ ] **LOG_LEVEL=info**: Not `debug` in production
 - [ ] **SQLALCHEMY_ECHO=false**: SQL logging disabled
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ### Storage Configuration
 
-- [ ] **Storage provider configured**: `STORAGE_PROVIDER` matches deployment (local, azure, aws_s3, gcs)
-- [ ] **Storage credentials set**: Appropriate credentials for chosen provider
-- [ ] **Upload limits configured**: `MAX_FILE_SIZE_BYTES` set appropriately
+- [ ] **Storage provider configured**: `STORAGE_PROVIDER` matches deployment (`local`, `azure`, `aws_s3`, `gcs`)
+- [ ] **Storage credentials set** only for the selected cloud provider
+- [ ] **Upload limits configured**: `MAX_FILE_SIZE_BYTES` matches the deployment limit
+<!-- COPIER:PROFILE-DEMO-END -->
 
 ### Startup Validation
 
-- [ ] **Config validation passes**: Application starts without configuration errors
-- [ ] **No warnings logged**: Address all configuration warnings from `settings.validate()`
+- [ ] **Config validation passes**: `settings.validate_config()` returns no errors
+- [ ] Address any configuration warnings emitted by `settings.validate_config()`
 
 ---
 
@@ -107,7 +132,7 @@ Pre-deployment verification checklist for fastapi_template. Complete all items b
 
 ### Metrics
 
-- [ ] **Prometheus metrics exposed**: `/metrics` endpoint accessible
+- [ ] **Prometheus metrics exposed**: `ENABLE_METRICS=true` and `/metrics` is accessible
 - [ ] **Metrics scraped**: Prometheus/Grafana configured to scrape metrics
 - [ ] **Dashboard imported**: [Grafana dashboard](../k8s/grafana-dashboard.json) configured
 
@@ -172,7 +197,7 @@ Pre-deployment verification checklist for fastapi_template. Complete all items b
 
 ### Integration Testing
 
-- [ ] **External services tested**: Auth provider, storage, email integration verified
+- [ ] **Configured external services tested**
 - [ ] **End-to-end flow tested**: Critical user journeys validated
 - [ ] **Error handling tested**: Graceful degradation verified
 
@@ -193,8 +218,9 @@ uv run pytest                    # Full suite; enforces the 90% coverage floor
 # Focused security check; this subset does not measure project-wide coverage
 uv run pytest -v -k "security or sql_injection or xss or auth" --no-cov
 
+
 # Configuration validation
-python -c "from fastapi_template.core.config import settings; print(settings.validate())"
+uv run python -c "from fastapi_template.core.config import settings; print(settings.validate_config())"
 
 # Database connectivity
 python -c "

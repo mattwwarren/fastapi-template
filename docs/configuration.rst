@@ -87,9 +87,9 @@ for local development.
 
    .. COPIER:PROFILE-DEMO-BEGIN
 
-   .. rubric:: Authentication Settings
-
    .. COPIER:PROFILE-INTEGRATION-BEGIN
+
+   .. rubric:: Authentication Settings
 
    - ``AUTH_PROVIDER_TYPE`` - Auth provider (``none``, ``ory``, ``auth0``, ``keycloak``, ``cognito``)
    - ``AUTH_PROVIDER_URL`` - Provider base URL or Keycloak realm URL
@@ -106,16 +106,12 @@ for local development.
    ``JWT_PUBLIC_KEY`` or Cognito JWKS; JWT rejection is final and cannot fall
    through to provider introspection.
 
-   .. COPIER:PROFILE-INTEGRATION-END
-
    - ``OATHKEEPER_JWKS_URL`` - Public JWKS endpoint for gateway-signed JWTs
    - ``OATHKEEPER_ISSUER`` - Expected issuer for gateway JWTs
    - ``OATHKEEPER_AUDIENCE`` - Expected audience for gateway JWTs
 
    Configure all three Oathkeeper settings together. They enable gateway JWT
    verification.
-
-   .. COPIER:PROFILE-INTEGRATION-BEGIN
 
    ``OATHKEEPER_AUDIENCE`` is separate from ``AUTH_PROVIDER_AUDIENCE`` and
    applies only to gateway-signed tokens.
@@ -236,7 +232,16 @@ answers in the generated ``.copier-answers.yml``. The profile cannot be changed
 by an update; a project generated before profiles existed must pass one
 explicitly with ``--data profile=...``: ``ory`` if its provider was Ory,
 ``external`` or ``ory`` if it otherwise used authentication or tenant isolation,
-otherwise ``standalone``. Commit this file with the
+otherwise ``standalone``.
+
+Warning: Selecting standalone for a legacy public demo project can delete
+template-managed files and directories such as ``core/auth.py``,
+``api/users.py`` and ``realtime/`` if present. Commit or back up your work first.
+Before applying the update, preview the deletions with the commands in the
+`Updating from Template section of GETTING-STARTED.md
+<../GETTING-STARTED.md#updating-from-template>`_.
+
+Commit ``.copier-answers.yml`` with the
 project. Generate from a Git-backed template to track its revision, then run
 ``copier update --defaults --trust --vcs-ref <tag-or-commit>`` from a clean
 working tree using a trusted, versioned template. Projects without
@@ -245,6 +250,7 @@ working tree using a trusted, versioned template. Projects without
    .. rubric:: Feature Flags
 
    - ``ENABLE_METRICS`` - Enable Prometheus metrics (default: ``true``)
+
    .. COPIER:PROFILE-DEMO-BEGIN
 
    - ``ACTIVITY_LOGGING_ENABLED`` - Enable audit logging (default: ``true``)

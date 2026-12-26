@@ -1,6 +1,12 @@
 # Testing External Services
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 
 Guide for testing code that integrates with external services (auth providers, cloud storage, payment processors, etc.) without requiring live credentials or active infrastructure.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+
+Guide for testing code that integrates with external services (cloud storage, payment processors, etc.) without requiring live credentials or active infrastructure.
+<!-- COPIER:PROFILE-STANDALONE-END -->
 
 ## Table of Contents
 
@@ -24,7 +30,9 @@ Guide for testing code that integrates with external services (auth providers, c
 ### When to Mock vs. Integration Test
 
 **Always use mocks:**
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 - Authentication provider calls
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 - Storage provider operations (upload/download)
 - Payment processing
 - SMS/email sending
@@ -36,13 +44,15 @@ Guide for testing code that integrates with external services (auth providers, c
 
 ## Mock Fixtures
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Auth Provider Mocks
 
 Each auth provider mock patches the external service and tracks calls:
 
 #### Ory
 ```python
-def test_ory_authentication(mock_ory_provider, client):
+@pytest.mark.asyncio
+async def test_ory_authentication(mock_ory_provider, client):
     """Test with mocked Ory provider."""
     token = mock_ory_provider["test_token"]
     headers = {"Authorization": f"Bearer {token}"}
@@ -53,7 +63,8 @@ def test_ory_authentication(mock_ory_provider, client):
 
 #### Auth0
 ```python
-def test_auth0_token_validation(mock_auth0_provider, client):
+@pytest.mark.asyncio
+async def test_auth0_token_validation(mock_auth0_provider, client):
     """Test Auth0 token validation without Auth0 API."""
     token = mock_auth0_provider["test_token"]
     headers = {"Authorization": f"Bearer {token}"}
@@ -64,7 +75,8 @@ def test_auth0_token_validation(mock_auth0_provider, client):
 
 #### Keycloak
 ```python
-def test_keycloak_login(mock_keycloak_provider, client):
+@pytest.mark.asyncio
+async def test_keycloak_login(mock_keycloak_provider, client):
     """Test Keycloak integration without Keycloak server."""
     realm = mock_keycloak_provider["test_realm"]
     token = mock_keycloak_provider["test_token"]
@@ -78,7 +90,8 @@ def test_keycloak_login(mock_keycloak_provider, client):
 
 #### Cognito
 ```python
-def test_cognito_user_pool(mock_cognito_provider, client):
+@pytest.mark.asyncio
+async def test_cognito_user_pool(mock_cognito_provider, client):
     """Test AWS Cognito without AWS credentials."""
     user_pool_id = mock_cognito_provider["test_user_pool_id"]
     token = mock_cognito_provider["test_token"]
@@ -88,13 +101,15 @@ def test_cognito_user_pool(mock_cognito_provider, client):
     assert response.status_code == 200
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ### Storage Provider Mocks
 
 Storage mocks track uploads/downloads and allow simulating errors:
 
 #### S3 Storage
 ```python
-def test_document_upload_s3(mock_s3_storage, client):
+@pytest.mark.asyncio
+async def test_document_upload_s3(mock_s3_storage, client):
     """Test document upload to S3."""
     response = await client.post(
         "/documents/upload",
@@ -106,7 +121,8 @@ def test_document_upload_s3(mock_s3_storage, client):
     assert len(mock_s3_storage['uploaded_files']) == 1
     assert mock_s3_storage['uploaded_files'][0]['content_type'] == 'application/pdf'
 
-def test_document_upload_s3_failure(mock_s3_storage, client):
+@pytest.mark.asyncio
+async def test_document_upload_s3_failure(mock_s3_storage, client):
     """Test S3 upload failure handling."""
     # Configure mock to simulate error
     mock_s3_storage['should_fail'] = True
@@ -122,7 +138,8 @@ def test_document_upload_s3_failure(mock_s3_storage, client):
 
 #### Azure Storage
 ```python
-def test_blob_upload_azure(mock_azure_storage, client):
+@pytest.mark.asyncio
+async def test_blob_upload_azure(mock_azure_storage, client):
     """Test file upload to Azure Blob Storage."""
     response = await client.post(
         "/files/upload",
@@ -131,7 +148,8 @@ def test_blob_upload_azure(mock_azure_storage, client):
     assert response.status_code == 201
     assert len(mock_azure_storage['uploaded_files']) == 1
 
-def test_blob_download_azure(mock_azure_storage, client):
+@pytest.mark.asyncio
+async def test_blob_download_azure(mock_azure_storage, client):
     """Test file download from Azure."""
     # First upload
     await client.post("/files/upload", files={"file": ("test.txt", b"content")})
@@ -145,7 +163,8 @@ def test_blob_download_azure(mock_azure_storage, client):
 
 #### GCS Storage
 ```python
-def test_gcs_upload(mock_gcs_storage, client):
+@pytest.mark.asyncio
+async def test_gcs_upload(mock_gcs_storage, client):
     """Test upload to Google Cloud Storage."""
     response = await client.post(
         "/documents",
@@ -157,10 +176,12 @@ def test_gcs_upload(mock_gcs_storage, client):
 
 ## Integration Patterns
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Composition: Multiple Mocks
 
 ```python
-def test_user_creation_with_auth_and_storage(
+@pytest.mark.asyncio
+async def test_user_creation_with_auth_and_storage(
     mock_auth0_provider,
     mock_s3_storage,
     client
@@ -196,7 +217,8 @@ def mock_services(mock_ory_provider, mock_s3_storage):
     }
 
 # In test file
-def test_with_composite_mock(mock_services, client):
+@pytest.mark.asyncio
+async def test_with_composite_mock(mock_services, client):
     """Use composite mock for cleaner tests."""
     token = mock_services["auth"]["test_token"]
     headers = {"Authorization": f"Bearer {token}"}
@@ -210,12 +232,31 @@ def test_with_composite_mock(mock_services, client):
     assert len(mock_services["storage"]['uploaded_files']) == 1
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+### Uploads in Shared Mode
+
+Requests need no token, so a test asks for the storage mock it needs:
+
+```python
+@pytest.mark.asyncio
+async def test_document_upload(mock_s3_storage, client):
+    response = await client.post(
+        "/documents",
+        files={"file": ("doc.pdf", b"content")}
+    )
+    assert response.status_code == 201
+    assert len(mock_s3_storage['uploaded_files']) == 1
+```
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
 ## Error Scenarios
 
 ### Simulating Service Failures
 
 ```python
-def test_storage_unavailable(mock_s3_storage, client):
+@pytest.mark.asyncio
+async def test_storage_unavailable(mock_s3_storage, client):
     """Test graceful handling of storage service outage."""
     # Configure mock to fail
     mock_s3_storage['should_fail'] = True
@@ -230,7 +271,9 @@ def test_storage_unavailable(mock_s3_storage, client):
     assert response.status_code == 503
     assert 'storage' in response.json()['detail'].lower()
 
-def test_auth_token_invalid(mock_ory_provider, client):
+# COPIER:PROFILE-INTEGRATION-BEGIN
+@pytest.mark.asyncio
+async def test_auth_token_invalid(mock_ory_provider, client):
     """Test with invalid authentication token."""
     headers = {"Authorization": "Bearer invalid_token"}
 
@@ -238,7 +281,8 @@ def test_auth_token_invalid(mock_ory_provider, client):
     assert response.status_code == 401
     assert 'unauthorized' in response.json()['detail'].lower()
 
-def test_auth_token_expired(mock_ory_provider, client):
+@pytest.mark.asyncio
+async def test_auth_token_expired(mock_ory_provider, client):
     """Test with expired token."""
     # Mock would return expired token
     expired_token = "expired_" + mock_ory_provider["test_token"]
@@ -246,12 +290,15 @@ def test_auth_token_expired(mock_ory_provider, client):
 
     response = await client.get("/users", headers=headers)
     assert response.status_code == 401
+# COPIER:PROFILE-INTEGRATION-END
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Permission Denied
 
 ```python
-def test_cross_tenant_storage_access(mock_s3_storage, client):
+@pytest.mark.asyncio
+async def test_cross_tenant_storage_access(mock_s3_storage, client):
     """Test that users cannot access other organizations' files."""
     # User A's token
     headers_a = {"Authorization": f"Bearer token_user_a"}
@@ -266,25 +313,29 @@ def test_cross_tenant_storage_access(mock_s3_storage, client):
     assert response.status_code == 403
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ## Best Practices
 
 ### 1. Always Mock in Tests
 
 ```python
 # GOOD: Test is isolated and fast
-def test_upload(mock_s3_storage, client):
+@pytest.mark.asyncio
+async def test_upload(mock_s3_storage, client):
     response = await client.post("/documents", files={...})
     assert response.status_code == 201
 
 # BAD: Test requires live S3 access
-def test_upload_real_s3(client):
+@pytest.mark.asyncio
+async def test_upload_real_s3(client):
     response = await client.post("/documents", files={...})  # Will fail without real S3
 ```
 
 ### 2. Test Error Paths
 
 ```python
-def test_upload_and_error_scenarios(mock_s3_storage, client):
+@pytest.mark.asyncio
+async def test_upload_and_error_scenarios(mock_s3_storage, client):
     """Test both success and failure paths."""
     # Success path
     response = await client.post("/documents", files={...})
@@ -299,7 +350,8 @@ def test_upload_and_error_scenarios(mock_s3_storage, client):
 ### 3. Verify Mock Interactions
 
 ```python
-def test_document_delete_calls_storage(mock_s3_storage, client):
+@pytest.mark.asyncio
+async def test_document_delete_calls_storage(mock_s3_storage, client):
     """Verify that delete endpoint calls storage service."""
     # Upload a document first
     await client.post("/documents", files={"file": ("test.pdf", b"content")})
@@ -313,6 +365,7 @@ def test_document_delete_calls_storage(mock_s3_storage, client):
     assert doc_id in mock_s3_storage['deleted_files']
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### 4. Use Fixtures for Reusability
 
 ```python
@@ -330,11 +383,25 @@ def authenticated_s3_client(mock_ory_provider, mock_s3_storage, client):
     return _client_with_auth
 
 # Use in tests
-def test_authenticated_upload(authenticated_s3_client):
-    response = authenticated_s3_client("post", "/documents", files={...})
+@pytest.mark.asyncio
+async def test_authenticated_upload(authenticated_s3_client):
+    response = await authenticated_s3_client("post", "/documents", files={...})
     assert response.status_code == 201
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+### 4. Use Fixtures for Reusability
+
+```python
+@pytest.fixture
+def failing_s3_storage(mock_s3_storage):
+    """Provide an S3 mock that rejects every operation."""
+    mock_s3_storage['should_fail'] = True
+    return mock_s3_storage
+```
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
 ### 5. Document Mock Limitations
 
 ```python
@@ -361,7 +428,8 @@ def test_document_with_mock_limitation():
 import pytest
 from httpx import AsyncClient
 
-def test_upload_document(mock_s3_storage, client):
+@pytest.mark.asyncio
+async def test_upload_document(mock_s3_storage, client):
     """Test successful document upload."""
     response = await client.post(
         "/documents/upload",
@@ -373,7 +441,8 @@ def test_upload_document(mock_s3_storage, client):
     data = response.json()
     assert data['name'] == 'document.pdf'
 
-def test_download_document(mock_s3_storage, client):
+@pytest.mark.asyncio
+async def test_download_document(mock_s3_storage, client):
     """Test document download."""
     # Upload first
     upload_response = await client.post(
@@ -387,7 +456,8 @@ def test_download_document(mock_s3_storage, client):
     assert response.status_code == 200
     assert len(mock_s3_storage['downloaded_files']) == 1
 
-def test_storage_failure_handling(mock_s3_storage, client):
+@pytest.mark.asyncio
+async def test_storage_failure_handling(mock_s3_storage, client):
     """Test graceful handling of storage errors."""
     mock_s3_storage['should_fail'] = True
 
@@ -399,7 +469,8 @@ def test_storage_failure_handling(mock_s3_storage, client):
     assert response.status_code == 503
     assert 'service' in response.json()['detail'].lower()
 
-def test_delete_nonexistent_document(client):
+@pytest.mark.asyncio
+async def test_delete_nonexistent_document(client):
     """Test deleting document that doesn't exist."""
     response = await client.delete("/documents/nonexistent-id")
     assert response.status_code == 404
@@ -423,6 +494,6 @@ async def test_concurrent_uploads(mock_s3_storage, client):
 
 ## See Also
 
-- [Activity Logging](ACTIVITY_LOGGING.md) - Testing activity logs from external operations
-- [Test Helpers](../tests/helpers/validation.py) - Reusable assertions for API responses
-- [Settings Fixtures](../tests/fixtures/settings.py) - Testing with different configurations
+- [Activity Logging](activity_logging.md) - Testing activity logs from external operations
+- [Test Helpers](../fastapi_template/tests/helpers/validation.py) - Reusable assertions for API responses
+- [Settings Fixtures](../fastapi_template/tests/fixtures/settings.py) - Testing with different configurations

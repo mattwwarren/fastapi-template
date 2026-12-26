@@ -46,7 +46,12 @@ uv run alembic upgrade head
 ```
 
 <!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ### 5. Start Development Server
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+### 4. Start Development Server
+<!-- COPIER:PROFILE-MINIMAL-END -->
 
 ```bash
 uv run fastapi dev fastapi_template/main.py
@@ -83,17 +88,33 @@ you: follow [Authentication](#authentication) before deployment.
 **Default**: `AUTH_PROVIDER_TYPE=none`. Configure a provider and the middleware before deployment.
 
 To enable authentication:
-1. Set `AUTH_PROVIDER_TYPE` to your provider (ory, auth0, keycloak, cognito)
-2. Configure `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER`
-3. Set `AUTH_PROVIDER_AUDIENCE` when direct JWTs must match an expected `aud`
+1. Set `AUTH_PROVIDER_TYPE` to `ory`, `auth0`, `keycloak` or `cognito`.
+2. Set `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER` for that provider.
+3. Set `JWT_ALGORITHM` to the provider's signing algorithm. `JWT_PUBLIC_KEY` is
+   optional when remote validation is acceptable and no audience is set (Cognito excepted).
+4. Set `AUTH_PROVIDER_AUDIENCE` when direct JWTs must match an expected `aud`
    claim. With it set, configure `JWT_PUBLIC_KEY`; Cognito can use its JWKS
    instead. A failed audience check is final. When unset, tokens without `aud`
    can validate and tokens with `aud` are rejected by PyJWT.
-4. For Keycloak introspection, configure both `KEYCLOAK_CLIENT_ID` and
+5. For Keycloak introspection, configure both `KEYCLOAK_CLIENT_ID` and
    `KEYCLOAK_CLIENT_SECRET` from a secret store and use an HTTPS realm URL.
    `JWT_PUBLIC_KEY` alone supports local-only validation.
-5. In `fastapi_template/main.py`, uncomment the `AuthMiddleware` import at the top and its
-   `application.add_middleware(...)` call inside `create_app()`
+6. In `fastapi_template/main.py`, uncomment the `tenant_isolation` and `AuthMiddleware` imports at the top
+   and both `application.add_middleware(...)` calls inside `create_app()`. Keep the
+   `TenantIsolationMiddleware` call above the `AuthMiddleware` call, so authentication runs first.
+
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+These are two validation paths. With complete gateway trust, `AuthMiddleware`
+validates the Oathkeeper token with `verify_gateway_token`, so the provider
+settings in steps 1-5 and in the production checklist do not apply. Leave
+`AUTH_PROVIDER_TYPE=none`; the middleware step still applies.
+
+For Oathkeeper gateway trust, set `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER`
+and `OATHKEEPER_AUDIENCE` together. Set
+`TRUST_GATEWAY_IDENTITY_HEADERS=true` only behind a private gateway that strips
+caller-supplied identity headers and injects verified values. Keep `/_admin`
+private.
+<!-- COPIER:PROFILE-ORY-END -->
 
 **Available Providers**: ory, auth0, keycloak, cognito
 
@@ -120,6 +141,9 @@ network edge; it is not suitable for multi-user deployments. Startup creates
 the reserved shared user, workspace and membership after migrations and reuses
 their stable database IDs on restart.
 
+Leave provider settings unset or use `AUTH_PROVIDER_TYPE=none`. Keep gateway
+trust settings unset for this shared access mode.
+
 Public mode is active wherever the rendered `.env` file is loaded, such as a
 local `uv run` or pytest from the project root. Container, DevSpace and
 Kubernetes deployments do not read `.env`; set `PUBLIC_SINGLE_TENANT=true` and
@@ -133,10 +157,10 @@ curl -F 'file=@notes.txt' http://localhost:8000/documents
 curl http://localhost:8000/documents/DOCUMENT_ID
 ```
 
-Set `PUBLIC_SINGLE_TENANT=false` to opt out. Complete Oathkeeper gateway trust
-also disables public mode. The shared actor does not satisfy dependencies that
-require an authenticated principal. The shared user and workspace rows remain
-in the database after opting out.
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Leave provider auth and gateway
+trust settings unset for shared mode. The shared actor does not satisfy
+dependencies that require an authenticated principal. The shared user and
+workspace rows remain in the database after opting out.
 
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
@@ -169,7 +193,7 @@ For details, see [docs/TENANT_ISOLATION.md](docs/TENANT_ISOLATION.md)
 | Provider | Config | Requirements |
 |----------|--------|--------------|
 | Local | `STORAGE_PROVIDER=local` | None (development only) |
-| AWS S3 | `STORAGE_PROVIDER=s3` | `pip install .[aws]` |
+| AWS S3 | `STORAGE_PROVIDER=aws_s3` | `pip install .[aws]` |
 | Azure Blob | `STORAGE_PROVIDER=azure` | `pip install .[azure]` |
 | Google Cloud | `STORAGE_PROVIDER=gcs` | `pip install .[gcs]` |
 
@@ -199,32 +223,35 @@ All create, read, update, and delete operations are logged with:
 
 **Access**: http://localhost:8000/metrics
 
-Metrics include:
+The `/metrics` endpoint is enabled by default with `ENABLE_METRICS=true`.
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
-- User operations (users_created_total, users_updated_total)
-- Organization operations (organizations_created_total)
-- Document uploads (documents_uploaded_total)
-- Database query duration
+Demo profiles also register:
+- User creation count: `users_created_total`
+- Organization creation count: `organizations_created_total`
+- Uploaded file size in bytes: `document_upload_size_bytes`
+- Database query duration in seconds: `database_query_duration_seconds`
 <!-- COPIER:PROFILE-DEMO-END -->
-- HTTP request latency
+
+HTTP request latency requires optional OpenTelemetry instrumentation; it is not
+registered by the default application metrics.
 
 ---
 
 ## Running Tests
 
 ```bash
-# Run all tests
-uv run pytest fastapi_template/tests/ -v
+# Run the profile's test suite
+uv run pytest -v
 
-# Run specific test file
-uv run pytest fastapi_template/tests/test_users.py -v
+# Run the common app-factory tests
+uv run pytest fastapi_template/tests/unit/test_app_factory.py -v --no-cov
 
-# Run specific test
-uv run pytest fastapi_template/tests/test_users.py::TestUserCRUD::test_create_user_success -v
-
-# Run with coverage report
-uv run pytest fastapi_template/tests/ --cov=fastapi_template --cov-report=html
+# Run with an HTML coverage report
+uv run pytest --cov-report=html
 ```
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+For user endpoint coverage, run `uv run pytest fastapi_template/tests/integration/test_users.py -v --no-cov`.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 After running tests, open `htmlcov/index.html` to view coverage report.
 
@@ -342,19 +369,35 @@ ls -la fastapi_template/
 
 Before deploying to production, verify all items:
 
-- [ ] Set `DEBUG=false` in `.env`
-- [ ] Set `SECRET_KEY` to a random 32+ character value (don't commit to git)
-- [ ] Enable authentication: uncomment AuthMiddleware
-- [ ] Enable tenant isolation and authentication if using multi-tenant deployments
-- [ ] Configure external PostgreSQL database (not local)
-- [ ] Configure external storage (S3, Azure, GCS - not local filesystem)
+- [ ] Set `DATABASE_URL` to the production PostgreSQL database
+- [ ] Set `ENVIRONMENT=production` and `LOG_LEVEL=info`
+- [ ] Keep `.env` out of Git
 - [ ] Set up SSL/TLS (use nginx reverse proxy)
-- [ ] Configure logging level (info for production)
-- [ ] Set up monitoring and alerting
-- [ ] Run full test suite: `uv run pytest fastapi_template/tests/`
+- [ ] Set `ENABLE_METRICS=true` when Prometheus scraping is required
+- [ ] Run the profile's full test suite: `uv run pytest`
 - [ ] Run security checks: `uv run ruff check . && uv run mypy .`
 - [ ] Review API documentation at /docs endpoint
 - [ ] Test all enabled features in staging environment
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+- [ ] Protect exposed endpoints at the network edge
+<!-- COPIER:PROFILE-MINIMAL-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+- [ ] Restrict shared MEMBER access at the network edge
+- [ ] Keep `PUBLIC_SINGLE_TENANT=true` and `ENFORCE_TENANT_ISOLATION=false`
+- [ ] Leave provider and gateway-trust settings unset, or set `AUTH_PROVIDER_TYPE=none`
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+- [ ] Enable both middleware, with the `TenantIsolationMiddleware` call above the `AuthMiddleware` call
+- [ ] Configure `AUTH_PROVIDER_URL` and `AUTH_PROVIDER_ISSUER`
+- [ ] Keep `ENFORCE_TENANT_ISOLATION=true`
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+- [ ] Configure `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER` and `OATHKEEPER_AUDIENCE` together
+- [ ] Keep `/_admin` private and trust gateway headers only behind Oathkeeper
+<!-- COPIER:PROFILE-ORY-END -->
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+- [ ] Select a `STORAGE_PROVIDER` and configure `MAX_FILE_SIZE_BYTES`
+<!-- COPIER:PROFILE-DEMO-END -->
 
 ---
 
@@ -367,7 +410,7 @@ Before deploying to production, verify all items:
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 - **Activity Logging**: [docs/activity_logging.md](docs/activity_logging.md)
 <!-- COPIER:PROFILE-DEMO-END -->
-- **Deployment Guide**: [docs/deployment.md](docs/deployment.md)
+- **Deployment Guide**: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 - **Testing Guide**: [TESTING_GUIDE.md](TESTING_GUIDE.md)
 
 ---
@@ -435,6 +478,11 @@ Your FastAPI application is ready. Start building!
 
 1. Create your first endpoint in `fastapi_template/api/`
 2. Add your data models in `fastapi_template/models/`
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 3. Implement business logic in `fastapi_template/services/`
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-MINIMAL-BEGIN -->
+3. Keep business logic in its own modules, outside the route handlers
+<!-- COPIER:PROFILE-MINIMAL-END -->
 4. Write tests in `fastapi_template/tests/`
 5. Deploy with confidence knowing tests pass and code is clean

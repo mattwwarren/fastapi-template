@@ -128,10 +128,24 @@ _external_data:
   previous: "{{ _copier_conf.answers_file }}"
 
 _message_before_update: >-
-  Profiles cannot be changed by an update. A project generated before profiles existed:
-  existing projects must select a compatible profile explicitly with --data profile=NAME
-  (ory if its provider was Ory, external or ory if it otherwise used authentication or
-  tenant isolation, otherwise standalone).
+  Profiles cannot be changed by an update. If your project was generated before
+  profiles existed, select a compatible profile explicitly with --data profile=NAME.
+  Choose ory if your provider was Ory, external or ory if you otherwise used
+  authentication or tenant isolation, or standalone for a legacy public demo project.
+  Warning: Selecting standalone for a legacy public demo project can delete
+  template-managed files and directories such as core/auth.py, api/users.py and
+  realtime/ if present. Commit or back up your work first. Preview the deletions
+  first. With everything committed, run these commands in the project directory to
+  update a throwaway clone:
+    preview="$(mktemp -d)"
+    prefix="$(git rev-parse --show-prefix)"
+    git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"
+    cd "$preview/$prefix"
+    copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone
+    git diff --name-only --diff-filter=D --relative
+  The last command lists the files the update deletes. After reviewing them, delete
+  the clone, return to your project and apply the update with
+  copier update --trust --defaults --vcs-ref copier --data profile=standalone.
 
 _tasks:
   - [python3, "{{ _copier_conf.src_path }}/_tasks.py"]
@@ -141,8 +155,8 @@ _message_after_copy: &summary |
   🎉 Project {{ project_name }} generated successfully!
 
   Quick Start:
-    1. Edit .env - Set DATABASE_URL to your PostgreSQL connection
-    2. cd {{ _copier_conf.dst_path }}
+    1. Open a terminal in the generated project directory.
+    2. Edit .env and set DATABASE_URL to your PostgreSQL connection URL.
   {% if profile != 'minimal' %}
     3. Run uv run alembic upgrade head before starting the server.
     4. Start development server:

@@ -64,6 +64,25 @@ A profile cannot be changed by `copier update`. A project generated before
 profiles existed must pass one explicitly: `ory` if its provider was Ory,
 `external` or `ory` if it otherwise used
 authentication or tenant isolation, otherwise `standalone`.
+
+Warning: Selecting standalone for a legacy public demo project can delete
+template-managed files and directories such as `core/auth.py`, `api/users.py`
+and `realtime/` if present. Commit or back up your work first. Preview the
+deletions first. With everything committed, run these commands in the project
+directory to update a throwaway clone:
+
+```bash
+preview="$(mktemp -d)"
+prefix="$(git rev-parse --show-prefix)"
+git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"
+cd "$preview/$prefix"
+copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone
+git diff --name-only --diff-filter=D --relative
+```
+
+The last command lists the files the update deletes. After reviewing them, delete
+the clone, return to your project and apply the update with
+`copier update --trust --defaults --vcs-ref copier --data profile=standalone`.
 <!-- COPIER:MAINTAINER-END -->
 
 ## Quick Start
@@ -71,8 +90,11 @@ authentication or tenant isolation, otherwise `standalone`.
 For local React development, FastAPI allows `http://localhost:5173` by
 default. Set the Copier `cors_origins` answer during generation, or update
 `CORS_ALLOWED_ORIGINS` in `.env` for an existing project. Use a comma-separated
-list for multiple origins. Socket.IO inherits this list unless
-`SOCKETIO_CORS_ORIGINS` is set. See the [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract)
+list for multiple origins.
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+Socket.IO inherits this list unless `SOCKETIO_CORS_ORIGINS` is set.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+See the [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract)
 for shared ports, OpenAPI generation order, and realtime event behavior.
 
 <!-- COPIER:PROFILE-ORY-BEGIN -->
@@ -104,10 +126,10 @@ curl -F 'file=@notes.txt' http://localhost:8000/documents
 curl http://localhost:8000/documents/DOCUMENT_ID
 ```
 
-Set `PUBLIC_SINGLE_TENANT=false` to opt out. Complete Oathkeeper gateway trust
-also disables public mode. The shared actor does not satisfy dependencies that
-require an authenticated principal. The shared user and workspace rows remain
-in the database after opting out.
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Leave provider auth and gateway
+trust settings unset for shared mode. The shared actor does not satisfy
+dependencies that require an authenticated principal. The shared user and
+workspace rows remain in the database after opting out.
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
 This project has no authentication or tenant isolation. Protect exposed
@@ -237,7 +259,7 @@ uv run pytest
 uv run pytest --cov=fastapi_template --cov-report=term-missing
 
 # Run specific test file
-uv run pytest fastapi_template/tests/integration/test_health.py
+uv run pytest fastapi_template/tests/integration/test_health.py --no-cov
 ```
 
 ### Code Quality
@@ -259,16 +281,37 @@ pre-commit run --all-files
 
 ## Updating from Template
 
+Existing profiles cannot be changed in place. Keep the recorded profile when
+updating a project that already has one. A project generated before profiles
+existed has no recorded profile; choose a compatible profile explicitly. For
+legacy public demo projects, select `standalone`.
+
+Warning: Selecting standalone for a legacy public demo project can delete
+template-managed files and directories such as `core/auth.py`, `api/users.py`
+and `realtime/` if present. Commit or back up your work first. Preview the
+deletions first. With everything committed, run these commands in the project
+directory to update a throwaway clone:
+
+```bash
+preview="$(mktemp -d)"
+prefix="$(git rev-parse --show-prefix)"
+git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"
+cd "$preview/$prefix"
+copier update --trust --skip-tasks --defaults --vcs-ref copier --data profile=standalone
+git diff --name-only --diff-filter=D --relative
+```
+
+The last command lists the files the update deletes. After reviewing them, delete
+the clone, return to your project and apply the update with
+`copier update --trust --defaults --vcs-ref copier --data profile=standalone`.
+
 When the template receives improvements, update your project:
 
 ```bash
 cd my-new-service
 
-# Preview changes
-copier update --pretend
-
 # Apply updates (interactive merge)
-copier update
+copier update --trust --vcs-ref copier
 
 # Review and resolve any conflicts
 git diff
@@ -277,7 +320,7 @@ git add -A && git commit -m "chore: update from template"
 
 ## Project Structure
 
-This tree shows standalone output. In nested generation,
+This tree uses profile-specific entries. In nested generation,
 `.github/workflows/ci.yml` is not discovered by GitHub; use the filters above.
 
 ```
@@ -285,17 +328,35 @@ my-new-service/
 ├── fastapi_template/         # Python package and tests
 │   ├── api/                  # API endpoints
 │   │   ├── health.py         # Health check endpoint
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+│   │   ├── documents.py      # Document endpoints
+│   │   ├── organizations.py  # Organization endpoints
+│   │   ├── memberships.py    # Membership endpoints
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 │   │   ├── users.py          # User endpoints
+│   │   ├── realtime_schemas.py # Socket.IO event schemas
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 │   │   └── routes.py         # Router aggregation
 │   ├── core/                 # Core utilities
 │   │   ├── config.py         # Settings via pydantic-settings
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+│   │   ├── permissions.py    # Demo route authorization
+│   │   ├── storage_providers.py # Document storage backends
+│   │   ├── tenants.py        # Tenant context
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 │   │   ├── auth.py           # Authentication
+│   │   ├── http_client.py    # Provider HTTP client
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 │   │   └── middleware.py     # Request middleware
 │   ├── db/                   # Database
 │   │   ├── session.py        # Async session management
 │   │   └── base.py           # SQLAlchemy base
-│   ├── models/               # SQLAlchemy models
-│   ├── services/             # Business logic layer
+│   ├── models/               # SQLModel models and schemas
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+│   ├── services/             # Demo business logic, including user_service.py
+<!-- COPIER:PROFILE-DEMO-END -->
 │   └── main.py               # FastAPI application
 ├── alembic/                  # Database migrations
 ├── tests/                    # Test suite
@@ -308,6 +369,7 @@ my-new-service/
 
 ## Key Patterns
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Service Layer
 
 Business logic lives in `services/`, not in API endpoints:
@@ -331,6 +393,7 @@ async def create_user(
     service = UserService(session)
     return await service.create_user(data)
 ```
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 ### Configuration
 
@@ -339,10 +402,10 @@ Settings are loaded from environment variables via pydantic-settings:
 ```python
 # core/config.py
 class Settings(BaseSettings):
-    database_url: str
-    debug: bool = False
+    database_url: str = Field(alias="DATABASE_URL")
+    environment: str = "local"
 
-    model_config = SettingsConfigDict(env_file=".env")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
 settings = Settings()
 ```

@@ -2,6 +2,16 @@
 
 Prometheus alerting rules for fastapi_template. Import these into your Prometheus AlertManager configuration.
 
+Several rules below use series the application does not register by default:
+`http_requests_total`, `http_request_duration_seconds_bucket`,
+`db_connection_errors_total`, `db_connection_pool_size`,
+`db_connection_pool_available`, `jwt_validation_errors_total`,
+`jwks_fetch_errors_total`, `storage_operation_errors_total` and
+`storage_operation_retries_total`. The `probe_success` series comes from the
+Prometheus blackbox exporter, `container_*` series from cAdvisor and `kube_*`
+series from kube-state-metrics. Provide those series through your Prometheus
+setup or instrumentation, and keep only rules whose series exist.
+
 ## Quick Start
 
 1. Copy the alert rules below to your Prometheus rules file
@@ -32,7 +42,7 @@ groups:
           service: fastapi_template
         annotations:
           summary: "High error rate detected (> 5%)"
-          description: "Error rate is {{ "{{" }} $value | humanizePercentage {{ "}}" }} over the last 5 minutes."
+          description: 'Error rate is {{ "{{" }} $value | humanizePercentage {{ "}}" }} over the last 5 minutes.'
           runbook_url: "https://wiki.example.com/runbooks/fastapi_template/high-error-rate"
 
       # Service Down
@@ -73,7 +83,7 @@ groups:
           service: fastapi_template
         annotations:
           summary: "95th percentile latency above 1 second"
-          description: "P95 latency is {{ "{{" }} $value | humanizeDuration {{ "}}" }}."
+          description: 'P95 latency is {{ "{{" }} $value | humanizeDuration {{ "}}" }}.'
           runbook_url: "https://wiki.example.com/runbooks/fastapi_template/slow-response"
 
       # Very Slow Response Time (P99)
@@ -88,7 +98,7 @@ groups:
           service: fastapi_template
         annotations:
           summary: "99th percentile latency above 3 seconds"
-          description: "P99 latency is {{ "{{" }} $value | humanizeDuration {{ "}}" }}. Investigate immediately."
+          description: 'P99 latency is {{ "{{" }} $value | humanizeDuration {{ "}}" }}. Investigate immediately.'
 
       # Endpoint-Specific Slow Response
       - alert: EndpointSlowResponse
@@ -101,8 +111,8 @@ groups:
           severity: warning
           service: fastapi_template
         annotations:
-          summary: "Endpoint {{ "{{" }} $labels.handler {{ "}}" }} is slow"
-          description: "P95 latency for {{ "{{" }} $labels.handler {{ "}}" }} is {{ "{{" }} $value | humanizeDuration {{ "}}" }}."
+          summary: 'Endpoint {{ "{{" }} $labels.handler {{ "}}" }} is slow'
+          description: 'P95 latency for {{ "{{" }} $labels.handler {{ "}}" }} is {{ "{{" }} $value | humanizeDuration {{ "}}" }}.'
 
   - name: fastapi_template_database
     rules:
@@ -116,7 +126,7 @@ groups:
           service: fastapi_template
         annotations:
           summary: "Database connection errors detected"
-          description: "{{ "{{" }} $value {{ "}}" }} connection errors per second in the last 5 minutes."
+          description: '{{ "{{" }} $value {{ "}}" }} connection errors per second in the last 5 minutes.'
           runbook_url: "https://wiki.example.com/runbooks/fastapi_template/db-connection-failure"
 
       # Connection Pool Exhausted
@@ -130,8 +140,9 @@ groups:
           service: fastapi_template
         annotations:
           summary: "Database connection pool nearly exhausted"
-          description: "Connection pool is {{ "{{" }} $value | humanizePercentage {{ "}}" }} utilized."
+          description: 'Connection pool is {{ "{{" }} $value | humanizePercentage {{ "}}" }} utilized.'
 
+# COPIER:PROFILE-DEMO-BEGIN
       # Slow Database Queries
       - alert: SlowDatabaseQueries
         expr: |
@@ -144,7 +155,8 @@ groups:
           service: fastapi_template
         annotations:
           summary: "Database queries are slow"
-          description: "P95 query time is {{ "{{" }} $value | humanizeDuration {{ "}}" }}."
+          description: 'P95 query time is {{ "{{" }} $value | humanizeDuration {{ "}}" }}.'
+# COPIER:PROFILE-DEMO-END
 
   - name: fastapi_template_authentication
     rules:
@@ -162,7 +174,7 @@ groups:
           service: fastapi_template
         annotations:
           summary: "High authentication failure rate (> 10%)"
-          description: "{{ "{{" }} $value | humanizePercentage {{ "}}" }} of requests are failing authentication."
+          description: '{{ "{{" }} $value | humanizePercentage {{ "}}" }} of requests are failing authentication.'
 
       # JWT Validation Errors
       - alert: JWTValidationErrors
@@ -174,7 +186,7 @@ groups:
           service: fastapi_template
         annotations:
           summary: "JWT validation errors increasing"
-          description: "{{ "{{" }} $value {{ "}}" }} JWT validation errors per second."
+          description: '{{ "{{" }} $value {{ "}}" }} JWT validation errors per second.'
 
       # JWKS Fetch Failures
       - alert: JWKSFetchFailures
@@ -200,7 +212,7 @@ groups:
           service: fastapi_template
         annotations:
           summary: "High rate of rate-limited requests"
-          description: "{{ "{{" }} $value {{ "}}" }} requests per second are being rate limited."
+          description: '{{ "{{" }} $value {{ "}}" }} requests per second are being rate limited.'
 
   - name: fastapi_template_storage
     rules:
@@ -214,7 +226,7 @@ groups:
           service: fastapi_template
         annotations:
           summary: "Storage operations failing"
-          description: "{{ "{{" }} $value {{ "}}" }} storage errors per second."
+          description: '{{ "{{" }} $value {{ "}}" }} storage errors per second.'
 
       # Storage Retries
       - alert: HighStorageRetryRate
@@ -241,7 +253,7 @@ groups:
           service: fastapi_template
         annotations:
           summary: "High memory usage (> 90%)"
-          description: "Memory usage is {{ "{{" }} $value | humanizePercentage {{ "}}" }}."
+          description: 'Memory usage is {{ "{{" }} $value | humanizePercentage {{ "}}" }}.'
 
       # High CPU Usage
       - alert: HighCPUUsage
@@ -254,7 +266,7 @@ groups:
           service: fastapi_template
         annotations:
           summary: "High CPU usage (> 90%)"
-          description: "CPU usage is {{ "{{" }} $value | humanizePercentage {{ "}}" }}."
+          description: 'CPU usage is {{ "{{" }} $value | humanizePercentage {{ "}}" }}.'
 
       # Pod Restart
       - alert: PodRestarting
@@ -266,7 +278,7 @@ groups:
           service: fastapi_template
         annotations:
           summary: "Pod restarting frequently"
-          description: "{{ "{{" }} $value {{ "}}" }} restarts in the last hour."
+          description: '{{ "{{" }} $value {{ "}}" }} restarts in the last hour.'
 ```
 
 ---

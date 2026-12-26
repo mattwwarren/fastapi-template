@@ -235,8 +235,8 @@ services:
       - AUTH_PROVIDER_AUDIENCE
       - KEYCLOAK_CLIENT_ID
       - KEYCLOAK_CLIENT_SECRET
-<!-- COPIER:PROFILE-INTEGRATION-END -->
       - JWT_PUBLIC_KEY=${JWT_PUBLIC_KEY}
+<!-- COPIER:PROFILE-INTEGRATION-END -->
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS}
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
       - STORAGE_PROVIDER=${STORAGE_PROVIDER}
@@ -268,7 +268,7 @@ Keycloak.
 
 ```bash
 # Create .env file with production values
-cp .env.example .env.prod
+cp dotenv.example .env.prod
 # Edit .env.prod with your production values
 
 # Deploy
@@ -309,9 +309,28 @@ kubectl create secret generic fastapi_template-secrets \
 # Or create secret manually
 kubectl create secret generic fastapi_template-secrets \
   --namespace fastapi_template \
-  --from-literal=DATABASE_URL='postgresql+psycopg://user:pass@db:5432/app' \
-  --from-literal=JWT_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----...'
+  --from-literal=DATABASE_URL='postgresql+psycopg://user:pass@db:5432/app'
 ```
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
+A second secret is needed only for local key validation, where the app checks
+tokens against `JWT_PUBLIC_KEY`. Without that key the app starts without this
+secret, so skip the command below. `AUTH_PROVIDER_AUDIENCE` requires the key for
+every provider except Cognito.
+
+If you do set the key, keep `JWT_PUBLIC_KEY` out of `.env.prod` for this step:
+kubectl keeps the quotes and `\n` escapes in an env file literally, so the pod
+would get an invalid PEM. Whichever command you used above, also create a second
+secret from the multi-line PEM file. It is separate because kubectl rejects
+`--from-file` together with `--from-env-file`; the deployment below loads both
+secrets and marks this one optional.
+
+```bash
+kubectl create secret generic fastapi_template-jwt \
+  --from-file=JWT_PUBLIC_KEY=jwt_public_key.pem \
+  --namespace fastapi_template
+```
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 ### 3. Create Deployment Manifest
 
@@ -347,6 +366,11 @@ spec:
           envFrom:
             - secretRef:
                 name: fastapi_template-secrets
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+            - secretRef:
+                name: fastapi_template-jwt
+                optional: true
+<!-- COPIER:PROFILE-INTEGRATION-END -->
           env:
             - name: ENVIRONMENT
               value: "production"
@@ -419,7 +443,7 @@ spec:
 
 ```bash
 # Apply database manifests (if using in-cluster postgres)
-kubectl apply -f k8s/postgres-secret.yaml -n fastapi_template
+./scripts/ensure-db-secret.sh fastapi_template
 kubectl apply -f k8s/postgres-service.yaml -n fastapi_template
 kubectl apply -f k8s/postgres-statefulset.yaml -n fastapi_template
 
@@ -478,7 +502,7 @@ uv sync --frozen
 ### 2. Configure Environment
 
 ```bash
-cp .env.example .env
+cp dotenv.example .env
 # Edit .env with production values
 ```
 
@@ -699,11 +723,35 @@ uv run alembic downgrade <revision_id>
 
 ### Prometheus Metrics
 
-The application exposes metrics at `/metrics`:
+The application exposes metrics at `/metrics` when `ENABLE_METRICS=true` (the
+default).
 
-- `http_requests_total` - Total HTTP requests
-- `http_request_duration_seconds` - Request latency histogram
-- `db_connection_pool_size` - Database connection pool status
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+Demo business metrics:
+
+- `users_created_total` - Users created
+- `organizations_created_total` - Organizations created
+- `memberships_created_total` - Memberships created
+- `active_memberships_gauge` - Current active memberships
+- `document_upload_size_bytes` - Uploaded document sizes, in bytes
+- `database_query_duration_seconds` - Database query latency, in seconds
+- `cache_hits_total` - Cache hits
+- `cache_misses_total` - Cache misses
+- `cache_errors_total` - Cache backend and serialization errors
+- `cache_operation_duration_seconds` - Cache operation latency, in seconds
+
+The `cache_*` series have samples only after your own code calls the cache
+helpers.
+
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+In shared mode, `users_created_total`, `organizations_created_total`,
+`memberships_created_total` and `active_memberships_gauge` have no samples,
+because shared mode refuses the writes that record them.
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-DEMO-END -->
+HTTP request latency requires optional OpenTelemetry instrumentation; it is
+not registered by the default application metrics.
 
 ### Log Aggregation
 
@@ -736,8 +784,12 @@ docker logs fastapi_template
 
 # Common issues:
 # - DATABASE_URL not set or invalid
+# COPIER:PROFILE-INTEGRATION-BEGIN
 # - AUTH_PROVIDER_URL required when AUTH_PROVIDER_TYPE != none
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
 # - STORAGE_* variables required for cloud storage providers
+# COPIER:PROFILE-DEMO-END
 ```
 
 ### Database Connection Failures
@@ -748,9 +800,11 @@ docker exec fastapi_template python -c "
 from fastapi_template.core.config import settings
 print(f'Connecting to: {settings.database_url.split(\"@\")[-1]}')
 "
+# COPIER:PROFILE-DEMO-BEGIN
 
-# Check connection pool status via metrics
-curl http://localhost:8000/metrics | grep db_
+# Check database query latency via metrics
+curl http://localhost:8000/metrics | grep database_query_duration_seconds
+# COPIER:PROFILE-DEMO-END
 ```
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
