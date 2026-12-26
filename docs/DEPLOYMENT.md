@@ -314,7 +314,10 @@ kubectl create namespace fastapi_template
 An authorized operator can build the application Secret input without printing
 or putting database credentials in command arguments. The helper below reads
 and base64-decodes `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB` from
-`postgres-secret` in the same namespace. It URL-encodes each component, keeps
+`postgres-secret` in the same namespace. It percent-encodes the user and
+password, and uses the database name as is, because SQLAlchemy decodes only
+the user and password. A database name containing `?` cannot be carried in the
+URL, so the helper stops before it creates anything. It keeps
 the other `.env.prod` entries, and replaces any existing `DATABASE_URL` entry
 with exactly one resolved URL. Shell expressions in an env file are literal;
 `kubectl` does not expand `$(...)` there. Keep shell tracing disabled and do
@@ -349,7 +352,9 @@ def secret_text(name: str) -> str:
 
 user = quote(secret_text("POSTGRES_USER"), safe="")
 password = quote(secret_text("POSTGRES_PASSWORD"), safe="")
-database = quote(secret_text("POSTGRES_DB"), safe="")
+database = secret_text("POSTGRES_DB")
+if "?" in database:
+    sys.exit("POSTGRES_DB contains '?', which DATABASE_URL cannot carry in the database name.")
 database_url = f"postgresql+psycopg://{user}:{password}@postgres:5432/{database}"
 other_lines = [
     line

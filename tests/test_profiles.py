@@ -37,6 +37,7 @@ from typing import NamedTuple, cast
 
 import pytest
 import yaml
+from sqlalchemy.engine import make_url
 
 PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
@@ -845,10 +846,18 @@ else:
 
         result = run()
         assert result.returncode == 0, f"{profile}: {result.stderr}"
+        # kubectl --from-env-file takes the rest of the line literally, so the space needs no quoting.
+        database_url = f"postgresql+psycopg://db%40user:p%40%3A%2F%23w@postgres:{POSTGRES_SERVICE_PORT}/app db"
         assert (root / "created.env").read_text(encoding="utf-8") == (
-            "LOG_LEVEL=info\n"
-            f"DATABASE_URL=postgresql+psycopg://db%40user:p%40%3A%2F%23w@postgres:{POSTGRES_SERVICE_PORT}/app%20db\n"
+            f"LOG_LEVEL=info\nDATABASE_URL={database_url}\n"
         ), f"{profile}: application Secret input"
+        # SQLAlchemy percent-decodes the user and password, not the database name.
+        parsed = make_url(database_url)
+        assert {
+            "POSTGRES_USER": parsed.username,
+            "POSTGRES_PASSWORD": parsed.password,
+            "POSTGRES_DB": parsed.database,
+        } == values, f"{profile}: application reads other credentials than the Secret holds"
         assert (root / "created.args").read_text(encoding="utf-8") == (
             f"create secret generic {namespace}-secrets --namespace {namespace}"
         ), f"{profile}: application Secret command"
@@ -856,6 +865,16 @@ else:
         assert not list(scratch.iterdir()), f"{profile}: plaintext file left behind"
 
         (root / "created.env").unlink()
+        valid_secret = (root / "secret.json").read_text(encoding="utf-8")
+        unusable = {**encoded, "POSTGRES_DB": base64.b64encode(b"app?db").decode()}
+        (root / "secret.json").write_text(json.dumps({"data": unusable}), encoding="utf-8")
+        rejected = run()
+        assert rejected.returncode != 0, f"{profile}: database name with '?' accepted"
+        assert "POSTGRES_DB" in rejected.stderr, f"{profile}: unclear rejection: {rejected.stderr}"
+        assert not (root / "created.env").exists(), f"{profile}: Secret created for an unusable database name"
+        assert not list(scratch.iterdir()), f"{profile}: plaintext file left behind after rejection"
+        (root / "secret.json").write_text(valid_secret, encoding="utf-8")
+
         (root / "fail-get").touch()
         assert run().returncode != 0, f"{profile}: helper failure ignored"
         assert not (root / "created.env").exists(), f"{profile}: Secret created after the helper failed"
