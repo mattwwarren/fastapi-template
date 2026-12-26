@@ -328,7 +328,9 @@ if [ "$fetched_sha" != "$template_sha" ]; then
   exit 1
 fi
 git -C "$preview/template-source" checkout --quiet --detach "$template_sha"
-if ! grep -q '^profile:' "$preview/template-source/copier.yaml"; then
+template_config="$preview/template-source/copier"
+template_config+=".yaml"
+if ! grep -q '^profile:' "$template_config"; then
   printf '%s\n' 'Stop: this template revision has no profile question.' >&2
   exit 1
 fi
