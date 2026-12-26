@@ -826,8 +826,26 @@ def _assert_upload_examples_await(destination: Path, profile: str) -> None:
             _assert_document_upload_call(node, where) for node in ast.walk(module) if isinstance(node, ast.Call)
         )
     assert document_uploads, f"{where}: no POST /documents upload example"
+    _assert_download_examples_select_provider(fences, where)
     assert "/documents/upload" not in guide, f"{where}: obsolete document upload route"
     assert "/files/upload" not in guide, f"{where}: obsolete file upload route"
+
+
+def _assert_download_examples_select_provider(fences: list[str], where: str) -> None:
+    """A redirect is only real once the example selects a cloud provider itself."""
+    redirects = 0
+    for fence in fences:
+        for function in ast.parse(fence).body:
+            if not isinstance(function, ast.AsyncFunctionDef):
+                continue
+            body = ast.unparse(function)
+            if "status_code == 302" not in body:
+                continue
+            redirects += 1
+            for term in ("settings.storage_provider", "dependency_overrides[get_storage_service]"):
+                assert term in body, f"{where}: {function.name} expects a redirect without {term}"
+            assert "follow_redirects=False" in body, f"{where}: {function.name} follows the redirect"
+    assert redirects, f"{where}: no cloud redirect download example"
 
 
 def _assert_async_requests_are_awaited(module: ast.AST, where: str) -> None:

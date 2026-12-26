@@ -160,16 +160,36 @@ async def test_blob_upload_azure(mock_azure_storage, client):
     assert len(mock_azure_storage['uploaded_files']) == 1
 
 @pytest.mark.asyncio
-async def test_blob_download_azure(mock_azure_storage, client):
+async def test_blob_download_azure(client, app):
     """Test file download from Azure."""
-    upload_response = await client.post("/documents", files={"file": ("test.txt", b"content")})
-    assert upload_response.status_code == 201
-    doc_id = upload_response.json()["id"]
+    from unittest.mock import AsyncMock, patch
+    from fastapi_template.core.storage import StorageProvider, get_storage_service
 
-    # Cloud storage downloads redirect to a provider URL; app does not stream them.
-    response = await client.get(f"/documents/{doc_id}")
+    # Test settings use local storage, which streams the file with a 200.
+    # Configure a cloud provider to exercise the redirect.
+    download_url = "https://account.blob.core.windows.net/container/test.txt?sig=test"
+    mock_storage = AsyncMock()
+    mock_storage.upload.return_value = download_url
+    mock_storage.get_download_url.return_value = download_url
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: mock_storage
+
+    try:
+        with patch("fastapi_template.api.documents.settings.storage_provider", StorageProvider.AZURE):
+            upload_response = await client.post("/documents", files={"file": ("test.txt", b"content")})
+            assert upload_response.status_code == 201
+            doc_id = upload_response.json()["id"]
+
+            # Cloud storage downloads redirect to a provider URL; app does not stream them.
+            response = await client.get(f"/documents/{doc_id}", follow_redirects=False)
+    finally:
+        if original_override:
+            app.dependency_overrides[get_storage_service] = original_override
+        else:
+            app.dependency_overrides.pop(get_storage_service, None)
+
     assert response.status_code == 302
-    assert response.headers["location"].startswith("https://")
+    assert response.headers["location"] == download_url
 ```
 
 #### GCS Storage
@@ -485,19 +505,38 @@ async def test_upload_document(mock_s3_storage, client):
     assert data['filename'] == 'document.pdf'
 
 @pytest.mark.asyncio
-async def test_download_document(mock_s3_storage, client):
-    """Test document download."""
-    # Upload first
-    upload_response = await client.post(
-        "/documents",
-        files={"file": ("test.pdf", b"content")}
-    )
-    doc_id = upload_response.json()['id']
+async def test_download_document(client, app):
+    """Test document download from a cloud provider."""
+    from unittest.mock import AsyncMock, patch
+    from fastapi_template.core.storage import StorageProvider, get_storage_service
 
-    # Download
-    response = await client.get(f"/documents/{doc_id}")
+    download_url = "https://bucket.s3.amazonaws.com/test.pdf?signature=test"
+    mock_storage = AsyncMock()
+    mock_storage.upload.return_value = download_url
+    mock_storage.get_download_url.return_value = download_url
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: mock_storage
+
+    try:
+        with patch("fastapi_template.api.documents.settings.storage_provider", StorageProvider.AWS_S3):
+            # Upload first
+            upload_response = await client.post(
+                "/documents",
+                files={"file": ("test.pdf", b"content")}
+            )
+            assert upload_response.status_code == 201
+            doc_id = upload_response.json()['id']
+
+            # Download
+            response = await client.get(f"/documents/{doc_id}", follow_redirects=False)
+    finally:
+        if original_override:
+            app.dependency_overrides[get_storage_service] = original_override
+        else:
+            app.dependency_overrides.pop(get_storage_service, None)
+
     assert response.status_code == 302
-    assert response.headers["location"].startswith("https://")
+    assert response.headers["location"] == download_url
 
 @pytest.mark.asyncio
 async def test_storage_failure_handling(client, app):
