@@ -925,10 +925,40 @@ def _assert_download_examples_select_provider(fences: list[str], where: str) -> 
             if "status_code == 302" not in body:
                 continue
             redirects += 1
-            for term in ("settings.storage_provider", "dependency_overrides[get_storage_service]"):
-                assert term in body, f"{where}: {function.name} expects a redirect without {term}"
-            assert "follow_redirects=False" in body, f"{where}: {function.name} follows the redirect"
+            assert "settings.storage_provider" in body, (
+                f"{where}: {function.name} expects a redirect without settings.storage_provider"
+            )
+            downloads = [
+                node.lineno
+                for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and any(ast.unparse(keyword) == "follow_redirects=False" for keyword in node.keywords)
+            ]
+            assert downloads, f"{where}: {function.name} follows the redirect"
+            assert _installs_storage_override_before(function, min(downloads)), (
+                f"{where}: {function.name} expects a redirect without installing {STORAGE_OVERRIDE}"
+            )
     assert redirects, f"{where}: no cloud redirect download example"
+
+
+def _storage_override_installs(function: GuideFunction) -> list[int]:
+    """Return the lines that assign a double's factory to the storage override.
+
+    Reading the override with ``.get`` or restoring a saved one in ``finally``
+    mentions the same subscript without routing the API anywhere.
+    """
+    return [
+        node.lineno
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Lambda)
+        and any(ast.unparse(target).endswith(STORAGE_OVERRIDE) for target in node.targets)
+    ]
+
+
+def _installs_storage_override_before(function: GuideFunction, line: int) -> bool:
+    """An install after the request leaves that request on the real storage service."""
+    return any(installed < line for installed in _storage_override_installs(function))
 
 
 def _guide_functions(fences: list[str]) -> list[GuideFunction]:
@@ -973,7 +1003,7 @@ def _assert_upload_examples_install_storage_override(fences: list[str], where: s
     fixtures = [function for function in functions if _is_fixture(function)]
     installers = _fixtures_built_on(
         fixtures,
-        {fixture.name for fixture in fixtures if f"{STORAGE_OVERRIDE} = lambda: " in ast.unparse(fixture)},
+        {fixture.name for fixture in fixtures if _storage_override_installs(fixture)},
     )
     assert STORAGE_OVERRIDE_FIXTURE in installers, f"{where}: {STORAGE_OVERRIDE_FIXTURE} does not install the override"
     storage_fixtures = _fixtures_built_on(
@@ -988,7 +1018,8 @@ def _assert_upload_examples_install_storage_override(fences: list[str], where: s
     checked = 0
     for function in functions:
         calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)]
-        if not any(_assert_document_upload_call(call, where) for call in calls):
+        uploads = [call.lineno for call in calls if _assert_document_upload_call(call, where)]
+        if not uploads:
             continue
         arguments = _argument_names(function)
         names = arguments | {node.id for node in ast.walk(function) if isinstance(node, ast.Name)}
@@ -997,7 +1028,7 @@ def _assert_upload_examples_install_storage_override(fences: list[str], where: s
         doubles = {name for name in names if _is_storage_double(name)} | (names & storage_fixtures)
         if not doubles:
             continue
-        installed = STORAGE_OVERRIDE in ast.unparse(function) or bool(arguments & installers)
+        installed = _installs_storage_override_before(function, min(uploads)) or bool(arguments & installers)
         assert installed, f"{where}: {function.name} uploads without installing {sorted(doubles)}"
         checked += 1
     assert checked, f"{where}: no upload example inspects a storage double"
@@ -2125,12 +2156,118 @@ def recording_storage(app):
             "    await authenticated_s3_client('post', '/documents', files={'file': ('a.pdf', b'a')})\n",
             "uploads without installing",
         ),
+        (
+            "async def test_upload(client, app):\n"
+            "    mock_storage = AsyncMock()\n"
+            "    original_override = app.dependency_overrides.get(get_storage_service)\n"
+            "    try:\n"
+            "        await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    finally:\n"
+            "        if original_override:\n"
+            "            app.dependency_overrides[get_storage_service] = original_override\n"
+            "        else:\n"
+            "            app.dependency_overrides.pop(get_storage_service, None)\n",
+            "uploads without installing",
+        ),
+        (
+            "async def test_upload(client, app):\n"
+            "    mock_storage = AsyncMock()\n"
+            "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    app.dependency_overrides[get_storage_service] = lambda: mock_storage\n",
+            "uploads without installing",
+        ),
     ],
 )
 def test_storage_override_check_rejects_uninstalled_doubles(example: str, message: str) -> None:
     """An upload example fails the guide check unless its double reaches the route."""
     with pytest.raises(AssertionError, match=message):
         _assert_upload_examples_install_storage_override([RECORDING_STORAGE_FIXTURE, example], "sample")
+
+
+REDIRECT_DOWNLOAD_EXAMPLE = """
+async def test_download(client, app):
+    mock_storage = AsyncMock()
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: mock_storage
+    try:
+        with patch("fastapi_template.api.documents.settings.storage_provider", StorageProvider.AZURE):
+            response = await client.get("/documents/1", follow_redirects=False)
+    finally:
+        if original_override:
+            app.dependency_overrides[get_storage_service] = original_override
+        else:
+            app.dependency_overrides.pop(get_storage_service, None)
+    assert response.status_code == 302
+"""
+STORAGE_INSTALL_LINE = "    app.dependency_overrides[get_storage_service] = lambda: mock_storage\n"
+
+
+def test_download_check_accepts_installed_double() -> None:
+    """The redirect example passes while it installs its double before the download."""
+    _assert_download_examples_select_provider([REDIRECT_DOWNLOAD_EXAMPLE], "sample")
+
+
+@pytest.mark.parametrize(
+    "example",
+    [
+        REDIRECT_DOWNLOAD_EXAMPLE.replace(STORAGE_INSTALL_LINE, ""),
+        REDIRECT_DOWNLOAD_EXAMPLE.replace(STORAGE_INSTALL_LINE, "").replace(
+            "    assert response.status_code == 302\n",
+            "    assert response.status_code == 302\n" + STORAGE_INSTALL_LINE,
+        ),
+    ],
+    ids=["restore-only", "installed-after-download"],
+)
+def test_download_check_rejects_uninstalled_doubles(example: str) -> None:
+    """Reading and restoring the override does not route the download to a double."""
+    assert "dependency_overrides.get(get_storage_service)" in example
+    assert "dependency_overrides[get_storage_service] = original_override" in example
+    with pytest.raises(AssertionError, match="expects a redirect without installing"):
+        _assert_download_examples_select_provider([example], "sample")
+
+
+def _guide_without_install(guide: str, example: str) -> str:
+    """Drop the override install line from one named example of the guide."""
+    head, marker, tail = guide.partition(f"async def {example}(")
+    assert marker, f"{example}: not in the guide"
+    assert STORAGE_INSTALL_LINE in tail.split("\n```", 1)[0], f"{example}: no inline install to remove"
+    return head + marker + tail.replace(STORAGE_INSTALL_LINE, "", 1)
+
+
+def _guide_fences(guide: str) -> list[str]:
+    return re.findall(r"(?ms)^```python\n(.*?)^```", guide)
+
+
+@pytest.mark.parametrize(
+    ("example", "check", "message"),
+    [
+        (name, check, message)
+        for name, downloads in (
+            ("test_document_upload_s3_failure", False),
+            ("test_blob_download_azure", True),
+            ("test_storage_unavailable", False),
+            ("test_download_document", True),
+            ("test_storage_failure_handling", False),
+        )
+        for check, message in (
+            (_assert_upload_examples_install_storage_override, "uploads without installing"),
+            (_assert_download_examples_select_provider, "expects a redirect without installing"),
+        )
+        if downloads or check is _assert_upload_examples_install_storage_override
+    ],
+)
+def test_storage_checks_fail_when_a_guide_example_loses_its_install(
+    example: str,
+    check: Callable[[list[str], str], None],
+    message: str,
+) -> None:
+    """Each inline example of the source guide is held to its own install line."""
+    guide = (Path(__file__).resolve().parents[1] / "docs/testing_external_services.md").read_text(encoding="utf-8")
+    check(_guide_fences(guide), "source")
+    mutated = _guide_without_install(guide, example)
+    assert mutated.count(STORAGE_OVERRIDE) == guide.count(STORAGE_OVERRIDE) - 1
+    with pytest.raises(AssertionError, match=f"{example} {message}"):
+        check(_guide_fences(mutated), "source")
 
 
 def test_storage_override_check_accepts_fixture_and_direct_override() -> None:
