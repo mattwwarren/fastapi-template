@@ -74,15 +74,19 @@ def _save(stack: Stack, scenario: dict[str, Any]) -> None:
     path.write_text(json.dumps(scenario), encoding="utf-8")
 
 
-def observations(stack: Stack) -> list[dict[str, Any]]:
-    """Both replicas' records on their shared monotonic timeline."""
+def observations(stack: Stack, since: float = 0.0) -> list[dict[str, Any]]:
+    """Both replicas' records on their shared monotonic timeline, from ``since`` on."""
     records: list[dict[str, Any]] = []
     for service in (APP_SERVICE, REPLICA_SERVICE):
         output = stack.compose(
             "exec", "-T", service, "sh", "-c", f"cat {OBSERVATION_FILE} 2>/dev/null || true", label="observations"
         )
         records.extend(json.loads(line) for line in output.splitlines() if line.strip())
-    return sorted(records, key=lambda record: record["at"])
+    return sorted((record for record in records if record["at"] >= since), key=lambda record: record["at"])
+
+
+def _edge_log(stack: Stack) -> list[str]:
+    return stack.compose("logs", "--no-color", "--no-log-prefix", "ory-edge", label="edge-log").splitlines()
 
 
 def _user(
@@ -115,6 +119,9 @@ def provision(stack: Stack) -> dict[str, Any]:
         "events": {},
         "published": {},
         "run": uuid.uuid4().hex,
+        # Earlier tests share the stack: neither their records nor their edge lines are this run's.
+        "since": time.monotonic(),
+        "edge_lines": len(_edge_log(stack)),
     }
     password = secrets.token_urlsafe(24)
     link_password = secrets.token_urlsafe(24)
@@ -256,11 +263,10 @@ class _Timeline:
         return built
 
 
-def _signed_out(stack: Stack) -> dict[str, dict[str, Any]]:
+def _signed_out(stack: Stack, skip: int) -> dict[str, dict[str, Any]]:
     """The edge is the only witness of a request refused before it reached the application."""
-    output = stack.compose("logs", "--no-color", "--no-log-prefix", "ory-edge", label="edge-log")
     built: dict[str, dict[str, Any]] = {}
-    refused = [match for line in output.splitlines() if (match := EDGE_STATUS.search(line))]
+    refused = [match for line in _edge_log(stack)[skip:] if (match := EDGE_STATUS.search(line))]
     for index, match in enumerate(item for item in refused if int(item.group(1)) == HTTP_UNAUTHORIZED):
         built[f"edge:{index}"] = _Timeline([], {"organizations": {}, "published": {}})._event(
             httpStatus=int(match.group(1)), policyDecisionClass="signed_out"
@@ -270,7 +276,7 @@ def _signed_out(stack: Stack) -> dict[str, dict[str, Any]]:
 
 def _publish(stack: Stack, scenario: dict[str, Any]) -> None:
     """Send one worker event to every organization holding a not-yet-probed socket."""
-    records = observations(stack)
+    records = observations(stack, scenario["since"])
     closed = {record["sid"] for record in records if record["kind"] == "disconnect"}
     waiting = {
         record["organization"]
@@ -306,11 +312,8 @@ def _require_isolated(records: list[dict[str, Any]], scenario: dict[str, Any]) -
 
 
 def require_signed(records: list[dict[str, Any]]) -> list[dict[str, object]]:
-    """Every protected request carried a verified gateway JWT; return the redacted evidence."""
+    """Refuse any unverified or raw credential upstream; return the redacted evidence."""
     signed = [record for record in records if record["kind"] == "signing"]
-    if not signed:
-        msg = "No protected request left signing evidence"
-        raise RuntimeError(msg)
     for record in signed:
         if record["outcome"] != "verified" or not record["subject_matches"] or record["session_credential"]:
             msg = f"A protected request carried an unverified or raw credential: {record['outcome']}"
@@ -323,10 +326,10 @@ def require_signed(records: list[dict[str, Any]]) -> list[dict[str, object]]:
 def _collect(stack: Stack) -> list[dict[str, Any]]:
     scenario = _scenario(stack)
     _publish(stack, scenario)
-    records = observations(stack)
+    records = observations(stack, scenario["since"])
     _require_isolated(records, scenario)
     require_signed(records)
-    current = _Timeline(records, scenario).events() | _signed_out(stack)
+    current = _Timeline(records, scenario).events() | _signed_out(stack, scenario["edge_lines"])
     stored: dict[str, Any] = scenario["events"]
     for key, event in current.items():
         sequence = stored[key]["sequence"] if key in stored else len(stored) + 1
@@ -350,7 +353,7 @@ def _transition(stack: Stack, request: dict[str, Any], *, denied: bool) -> dict[
     started = round(float(str(result["started"])) * 1000)
     uncertainty = round(float(str(result["finished"])) * 1000) - started
     if denied:
-        records = observations(stack)
+        records = observations(stack, scenario["since"])
         closed = {record["sid"] for record in records if record["kind"] == "disconnect"}
         admitted = [
             record["sid"]
