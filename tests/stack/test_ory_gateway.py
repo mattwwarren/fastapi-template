@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from ory_evidence import build_ui, observations, require_signed
+from ory_evidence import build_ui, installed_socketio_version, observations, require_signed
 from ory_stack import EDGE_HOST, TEMPLATE_ROOT, Stack, clean_environment, executable
 
 STACK_ROOT = Path(__file__).resolve().parent
@@ -136,6 +136,7 @@ def test_bearer_signing_and_rejected_sessions(stack: Stack) -> None:
     mine = [record for record in observations(stack) if record.get("subject") == created["identity_id"]]
     # One signed request per live credential, and none for a refused one.
     assert len([record for record in mine if record["kind"] == "signing"]) == LIVE_SESSIONS
+    print(f"ORY_GATE_SOCKETIO {installed_socketio_version(stack)}")
     for evidence in require_signed(mine):
         assert (evidence["alg"], evidence["iss"], evidence["aud"]) == ("RS256", "http://oathkeeper:4456/", ["api"])
         assert evidence["kid"]

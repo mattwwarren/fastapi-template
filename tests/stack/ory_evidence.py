@@ -36,6 +36,9 @@ SCENARIO_FILE = "scenario.json"
 EVENT_NAME = "resource:updated"
 MARKER_FIELD = "gate_marker"
 DELIVERY_SECONDS = 2.0
+EVICTION_MILLISECONDS = 60_000
+SOCKETIO_PACKAGE = "python-socketio"
+SOCKETIO_FLOOR, SOCKETIO_CAP = (5, 17, 0), (5, 18, 0)
 ABSENT = "none"
 API_SERVICE = "api"
 HTTP_DENIED = 403
@@ -507,6 +510,21 @@ def build_ui(stack: Stack, react_source: Path) -> Path:
     return project
 
 
+def require_socketio_version(version: str) -> str:
+    """The running image honours the retained ``>=5.17.0,<5.18`` cap."""
+    release = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    if release is None or not SOCKETIO_FLOOR <= tuple(int(part) for part in release.groups()) < SOCKETIO_CAP:
+        msg = f"The installed {SOCKETIO_PACKAGE} {version} is outside the retained cap"
+        raise RuntimeError(msg)
+    return version
+
+
+def installed_socketio_version(stack: Stack) -> str:
+    script = f"import importlib.metadata as m; print(m.version('{SOCKETIO_PACKAGE}'))"
+    output = stack.compose("exec", "-T", APP_SERVICE, "/app/.venv/bin/python", "-c", script, label="socketio-version")
+    return require_socketio_version(output.strip())
+
+
 def provenance(stack: Stack) -> dict[str, Any]:
     """Pair what preparation recorded with what the running stack serves."""
     build = json.loads((stack.workdir / "ui-build.json").read_text(encoding="utf-8"))
@@ -544,6 +562,7 @@ def provenance(stack: Stack) -> dict[str, Any]:
         output = stack.compose("exec", "-T", service, service, "version", label=f"{service}-version")
         found = re.search(r"Version:\s+(\S+)", output)
         observed[f"{service}Version"] = found.group(1) if found else ""
+    observed["socketioVersion"] = installed_socketio_version(stack)
     return {"pinned": pinned, "observed": observed}
 
 
