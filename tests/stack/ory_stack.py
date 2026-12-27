@@ -60,10 +60,6 @@ def run(
         check=False,
     )
     if completed.returncode != 0:
-        log = cwd / f"failed-{label}.log" if cwd.is_relative_to(Path.home() / ".cache") else None
-        if log is not None:
-            log.write_text(completed.stdout + completed.stderr, encoding="utf-8")
-            log.chmod(0o600)
         msg = f"{label} failed with exit code {completed.returncode}"
         raise StackError(msg)
     return completed.stdout
