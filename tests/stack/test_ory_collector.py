@@ -1,0 +1,278 @@
+"""The evidence collector rejects evidence that does not prove what it claims.
+
+Needs no Docker: a stub stack serves synthetic observation records, edge log
+lines and committed policy snapshots to the collector the live gates use.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from ory_evidence import (
+    EVENT_NAME,
+    MARKER_FIELD,
+    SCENARIO_FILE,
+    SERVER_DISCONNECT,
+    _collect,
+    _require_isolated,
+    _Timeline,
+    require_signed,
+    require_socketio_version,
+    wait_disconnect,
+)
+from ory_stack import APP_SERVICE, Stack
+
+ORG_A = "organization-a"
+ORG_B = "organization-b"
+ROOM = f"org:{ORG_A}"
+REVISION = "api-pair-r1-run"
+PAIR = 1
+START_SECONDS = 100.0
+
+
+class StubStack:
+    """Answer the collector's compose and control calls from fixed data."""
+
+    def __init__(
+        self,
+        workdir: Path,
+        records: list[dict[str, Any]],
+        *,
+        snapshots: list[dict[str, object]] | None = None,
+        edge: list[str] | None = None,
+    ) -> None:
+        self.workdir = workdir
+        self.records = records
+        self.snapshots = snapshots or [{"denied": True, "revision": PAIR}]
+        self.edge = edge or []
+
+    def compose(self, *arguments: str, label: str) -> str:
+        if label == "edge-log":
+            return "\n".join(self.edge)
+        assert label == "observations"
+        # Every synthetic record is served once, by the first replica's file.
+        return "\n".join(json.dumps(item) for item in self.records) if arguments[2] == APP_SERVICE else ""
+
+    def control(self, command: str, _payload: Mapping[str, object]) -> dict[str, object]:
+        assert command == "snapshot"
+        return self.snapshots.pop(0) if len(self.snapshots) > 1 else self.snapshots[0]
+
+
+def _record(kind: str, at: float, replica: str = "replica-a", **fields: object) -> dict[str, Any]:
+    return {"kind": kind, "at": at, "replica": replica, **fields}
+
+
+def _scenario(**extra: object) -> dict[str, Any]:
+    return {
+        "organizations": {"org-a": {"id": ORG_A}, "org-b": {"id": ORG_B}},
+        "published": {},
+        "events": {},
+        "since": 0.0,
+        "edge_lines": 0,
+        **extra,
+    }
+
+
+def _stack(stub: StubStack, scenario: dict[str, Any]) -> Stack:
+    (stub.workdir / SCENARIO_FILE).write_text(json.dumps(scenario), encoding="utf-8")
+    return cast(Stack, stub)
+
+
+def _denial(**extra: object) -> dict[str, Any]:
+    denial = {
+        "revision": REVISION,
+        "pair": PAIR,
+        "start": round(START_SECONDS * 1000),
+        "uncertainty": 10,
+        "sids": ["sid-1"],
+        "alias": "invitee",
+        "service": "api",
+    }
+    return _scenario(denial=denial | extra, subjects={"invitee": {}})
+
+
+def _left(at: float = 101.0) -> dict[str, Any]:
+    return _record("leave", at, sid="sid-1", room=ROOM)
+
+
+def _closed(at: float = 101.0, reason: str = SERVER_DISCONNECT) -> dict[str, Any]:
+    return _record("disconnect", at, sid="sid-1", reason=reason)
+
+
+def _wait(tmp_path: Path, records: list[dict[str, Any]], scenario: dict[str, Any], **stub: Any) -> dict[str, Any]:  # noqa: ANN401
+    stack = _stack(StubStack(tmp_path, records, **stub), scenario)
+    return wait_disconnect(stack, {"revision": REVISION, "timeoutMilliseconds": 0})
+
+
+def test_a_server_eviction_with_room_removal_is_accepted(tmp_path: Path) -> None:
+    result = _wait(tmp_path, [_left(), _closed()], _denial())
+
+    assert (result["elapsedMilliseconds"], result["serverInitiated"]) == (1000, True)
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [_closed()],
+        [_left()],
+        [_left(), _closed(reason="client disconnect")],
+        [_left(99.0), _closed(99.0)],
+    ],
+    ids=["no-room-removal", "no-termination", "client-disconnect", "before-the-commit"],
+)
+def test_incomplete_termination_evidence_is_refused(tmp_path: Path, records: list[dict[str, Any]]) -> None:
+    with pytest.raises(RuntimeError, match="not disconnected in time"):
+        _wait(tmp_path, records, _denial())
+
+
+def test_an_eviction_with_no_admitted_socket_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="No admitted socket"):
+        _wait(tmp_path, [_left(), _closed()], _denial(sids=[]))
+
+
+def test_a_deadline_exceeded_only_through_uncertainty_is_refused(tmp_path: Path) -> None:
+    records = [_left(159.995), _closed(159.995)]
+
+    with pytest.raises(RuntimeError, match="deadline was exceeded"):
+        _wait(tmp_path, records, _denial())
+
+
+@pytest.mark.parametrize(
+    "snapshots",
+    [
+        [{"denied": False, "revision": PAIR + 1}],
+        [{"denied": True, "revision": PAIR + 2}],
+        [{"denied": True, "revision": PAIR - 1}],
+        # The pair was right when the wait began and moved while it ran.
+        [{"denied": True, "revision": PAIR}, {"denied": False, "revision": PAIR + 1}],
+    ],
+    ids=["restored", "revoked-again", "unchanged-revision", "moved-during-the-wait"],
+)
+def test_a_pair_that_no_longer_matches_the_commit_is_refused(
+    tmp_path: Path, snapshots: list[dict[str, object]]
+) -> None:
+    with pytest.raises(RuntimeError, match="committed denial changed"):
+        _wait(tmp_path, [_left(), _closed()], _denial(), snapshots=snapshots)
+
+
+def test_a_revision_from_another_run_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="Only the active committed denial"):
+        _wait(tmp_path, [_left(), _closed()], _denial(revision="api-pair-r1-another-run"))
+
+
+def _connect(**extra: object) -> dict[str, Any]:
+    fields: dict[str, object] = {"sid": "sid-1", "subject": "subject", "organization": ORG_A, "accepted": True}
+    return _record("connect", 10.0) | fields | extra
+
+
+def _admission(records: list[dict[str, Any]]) -> dict[str, Any]:
+    events = _Timeline(records, _scenario()).events()
+    return next(event for event in events.values() if event["connectionAlias"] != "none")
+
+
+def _upgrade(at: float = 9.0, replica: str = "replica-a") -> dict[str, Any]:
+    return _record("upgrade", at, replica, subject="subject")
+
+
+def _entered(room: str = ROOM, sid: str = "sid-1") -> dict[str, Any]:
+    return _record("enter", 10.0, sid=sid, room=room)
+
+
+def test_an_admission_is_joined_from_its_own_records() -> None:
+    event = _admission([_upgrade(), _entered(), _connect()])
+
+    assert (event["namespaceOutcome"], event["upgradeStatus"], event["admittedOrganizationId"]) == (
+        "admitted",
+        101,
+        ORG_A,
+    )
+
+
+@pytest.mark.parametrize(
+    "room_records",
+    [[], [_entered(room=f"org:{ORG_B}")], [_entered(sid="sid-2")]],
+    ids=["missing", "other-organization", "other-socket"],
+)
+def test_an_admission_without_its_room_is_not_admitted(room_records: list[dict[str, Any]]) -> None:
+    event = _admission([_upgrade(), *room_records, _connect()])
+
+    assert (event["namespaceOutcome"], event["admittedOrganizationId"]) == ("denied", None)
+
+
+@pytest.mark.parametrize(
+    "upgrade",
+    [_upgrade(replica="replica-b"), _upgrade(at=11.0), _record("upgrade", 9.0, subject="someone-else")],
+    ids=["other-replica", "out-of-order", "other-subject"],
+)
+def test_an_upgrade_that_is_not_this_connections_is_not_joined(upgrade: dict[str, Any]) -> None:
+    assert _admission([upgrade, _entered(), _connect()])["upgradeStatus"] is None
+
+
+def test_a_duplicated_observation_yields_one_event() -> None:
+    assert len(_Timeline([_connect(), _connect()], _scenario()).events()) == 1
+
+
+def _delivery(sid: str, marker: str) -> dict[str, Any]:
+    return _record("delivery", 11.0, sid=sid, event=EVENT_NAME, payload={MARKER_FIELD: marker})
+
+
+def test_an_event_delivered_outside_its_organization_is_refused() -> None:
+    scenario = _scenario(published={"marker": "marker", "organization:marker": ORG_A})
+    inside = [_connect(), _delivery("sid-1", "marker")]
+    _require_isolated(inside, scenario)
+
+    outside = [_connect(sid="sid-2", organization=ORG_B), _delivery("sid-2", "marker")]
+    with pytest.raises(RuntimeError, match="crossed organizations"):
+        _require_isolated(outside, scenario)
+
+
+def test_earlier_tests_on_the_same_stack_are_not_this_runs_evidence(tmp_path: Path) -> None:
+    refused = '0/0/0/1/1 401 120 - - ---- 1/1/0/0/0 0/0 "GET /api/organizations HTTP/1.1"'
+    earlier = _record("policy", 1.0, subject="subject", service="api", status=403)
+    stub = StubStack(tmp_path, [earlier], edge=[refused])
+
+    assert _collect(_stack(stub, _scenario(since=5.0, edge_lines=1))) == []
+    assert {event["policyDecisionClass"] for event in _collect(_stack(stub, _scenario()))} == {
+        "service_denied",
+        "signed_out",
+    }
+
+
+def _signing(**extra: object) -> dict[str, Any]:
+    fields: dict[str, object] = {
+        "alg": "RS256",
+        "kid": "key",
+        "iss": "issuer",
+        "aud": ["api"],
+        "outcome": "verified",
+        "subject": "subject",
+        "subject_matches": True,
+        "session_credential": False,
+    }
+    return _record("signing", 1.0) | fields | extra
+
+
+def test_signing_evidence_is_reported_without_the_subject() -> None:
+    assert require_signed([_signing(), _signing()]) == [
+        {"alg": "RS256", "aud": ["api"], "iss": "issuer", "kid": "key", "outcome": "verified"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"outcome": "DecodeError"}, {"subject_matches": False}, {"session_credential": True}],
+    ids=["unverified", "mismatched-subject", "raw-session"],
+)
+def test_an_unverified_or_raw_upstream_credential_is_refused(bad: dict[str, object]) -> None:
+    with pytest.raises(RuntimeError, match="unverified or raw credential"):
+        require_signed([_signing(), _signing(**bad)])
+
+
+@pytest.mark.parametrize("version", ["5.16.9", "5.18.0", "6.0.0", ""])
+def test_a_socketio_version_outside_the_cap_is_refused(version: str) -> None:
+    with pytest.raises(RuntimeError, match="outside the retained cap"):
+        require_socketio_version(version)

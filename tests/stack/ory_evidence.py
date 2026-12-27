@@ -71,7 +71,7 @@ def _scenario(stack: Stack) -> dict[str, Any]:
     return dict(json.loads((stack.workdir / SCENARIO_FILE).read_text(encoding="utf-8")))
 
 
-def _save(stack: Stack, scenario: dict[str, Any]) -> None:
+def write_scenario(stack: Stack, scenario: dict[str, Any]) -> None:
     path = stack.workdir / SCENARIO_FILE
     path.touch(mode=0o600)
     path.write_text(json.dumps(scenario), encoding="utf-8")
@@ -160,7 +160,7 @@ def provision(stack: Stack) -> dict[str, Any]:
         alias: {key: user[key] for key in ("email", "subject_id", "identity_id")}
         for alias, user in (("invitee", invitee), ("link-invitee", link), ("service-denied", service_denied))
     }
-    _save(stack, scenario)
+    write_scenario(stack, scenario)
     credentials = ("email", "password")
     return {
         "codeHandoff": _handoff(invitee),
@@ -337,7 +337,7 @@ def _collect(stack: Stack) -> list[dict[str, Any]]:
     for key, event in current.items():
         sequence = stored[key]["sequence"] if key in stored else len(stored) + 1
         stored[key] = {**event, "sequence": sequence}
-    _save(stack, scenario)
+    write_scenario(stack, scenario)
     return sorted(stored.values(), key=lambda event: event["sequence"])
 
 
@@ -346,7 +346,7 @@ def events(stack: Stack, request: dict[str, Any]) -> list[dict[str, Any]]:
     return [event for event in _collect(stack) if event["sequence"] > after]
 
 
-def _transition(stack: Stack, request: dict[str, Any], *, denied: bool) -> dict[str, Any]:
+def transition(stack: Stack, request: dict[str, Any], *, denied: bool) -> dict[str, Any]:
     scenario = _scenario(stack)
     subject = scenario["subjects"][request["subjectAlias"]]
     service = request["serviceAlias"]
@@ -377,7 +377,7 @@ def _transition(stack: Stack, request: dict[str, Any], *, denied: bool) -> dict[
         }
     else:
         scenario.pop("denial", None)
-    _save(stack, scenario)
+    write_scenario(stack, scenario)
     return {
         "revision": revision,
         "effectiveCommitTime": started,
@@ -386,7 +386,7 @@ def _transition(stack: Stack, request: dict[str, Any], *, denied: bool) -> dict[
     }
 
 
-def _active_denial(stack: Stack, revision: str) -> dict[str, Any]:
+def active_denial(stack: Stack, revision: str) -> dict[str, Any]:
     scenario = _scenario(stack)
     denial = scenario.get("denial")
     if not denial or denial["revision"] != revision:
@@ -400,7 +400,7 @@ def _active_denial(stack: Stack, revision: str) -> dict[str, Any]:
 
 
 def wait_disconnect(stack: Stack, request: dict[str, Any]) -> dict[str, Any]:
-    denial = _active_denial(stack, request["revision"])
+    denial = active_denial(stack, request["revision"])
     if not denial["sids"]:
         msg = "No admitted socket existed when the denial committed"
         raise RuntimeError(msg)
@@ -409,15 +409,22 @@ def wait_disconnect(stack: Stack, request: dict[str, Any]) -> dict[str, Any]:
     while True:
         records = [record for record in observations(stack) if record["at"] >= start]
         left = {record["sid"] for record in records if record["kind"] == "leave"}
-        closed = {record["sid"]: record for record in records if record["kind"] == "disconnect"}
+        closed = {
+            record["sid"]: record
+            for record in records
+            if record["kind"] == "disconnect" and record["reason"] == SERVER_DISCONNECT
+        }
         if all(sid in left and sid in closed for sid in denial["sids"]):
             break
         if time.monotonic() > deadline:
             msg = "The revoked sockets were not disconnected in time"
             raise RuntimeError(msg)
         time.sleep(1)
-    _active_denial(stack, request["revision"])
+    active_denial(stack, request["revision"])
     stop = round(max(closed[sid]["at"] for sid in denial["sids"]) * 1000)
+    if stop - denial["start"] + denial["uncertainty"] > EVICTION_MILLISECONDS:
+        msg = "The eviction deadline was exceeded once timing uncertainty is counted"
+        raise RuntimeError(msg)
     return {
         "revision": denial["revision"],
         "timeline": "monotonic",
@@ -425,18 +432,18 @@ def wait_disconnect(stack: Stack, request: dict[str, Any]) -> dict[str, Any]:
         "stop": stop,
         "elapsedMilliseconds": stop - denial["start"],
         "uncertaintyMilliseconds": denial["uncertainty"],
-        "serverInitiated": all(closed[sid]["reason"] == SERVER_DISCONNECT for sid in denial["sids"]),
+        "serverInitiated": True,
         "roomRemovalCorrelated": all(sid in left for sid in denial["sids"]),
         "connectionTerminationCorrelated": all(sid in closed for sid in denial["sids"]),
     }
 
 
 def observe_denied(stack: Stack, request: dict[str, Any]) -> list[dict[str, Any]]:
-    _active_denial(stack, request["revision"])
+    active_denial(stack, request["revision"])
     seen = {event["sequence"] for event in _collect(stack)}
     time.sleep(request["durationMilliseconds"] / 1000)
     observed = [event for event in _collect(stack) if event["sequence"] not in seen]
-    _active_denial(stack, request["revision"])
+    active_denial(stack, request["revision"])
     return observed
 
 
@@ -570,8 +577,8 @@ OPERATIONS: dict[str, Callable[[Stack, dict[str, Any]], object]] = {
     "provision": lambda stack, _request: provision(stack),
     "provenance": lambda stack, _request: provenance(stack),
     "events": events,
-    "deny": lambda stack, request: _transition(stack, request, denied=True),
-    "restore": lambda stack, request: _transition(stack, request, denied=False),
+    "deny": lambda stack, request: transition(stack, request, denied=True),
+    "restore": lambda stack, request: transition(stack, request, denied=False),
     "wait_disconnect": wait_disconnect,
     "kratos_stop": lambda stack, _request: stack.stop_kratos(),
     "kratos_start": lambda stack, _request: stack.start_kratos(),

@@ -19,12 +19,21 @@ import os
 import secrets
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from ory_evidence import build_ui, installed_socketio_version, observations, require_signed
+from ory_evidence import (
+    active_denial,
+    build_ui,
+    installed_socketio_version,
+    observations,
+    require_signed,
+    transition,
+    write_scenario,
+)
 from ory_stack import EDGE_HOST, TEMPLATE_ROOT, Stack, clean_environment, executable
 
 STACK_ROOT = Path(__file__).resolve().parent
@@ -141,6 +150,21 @@ def test_bearer_signing_and_rejected_sessions(stack: Stack) -> None:
         assert (evidence["alg"], evidence["iss"], evidence["aud"]) == ("RS256", "http://oathkeeper:4456/", ["api"])
         assert evidence["kid"]
         print(f"ORY_GATE_SIGNING {json.dumps(evidence, sort_keys=True)}")
+
+
+def test_an_intervening_operator_transition_voids_the_observed_denial(stack: Stack) -> None:
+    """A real restore between a committed denial and its observation is noticed."""
+    user = {"email": f"moved-{secrets.token_hex(6)}@example.com", "password": secrets.token_urlsafe(24)}
+    subject = stack.control("user", user) | user
+    subject = {key: subject[key] for key in ("email", "subject_id", "identity_id")}
+    write_scenario(stack, {"run": uuid.uuid4().hex, "since": time.monotonic(), "subjects": {"moved": subject}})
+    commit = transition(stack, {"subjectAlias": "moved", "serviceAlias": "api"}, denied=True)
+    assert active_denial(stack, str(commit["revision"]))["alias"] == "moved"
+
+    stack.control("transition", subject | {"service": "api", "denied": False})
+
+    with pytest.raises(RuntimeError, match="committed denial changed"):
+        active_denial(stack, str(commit["revision"]))
 
 
 def test_transport_checks_in_a_real_browser(web: tuple[Path, dict[str, str]]) -> None:
