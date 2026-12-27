@@ -12,18 +12,23 @@ import os
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from http import HTTPStatus
+from typing import Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
 from fastapi_template import gateway_operator
+from fastapi_template.core.auth import AuthMiddleware
 from fastapi_template.core.config import Settings
+from fastapi_template.core.tenants import TenantIsolationMiddleware
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.gateway_policy import (
     GatewayIntentStatus,
@@ -609,6 +614,59 @@ async def test_mapping_never_takes_over_an_existing_account(operator: Operator) 
     with pytest.raises(GatewayOperationRejectedError, match="does not exist"):
         await operator.run("map-user", subject_id, "--user-id", uuid4())
     assert (await operator.run("map-user", subject_id, "--user-id", collision.id))["user_id"] == str(collision.id)
+
+
+@pytest.mark.parametrize(
+    "write_case",
+    [("create", False), ("create", True), ("patch", False), ("patch", True)],
+    ids=["post-original-case", "post-case-variant", "self-patch-original-case", "self-patch-case-variant"],
+)
+async def test_gateway_user_writes_leave_invitee_email_available_for_mapping(
+    write_case: tuple[Literal["create", "patch"], bool],
+    app: FastAPI,
+    operator: Operator,
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Denied gateway writes cannot reserve an active invitee's address."""
+    write_kind, case_variant = write_case
+    subject_id = await operator.active_subject()
+    invitee = await operator.subject(subject_id)
+    _organization, caller = await tenant_factory(
+        "Gateway Write Caller Organization",
+        "Gateway Write Caller",
+        "gateway-write-caller@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    assert caller.id is not None
+    assert caller.kratos_identity_id is not None
+    assert invitee.kratos_identity_id is not None
+
+    app.state.settings = app.state.settings.model_copy(update={"trust_gateway_identity_headers": True})
+    installed: list[object] = [middleware.cls for middleware in app.user_middleware]
+    assert AuthMiddleware not in installed
+    assert TenantIsolationMiddleware not in installed
+    attempted_email = invitee.invited_email.upper() if case_variant else invitee.invited_email
+    headers = {"X-User-ID": str(caller.kratos_identity_id), "X-Email": str(caller.email)}
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    method = "POST" if write_kind == "create" else "PATCH"
+    path = "/users" if write_kind == "create" else f"/users/{caller.id}"
+    payload = (
+        {"name": "Gateway Attempt", "email": attempted_email} if write_kind == "create" else {"email": attempted_email}
+    )
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.request(method, path, json=payload, headers=headers)
+
+    assert response.status_code == HTTPStatus.FORBIDDEN
+    assert attempted_email not in response.text
+    mapped = await operator.run("map-user", subject_id)
+    async with session_maker() as verification_session:
+        mapped_user = await verification_session.get(User, UUID(mapped["user_id"]))
+
+    assert mapped_user is not None
+    assert mapped_user.id != caller.id
+    assert mapped_user.email == invitee.invited_email
+    assert mapped_user.kratos_identity_id == invitee.kratos_identity_id
 
 
 async def test_kratos_outage_leaves_the_subject_unchanged(operator: Operator, configuration: Settings) -> None:
