@@ -20,11 +20,13 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
+from starlette.types import Message, Receive, Scope, Send
 
 from fastapi_template.core.auth import AuthMiddleware
 from fastapi_template.core.storage import get_storage_service
 from fastapi_template.core.storage_providers import LocalStorageService
 from fastapi_template.core.tenants import TenantContext, TenantIsolationMiddleware, require_tenant_context
+from fastapi_template.main import _restore_socket_slash
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
@@ -663,3 +665,29 @@ async def test_owner_grant_without_gateway_trust_stays_inside_the_selected_organ
     assert response.status_code == expected_status, response.text
     if expected_status != HTTPStatus.CREATED:
         assert await _snapshot(session_maker) == before
+
+
+@pytest.mark.parametrize(
+    ("kind", "requested", "served"),
+    [
+        ("websocket", "/ws/socket.io", "/ws/socket.io/"),
+        ("http", "/ws/socket.io", "/ws/socket.io/"),
+        ("websocket", "/ws/socket.io/", "/ws/socket.io/"),
+        ("http", "/ws/socket.iox", "/ws/socket.iox"),
+    ],
+)
+async def test_socket_endpoint_survives_a_dropped_trailing_slash(kind: str, requested: str, served: str) -> None:
+    seen: list[str] = []
+
+    async def inner(scope: Scope, _receive: Receive, _send: Send) -> None:
+        seen.append(scope["path"])
+
+    async def receive() -> Message:
+        return {"type": f"{kind}.disconnect"}
+
+    async def send(_message: Message) -> None:
+        return None
+
+    await _restore_socket_slash(inner)({"type": kind, "path": requested}, receive, send)
+
+    assert seen == [served]
