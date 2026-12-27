@@ -244,7 +244,11 @@ def _refuse_shared_application_login() -> None:
     operator_url = os.environ[OPERATOR_URL_VARIABLE]
     os.environ[OPERATOR_URL_VARIABLE] = os.environ["DATABASE_URL"]
     try:
-        _operator(OperatorCommand.ENROLL, REPORTS_SERVICE, refusal="gateway operator operation failed")
+        _operator(
+            OperatorCommand.ENROLL,
+            REPORTS_SERVICE,
+            refusal="authenticated operator identity rejected: identity_not_authorized",
+        )
     finally:
         os.environ[OPERATOR_URL_VARIABLE] = operator_url
     if _database("SELECT 1 FROM gateway_service WHERE service_id = %s", (REPORTS_SERVICE,)):
@@ -294,7 +298,7 @@ def _exercise_recovery(invitation: Invitation, cookie: str, run_password: str) -
         "WHERE subject_id = %s AND reconciliation_metadata::jsonb ? 'code_redeemable_until'"
     )
     _database(expire_codes, (invitation.subject_id,))
-    _operator(OperatorCommand.RECOVER, invitation.subject_id)
+    first_result = _operator(OperatorCommand.RECOVER, invitation.subject_id)
     # No login in between, so this recovery finds no session to revoke.
     _database(expire_codes, (invitation.subject_id,))
     result = _operator(OperatorCommand.RECOVER, invitation.subject_id)
@@ -303,6 +307,15 @@ def _exercise_recovery(invitation: Invitation, cookie: str, run_password: str) -
         if stale.get(WHOAMI_PATH).status_code != HTTP_UNAUTHORIZED:
             fail("Recovery left an earlier session alive")
     _expect(cookie, USERS_PATH, HTTP_UNAUTHORIZED, "session revoked by recovery")
+    with api_client(KRATOS_PUBLIC) as earlier_code_browser:
+        if not _redeem(
+            earlier_code_browser,
+            _text(first_result, RECOVERY_LINK_FIELD),
+            _text(first_result, RECOVERY_CODE_FIELD),
+        ):
+            fail("The earlier unused recovery code did not produce a session")
+        earlier_cookie = _session_cookie(earlier_code_browser)
+        _expect(earlier_cookie, USERS_PATH, HTTP_FORBIDDEN, "earlier recovery code while access remains denied")
     with api_client(KRATOS_PUBLIC) as browser:
         if not _redeem(browser, _text(result, RECOVERY_LINK_FIELD), _text(result, RECOVERY_CODE_FIELD)):
             fail("The recovery code did not produce a session")
@@ -310,6 +323,7 @@ def _exercise_recovery(invitation: Invitation, cookie: str, run_password: str) -
         _expect(recovering_cookie, USERS_PATH, HTTP_FORBIDDEN, "recovered but not yet reactivated")
     _operator(OperatorCommand.REACTIVATE, invitation.subject_id)
     _expect(recovering_cookie, USERS_PATH, HTTP_UNAUTHORIZED, "session opened before reactivation")
+    _expect(earlier_cookie, USERS_PATH, HTTP_UNAUTHORIZED, "earlier recovery session revoked by reactivation")
     with api_client(KRATOS_PUBLIC) as browser:
         login(browser, invitation.email, run_password)
         _expect(_session_cookie(browser), USERS_PATH, HTTP_OK, "reactivated account")

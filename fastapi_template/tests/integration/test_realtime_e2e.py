@@ -92,6 +92,8 @@ from fastapi_template.tests.conftest import (
 
 # COPIER:PROFILE-ORY-END
 if TYPE_CHECKING:
+    from fastapi_template.core.auth import _VerifiedIdentity
+    from fastapi_template.realtime.server import _ConnectionContext
     from fastapi_template.tests.conftest import GatewayTokenSigner, MockHTTPClientFactory
 
 
@@ -1145,6 +1147,13 @@ class _GatewayCounting:
     count_identity_queries: Callable[[], Any]
 
 
+@dataclass(frozen=True)
+class _GatewayDisconnectContext:
+    server_stack: tuple[int, socketio.AsyncServer]
+    tenants: tuple[Organization, User, Organization, User]
+    signer: GatewayTokenSigner
+
+
 @pytest.fixture
 def gateway_counting(
     gateway_signer: GatewayTokenSigner,
@@ -1188,6 +1197,15 @@ class TestGatewayRealtime:
         )
         async with _gateway_stack(session_maker, configuration) as stack:
             yield stack
+
+    @pytest.fixture
+    async def gateway_disconnect_context(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        gateway_signer: GatewayTokenSigner,
+    ) -> _GatewayDisconnectContext:
+        return _GatewayDisconnectContext(gateway_server_stack, gateway_tenants, gateway_signer)
 
     @pytest.fixture
     async def direct_server_stack(
@@ -2024,6 +2042,83 @@ class TestGatewayRealtime:
         await asyncio.sleep(NO_EVENT_WAIT)
 
         assert not watcher._tasks
+        assert not watcher._deadlines
         assert not [room for room in sio.manager.rooms.get("/", {}) if str(room).startswith("org:")]
+
+    @pytest.mark.usefixtures("gateway_jwks_http")
+    @pytest.mark.parametrize("disconnect_point", ["room_entry", "session_save", "watch_registration"])
+    @pytest.mark.asyncio
+    async def test_disconnect_during_admission_cannot_finish_it(
+        self,
+        gateway_disconnect_context: _GatewayDisconnectContext,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        disconnect_point: str,
+    ) -> None:
+        port, sio = gateway_disconnect_context.server_stack
+        org_a, user_a, _org_b, _user_b = gateway_disconnect_context.tenants
+        assert org_a.id is not None
+        assert user_a.kratos_identity_id is not None
+        watcher = realtime_server.get_revocation_watcher(sio)
+        assert watcher is not None
+        healthy = await self._connect_gateway(
+            port, gateway_disconnect_context.signer.sign(subject=user_a.kratos_identity_id), str(org_a.id)
+        )
+        healthy_sid = healthy.get_sid()
+        healthy_task = watcher._tasks[healthy_sid]
+        disconnected_sids: list[str] = []
+
+        if disconnect_point == "room_entry":
+            resolve_user = realtime_server._resolve_gateway_user
+
+            async def disconnect_before_room(
+                sid: str, identity: _VerifiedIdentity, org_id: UUID, context: _ConnectionContext
+            ) -> UUID | None:
+                user_id = await resolve_user(sid, identity, org_id, context)
+                disconnected_sids.append(sid)
+                await sio.disconnect(sid)
+                return user_id
+
+            monkeypatch.setattr(realtime_server, "_resolve_gateway_user", disconnect_before_room)
+        elif disconnect_point == "session_save":
+            save_session = sio.save_session
+
+            async def disconnect_after_save(sid: str, saved: dict[str, Any], namespace: str = "/") -> None:
+                await save_session(sid, saved, namespace=namespace)
+                disconnected_sids.append(sid)
+                await sio.disconnect(sid, namespace=namespace)
+
+            monkeypatch.setattr(sio, "save_session", disconnect_after_save)
+        else:
+            watch = watcher.watch
+
+            async def disconnect_during_watch(sid: str, snapshot: SocketPolicySnapshot) -> None:
+                disconnected_sids.append(sid)
+                await sio.disconnect(sid)
+                await watch(sid, snapshot)
+
+            monkeypatch.setattr(watcher, "watch", disconnect_during_watch)
+
+        caplog.clear()
+        with pytest.raises(SocketIOConnectionError):
+            await self._connect_gateway(
+                port, gateway_disconnect_context.signer.sign(subject=user_a.kratos_identity_id), str(org_a.id)
+            )
+        assert len(disconnected_sids) == 1
+        target_sid = disconnected_sids[0]
+        assert target_sid != healthy_sid
+        assert set(watcher._tasks) == {healthy_sid}
+        assert set(watcher._deadlines) == {healthy_sid}
+        tenant_members = [sid for sid, _eio_sid in sio.manager.get_participants("/", f"org:{org_a.id}")]
+        assert target_sid not in tenant_members
+        assert not any(record.message == "socketio_connected" for record in caplog.records)
+
+        await healthy.disconnect()
+        async with asyncio.timeout(EVENT_TIMEOUT):
+            while not healthy_task.done():
+                await asyncio.sleep(0.05)
+        assert healthy_task.cancelled()
+        assert not watcher._tasks
+        assert not watcher._deadlines
 
     # COPIER:PROFILE-ORY-END
