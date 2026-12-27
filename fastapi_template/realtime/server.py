@@ -302,6 +302,8 @@ class _GatewayConnectionInvalidatedError(RuntimeError):
 
 def _require_still_connected(sid: str, sio: socketio.AsyncServer) -> None:
     # The server marks a SID as leaving before it runs the disconnect handler.
+    # python-socketio 5.18+ reports a connecting SID as not connected, hence the
+    # <5.18 cap in pyproject.toml.
     if not sio.manager.is_connected(sid, "/"):
         raise _GatewayConnectionInvalidatedError
 
