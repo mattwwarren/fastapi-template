@@ -821,14 +821,13 @@ Each upstream has its own service ID, written literally in its rule. To add
    ``X-Session-Token`` to empty strings. Authentication and remote authorization
    happen before the mutator, so the upstream receives verified identity headers
    without the app JWT, the Kratos session cookie or a native session token.
-2. Add ``reports`` to the excluded paths of the ``authenticated:api`` match, so
-   that it ends ``ws/socket\.io|reports)(?:/|$))).*>``.
-3. Run ``./scripts/prepare-kratos.sh``. It accepts the new rule only if the
-   match is exactly one literal path, the payload binds the service of that
-   name, and the catch-all excludes it. The name cannot be ``api``, ``ws`` or a
-   public, administrative or metrics path. ``--reference`` and ``--run`` accept
-   only the reference upstream, so prepare a second upstream without them.
-4. Run ``enroll reports`` as a one-off operator job, with
+2. Run ``./scripts/prepare-kratos.sh``. It accepts the new rule only if the
+   match is exactly one literal path and the payload binds the service of that
+   name. Leave ``authenticated:api`` as it is. The name cannot be ``api``,
+   ``ws``, a public, administrative or metrics path, or an application prefix.
+   ``--reference`` and ``--run`` accept only the reference upstream, so prepare
+   a second upstream without them.
+3. Run ``enroll reports`` as a one-off operator job, with
    ``--required-role`` to restrict it.
 
 **Migrating existing upstream rules.** A rule copied from ``authenticated:api``
