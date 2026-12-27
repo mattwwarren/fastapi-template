@@ -1,0 +1,143 @@
+"""Live gates for the Ory gateway: companion browser scenario, transport checks, Android.
+
+Run explicitly, with the sibling templates checked out::
+
+    REACT_TEMPLATE_PATH=... MOBILE_TEMPLATE_PATH=... \\
+    uv run --with pyyaml pytest tests/stack/test_ory_gateway.py -o addopts= -v -s --timeout=3600
+
+Every gate needs Docker. The browser gates need Node and a Playwright Chromium.
+The device gate needs ANDROID_HOME, JAVA_HOME, KVM and the emulator image named
+in ``ory_device.py``. A missing input fails the gate; it is never skipped.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from ory_evidence import build_ui
+from ory_stack import EDGE_HOST, TEMPLATE_ROOT, Stack, clean_environment, executable
+
+STACK_ROOT = Path(__file__).resolve().parent
+PLAYWRIGHT_CONFIG = """\
+import { defineConfig, devices } from '@playwright/test'
+import base from './playwright.integration.config'
+
+export default defineConfig({
+  ...base,
+  projects: [
+    {
+      name: 'chromium',
+      use: {
+        ...devices['Desktop Chrome'],
+        launchOptions: { args: JSON.parse(process.env.ORY_GATE_CHROMIUM_ARGS ?? '[]') },
+      },
+    },
+  ],
+})
+"""
+
+
+def _sibling(variable: str) -> Path:
+    value = os.environ.get(variable)
+    assert value, f"{variable} must name the checked-out sibling template"
+    source = Path(value).resolve()
+    assert (source / "scripts" / "templatize.sh").is_file(), f"{variable} is missing scripts/templatize.sh"
+    return source
+
+
+@pytest.fixture(scope="module")
+def stack(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Stack]:
+    """One disposable generated stack, removed even when a gate fails."""
+    base = os.environ.get("ORY_GATE_WORKDIR")
+    workdir = Path(base) / uuid.uuid4().hex[:8] if base else tmp_path_factory.mktemp("ory-gate") / "run"
+    try:
+        yield Stack.create(workdir)
+    finally:
+        if (workdir / "stack.json").exists():
+            Stack.load(workdir).down()
+
+
+def _leaf_spki(stack: Stack) -> str:
+    """Pin Chromium to this run's listener key, leaving every other certificate checked."""
+    openssl = executable("openssl")
+    certificate = Path(stack.env["KRATOS_CONFIG_DIR"]) / "ory-edge.pem"
+    public = subprocess.run(
+        [openssl, "x509", "-in", str(certificate), "-pubkey", "-noout"], capture_output=True, check=True
+    ).stdout
+    encoded = subprocess.run(
+        [openssl, "pkey", "-pubin", "-outform", "der"], input=public, capture_output=True, check=True
+    ).stdout
+    return base64.b64encode(hashlib.sha256(encoded).digest()).decode()
+
+
+@pytest.fixture(scope="module")
+def web(stack: Stack) -> tuple[Path, dict[str, str]]:
+    """The companion built invite-only against the stack, and the environment to drive it."""
+    project = build_ui(stack, _sibling("REACT_TEMPLATE_PATH"))
+    arguments = [
+        f"--host-resolver-rules=MAP {EDGE_HOST} 127.0.0.1",
+        f"--ignore-certificate-errors-spki-list={_leaf_spki(stack)}",
+    ]
+    environment = clean_environment(
+        {
+            "ORY_GATE_RUN_DIR": str(stack.workdir),
+            "ORY_GATE_PYTHON": sys.executable,
+            "ORY_GATE_ORIGIN": stack.origin,
+            "ORY_GATE_WEB_PROJECT": str(project),
+            "ORY_GATE_CHROMIUM_ARGS": json.dumps(arguments),
+            "ORY_GATEWAY": "1",
+            "ORY_GATEWAY_HARNESS_MODULE": str(STACK_ROOT / "ory_harness.mjs"),
+            "FRONTEND_URL": stack.origin,
+            "VITE_ORY_SDK_URL": stack.sdk_url,
+        }
+    )
+    subprocess.run(
+        [executable("npx"), "playwright", "install", "chromium"],
+        cwd=project,
+        env=environment,
+        check=True,
+        timeout=900,
+    )
+    (project / "playwright.gate.config.ts").write_text(PLAYWRIGHT_CONFIG, encoding="utf-8")
+    return project, environment
+
+
+def test_transport_checks_in_a_real_browser(web: tuple[Path, dict[str, str]]) -> None:
+    _, environment = web
+    subprocess.run(
+        [executable("node"), str(STACK_ROOT / "ory_browser.mjs")],
+        cwd=TEMPLATE_ROOT,
+        env=environment,
+        check=True,
+        timeout=900,
+    )
+
+
+def test_companion_react_gateway_scenario(web: tuple[Path, dict[str, str]]) -> None:
+    project, environment = web
+    subprocess.run(
+        [executable("npx"), "playwright", "test", "--config", "playwright.gate.config.ts"],
+        cwd=project,
+        env=environment,
+        check=True,
+        timeout=1200,
+    )
+
+
+def test_companion_android_device_scenario(stack: Stack) -> None:
+    mobile = _sibling("MOBILE_TEMPLATE_PATH")
+    subprocess.run(
+        [sys.executable, str(STACK_ROOT / "ory_device.py"), "run", str(stack.workdir), str(mobile)],
+        cwd=TEMPLATE_ROOT,
+        check=True,
+        timeout=3000,
+    )

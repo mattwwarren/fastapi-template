@@ -1,0 +1,432 @@
+"""Observation and private fixture control, mounted only into gate application containers.
+
+As ``observed_app`` it serves the generated application unchanged and records
+what the real components did: requests, policy decisions, socket admissions,
+room changes, deliveries and disconnects. Records stay in a container-local file
+and hold raw identifiers, so only the collector reads them. As a script it runs
+one fixture command read from standard input, using the reference flow helpers.
+
+Every record carries ``CLOCK_MONOTONIC``, which all containers of one host share.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import json
+import os
+import secrets
+import sys
+import time
+from collections.abc import Awaitable, Callable, MutableMapping
+from importlib import import_module
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, Any, Protocol, cast
+
+if TYPE_CHECKING:
+    import socketio
+
+# A tmpfs the gate's Compose override mounts for these records alone.
+OBSERVATIONS = Path("/gate-state/observations.jsonl")
+POLICY_PATH = "/_admin/internal/check-service"
+SOCKET_EVENT_PREFIX = "2"
+SOCKET_NAMESPACE = "/"
+
+Scope = MutableMapping[str, Any]
+Receive = Callable[[], Awaitable[MutableMapping[str, Any]]]
+Send = Callable[[MutableMapping[str, Any]], Awaitable[None]]
+Application = Callable[[Scope, Receive, Send], Awaitable[None]]
+
+
+class _EnginePacket(Protocol):
+    data: object
+
+
+def record(kind: str, **fields: object) -> None:
+    entry = {"kind": kind, "at": time.monotonic(), "replica": os.environ.get("GATE_REPLICA", "replica-a"), **fields}
+    with OBSERVATIONS.open("a", encoding="utf-8") as output:
+        output.write(json.dumps(entry, default=str) + "\n")
+
+
+def _header(scope: Scope, name: bytes) -> str | None:
+    values = [value.decode("latin-1") for key, value in scope.get("headers", []) if key.lower() == name]
+    return values[0] if len(values) == 1 and values[0] else None
+
+
+class HttpObserver:
+    """Record each response beside the gateway identity and selector that reached the app."""
+
+    def __init__(self, application: Application) -> None:
+        self.application = application
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            await self._upgrade(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            await self.application(scope, receive, send)
+            return
+        body = bytearray()
+        status: list[int] = []
+        policy = scope["path"] == POLICY_PATH
+
+        async def observed_receive() -> MutableMapping[str, Any]:
+            message = await receive()
+            if policy and message["type"] == "http.request":
+                body.extend(message.get("body", b""))
+            return message
+
+        async def observed_send(message: MutableMapping[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                status.append(message["status"])
+            await send(message)
+
+        await self.application(scope, observed_receive, observed_send)
+        code = status[0] if status else 0
+        if policy:
+            decision = json.loads(body or b"{}")
+            record("policy", subject=decision.get("subject"), service=decision.get("service_id"), status=code)
+        elif not scope["path"].startswith("/ws/"):
+            record(
+                "http",
+                path=scope["path"],
+                query=scope.get("query_string", b"").decode("latin-1"),
+                status=code,
+                subject=_header(scope, b"x-user-id"),
+                organization=_header(scope, b"x-selected-org"),
+            )
+
+    async def _upgrade(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def observed_send(message: MutableMapping[str, Any]) -> None:
+            if message["type"] == "websocket.accept":
+                environ = {"HTTP_AUTHORIZATION": _header(scope, b"authorization") or ""}
+                record("upgrade", subject=_verified_subject(environ))
+            await send(message)
+
+        await self.application(scope, receive, observed_send)
+
+
+def _observe_sockets(sio: socketio.AsyncServer) -> None:
+    """Wrap the real server calls; every wrapper delegates and changes no decision."""
+    trigger = sio._trigger_event
+    leave = sio.manager.basic_leave_room
+    enter = sio.enter_room
+    deliver = sio._send_eio_packet
+
+    async def observed_trigger(event: str, namespace: str, *args: object) -> object:
+        if event == "connect":
+            sid, environ = args[0], args[1]
+            auth = next((item for item in args[2:] if isinstance(item, dict)), {})
+            subject = _verified_subject(cast(dict[str, Any], environ))
+            outcome = False
+            try:
+                result = await trigger(event, namespace, *args)
+                outcome = result is not False
+                return result
+            finally:
+                record("connect", sid=sid, subject=subject, organization=auth.get("org_id"), accepted=outcome)
+        if event == "disconnect":
+            sid = args[0]
+            record("disconnect", sid=sid, reason=str(args[1]) if len(args) > 1 else None)
+        return await trigger(event, namespace, *args)
+
+    async def observed_enter(sid: str, room: str, namespace: str | None = None) -> None:
+        await enter(sid, room, namespace=namespace)
+        record("enter", sid=sid, room=room)
+
+    def observed_leave(sid: str, namespace: str, room: str | None) -> object:
+        if room and room.startswith("org:"):
+            record("leave", sid=sid, room=room)
+        return leave(sid, namespace, room)
+
+    async def observed_deliver(eio_sid: str, eio_pkt: _EnginePacket) -> object:
+        sid = sio.manager.sid_from_eio_sid(eio_sid, SOCKET_NAMESPACE)
+        data = eio_pkt.data
+        if sid and isinstance(data, str) and data.startswith(SOCKET_EVENT_PREFIX):
+            payload = json.loads(data[data.index("[") :])
+            record("delivery", sid=sid, event=payload[0], payload=payload[1] if len(payload) > 1 else None)
+        return await deliver(eio_sid, eio_pkt)
+
+    sio._trigger_event = observed_trigger
+    sio.enter_room = observed_enter
+    sio.manager.basic_leave_room = observed_leave
+    sio._send_eio_packet = observed_deliver
+
+
+def _verified_subject(environ: dict[str, Any]) -> str | None:
+    """Read the subject of the proxy's bearer for correlation; the app verifies it itself."""
+    jwt = import_module("jwt")
+    authorization = str(environ.get("HTTP_AUTHORIZATION", ""))
+    if not authorization.startswith("Bearer "):
+        return None
+    claims = jwt.decode(authorization.removeprefix("Bearer "), options={"verify_signature": False})
+    subject = claims.get("sub")
+    return str(subject) if subject else None
+
+
+def observed_app() -> Application:
+    """Build the generated application with observers around its real components."""
+    package = os.environ["PROJECT_SLUG"]
+    sys.path.insert(0, os.getcwd())
+    application = import_module(f"{package}.main").create_app()
+    server: Any = import_module(f"{package}.realtime.server")
+    initialize = server.init_sio
+
+    def observed_init(*args: object, **kwargs: object) -> object:
+        sockets = initialize(*args, **kwargs)
+        _observe_sockets(server.get_sio())
+        return sockets
+
+    # The application creates its Socket.IO server during startup.
+    server.init_sio = observed_init
+    return HttpObserver(application)
+
+
+# ---------------------------------------------------------------------------
+# Private fixture commands
+# ---------------------------------------------------------------------------
+
+
+@functools.cache
+def _flows() -> tuple[ModuleType, ModuleType]:
+    sys.path[:0] = ["/app/scripts", "/app"]
+    return import_module("ory_flows"), import_module("ory_gateway_flows")
+
+
+def _models() -> SimpleNamespace:
+    package = os.environ["PROJECT_SLUG"]
+
+    return SimpleNamespace(
+        organization=import_module(f"{package}.models.organization").Organization,
+        membership=import_module(f"{package}.models.membership").Membership,
+        user=import_module(f"{package}.models.user").User,
+    )
+
+
+async def _join_organizations(identity_id: str, organizations: dict[str, str]) -> dict[str, object]:
+    """Commit the run's organizations and the invitee's memberships."""
+    sqlalchemy = import_module("sqlalchemy")
+    asyncio_orm = import_module("sqlalchemy.ext.asyncio")
+    models = _models()
+    engine = asyncio_orm.create_async_engine(os.environ["DATABASE_URL"])
+    joined: dict[str, object] = {}
+    try:
+        async with asyncio_orm.AsyncSession(engine) as session, session.begin():
+            user = (
+                await session.execute(
+                    sqlalchemy.select(models.user).where(models.user.kratos_identity_id == identity_id)
+                )
+            ).scalar_one()
+            for name, role in organizations.items():
+                organization = (
+                    await session.execute(
+                        sqlalchemy.select(models.organization).where(models.organization.name == name)
+                    )
+                ).scalar_one_or_none()
+                if organization is None:
+                    organization = models.organization(name=name)
+                    session.add(organization)
+                    await session.flush()
+                if role:
+                    session.add(models.membership(user_id=user.id, organization_id=organization.id, role=role))
+                joined[name] = str(organization.id)
+            joined_user = str(user.id)
+    finally:
+        await engine.dispose()
+    return {"user_id": joined_user, "organizations": joined}
+
+
+def _invitation(request: dict[str, Any]) -> SimpleNamespace:
+    _, gateway = _flows()
+    invitation: SimpleNamespace = gateway.Invitation(
+        request["email"], request["subject_id"], request["identity_id"], "", ""
+    )
+    return invitation
+
+
+def _command_enroll(_request: dict[str, Any]) -> dict[str, object]:
+    flows, gateway = _flows()
+    for service in (flows.API_SERVICE, gateway.REPORTS_SERVICE):
+        flows._operator(flows.OperatorCommand.ENROLL, service)
+    return {"enrolled": True}
+
+
+def _command_user(request: dict[str, Any]) -> dict[str, object]:
+    """Invite, activate, verify and map one user, then join their organizations."""
+    flows, gateway = _flows()
+    invitation = gateway._invite(request["email"])
+    gateway._accept_invitation(invitation, request["password"])
+    gateway._verify_email(invitation.email)
+    flows._operator(flows.OperatorCommand.ACTIVATE, invitation.subject_id)
+    flows._operator(flows.OperatorCommand.MAP_USER, invitation.subject_id)
+    membership = asyncio.run(_join_organizations(invitation.identity_id, request.get("organizations", {})))
+    return {"subject_id": invitation.subject_id, "identity_id": invitation.identity_id, **membership}
+
+
+def _command_invite(request: dict[str, Any]) -> dict[str, object]:
+    """Issue an invitation and leave it for a client to redeem."""
+    _, gateway = _flows()
+    invitation = gateway._invite(request["email"])
+    return {
+        "subject_id": invitation.subject_id,
+        "identity_id": invitation.identity_id,
+        "recovery_link": invitation.recovery_link,
+        "recovery_code": invitation.recovery_code,
+    }
+
+
+def _command_finish(request: dict[str, Any]) -> dict[str, object]:
+    """Verify, activate and map an invitee; a client redeems the invitation later.
+
+    Activation requires a password, so the identity first gets a random one that
+    nobody keeps. The client's redemption replaces it.
+    """
+    flows, _ = _flows()
+    with flows.api_client(flows.KRATOS_ADMIN) as admin:
+        path = f"/admin/identities/{request['identity_id']}"
+        identity = admin.get(path).raise_for_status().json()
+        update = {key: identity[key] for key in ("schema_id", "state", "traits")}
+        update["credentials"] = {"password": {"config": {"password": secrets.token_urlsafe(32)}}}
+        admin.put(path, json=update).raise_for_status()
+        flows._verify_address(admin, request["identity_id"])
+    flows._operator(flows.OperatorCommand.ACTIVATE, request["subject_id"])
+    flows._operator(flows.OperatorCommand.MAP_USER, request["subject_id"])
+    return asyncio.run(_join_organizations(request["identity_id"], request.get("organizations", {})))
+
+
+def _command_redeem(request: dict[str, Any]) -> dict[str, object]:
+    """Spend one invitation so a client can prove it cannot be replayed."""
+    _, gateway = _flows()
+    invitation = gateway.Invitation(
+        request["email"],
+        request["subject_id"],
+        request["identity_id"],
+        request["recovery_link"],
+        request["recovery_code"],
+    )
+    gateway._accept_invitation(invitation, request["password"])
+    return {"redeemed": True}
+
+
+def _command_recovery_link(request: dict[str, Any]) -> dict[str, object]:
+    flows, _ = _flows()
+    with flows.api_client(flows.KRATOS_ADMIN) as admin:
+        created = admin.post("/admin/recovery/link", json={"identity_id": request["identity_id"]})
+    if not created.is_success:
+        flows.fail(f"Kratos refused to create a recovery link with HTTP {created.status_code}")
+    return {"recovery_link": created.json()["recovery_link"]}
+
+
+def _command_disabled(request: dict[str, Any]) -> dict[str, object]:
+    flows, _ = _flows()
+    with flows.api_client(flows.KRATOS_ADMIN) as admin:
+        identity_id = flows.create_identity(admin, request["email"], request["password"], None, "inactive")
+    return {"identity_id": identity_id}
+
+
+def _command_transition(request: dict[str, Any]) -> dict[str, object]:
+    """Revoke or restore one subject-service pair and prove exactly that commit."""
+    flows, gateway = _flows()
+    invitation = _invitation(request)
+    service, denied = request["service"], bool(request["denied"])
+    before = gateway._policy_pair_snapshot(invitation, service)
+    command = flows.OperatorCommand.REVOKE if denied else flows.OperatorCommand.RESTORE
+    started = time.monotonic()
+    flows._operator(command, service, invitation.subject_id)
+    finished = time.monotonic()
+    after = gateway._policy_pair_snapshot(invitation, service)
+    gateway._require_pair_transition(before, after, denied=denied, label=f"{service} transition")
+    return {
+        "started": started,
+        "finished": finished,
+        "revision": after.pair_revision,
+        "subject_revision": after.subject_revision,
+        "service_revision": after.service_revision,
+    }
+
+
+def _command_snapshot(request: dict[str, Any]) -> dict[str, object]:
+    _, gateway = _flows()
+    pair = gateway._policy_pair_snapshot(_invitation(request), request["service"])
+    return {
+        "denied": pair.denied,
+        "revision": pair.pair_revision,
+        "subject_revision": pair.subject_revision,
+        "service_revision": pair.service_revision,
+    }
+
+
+def _command_sessions(request: dict[str, Any]) -> dict[str, object]:
+    """Count the identity's active sessions, revoking them all when asked."""
+    flows, _ = _flows()
+    path = f"/admin/identities/{request['identity_id']}/sessions"
+    with flows.api_client(flows.KRATOS_ADMIN) as admin:
+        if request.get("revoke"):
+            revoked = admin.delete(path)
+            if revoked.status_code != flows.HTTP_NO_CONTENT:
+                flows.fail(f"Kratos session revocation returned HTTP {revoked.status_code}")
+        listed = admin.get(path, params={"active": "true"})
+        if listed.status_code != flows.HTTP_OK:
+            flows.fail(f"Kratos session listing returned HTTP {listed.status_code}")
+        sessions = listed.json() or []
+    return {"active": sum(1 for session in sessions if session.get("active"))}
+
+
+def _command_receipts(_request: dict[str, Any]) -> dict[str, object]:
+    _, gateway = _flows()
+    return {"receipts": gateway._receipts()}
+
+
+def _command_reports_control(request: dict[str, Any]) -> dict[str, object]:
+    """An allowed subject reaches reports once with no credential forwarded."""
+    flows, gateway = _flows()
+    with flows.api_client(flows.KRATOS_PUBLIC) as browser:
+        flows.login(browser, request["email"], request["password"])
+        cookie = flows._session_cookie(browser)
+    before = gateway._receipts()
+    gateway._expect_reports(cookie, flows.HTTP_OK, "reports control")
+    return {"receipts_added": gateway._receipts() - before}
+
+
+def _command_publish(request: dict[str, Any]) -> dict[str, object]:
+    """Publish one event through Redis as an external worker does."""
+    socketio = import_module("socketio")
+    publisher = socketio.AsyncRedisManager(os.environ["REDIS_URL"], write_only=True)
+
+    async def publish() -> None:
+        await publisher.emit(
+            request["event"], request["payload"], room=f"org:{request['organization_id']}", namespace=SOCKET_NAMESPACE
+        )
+
+    asyncio.run(publish())
+    return {"published": True}
+
+
+COMMANDS: dict[str, Callable[[dict[str, Any]], dict[str, object]]] = {
+    "enroll": _command_enroll,
+    "user": _command_user,
+    "invite": _command_invite,
+    "finish": _command_finish,
+    "redeem": _command_redeem,
+    "recovery_link": _command_recovery_link,
+    "disabled": _command_disabled,
+    "transition": _command_transition,
+    "snapshot": _command_snapshot,
+    "sessions": _command_sessions,
+    "receipts": _command_receipts,
+    "reports_control": _command_reports_control,
+    "publish": _command_publish,
+}
+
+
+def main() -> None:
+    request = cast(dict[str, Any], json.load(sys.stdin))
+    os.environ["ORY_OPERATOR_DATABASE_URL"] = request["operator_url"]
+    os.chdir("/app")
+    result = COMMANDS[request["command"]](request)
+    print(f"GATE_RESULT {json.dumps(result)}")
+
+
+if __name__ == "__main__":
+    main()
