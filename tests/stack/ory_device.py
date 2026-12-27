@@ -14,11 +14,13 @@ and never written on the host.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import html
 import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import FrameType
 
 from ory_stack import EDGE_HOST, Stack, clean_environment, executable, run
 
@@ -38,6 +41,9 @@ EMULATOR_PORTS = range(5554, 5682, 2)
 BOOT_SECONDS = 420
 UI_SECONDS = 60
 SCENARIO_SECONDS = 1800
+# Inside the caller's 3000 s limit, so teardown runs here before anyone kills this process.
+RUN_SECONDS = 2700
+TEARDOWN_SIGNALS = (signal.SIGALRM, signal.SIGTERM)
 SHORT_SESSION_SECONDS = 40
 NORMAL_SESSION = "24h"
 DISABLED_MESSAGE = "Your account is disabled. Contact your administrator."
@@ -447,7 +453,38 @@ def scenario(stack: Stack, project: Path, device: Device) -> None:
         raise DeviceError(msg)
 
 
+def interrupted(signum: int, _frame: FrameType | None) -> None:
+    msg = f"The device gate was stopped by {signal.Signals(signum).name}"
+    raise DeviceError(msg)
+
+
+def teardown(process: subprocess.Popen[bytes], device: Device, name: str, workdir: Path, *, owned: bool) -> None:
+    """Stop the emulator this run started and delete its AVD; one failed step never skips the next."""
+    for handled in TEARDOWN_SIGNALS:
+        signal.signal(handled, signal.SIG_IGN)
+    signal.alarm(0)
+    (workdir / "device.json").unlink(missing_ok=True)
+    # Only a proven serial is told to shut down; otherwise stop just our own process.
+    if owned:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            device.adb("emu", "kill", check=False)
+    else:
+        process.terminate()
+    try:
+        process.wait(timeout=90)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=30)
+    environment = android_environment({"ANDROID_AVD_HOME": str(workdir / "avd")})
+    manager = Path(environment["ANDROID_HOME"]) / "cmdline-tools/latest/bin/avdmanager"
+    run([str(manager), "delete", "avd", "--name", name], cwd=workdir, env=environment, label="delete-avd")
+    print(f"Removed emulator serial={device.serial} avd={name}")
+
+
 def run_gate(stack_directory: Path, mobile_source: Path) -> None:
+    for handled in TEARDOWN_SIGNALS:
+        signal.signal(handled, interrupted)
+    signal.alarm(RUN_SECONDS)
     stack = Stack.load(stack_directory)
     project = generate_mobile(stack.workdir, mobile_source)
     process, serial, name = start_emulator(stack.workdir)
@@ -459,21 +496,7 @@ def run_gate(stack_directory: Path, mobile_source: Path) -> None:
         trust_and_route(device, stack)
         scenario(stack, project, device)
     finally:
-        # Only a proven serial is told to shut down; otherwise stop just our own process.
-        if owned:
-            device.adb("emu", "kill", check=False)
-        else:
-            process.terminate()
-        try:
-            process.wait(timeout=90)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=30)
-        environment = android_environment({"ANDROID_AVD_HOME": str(stack.workdir / "avd")})
-        manager = Path(environment["ANDROID_HOME"]) / "cmdline-tools/latest/bin/avdmanager"
-        run([str(manager), "delete", "avd", "--name", name], cwd=stack.workdir, env=environment, label="delete-avd")
-        (stack.workdir / "device.json").unlink(missing_ok=True)
-        print(f"Removed emulator serial={serial} avd={name}")
+        teardown(process, device, name, stack.workdir, owned=owned)
 
 
 def main() -> None:
