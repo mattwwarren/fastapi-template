@@ -1592,4 +1592,120 @@ jobs:
         env:
           REACT_TEMPLATE_PATH: ${{ github.workspace }}/.stack-sources/react-template
           WORKER_TEMPLATE_PATH: ${{ github.workspace }}/.stack-sources/worker-template
-        run: uv run pytest tests/stack -o addopts= -v -s --timeout=1800
+        run: >-
+          uv run pytest tests/stack -o addopts= -v -s --timeout=1800
+          --ignore=tests/stack/test_ory_gateway.py
+
+  ory-browser-gate:
+    name: Ory gateway live browser gate
+    if: github.workflow == 'Validate Template'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout FastAPI candidate
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout companion template main
+        uses: actions/checkout@v7
+        with:
+          repository: mattwwarren/react-template
+          ref: main
+          path: .stack-sources/react-template
+          persist-credentials: false
+
+      - name: Record gate input revisions
+        run: |
+          set -euo pipefail
+          printf 'FastAPI: %s\n' "$(git rev-parse HEAD)"
+          printf 'react-template: %s\n' "$(git -C .stack-sources/react-template rev-parse HEAD)"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.19"
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Python and Copier dependencies
+        run: |
+          set -euo pipefail
+          uv sync --dev
+          pipx install copier
+
+      - name: Run the live gate
+        env:
+          REACT_TEMPLATE_PATH: ${{ github.workspace }}/.stack-sources/react-template
+        run: >-
+          uv run --with pyyaml pytest tests/stack/test_ory_gateway.py -o addopts= -v -s
+          --timeout=3600 -k "not device"
+
+  ory-device-gate:
+    name: Ory gateway live Android gate
+    if: github.workflow == 'Validate Template'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout FastAPI candidate
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout companion template main
+        uses: actions/checkout@v7
+        with:
+          repository: mattwwarren/mobile-template
+          ref: main
+          path: .stack-sources/mobile-template
+          persist-credentials: false
+
+      - name: Record gate input revisions
+        run: |
+          set -euo pipefail
+          printf 'FastAPI: %s\n' "$(git rev-parse HEAD)"
+          printf 'mobile-template: %s\n' "$(git -C .stack-sources/mobile-template rev-parse HEAD)"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.19"
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install Python and Copier dependencies
+        run: |
+          set -euo pipefail
+          uv sync --dev
+          pipx install copier
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Prepare KVM and the Android image
+        run: |
+          set -euo pipefail
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" "platform-tools" "emulator" "platforms;android-35" "platforms;android-36" \
+            "build-tools;36.0.0" "system-images;android-35;google_apis;x86_64"
+
+      - name: Run the live gate
+        env:
+          MOBILE_TEMPLATE_PATH: ${{ github.workspace }}/.stack-sources/mobile-template
+        run: >-
+          uv run --with pyyaml pytest tests/stack/test_ory_gateway.py -o addopts= -v -s
+          --timeout=3600 -k "device"
