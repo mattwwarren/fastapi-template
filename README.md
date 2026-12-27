@@ -149,11 +149,18 @@ for the API, React, worker, OpenAPI, and realtime defaults.
 <!-- COPIER:PROFILE-ORY-BEGIN -->
 ## Generated Ory validation stack
 
-The `ory` profile bundles Kratos and Oathkeeper v26.2.0 as a reproducible local
-reference stack. Its shared configuration disables public registration. The
-stack publishes only Kratos on a loopback port; Postgres, the application,
-Kratos admin API, Oathkeeper, and Mailpit stay on the private Compose network.
-It does not configure a production deployment.
+The `ory` profile bundles Kratos and Oathkeeper v26.2.0 as a local reference
+stack. Public registration stays disabled. Only HAProxy publishes two loopback
+TLS ports: `ORY_EDGE_PORT` for the UI/API and `KRATOS_PORT` for Kratos browser
+flows. Postgres, FastAPI, Kratos admin, Oathkeeper, JWKS, reports, and Mailpit
+stay on the private Compose network. This does not configure production.
+
+The edge serves UI traffic privately, removes `/api` once before Oathkeeper,
+and preserves `/ws/socket.io/` for both polling and upgrades. It strips caller
+identity and forwarding headers, rejects mixed or duplicate credentials, and
+keeps unknown routes closed. Kratos uses a host-only HttpOnly Secure Lax cookie
+with no parent `Domain`. Add `127.0.0.1 ory-gateway.test` to the local hosts
+file and trust the generated local CA before opening the browser edge.
 
 For existing Ory projects, changing `CORS_ALLOWED_ORIGINS` updates FastAPI and
 the Socket.IO fallback only. Update the Kratos browser allowlist separately in
@@ -185,18 +192,28 @@ It does not create or overwrite `kratos.env`, `app.env`, or secret files. Keep
 any pre-existing local secret files protected and migrate their values into a
 secret manager or environment before starting this stack. Set `KRATOS_PORT`
 before preparation and startup to choose another loopback port.
-The public Kratos URL is `http://localhost:<port>/`. A browser UI must be
-same-site with it, or Kratos cookies are not sent: use `localhost` for both,
-not `127.0.0.1`.
+The browser edge is `https://ory-gateway.test:<ORY_EDGE_PORT>/`; Kratos public
+flows use `https://ory-gateway.test:<KRATOS_PORT>/`. Both origins must match the
+generated Kratos return URLs and CORS allowlist.
 
 The reference app opts into `TRUST_GATEWAY_IDENTITY_HEADERS=true` only on the
 private Compose network. This flag defaults to false for generated application
 settings. Keep it false when callers can reach the app directly; enable it only
 after a private gateway replaces caller-supplied `X-User-ID` and `X-Email`.
-Oathkeeper clears these headers on public routes, denies `/_admin` and
-`/metrics`, and asks the policy service about the session-derived subject on
-every other path. The application checks any `X-Selected-Org` selector against
-membership; an absent or empty selector means no organization authority.
+Oathkeeper clears these headers and credentials on public routes, explicitly
+matches protected API route groups and socket transports, and denies `/_admin`
+and `/metrics`. It validates either the browser cookie or an opaque native
+Kratos session bearer through `whoami`; it never decodes or forwards the native
+session token. A private POST policy check runs for every protected request.
+Oathkeeper then mints an RS256 JWT with `kid`, issuer and explicit `api`
+audience for FastAPI. The app checks `X-Selected-Org` against mapped-user
+membership before every tenant action, even if optional tenant middleware is
+off.
+
+`GET /organizations` can discover membership-visible organization metadata
+before selection, with `users: []` for each item. It expands members only for
+the explicitly selected, validated organization. `GET /memberships` constrains
+both rows and totals to the selected organization and the caller's membership.
 The API scopes user reads itself: `GET /users` and `GET /users/{id}` expose only
 the caller, plus the members of the selected organization when there is one. A
 hidden user returns 404. This holds even when `ENFORCE_TENANT_ISOLATION` is

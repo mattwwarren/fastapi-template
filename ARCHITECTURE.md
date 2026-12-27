@@ -465,10 +465,11 @@ generated FastAPI, React, and worker projects in CI:
     }
   },
   "authentication": {
-    "browser_session": "Ory Kratos session cookie",
-    "gateway_rule": "Oathkeeper authenticated:api with cookie_session",
+    "browser_session": "host-only Secure HttpOnly Lax Kratos cookie; native bearer is an opaque Kratos session token",
+    "gateway_rule": "Oathkeeper authenticated:api and authenticated:api-socket with cookie_session or bearer_token",
+    "gateway_edge": "loopback HTTPS HAProxy; /api strips once, /ws/socket.io stays unchanged, Kratos uses a second TLS listener",
     "upstream_credential": "id_token mutator forwards Authorization: Bearer JWT",
-    "http_identity": "trusted X-User-ID and X-Email; X-Selected-Org is checked for membership",
+    "http_identity": "trusted X-User-ID and X-Email; tenant routes require a selected organization with mapped-user membership",
     "socket_identity": "gateway JWT plus auth.org_id checked for membership",
     "http_middleware": "AuthMiddleware remains opt-in",
     "react_provider": "SocketProvider remains cookie-based; React does not handle gateway JWTs"
@@ -536,12 +537,31 @@ the Socket.IO fallback, not the Kratos browser allowlist. Update Kratos origins
 and return URLs in `k8s/kratos-config.yaml` separately.
 <!-- COPIER:PROFILE-ORY-END -->
 
-Ory is the first-party authentication path for the self-hosted stack. The
-browser keeps its Kratos session cookie; Oathkeeper's `authenticated:api` rule
-validates it with the `cookie_session` authenticator, then its `id_token`
-mutator forwards a signed bearer JWT upstream for both HTTP requests and
-Socket.IO upgrades. FastAPI verifies gateway JWT trust independently of the
-trusted HTTP identity headers and checks selected-organization membership.
+Ory is the first-party authentication path for the self-hosted stack. A loopback
+HTTPS HAProxy edge owns browser traffic. It routes UI requests to a private
+static server, removes `/api` once before Oathkeeper, preserves
+`/ws/socket.io/`, and sends Kratos browser flows to a second TLS listener.
+FastAPI, Oathkeeper, Kratos, JWKS, reports, databases and admin endpoints have
+no published ports. The Kratos cookie is host-only, HttpOnly, Secure and Lax.
+
+Oathkeeper's explicit route groups validate either that browser cookie or an
+opaque native bearer session through Kratos `whoami`. It never decodes a native
+session token as a JWT or forwards the raw token. For protected API and socket
+requests it calls the private POST service policy, then issues a short-lived
+RS256 JWT with a unique `kid`, configured issuer and explicit `api` audience.
+The header mutator overwrites identity values and clears role, service, cookie
+and raw session-token headers. Mixed or duplicate credentials and unlisted
+paths fail closed. Public routes also clear caller identity and credential
+headers.
+
+FastAPI verifies the JWT independently of the trusted identity headers. Its
+Ory dependencies resolve the Kratos subject to an application user and validate
+the selected organization before every tenant operation, even when optional
+tenant middleware is disabled. `GET /organizations` may discover only
+membership-visible metadata before selection; each `users` list stays empty
+until an explicitly selected, validated organization is on that page.
+`GET /memberships` filters both rows and totals by selected organization and
+the caller's membership in the same repeatable-read snapshot.
 
 The cross-template suite uses ephemeral gateway-shaped RS256 credentials to
 check FastAPI verification, the trusted HTTP identity dependency, and socket
