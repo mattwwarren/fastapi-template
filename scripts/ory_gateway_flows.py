@@ -24,6 +24,7 @@ from ory_flows import (
     HTTP_UNAUTHORIZED,
     ID_FIELD,
     INCOMPLETE_IDENTITY_REFUSAL,
+    KRATOS_ADMIN,
     KRATOS_PUBLIC,
     MAIL_DELIVERY_SECONDS,
     MAILPIT_API,
@@ -33,6 +34,7 @@ from ory_flows import (
     OperatorCommand,
     _operator,
     _session_cookie,
+    _verify_address,
     action_url,
     api_client,
     browser_flow,
@@ -222,12 +224,45 @@ def _expect(cookie: str, path: str, expected: int, label: str, extra: dict[str, 
         fail(f"{label}: GET {path} returned {status}, expected {expected}")
 
 
-def _expect_reports(cookie: str, expected: int, label: str) -> None:
-    """A second upstream receives exactly the requests its own service admits."""
+def _expect_reports(
+    cookie: str,
+    expected: int,
+    label: str,
+    *,
+    caller_authorization: bool = False,
+    observe: bool = False,
+) -> dict[str, bool] | None:
+    """Check both the service decision and the credentials received by reports."""
     before = _receipts()
-    _expect(cookie, "/reports", expected, label)
+    headers = {"Cookie": f"ory_kratos_session={cookie}"}
+    if caller_authorization:
+        headers["Authorization"] = "Bearer synthetic-caller-authorization"
+    with api_client(OATHKEEPER_PROXY) as gateway:
+        response = gateway.get("/reports", headers=headers)
+    if response.status_code != expected:
+        fail(f"{label}: GET /reports returned {response.status_code}, expected {expected}")
     if _receipts() - before != (1 if expected == HTTP_OK else 0):
         fail(f"{label}: the second upstream receipt count did not match the decision")
+    if expected == HTTP_OK:
+        evidence = response.json()
+        if not isinstance(evidence, dict):
+            fail(f"{label}: reports did not return boolean credential evidence")
+        evidence_keys = (
+            "authorization_nonempty",
+            "cookie_nonempty",
+            "user_id_present",
+            "email_present",
+        )
+        if any(not isinstance(evidence.get(key), bool) for key in evidence_keys):
+            fail(f"{label}: reports did not return complete boolean credential evidence")
+        checked = {key: cast(bool, evidence[key]) for key in evidence_keys}
+        if checked["user_id_present"] is not True or checked["email_present"] is not True:
+            fail(f"{label}: reports did not receive the verified user ID and email headers")
+        if observe:
+            return checked
+        if checked["authorization_nonempty"] or checked["cookie_nonempty"]:
+            fail(f"{label}: reports received a nonempty Authorization or Cookie header")
+    return None
 
 
 def _expect_api_denied(cookie: str, label: str) -> None:
@@ -273,6 +308,7 @@ def _invite_and_activate(prefix: str, run_password: str) -> tuple[Invitation, st
 
 def _exercise_service_denies(invitation: Invitation, cookie: str) -> None:
     _expect_reports(cookie, HTTP_OK, SECOND_SERVICE_LABEL)
+    _expect_reports(cookie, HTTP_OK, "second service with caller Authorization", caller_authorization=True)
     _operator(OperatorCommand.REVOKE, API_SERVICE, invitation.subject_id)
     _expect_api_denied(cookie, "revoked api")
     _expect_reports(cookie, HTTP_OK, "second service despite the api deny")
@@ -353,13 +389,71 @@ def admitted(prefix: str) -> None:
     print(json.dumps({API_SERVICE: expected, REPORTS_SERVICE: reports}))
 
 
-MODES = {"lifecycle": lifecycle, "admitted": admitted}
+def reports_probe(prefix: str) -> None:
+    """Observe only sanitized credential-presence booleans at the reports receiver."""
+    _operator(OperatorCommand.ENROLL, API_SERVICE)
+    _operator(OperatorCommand.ENROLL, REPORTS_SERVICE)
+    email = invitee_email(prefix)
+    active_subjects = _database(
+        "SELECT id FROM gateway_subject WHERE invited_email = %s AND state = 'active'",
+        (email,),
+    )
+    if not active_subjects:
+        _invitation, cookie = _invite_and_activate(prefix, password())
+    elif len(active_subjects) == 1:
+        with api_client(KRATOS_PUBLIC) as browser:
+            login(browser, email, password())
+            cookie = _session_cookie(browser)
+    else:
+        fail("Reports credential probe found duplicate active synthetic subjects")
+    without_caller_authorization = _expect_reports(
+        cookie,
+        HTTP_OK,
+        "reports credential probe without caller Authorization",
+        observe=True,
+    )
+    with_caller_authorization = _expect_reports(
+        cookie,
+        HTTP_OK,
+        "reports credential probe with caller Authorization",
+        caller_authorization=True,
+        observe=True,
+    )
+    if without_caller_authorization is None or with_caller_authorization is None:
+        fail("Reports credential probe did not capture receiver evidence")
+    print(
+        json.dumps(
+            {
+                "without_caller_authorization": without_caller_authorization,
+                "with_caller_authorization": with_caller_authorization,
+            },
+            sort_keys=True,
+        )
+    )
+
+
+MODES = {"lifecycle": lifecycle, "admitted": admitted, "reports-probe": reports_probe}
+
+
+def verify_adoption_identity(identity_id: str) -> None:
+    """Verify the named fixture identity with the existing Kratos harness helper."""
+    with api_client(KRATOS_ADMIN) as admin:
+        _verify_address(admin, identity_id)
+    print(json.dumps({"address": "verified"}, sort_keys=True))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=tuple(MODES))
+    parser.add_argument("mode", choices=(*MODES, "verify-adoption"))
+    parser.add_argument("identity_id", nargs="?")
     args = parser.parse_args()
+    if args.mode == "verify-adoption":
+        if not args.identity_id:
+            fail("A synthetic identity ID is required for address verification")
+        verify_adoption_identity(args.identity_id)
+        return
+    if args.identity_id is not None:
+        fail("An identity ID is only valid for adoption verification")
     prefix = os.environ.get("ORY_TEST_PREFIX", "")
     if not prefix:
         fail("A synthetic ORY_TEST_PREFIX is required")

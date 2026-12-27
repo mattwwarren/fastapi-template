@@ -685,6 +685,7 @@ session_identity_headers = blank_identity_headers | {
     FIRST_NAME_HEADER: name_header("first"),
     LAST_NAME_HEADER: name_header("last"),
 }
+upstream_identity_headers = session_identity_headers | {"Authorization": "", "Cookie": ""}
 
 for public_rule in public_rules:
     public_authenticators = public_rule.get("authenticators")
@@ -748,17 +749,29 @@ for protected_rule in protected_rules:
     if service == APPLICATION_SERVICE_ID:
         policy_payloads.add(payload)
     protected_mutators = protected_rule.get("mutators")
-    if not isinstance(protected_mutators, list) or len(protected_mutators) != 2:
-        raise SystemExit("Oathkeeper protected rules must issue and then sanitize identity")
-    require_simple_handler(protected_mutators[0], "id_token", "Oathkeeper protected token mutator")
-    protected_header = mapping(protected_mutators[1], "Oathkeeper protected header mutator")
-    if set(protected_header) != {"handler", "config"} or protected_header.get("handler") != "header":
-        raise SystemExit("Oathkeeper protected rules must replace identity headers")
+    if service == APPLICATION_SERVICE_ID:
+        if not isinstance(protected_mutators, list) or len(protected_mutators) != 2:
+            raise SystemExit("Oathkeeper protected rules must issue and then sanitize identity")
+        require_simple_handler(protected_mutators[0], "id_token", "Oathkeeper protected token mutator")
+        protected_header = mapping(protected_mutators[1], "Oathkeeper protected header mutator")
+        if set(protected_header) != {"handler", "config"} or protected_header.get("handler") != "header":
+            raise SystemExit("Oathkeeper protected rules must replace identity headers")
+    else:
+        if not isinstance(protected_mutators, list) or len(protected_mutators) != 1:
+            raise SystemExit("Oathkeeper upstream rules must use one sanitized identity header mutator")
+        protected_header = mapping(protected_mutators[0], "Oathkeeper upstream header mutator")
+        if set(protected_header) != {"handler", "config"} or protected_header.get("handler") != "header":
+            raise SystemExit("Oathkeeper upstream rules must use one sanitized identity header mutator")
     protected_header_config = mapping(protected_header.get("config"), "Oathkeeper protected header config")
     if set(protected_header_config) != {"headers"}:
         raise SystemExit("Oathkeeper protected header configuration must contain only identity headers")
     protected_headers = mapping(protected_header_config.get("headers"), "Oathkeeper protected header values")
-    if dict(protected_headers) != session_identity_headers:
+    if service != APPLICATION_SERVICE_ID and (
+        protected_headers.get("Authorization") != "" or protected_headers.get("Cookie") != ""
+    ):
+        raise SystemExit("Oathkeeper upstream rules must clear Authorization and Cookie")
+    expected_headers = session_identity_headers if service == APPLICATION_SERVICE_ID else upstream_identity_headers
+    if dict(protected_headers) != expected_headers:
         raise SystemExit("Oathkeeper protected rules must replace identity headers from the Kratos session")
     if protected_rule.get("errors") != [{"handler": "json"}]:
         raise SystemExit("Oathkeeper protected rules must use the JSON error handler")

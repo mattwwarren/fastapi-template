@@ -352,6 +352,34 @@ async def test_the_policy_call_reaches_the_evaluator_through_the_middleware(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_missing_kratos_identity_is_forbidden_through_the_policy_route(
+    protected_client: AsyncClient,
+    gateway_policy_factory: GatewayPolicyFactory,
+    kratos_identity_transport: KratosIdentityTransport,
+) -> None:
+    seed = await gateway_policy_factory(GatewayPolicySeedOptions(service_id="api"))
+    identity_id = str(seed.identity_id)
+    kratos_identity_transport.add_identity(seed.identity_id, seed.email, "active", email_verified=True)
+    request_headers = {"X-Gateway-Policy": POLICY_TOKEN}
+    request_body = {"subject": identity_id, "service_id": "api"}
+    identity_path = f"/admin/identities/{identity_id}"
+
+    accepted = await protected_client.post(POLICY_PATH, headers=request_headers, json=request_body)
+
+    assert (accepted.status_code, accepted.json()) == (200, {"allowed": True})
+    assert ("GET", identity_path) in kratos_identity_transport.requests
+
+    kratos_identity_transport.requests.clear()
+    del kratos_identity_transport.identities[identity_id]
+    refused = await protected_client.post(POLICY_PATH, headers=request_headers, json=request_body)
+
+    assert (refused.status_code, refused.json()) == (403, {"detail": "Service access denied"})
+    assert ("GET", identity_path) in kratos_identity_transport.requests
+    assert identity_id not in kratos_identity_transport.identities
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "headers",
     [
