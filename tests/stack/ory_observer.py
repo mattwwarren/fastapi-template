@@ -60,7 +60,8 @@ def record(kind: str, **fields: object) -> None:
 
 @functools.cache
 def _jwks_client() -> jwt.PyJWKClient:
-    return cast("jwt.PyJWKClient", import_module("jwt").PyJWKClient(GATEWAY_JWKS_URL))
+    client: jwt.PyJWKClient = import_module("jwt").PyJWKClient(GATEWAY_JWKS_URL)
+    return client
 
 
 def _verify_bearer(authorization: str) -> tuple[dict[str, object], str | None]:
