@@ -364,12 +364,18 @@ GRANT gateway_policy_operators TO {login};
 
     def down(self) -> None:
         """Remove only this run's containers, volumes, image and private files."""
-        self.compose("down", "--volumes", "--remove-orphans", label="down")
-        subprocess.run(
-            [executable("docker"), "image", "rm", self.env["FASTAPI_IMAGE"]],
-            capture_output=True,
-            check=False,
-            timeout=COMMAND_TIMEOUT,
-        )
-        shutil.rmtree(self.workdir / "ory-config")
-        (self.workdir / STATE_FILE).unlink()
+        config = Path(self.env["KRATOS_CONFIG_DIR"])
+        try:
+            # A startup that failed before preparation finished has no Compose project to take down.
+            if (self.api / "compose.gate.yaml").is_file() and (config / "oathkeeper.yaml").is_file():
+                self.compose("down", "--volumes", "--remove-orphans", label="down")
+                subprocess.run(
+                    [executable("docker"), "image", "rm", self.env["FASTAPI_IMAGE"]],
+                    capture_output=True,
+                    check=False,
+                    timeout=COMMAND_TIMEOUT,
+                )
+        finally:
+            if config.exists():
+                shutil.rmtree(config)
+            (self.workdir / STATE_FILE).unlink(missing_ok=True)
