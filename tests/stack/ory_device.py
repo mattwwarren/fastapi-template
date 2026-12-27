@@ -21,6 +21,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -301,6 +302,10 @@ def start_emulator(workdir: Path) -> tuple[subprocess.Popen[bytes], str, str]:
             "-no-window",
             "-no-audio",
             "-no-boot-anim",
+            "-cores",
+            "4",
+            "-memory",
+            "4096",
             "-no-snapshot",
             "-gpu",
             "swiftshader_indirect",
@@ -406,8 +411,8 @@ def scenario(stack: Stack, project: Path, device: Device) -> None:
     )
     # Metro caches transforms in TMPDIR with EXPO_PUBLIC_ values already inlined, so a
     # shared cache would build this run's app with another run's identity.
-    (stack.workdir / "tmp").mkdir(exist_ok=True)
-    environment["TMPDIR"] = str(stack.workdir / "tmp")
+    scratch = tempfile.mkdtemp(prefix="metro-", dir=stack.workdir)
+    environment["TMPDIR"] = scratch
     # The driver's interpreter must be this one, which has its dependencies.
     environment["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{environment['PATH']}"
     completed = subprocess.run(
