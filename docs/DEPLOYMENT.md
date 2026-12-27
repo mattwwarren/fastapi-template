@@ -578,12 +578,12 @@ A refused command changes nothing; to cut off an account before then, use
 ``deactivate``. ``grant-role`` and ``remove-role`` are refused while an identity
 or recovery code request is in flight, so that its answer is not discarded.
 
-When the identity lookup or binding check fails before the recovery-code POST,
-the operator audit records ``pre_request_failed`` with
-``recovery_code_not_requested``. If the claim and policy are still current,
-the intent returns to pending and its provisional code hold ends, so the
-operator can run ``retry <intent-uuid>`` immediately. A failed or unanswered
-POST, an expired claim or changed policy keeps the conservative hold: the code
+When the identity lookup or binding check fails before the recovery-code POST
+and the claim and policy are still current, the operator audit records
+``pre_request_failed`` with ``recovery_code_not_requested``, the intent returns
+to pending and its provisional code hold ends, so the operator can run
+``retry <intent-uuid>`` immediately. A failed or unanswered POST, an expired
+claim or changed policy keeps the conservative hold: the code
 may have been issued, so wait the hour plus margin and reconcile it before a
 new code request.
 
