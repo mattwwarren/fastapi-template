@@ -3903,6 +3903,71 @@ def test_ory_preparation_rejects_unsafe_service_and_gateway_edits(
     assert {path.name for path in config_dir.iterdir()} == existing_names, case
 
 
+# Each edit is one literal replacement in a shipped file, and the diagnostic it must earn.
+ORY_EDGE_EDITS = {
+    "bearer-not-whoami": (
+        "k8s/oathkeeper-config.yaml",
+        "bearer_token:\n        enabled: true",
+        "bearer_token:\n        enabled: false",
+        "must validate opaque Kratos sessions through whoami",
+    ),
+    "exposed-port": (
+        "compose.kratos.yaml",
+        '    command: ["serve", "-c", "/etc/config/kratos.yaml", "--watch-courier"]\n',
+        '    command: ["serve", "-c", "/etc/config/kratos.yaml", "--watch-courier"]\n'
+        '    ports: ["127.0.0.1:4433:4433"]\n',
+        "Only the HTTPS edge may publish loopback ports",
+    ),
+    "public-bind": (
+        "compose.kratos.yaml",
+        '"127.0.0.1:${ORY_EDGE_PORT',
+        '"0.0.0.0:${ORY_EDGE_PORT',
+        "Only the HTTPS edge may publish loopback ports",
+    ),
+    "kratos-dev": (
+        "compose.kratos.yaml",
+        '"--watch-courier"]',
+        '"--watch-courier", "--dev"]',
+        "without development mode",
+    ),
+    "unpinned-edge": (
+        "compose.kratos.yaml",
+        "image: haproxy:3.2.29-alpine",
+        "image: haproxy:latest",
+        "must pin the HAProxy edge image",
+    ),
+    "edge-listener": (
+        "scripts/ory-edge.cfg",
+        "bind :__KRATOS_PORT__ ssl",
+        "bind :8444 ssl",
+        "listeners must use the two runtime TLS ports",
+    ),
+    "edge-origin": (
+        "scripts/ory-edge.cfg",
+        "bind :__KRATOS_PORT__ ssl",
+        "acl extra_origin req.hdr(Origin) -i __TRUSTED_ORIGINS__\n    bind :__KRATOS_PORT__ ssl",
+        "check exact origins on both TLS listeners",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ORY_EDGE_EDITS))
+def test_ory_preparation_rejects_an_unsafe_edge_or_bearer_edit(case: str, template_path: Path, tmp_path: Path) -> None:
+    """Reject each launcher boundary edit before anything is written."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    relative_path, old, new, diagnostic = ORY_EDGE_EDITS[case]
+    path = destination / relative_path
+    source = path.read_text(encoding="utf-8")
+    assert source.count(old) == 1
+    path.write_text(source.replace(old, new), encoding="utf-8")
+
+    failed = _run_ory_prepare(destination, env)
+
+    assert failed.returncode != 0
+    assert diagnostic in failed.stderr, failed.stdout + failed.stderr
+    assert not (config_dir / "kratos.json").exists()
+
+
 def test_ory_reference_preparation_keeps_only_the_local_stack(
     template_path: Path,
     tmp_path: Path,
@@ -4064,6 +4129,16 @@ def test_ory_preparation_requires_runtime_inputs(name: str, template_path: Path,
         ("POSTGRES_PASSWORD", "synthetic@password"),
         ("OATHKEEPER_JWKS", "not json"),
         ("OATHKEEPER_JWKS", '{"keys":[{"kty":"RSA","n":"public-only","e":"AQAB"}]}'),
+        ("OATHKEEPER_JWKS", '{"keys":[{"kty":"RSA","alg":"RS512","use":"sig","kid":"a","d":"x"}]}'),
+        ("OATHKEEPER_JWKS", '{"keys":[{"kty":"RSA","alg":"RS256","use":"sig","d":"x"}]}'),
+        (
+            "OATHKEEPER_JWKS",
+            '{"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"a","d":"x"},'
+            '{"kty":"RSA","alg":"RS256","use":"sig","kid":"a","d":"y"}]}',
+        ),
+        ("ORY_EDGE_PORT", "0"),
+        ("ORY_EDGE_PORT", "65536"),
+        ("ORY_EDGE_PORT", "edge"),
     ],
 )
 def test_ory_preparation_rejects_invalid_runtime_inputs(
