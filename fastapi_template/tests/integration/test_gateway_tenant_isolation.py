@@ -583,6 +583,40 @@ async def test_gateway_headers_must_agree_with_the_tenant_middleware(
     assert response.status_code == expected_status, response.text
 
 
+@pytest.mark.parametrize("method", ["GET", "PATCH", "DELETE"])
+async def test_gateway_owner_role_does_not_reach_another_membership(
+    gateway_client: AsyncClient,
+    session: AsyncSession,
+    session_maker: async_sessionmaker[AsyncSession],
+    multi_org_tenants: MultiOrgTenants,
+    method: str,
+) -> None:
+    """Owner of the selected organization A, plain member of B: B stays out of reach."""
+    membership = await session.scalar(
+        select(Membership).where(
+            col(Membership.user_id) == multi_org_tenants.caller_id,
+            col(Membership.organization_id) == multi_org_tenants.organization_a,
+        )
+    )
+    assert membership is not None
+    membership.role = MembershipRole.OWNER
+    await session.commit()
+    headers = {**multi_org_tenants.headers, "X-Selected-Org": str(multi_org_tenants.organization_a)}
+    body = {"name": "taken over"} if method == "PATCH" else None
+    before = await _snapshot(session_maker)
+
+    response = await gateway_client.request(
+        method, f"/organizations/{multi_org_tenants.organization_b}", headers=headers, json=body
+    )
+
+    assert response.status_code == HTTPStatus.NOT_FOUND, response.text
+    assert await _snapshot(session_maker) == before
+    control = await gateway_client.request(
+        method, f"/organizations/{multi_org_tenants.organization_a}", headers=headers, json=body
+    )
+    assert control.status_code == (HTTPStatus.NO_CONTENT if method == "DELETE" else HTTPStatus.OK), control.text
+
+
 async def test_discovery_without_memberships_is_empty_and_bad_selectors_are_not_absent(
     gateway_client: AsyncClient,
     session: AsyncSession,
