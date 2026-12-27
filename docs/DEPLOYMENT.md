@@ -83,7 +83,8 @@ The script stops unless these five variables are set in its environment:
 - `SECRETS_COOKIE`: at least 32 characters.
 - `SECRETS_CIPHER`: exactly 32 characters.
 - `OATHKEEPER_JWKS`: a JSON object whose `keys` list holds at least one private
-  signing key (a key with a `d` member).
+  signing key with `kty` `RSA`, `alg` `RS256`, `use` `sig`, a `kid` and a `d`
+  member. Signing key `kid` values must be unique.
 
 It checks these values and does not write them into the prepared files. Output
 goes to `build/kratos/`, or to `KRATOS_CONFIG_DIR` when set (an absolute path,

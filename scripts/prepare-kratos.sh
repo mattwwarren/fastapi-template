@@ -224,7 +224,7 @@ private_signing_keys = [
     and isinstance(key.get("d"), str)
 ] if isinstance(keys, list) else []
 if not private_signing_keys:
-    raise SystemExit("OATHKEEPER_JWKS must contain an RSA RS256 private signing key with a kid")
+    raise SystemExit("OATHKEEPER_JWKS must contain an RSA RS256 private signing key with use sig and a kid")
 signing_kids = [key["kid"] for key in private_signing_keys]
 if len(signing_kids) != len(set(signing_kids)):
     raise SystemExit("OATHKEEPER_JWKS signing key kids must be unique")
