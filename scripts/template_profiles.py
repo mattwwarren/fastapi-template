@@ -478,6 +478,13 @@ def _render_ory_defaults(root: Path) -> None:
         raise ValueError(msg)
     compose.write_text(content.replace(old, 'PROJECT_SLUG: "{{ project_slug }}"'), encoding="utf-8")
 
+    content = compose.read_text(encoding="utf-8")
+    old = "fastapi_template.gateway_operator"
+    if content.count(old) != 1:
+        msg = f"Expected one gateway operator module name in {compose}, found {content.count(old)}"
+        raise ValueError(msg)
+    compose.write_text(content.replace(old, "{{ project_slug }}.gateway_operator"), encoding="utf-8")
+
     dotenv = root / "dotenv.example"
     content = dotenv.read_text(encoding="utf-8")
     old = "CORS_ALLOWED_ORIGINS={{ cors_origins }}"

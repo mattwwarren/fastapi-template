@@ -2603,8 +2603,19 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     assert cast(dict[str, object], services["kratos"])["ports"] == ["127.0.0.1:${KRATOS_PORT:-4433}:4433"]
     app_service = cast(dict[str, object], services["fastapi-template"])
     app_environment = cast(dict[str, object], app_service["environment"])
+    operator_service = cast(dict[str, object], services["gateway-operator"])
+    operator_environment = cast(dict[str, object], operator_service["environment"])
     assert "ports" not in app_service
     assert "ports" not in cast(dict[str, object], services["oathkeeper"])
+    assert operator_service["image"] == app_service["image"]
+    assert operator_service["profiles"] == ["operator"]
+    assert operator_service["entrypoint"] == [
+        "/app/.venv/bin/python",
+        "-m",
+        "ory_validation.gateway_operator",
+    ]
+    assert operator_environment == {"KRATOS_ADMIN_URL": "http://kratos:4434"}
+    assert not {"depends_on", "ports", "volumes", "secrets"} & set(operator_service)
     assert app_environment["PROJECT_SLUG"] == "ory_validation"
     assert app_environment["KRATOS_ADMIN_URL"] == "http://kratos:4434"
     token_name = "GATEWAY" + "_POLICY_TOKEN"
@@ -2615,6 +2626,70 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     assert app_environment["OATHKEEPER_JWKS_URL"] == "http://oathkeeper:4456/.well-known/jwks.json"
     assert app_environment["OATHKEEPER_ISSUER"] == "http://oathkeeper:4456/"
     assert app_environment["OATHKEEPER_AUDIENCE"] == "api"
+
+    _assert_ory_upstream_recipe(destination)
+    _assert_ory_cutover_guide(destination)
+
+
+def _assert_ory_upstream_recipe(destination: Path) -> None:
+    guide = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    recipe = guide.split("#### Protecting another upstream", 1)[1]
+    recipe = recipe.split("**Migrating existing upstream rules.**", 1)[0]
+    normalized_recipe = " ".join(recipe.split())
+    templated = ("X-User-ID", "X-Email", "X-Name-First", "X-Name-Last")
+    assert all(f"``{header}``" in normalized_recipe.split("templates", 1)[0] for header in templated)
+    # The launcher rejects a rule that leaves any of these out.
+    assert (
+        "set ``X-User-Role``, ``X-Service-ID``, ``Authorization`` and ``Cookie`` to empty strings" in normalized_recipe
+    )
+
+
+def _assert_ory_cutover_guide(destination: Path) -> None:
+    guide = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    upgrade = guide.split("#### Compose cut-over", 1)[1].split("#### Protecting another upstream", 1)[0]
+    normalized_upgrade = " ".join(upgrade.split())
+    launcher = "./scripts/prepare-kratos.sh --run --project-name fastapi-ory"
+    ordered_commands = (
+        f"{launcher} build fastapi-template",
+        f"{launcher} run --rm -T --no-deps app-migrate",
+        f"{launcher} run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL gateway-operator enroll api",
+        f"{launcher} run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL "
+        "gateway-operator adopt <kratos-identity-uuid>",
+        f"{launcher} run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL "
+        "gateway-operator map-user <subject-uuid> --user-id <application-user-uuid>",
+        f"{launcher} up --detach --no-deps --force-recreate fastapi-template oathkeeper",
+    )
+    assert all(command in normalized_upgrade for command in ordered_commands)
+    build, migrate, enroll, adopt, mapping, switch = map(normalized_upgrade.index, ordered_commands)
+    stop = normalized_upgrade.index("stop oathkeeper fastapi-template")
+    reopen = normalized_upgrade.index("Reopen traffic")
+    # Enrollment and adoption are staged while the old release serves, so they precede the stop.
+    assert build < migrate < enroll < adopt < stop < mapping < switch < reopen
+    assert normalized_upgrade.index("keep-out steps") < normalized_upgrade.index(
+        "restore the previous application image"
+    )
+    assert normalized_upgrade.index("mapping review") < normalized_upgrade.index(
+        "restore the previous application image"
+    )
+
+    rollback = normalized_upgrade.split("#### Rollback if the candidate fails", 1)[1].split("#### ", 1)[0]
+    restore = rollback.index("export FASTAPI_IMAGE=<preserved-old-image-tag>")
+    assert (
+        rollback.index(
+            f"{launcher} run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL "
+            "gateway-operator deactivate <subject-uuid>"
+        )
+        < restore
+    )
+    assert rollback.index("--entrypoint /app/.venv/bin/python gateway-operator - <kratos-identity-uuid>") < restore
+    assert "up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper" in rollback[restore:]
+    # The exports die with the shell; candidate values persisted after the switch must go before traffic returns.
+    persist = rollback.index("change them in the deployment's persistent environment", restore)
+    retag_back = rollback.index("docker tag <preserved-old-image-tag> fastapi-kratos-api:local", persist)
+    assert retag_back < rollback.index("then reopen traffic")
+    # A build or an exec here would overwrite the candidate tooling or need a running candidate.
+    assert "--build" not in rollback
+    assert "exec -T fastapi-template" not in rollback
 
 
 def _assert_ory_schema_contract(destination: Path) -> None:
@@ -2804,6 +2879,11 @@ def test_ory_runtime_launcher_injects_token_only_into_compose_environment(tmp_pa
     config_dir = tmp_path / "runtime-ory"
     env = _ory_runtime_env(config_dir)
     token_name = "GATEWAY" + "_POLICY_TOKEN"
+    expected_token_length = 32
+    expected_unique_character_count = 8
+    env[token_name] = "Abcdef12" * 4
+    assert len(env[token_name]) == expected_token_length
+    assert len(set(env[token_name])) == expected_unique_character_count
     policy_token = env[token_name]
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -3217,11 +3297,17 @@ def _add_ory_upstream(rules: list[dict[str, object]], service: str, *, excluded:
     """Protect another upstream the way docs/DEPLOYMENT.md describes."""
     catch_all = next(rule for rule in rules if rule["id"] == "authenticated:api")
     added = copy.deepcopy(catch_all)
-    added["id"] = f"authenticated:{service}"
+    added["id"] = f"authenticated:upstream:{service}"
     added["upstream"] = {"url": f"http://{service}:9000"}
     cast(dict[str, object], added["match"])["url"] = f"http://<[^/]+>/{service}<(/.*)?>"
     config = cast(dict[str, str], cast(dict[str, object], added["authorizer"])["config"])
     config["payload"] = config["payload"].replace('"service_id": "api"', f'"service_id": "{bound}"')
+    token_and_headers = cast(list[object], added["mutators"])
+    header_mutator = copy.deepcopy(token_and_headers[1])
+    header_config = cast(dict[str, object], cast(dict[str, object], header_mutator)["config"])
+    headers = cast(dict[str, object], header_config["headers"])
+    headers.update({"Authorization": "", "Cookie": ""})
+    added["mutators"] = [header_mutator]
     if excluded:
         match = cast(dict[str, str], catch_all["match"])
         match["url"] = match["url"].replace(r"ws/socket\.io)", rf"ws/socket\.io|{service})")
@@ -3229,19 +3315,28 @@ def _add_ory_upstream(rules: list[dict[str, object]], service: str, *, excluded:
 
 
 @pytest.mark.parametrize(
-    ("upstream", "accepted"),
+    ("upstream", "expected_diagnostic"),
     [
-        (("reports", True, "reports"), True),
-        (("reports", False, "reports"), False),
-        (("reports", True, "api"), False),
-        (("reports", True, "billing"), False),
-        (("api", True, "api"), False),
-        (("health", True, "health"), False),
+        (("reports", True, "reports"), None),
+        (
+            ("reports", False, "reports"),
+            "Oathkeeper catch-all must exclude exactly the paths of the other upstream rules",
+        ),
+        (
+            ("reports", True, "api"),
+            "Protected Oathkeeper rules must bind verified subject to their own literal service",
+        ),
+        (
+            ("reports", True, "billing"),
+            "Protected Oathkeeper rules must bind verified subject to their own literal service",
+        ),
+        (("api", True, "api"), "Oathkeeper upstream rules must each own one unreserved literal path"),
+        (("health", True, "health"), "Oathkeeper upstream rules must each own one unreserved literal path"),
     ],
     ids=["documented", "not-excluded", "bound-to-api", "bound-elsewhere", "claims-api", "reserved-path"],
 )
 def test_ory_preparation_accepts_only_a_disjoint_literal_upstream(
-    upstream: tuple[str, bool, str], accepted: bool, template_path: Path, tmp_path: Path
+    upstream: tuple[str, bool, str], expected_diagnostic: str | None, template_path: Path, tmp_path: Path
 ) -> None:
     service, excluded, bound = upstream
     destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
@@ -3250,10 +3345,73 @@ def test_ory_preparation_accepts_only_a_disjoint_literal_upstream(
         _add_ory_upstream(cast(list[dict[str, object]], rules), service, excluded=excluded, bound=bound)
 
     _edit_ory_access_rules(destination, edit_rules)
+    existing_names = {path.name for path in config_dir.iterdir()}
     prepared = _run_ory_prepare(destination, env)
 
-    assert (prepared.returncode == 0) is accepted, prepared.stderr
-    assert (config_dir / "kratos.json").exists() is accepted
+    if expected_diagnostic is None:
+        assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+        assert (config_dir / "kratos.json").exists()
+        rules = yaml.safe_load((config_dir / "access-rules.yaml").read_text(encoding="utf-8"))
+        added = next(rule for rule in rules if rule["id"] == "authenticated:upstream:reports")
+        assert len(added["mutators"]) == 1
+        headers = added["mutators"][0]["config"]["headers"]
+        assert headers["Authorization"] == headers["Cookie"] == ""
+        assert headers["X-User-ID"] == "{{ print .Subject }}"
+        assert headers["X-Email"] == "{{ print .Extra.identity.traits.email }}"
+    else:
+        assert prepared.returncode != 0, prepared.stdout
+        assert expected_diagnostic in prepared.stderr, prepared.stdout + prepared.stderr
+        assert {path.name for path in config_dir.iterdir()} == existing_names
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_diagnostic"),
+    [
+        ("legacy-token-chain", "Oathkeeper upstream rules must use one sanitized identity header mutator"),
+        ("missing-authorization", "Oathkeeper upstream rules must clear Authorization and Cookie"),
+        ("nonempty-authorization", "Oathkeeper upstream rules must clear Authorization and Cookie"),
+        ("missing-cookie", "Oathkeeper upstream rules must clear Authorization and Cookie"),
+        ("nonempty-cookie", "Oathkeeper upstream rules must clear Authorization and Cookie"),
+        ("altered-identity", "Oathkeeper protected rules must replace identity headers from the Kratos session"),
+    ],
+)
+def test_ory_preparation_rejects_upstream_credential_forwarding(
+    case: str,
+    expected_diagnostic: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+
+    def edit_rules(rules: list[object]) -> None:
+        typed_rules = cast(list[dict[str, object]], rules)
+        _add_ory_upstream(typed_rules, "reports", excluded=True, bound="reports")
+        added = typed_rules[-1]
+        if case == "legacy-token-chain":
+            source = next(rule for rule in typed_rules if rule["id"] == "authenticated:api")
+            added["mutators"] = copy.deepcopy(source["mutators"])
+            return
+        mutators = cast(list[object], added["mutators"])
+        header = cast(dict[str, object], mutators[0])
+        config = cast(dict[str, object], header["config"])
+        headers = cast(dict[str, object], config["headers"])
+        if case == "missing-authorization":
+            del headers["Authorization"]
+        elif case == "nonempty-authorization":
+            headers["Authorization"] = "{{ print .Subject }}"
+        elif case == "missing-cookie":
+            del headers["Cookie"]
+        elif case == "nonempty-cookie":
+            headers["Cookie"] = "{{ print .Subject }}"
+        elif case == "altered-identity":
+            headers["X-User-ID"] = "caller-value"
+
+    _edit_ory_access_rules(destination, edit_rules)
+    existing_names = {path.name for path in config_dir.iterdir()}
+    failed = _run_ory_prepare(destination, env)
+    assert failed.returncode != 0, failed.stdout
+    assert expected_diagnostic in failed.stderr, failed.stdout + failed.stderr
+    assert {path.name for path in config_dir.iterdir()} == existing_names
 
 
 def _split_ory_protected_rules(rules: list[dict[str, object]], groups: tuple[tuple[str, str], ...]) -> None:
@@ -3772,8 +3930,16 @@ def test_ory_app_cors_edits_do_not_change_prepared_kratos_allowlists(
 
 @pytest.mark.parametrize(
     "policy_token",
-    ["short", "a" * 32 + '"', "a" * 32 + "\\n", "a" * 32 + "\n  X-Injected: 1", "a" * 32 + " b", "abcdefg" * 6],
-    ids=["short", "quote", "backslash", "newline", "space", "low-variety"],
+    [
+        "short",
+        "Abcdef12" * 3 + "Abcdef1",
+        "a" * 32 + '"',
+        "a" * 32 + "\\n",
+        "a" * 32 + "\n  X-Injected: 1",
+        "a" * 32 + " b",
+        "abcdefg" * 6,
+    ],
+    ids=["short", "31-characters", "quote", "backslash", "newline", "space", "low-variety"],
 )
 def test_ory_launcher_rejects_tokens_that_would_alter_the_configuration(
     policy_token: str, template_path: Path, tmp_path: Path

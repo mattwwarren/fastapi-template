@@ -156,9 +156,22 @@ class _ReceiptHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         with self.lock:
-            if self.path != RECEIPTS_PATH:
+            proxied = self.path != RECEIPTS_PATH
+            if proxied:
                 _ReceiptHandler.received += 1
-            body = json.dumps({RECEIPTS_FIELD: _ReceiptHandler.received}).encode()
+            response: dict[str, object] = {RECEIPTS_FIELD: _ReceiptHandler.received}
+            if proxied:
+                authorization_values = self.headers.get_all("Authorization") or []
+                cookie_values = self.headers.get_all("Cookie") or []
+                response.update(
+                    {
+                        "authorization_nonempty": any(authorization_values),
+                        "cookie_nonempty": any(cookie_values),
+                        "user_id_present": bool(self.headers.get("X-User-ID")),
+                        "email_present": bool(self.headers.get("X-Email")),
+                    }
+                )
+            body = json.dumps(response).encode()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
