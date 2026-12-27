@@ -658,6 +658,55 @@ async def test_gateway_list_reads_the_snapshot_its_membership_was_checked_in(
     assert after.json() != before
 
 
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("bad-subject", "invalid_identity"),
+        ("no-email", "invalid_identity"),
+        ("unknown-subject", "unknown_identity"),
+        ("bad-selector", "invalid_org_selector"),
+        ("foreign-selector", "not_member"),
+        ("foreign-target", "target_mismatch"),
+    ],
+)
+async def test_gateway_refusals_name_their_reason_and_keep_input_values_out(
+    gateway_client: AsyncClient,
+    tenants: Tenants,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+    reason: str,
+) -> None:
+    sentinel_email = "sentinel-email@example.com"
+    sentinel_subject = "sentinel-subject" if case == "bad-subject" else str(uuid4())
+    subject = tenants.headers["X-User-ID"]
+    headers = {"X-User-ID": subject, "X-Email": sentinel_email, "X-Selected-Org": str(tenants.own_org)}
+    path = "/memberships"
+    sentinels = [sentinel_email, subject]
+    if case in {"bad-subject", "unknown-subject"}:
+        headers["X-User-ID"] = sentinel_subject
+        sentinels.append(sentinel_subject)
+    elif case == "no-email":
+        del headers["X-Email"]
+    elif case == "bad-selector":
+        headers["X-Selected-Org"] = "sentinel-selector"
+        sentinels.append("sentinel-selector")
+    elif case == "foreign-selector":
+        headers["X-Selected-Org"] = str(tenants.other_org)
+    elif case == "foreign-target":
+        path = f"/organizations/{tenants.other_org}"
+    caplog.set_level(logging.DEBUG)
+
+    await gateway_client.get(path, headers=headers)
+
+    refusals = [record for record in caplog.records if record.message == "access_refused"]
+    assert [(str(record.__dict__["reason"]), record.__dict__["auth_source"]) for record in refusals] == [
+        (reason, "trusted_headers")
+    ]
+    application = [record for record in caplog.records if record.name.startswith("fastapi_template")]
+    logged = [str(value) for record in application for value in record.__dict__.values()]
+    assert not [value for value in logged for sentinel in sentinels if sentinel in value]
+
+
 async def test_discovery_without_memberships_is_empty_and_bad_selectors_are_not_absent(
     gateway_client: AsyncClient,
     session: AsyncSession,
