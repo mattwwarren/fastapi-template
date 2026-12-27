@@ -34,6 +34,7 @@ from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.shared import CurrentUser
 from fastapi_template.models.user import User
+from fastapi_template.services.identity_service import IdentityResolver
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -615,6 +616,46 @@ async def test_gateway_owner_role_does_not_reach_another_membership(
         method, f"/organizations/{multi_org_tenants.organization_a}", headers=headers, json=body
     )
     assert control.status_code == (HTTPStatus.NO_CONTENT if method == "DELETE" else HTTPStatus.OK), control.text
+
+
+@pytest.mark.parametrize("path", ["/memberships", "/organizations"])
+async def test_gateway_list_reads_the_snapshot_its_membership_was_checked_in(
+    gateway_client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    multi_org_tenants: MultiOrgTenants,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    """A membership committed after authorization must not appear in rows, totals or expanded users."""
+    headers = {**multi_org_tenants.headers, "X-Selected-Org": str(multi_org_tenants.organization_a)}
+    before = (await gateway_client.get(path, headers=headers)).json()
+    resolve = IdentityResolver.membership_role
+    committed: list[UUID] = []
+
+    async def resolve_then_commit(
+        resolver: IdentityResolver, session: AsyncSession, user_id: UUID, organization_id: UUID
+    ) -> MembershipRole | None:
+        role = await resolve(resolver, session, user_id, organization_id)
+        if not committed:
+            async with session_maker() as writer:
+                late = User(name="Late Peer", email="late-peer@example.com")
+                writer.add(late)
+                await writer.flush()
+                assert late.id is not None
+                writer.add(Membership(user_id=late.id, organization_id=multi_org_tenants.organization_a))
+                await writer.commit()
+                committed.append(late.id)
+        return role
+
+    monkeypatch.setattr(IdentityResolver, "membership_role", resolve_then_commit)
+
+    during = await gateway_client.get(path, headers=headers)
+
+    assert committed
+    assert during.status_code == HTTPStatus.OK, during.text
+    assert during.json() == before
+    after = await gateway_client.get(path, headers=headers)
+    assert after.json() != before
 
 
 async def test_discovery_without_memberships_is_empty_and_bad_selectors_are_not_absent(
