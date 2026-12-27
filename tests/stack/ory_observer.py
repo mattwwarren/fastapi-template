@@ -223,12 +223,26 @@ def _observe_sockets(server: socketio.AsyncServer) -> None:
     sio._send_eio_packet = observed_deliver
 
 
+def _observe_direct_path(module: ModuleType) -> None:
+    """Record any admission that falls through to the direct-provider verifier."""
+    # Typed loosely on purpose: the observer replaces an attribute of the live module.
+    server: Any = module
+    direct = server._connect_direct
+
+    async def observed_direct(sid: str, *args: object) -> object:
+        record("direct_verify", sid=sid)
+        return await direct(sid, *args)
+
+    server._connect_direct = observed_direct
+
+
 def observed_app() -> Application:
     """Build the generated application with observers around its real components."""
     package = os.environ["PROJECT_SLUG"]
     sys.path.insert(0, os.getcwd())
     application = import_module(f"{package}.main").create_app()
     server: Any = import_module(f"{package}.realtime.server")
+    _observe_direct_path(server)
     initialize = server.init_sio
 
     def observed_init(*args: object, **kwargs: object) -> object:

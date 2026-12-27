@@ -205,6 +205,8 @@ def test_socket_admission_refusals_through_the_proxy(stack: Stack) -> None:
             assert connect({"wrong-audience": payload}, "websocket") == {"websocket_wrong-audience": "denied"}
             # The proxy's own JWT arrived and is sound; only this application's verifier refused it.
             assert [r["outcome"] for r in seen() if r["kind"] == "signing"] == ["verified"]
+            # A refusal at the gateway verifier never reaches the direct-provider one.
+            assert [r for r in seen() if r["kind"] == "direct_verify"] == []
             assert rooms() == 0
         finally:
             stack.recreate_application(audience="api")
