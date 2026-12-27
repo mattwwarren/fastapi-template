@@ -404,6 +404,10 @@ def scenario(stack: Stack, project: Path, device: Device) -> None:
             "ORY_GATE_DENIED_PATH": "/reports",
         }
     )
+    # Metro caches transforms in TMPDIR with EXPO_PUBLIC_ values already inlined, so a
+    # shared cache would build this run's app with another run's identity.
+    (stack.workdir / "tmp").mkdir(exist_ok=True)
+    environment["TMPDIR"] = str(stack.workdir / "tmp")
     # The driver's interpreter must be this one, which has its dependencies.
     environment["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{environment['PATH']}"
     completed = subprocess.run(
