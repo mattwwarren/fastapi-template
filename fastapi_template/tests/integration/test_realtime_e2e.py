@@ -90,10 +90,12 @@ from fastapi_template.tests.conftest import (
     KratosIdentityTransport,
 )
 
-# COPIER:PROFILE-ORY-END
 if TYPE_CHECKING:
     from fastapi_template.core.auth import _VerifiedIdentity
     from fastapi_template.realtime.server import _ConnectionContext
+
+# COPIER:PROFILE-ORY-END
+if TYPE_CHECKING:
     from fastapi_template.tests.conftest import GatewayTokenSigner, MockHTTPClientFactory
 
 
@@ -1147,6 +1149,7 @@ class _GatewayCounting:
     count_identity_queries: Callable[[], Any]
 
 
+# COPIER:PROFILE-ORY-BEGIN
 @dataclass(frozen=True)
 class _GatewayDisconnectContext:
     server_stack: tuple[int, socketio.AsyncServer]
@@ -1154,6 +1157,7 @@ class _GatewayDisconnectContext:
     signer: GatewayTokenSigner
 
 
+# COPIER:PROFILE-ORY-END
 @pytest.fixture
 def gateway_counting(
     gateway_signer: GatewayTokenSigner,
@@ -1198,6 +1202,7 @@ class TestGatewayRealtime:
         async with _gateway_stack(session_maker, configuration) as stack:
             yield stack
 
+    # COPIER:PROFILE-ORY-BEGIN
     @pytest.fixture
     async def gateway_disconnect_context(
         self,
@@ -1207,6 +1212,7 @@ class TestGatewayRealtime:
     ) -> _GatewayDisconnectContext:
         return _GatewayDisconnectContext(gateway_server_stack, gateway_tenants, gateway_signer)
 
+    # COPIER:PROFILE-ORY-END
     @pytest.fixture
     async def direct_server_stack(
         self,
