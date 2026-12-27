@@ -38,6 +38,7 @@ from ory_flows import (
     action_url,
     api_client,
     browser_flow,
+    create_identity,
     fail,
     flow_id_from_location,
     json_response,
@@ -76,6 +77,8 @@ ACTIVATED_LABEL = "activated invitee"
 SECOND_SERVICE_LABEL = "second service"
 EARLY_REISSUE_REFUSAL = "retry after"
 RECEIPTS_PATH = "/receipts"
+DEBUG_HEADERS_PATH = "/users/debug/headers"
+UNMAPPED_DETAIL = "Unknown user identity"
 RECEIPTS_FIELD = "receipts"
 CODE_PARAMETER = "code="
 RECOVERY_CODE_FIELD = "recovery_code"
@@ -432,7 +435,43 @@ def reports_probe(prefix: str) -> None:
     )
 
 
-MODES = {"lifecycle": lifecycle, "admitted": admitted, "reports-probe": reports_probe}
+def operator_email(prefix: str) -> str:
+    return f"operator-{prefix}@example.com"
+
+
+def operator_fixture(prefix: str) -> None:
+    """Create a sign-in-capable identity that has no application user mapping."""
+    with api_client(KRATOS_ADMIN) as admin:
+        identity_id = create_identity(admin, operator_email(prefix), password(), None, "active")
+    print(json.dumps({IDENTITY_ID_FIELD: identity_id}))
+
+
+def operator_probe(prefix: str) -> None:
+    """Check the operator fixture's protected access against ORY_EXPECTED_STATUS."""
+    expected = int(os.environ["ORY_EXPECTED_STATUS"])
+    email = operator_email(prefix)
+    with api_client(KRATOS_PUBLIC) as browser:
+        identity_id = login(browser, email, password())
+        cookie = _session_cookie(browser)
+    with api_client(OATHKEEPER_PROXY) as gateway:
+        response = gateway.get(DEBUG_HEADERS_PATH, headers={"Cookie": f"ory_kratos_session={cookie}"})
+    if response.status_code != expected:
+        fail(f"operator fixture: GET {DEBUG_HEADERS_PATH} returned {response.status_code}, expected {expected}")
+    if expected == HTTP_OK and response.json() != {"x_user_id": identity_id, "x_email": email}:
+        fail("operator fixture: the application did not receive the mapped identity")
+    # A 401 must be the application's unmapped-identity refusal, not a lost session.
+    if expected == HTTP_UNAUTHORIZED and response.json() != {"detail": UNMAPPED_DETAIL}:
+        fail("operator fixture: the refusal was not the application's unmapped identity")
+    print(json.dumps({"status": expected}))
+
+
+MODES = {
+    "lifecycle": lifecycle,
+    "admitted": admitted,
+    "reports-probe": reports_probe,
+    "operator-fixture": operator_fixture,
+    "operator-probe": operator_probe,
+}
 
 
 def verify_adoption_identity(identity_id: str) -> None:

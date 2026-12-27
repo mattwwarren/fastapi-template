@@ -2646,7 +2646,7 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     stop = normalized_upgrade.index("stop oathkeeper fastapi-template")
     mapping = normalized_upgrade.index(ordered_commands[4])
     switch = normalized_upgrade.index(ordered_commands[5])
-    reopen = normalized_upgrade.index("reopen traffic")
+    reopen = normalized_upgrade.index("Reopen traffic")
     assert stop < mapping < switch < reopen
     assert normalized_upgrade.index("keep-out steps") < normalized_upgrade.index(
         "restore the previous application image"
@@ -2654,6 +2654,21 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     assert normalized_upgrade.index("mapping review") < normalized_upgrade.index(
         "restore the previous application image"
     )
+
+    rollback = normalized_upgrade.split("#### Rollback if the candidate fails", 1)[1].split("#### ", 1)[0]
+    restore = rollback.index("export FASTAPI_IMAGE=<preserved-old-image-tag>")
+    assert (
+        rollback.index(
+            f"{launcher} run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL "
+            "gateway-operator deactivate <subject-uuid>"
+        )
+        < restore
+    )
+    assert rollback.index("--entrypoint /app/.venv/bin/python gateway-operator - <kratos-identity-uuid>") < restore
+    assert "up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper" in rollback[restore:]
+    # A build or an exec here would overwrite the candidate tooling or need a running candidate.
+    assert "--build" not in rollback
+    assert "exec -T fastapi-template" not in rollback
 
 
 def _assert_ory_schema_contract(destination: Path) -> None:
@@ -3309,6 +3324,7 @@ def test_ory_preparation_accepts_only_a_disjoint_literal_upstream(
         _add_ory_upstream(cast(list[dict[str, object]], rules), service, excluded=excluded, bound=bound)
 
     _edit_ory_access_rules(destination, edit_rules)
+    existing_names = {path.name for path in config_dir.iterdir()}
     prepared = _run_ory_prepare(destination, env)
 
     if expected_diagnostic is None:
@@ -3322,7 +3338,6 @@ def test_ory_preparation_accepts_only_a_disjoint_literal_upstream(
         assert headers["X-User-ID"] == "{{ print .Subject }}"
         assert headers["X-Email"] == "{{ print .Extra.identity.traits.email }}"
     else:
-        existing_names = {path.name for path in config_dir.iterdir()}
         assert prepared.returncode != 0, prepared.stdout
         assert expected_diagnostic in prepared.stderr, prepared.stdout + prepared.stderr
         assert {path.name for path in config_dir.iterdir()} == existing_names

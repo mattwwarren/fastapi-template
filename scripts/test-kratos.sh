@@ -19,6 +19,7 @@ operator_missing_dsn_result=""
 operator_enroll_result=""
 operator_adopt_result=""
 operator_audit_result=""
+operator_map_result=""
 legacy_report_observation=""
 sanitized_report_observation=""
 
@@ -181,6 +182,8 @@ run_operator_job() {
     record="$(jq -R -s -c 'split("\n") | map(fromjson? | select(type == "object" and .status == "enrolled" and .service_id != null)) | last // empty' <<< "$output")"
   elif [[ "$1" == adopt ]]; then
     record="$(jq -R -s -c 'split("\n") | map(fromjson? | select(type == "object" and .status == "active" and .identity_id != null and .subject_id != null)) | last // empty' <<< "$output")"
+  elif [[ "$1" == map-user ]]; then
+    record="$(jq -R -s -c 'split("\n") | map(fromjson? | select(type == "object" and .status == "mapped" and .subject_id != null and .user_id != null)) | last // empty' <<< "$output")"
   else
     echo "Unsupported operator job assertion: $1" >&2
     return 1
@@ -209,26 +212,31 @@ config_dir = Path(os.environ["KRATOS_CONFIG_DIR"])
 credential_mode = sys.argv[1]
 rules = yaml.safe_load((config_dir / "access-rules.yaml").read_text(encoding="utf-8"))
 catch_all = next(rule for rule in rules if rule["id"] == "authenticated:api")
-reports = copy.deepcopy(catch_all)
-reports["id"] = "authenticated:reports"
-reports["upstream"] = {"url": "http://reports:9000"}
-reports["match"]["url"] = "http://<[^/]+>/reports<(/.*)?>"
-payload = reports["authorizer"]["config"]["payload"]
-if '"service_id": "api"' not in payload:
-    raise SystemExit("Protected rule payload no longer binds the api service")
-reports["authorizer"]["config"]["payload"] = payload.replace('"service_id": "api"', '"service_id": "reports"')
+reports = next((rule for rule in rules if rule["id"] == "authenticated:reports"), None)
+if reports is None:
+    reports = copy.deepcopy(catch_all)
+    reports["id"] = "authenticated:reports"
+    reports["upstream"] = {"url": "http://reports:9000"}
+    reports["match"]["url"] = "http://<[^/]+>/reports<(/.*)?>"
+    payload = reports["authorizer"]["config"]["payload"]
+    if '"service_id": "api"' not in payload:
+        raise SystemExit("Protected rule payload no longer binds the api service")
+    reports["authorizer"]["config"]["payload"] = payload.replace('"service_id": "api"', '"service_id": "reports"')
+    excluded = r"ws/socket\.io)"
+    if excluded not in catch_all["match"]["url"]:
+        raise SystemExit("Protected catch-all no longer excludes the socket path")
+    catch_all["match"]["url"] = catch_all["match"]["url"].replace(excluded, r"ws/socket\.io|reports)")
+    rules.append(reports)
+# Only the reports mutators differ between the modes, so a mode can be reapplied.
 if credential_mode == "sanitized":
-    header = copy.deepcopy(reports["mutators"][1])
+    header = copy.deepcopy(catch_all["mutators"][1])
     header["config"]["headers"]["Authorization"] = ""
     header["config"]["headers"]["Cookie"] = ""
     reports["mutators"] = [header]
-elif credential_mode != "legacy":
+elif credential_mode == "legacy":
+    reports["mutators"] = copy.deepcopy(catch_all["mutators"])
+else:
     raise SystemExit(f"Unsupported reports credential mode: {credential_mode}")
-excluded = r"ws/socket\.io)"
-if excluded not in catch_all["match"]["url"]:
-    raise SystemExit("Protected catch-all no longer excludes the socket path")
-catch_all["match"]["url"] = catch_all["match"]["url"].replace(excluded, r"ws/socket\.io|reports)")
-rules.append(reports)
 (config_dir / "access-rules.yaml").write_text(yaml.safe_dump(rules, sort_keys=False), encoding="utf-8")
 (config_dir / "access-rules.json").write_text(json.dumps(rules), encoding="utf-8")
 PY
@@ -254,7 +262,8 @@ run_helper() {
   elif [[ "$mode" == verify-adoption ]]; then
     "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_gateway_flows.py \
       verify-adoption "$expected"
-  elif [[ "$mode" == gateway-lifecycle || "$mode" == gateway-admitted || "$mode" == gateway-reports-probe ]]; then
+  elif [[ "$mode" == gateway-lifecycle || "$mode" == gateway-admitted || "$mode" == gateway-reports-probe ||
+    "$mode" == gateway-operator-fixture || "$mode" == gateway-operator-probe ]]; then
     helper_command+=(--interactive)
     if [[ -n "${ORY_EXPECTED_STATUS:-}" ]]; then
       helper_command+=(-e "ORY_EXPECTED_STATUS=$ORY_EXPECTED_STATUS")
@@ -474,6 +483,38 @@ SQL
   }
 }
 
+# A signed-in, verified identity that no registration hook or operator has mapped.
+create_operator_identity() {
+  local record identity_id
+  record="$(run_helper gateway-operator-fixture)" || return 1
+  identity_id="$(jq -er '.identity_id' <<< "$record")" || return 1
+  run_helper verify-adoption "$identity_id" >/dev/null || return 1
+  printf '%s\n' "$identity_id"
+}
+
+expect_operator_access() {
+  local expected="$1" checkpoint="$2"
+  if ! ORY_EXPECTED_STATUS="$expected" run_helper gateway-operator-probe >/dev/null; then
+    echo "Unexpected gateway access for the operator fixture: $checkpoint" >&2
+    return 1
+  fi
+}
+
+application_link_count() {
+  "${compose[@]}" exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d app \
+    -v "identity_id=$1" <<'SQL'
+SELECT count(*) FROM app_user WHERE kratos_identity_id = :'identity_id'::uuid;
+SQL
+}
+
+teardown_project() {
+  "${compose[@]}" down --volumes --remove-orphans
+  compose_started=false
+  docker image rm "$image_name" >/dev/null
+  rm -rf -- "$config_dir"
+  config_dir=""
+}
+
 app_user_count() {
   "${compose[@]}" exec -T postgres psql -X -qAt -U "$POSTGRES_USER" -d app \
     -c 'SELECT count(*) FROM app_user;'
@@ -562,7 +603,8 @@ assert_no_secret_artifacts() {
   helper_outputs="${shared_result:-}${shared_restart:-}${duplicate_result:-}"
   helper_outputs+="${registration_result:-}${gateway_result:-}${registration_restart_result:-}"
   helper_outputs+="${operator_missing_dsn_result:-}${operator_enroll_result:-}"
-  helper_outputs+="${operator_adopt_result:-}${operator_audit_result:-}${operator_fixture_result:-}"
+  helper_outputs+="${operator_adopt_result:-}${operator_audit_result:-}"
+  helper_outputs+="${operator_map_result:-}"
   helper_outputs+="${legacy_report_observation:-}${sanitized_report_observation:-}"
   helper_outputs+="${lifecycle_result:-}${outage_result:-}${persisted_result:-}"
   CHECK_ORY_OUTPUTS="$helper_outputs" python3 - "$PROJECT_ROOT" "$config_dir" <<'PY'
@@ -629,11 +671,7 @@ shared_restart="$(run_helper shared-restart "$shared_identities")"
 }
 # Scan now: the next project replaces every secret and this config directory goes away.
 assert_no_secret_artifacts
-"${compose[@]}" down --volumes --remove-orphans
-compose_started=false
-docker image rm "$image_name" >/dev/null
-rm -rf -- "$config_dir"
-config_dir=""
+teardown_project
 
 new_project registration
 write_registration_override
@@ -643,7 +681,7 @@ if ! run_candidate_compose build fastapi-template; then
   exit 1
 fi
 compose_started=true
-if ! run_candidate_compose up --detach postgres; then
+if ! run_candidate_compose up --detach --wait postgres; then
   echo "Could not start Postgres for the one-off migration rehearsal" >&2
   report_services
   exit 1
@@ -723,47 +761,75 @@ registration_database_after="$(database_snapshot "$registration_identities")"
   echo "Registration webhook mappings changed after restart" >&2
   exit 1
 }
+# Staged cut-over: enrollment and adoption must not admit an unmapped identity.
+# The unadopted identity stays denied; the adopted one is admitted only after
+# traffic stops, it is mapped and the application and gateway are recreated.
+unadopted_prefix="$(python3 -c 'import secrets; print(secrets.token_hex(5), end="")')"
+registration_prefix="$unadopted_prefix"
+create_operator_identity >/dev/null
 registration_prefix="$(python3 -c 'import secrets; print(secrets.token_hex(5), end="")')"
-operator_fixture_baseline_result="$(run_helper registration-duplicate)"
-operator_fixture_result="$(run_helper registration)"
-operator_identity_id="$(jq -er '.identities[] | select(.email | endswith("-named@example.com")) | .id' \
-  <<< "$operator_fixture_result")"
-operator_identity_database_before="$(identity_database_record "$operator_identity_id")"
-if [[ -z "$operator_identity_id" ]] || ! jq -e \
-  '.user_count == 1 and .owner_membership_count == 1 and .organization_count == 1' \
-  <<< "$operator_identity_database_before" >/dev/null; then
-  echo "Named operator fixture does not have its existing application mapping" >&2
-  exit 1
-fi
+operator_identity_id="$(create_operator_identity)"
+operator_email="operator-${registration_prefix}@example.com"
+operator_user_id="$("${compose[@]}" exec -T postgres psql -X -qAt -v ON_ERROR_STOP=1 \
+  -U "$POSTGRES_USER" -d app -v "email=$operator_email" <<'SQL'
+INSERT INTO app_user (id, email, name) VALUES (gen_random_uuid(), :'email', 'Operator Fixture') RETURNING id;
+SQL
+)"
+expect_operator_access 403 "before adoption"
 operator_serving_containers_before="$("${compose[@]}" ps -q fastapi-template oathkeeper | sort)"
-run_helper verify-adoption "$operator_identity_id" >/dev/null
 operator_adopt_result="$(run_operator_job adopt "$operator_identity_id")"
 jq -e --arg identity "$operator_identity_id" \
   '.status == "active" and .identity_id == $identity and (.subject_id | length) > 0' \
   <<< "$operator_adopt_result" >/dev/null || {
-  echo "The one-off operator job did not adopt the verified named identity" >&2
+  echo "The one-off operator job did not adopt the verified fixture identity" >&2
   exit 1
 }
-operator_identity_database_after="$(identity_database_record "$operator_identity_id")"
-if [[ "$operator_identity_database_after" != "$operator_identity_database_before" ]]; then
-  echo "Operator adoption changed the existing application identity mapping" >&2
-  exit 1
-fi
 operator_serving_containers_after="$("${compose[@]}" ps -q fastapi-template oathkeeper | sort)"
 if [[ "$operator_serving_containers_before" != "$operator_serving_containers_after" ]] || ! run_helper ready >/dev/null; then
   echo "The one-off adoption changed a serving container or readiness" >&2
   exit 1
 fi
 assert_operator_job_records "$operator_identity_id"
+operator_link_count="$(application_link_count "$operator_identity_id")"
+if [[ "$operator_link_count" != 0 ]]; then
+  echo "Enrollment or adoption created an application identity link" >&2
+  exit 1
+fi
+# The gateway policy now admits the identity; the application itself refuses it.
+expect_operator_access 401 "after adoption, before mapping"
+operator_retained_before="$("${compose[@]}" ps -q postgres kratos | sort)"
+"${compose[@]}" stop oathkeeper fastapi-template
+operator_running="$("${compose[@]}" ps --status running --services)"
+if grep -Eqx 'oathkeeper|fastapi-template' <<< "$operator_running"; then
+  echo "The application or gateway kept serving before the identity was mapped" >&2
+  exit 1
+fi
+operator_subject_id="$(jq -er '.subject_id' <<< "$operator_adopt_result")"
+operator_map_result="$(run_operator_job map-user "$operator_subject_id" --user-id "$operator_user_id")"
+jq -e --arg subject "$operator_subject_id" --arg user "$operator_user_id" \
+  '.subject_id == $subject and .user_id == $user' <<< "$operator_map_result" >/dev/null || {
+  echo "The one-off operator job did not map the explicit application user" >&2
+  exit 1
+}
+operator_link_count="$(application_link_count "$operator_identity_id")"
+if [[ "$operator_link_count" != 1 ]]; then
+  echo "The explicit application mapping was not persisted" >&2
+  exit 1
+fi
+run_candidate_compose up --detach --no-deps --force-recreate fastapi-template oathkeeper
+wait_until_ready >/dev/null
+if [[ "$("${compose[@]}" ps -q postgres kratos | sort)" != "$operator_retained_before" ]]; then
+  echo "The application and gateway switch recreated Postgres or Kratos" >&2
+  exit 1
+fi
+expect_operator_access 200 "after mapping and the switch"
+registration_prefix="$unadopted_prefix"
+expect_operator_access 403 "unadopted identity after the switch"
 assert_no_secret_artifacts
-"${compose[@]}" down --volumes --remove-orphans
-compose_started=false
-docker image rm "$image_name" >/dev/null
-rm -rf -- "$config_dir"
-config_dir=""
+teardown_project
 
-# Gateway policy: its own disposable project, with registration left disabled.
-new_project policy
+# What reports receives from a copied application rule, then from the documented one.
+new_project reports-probe
 write_policy_override
 add_second_upstream legacy
 compose_up
@@ -805,6 +871,15 @@ jq -e '
   echo "Sanitized reports probe observed a credential or missing verified identity header" >&2
   exit 1
 }
+assert_no_secret_artifacts
+teardown_project
+
+# Gateway policy: its own disposable project, with registration left disabled.
+new_project policy
+write_policy_override
+add_second_upstream sanitized
+compose_up
+provision_gateway_operator
 policy_contract_result="$(run_helper policy-contract)"
 printf 'Pinned gateway policy contract: %s\n' "$policy_contract_result"
 registration_prefix="$(python3 -c 'import secrets; print(secrets.token_hex(5), end="")')"

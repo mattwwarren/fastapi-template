@@ -232,7 +232,7 @@ with the other runtime inputs and recreate both services:
 ```
 
 In Kubernetes, update the application secret and the rendered Oathkeeper
-configuration secret (step 8 of the cut-over below), then restart both
+configuration secret (see "Kubernetes cut-over" below), then restart both
 workloads.
 
 To rotate an operator password, set it with ``\password`` in ``psql``, which
@@ -286,9 +286,11 @@ ECS log events on stderr. It reads its own environment:
   ``map-user``, ``retry``, ``reconcile`` and ``cancel --delete-orphan``. The
   CLI refuses these commands before changing anything when it is missing.
 - ``GATEWAY_AUDIT_REFERENCE_KEY``: a secret of at least 32 characters, for
-  ``cancel``. The audit row stores a keyed hash of the cancelled address, and
-  of a deleted orphan identity ID, under it. Keep it in the secret manager, the same for every operator and apart
-  from the database, or earlier audit rows cannot be matched to an address.
+  every ``cancel``, with or without ``--delete-orphan``. The audit row stores a
+  keyed hash of the cancelled address, and of a deleted orphan identity ID,
+  under it. Keep it in the secret manager, the same for every operator and
+  apart from the database, or earlier audit rows cannot be matched to an
+  address.
 
 The reference Compose stack publishes neither Postgres nor the admin API, so
 run operator commands as one-off jobs on its private network. The
@@ -308,8 +310,9 @@ export GATEWAY_OPERATOR_DATABASE_URL='postgresql+psycopg://gateway_op_<uuidhex>:
   run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL gateway-operator adopt <kratos-identity-uuid>
 ```
 
-Pass ``GATEWAY_AUDIT_REFERENCE_KEY`` to the same job only for
-``cancel --delete-orphan``. Check each command's exit status and returned
+Pass ``GATEWAY_AUDIT_REFERENCE_KEY`` to the same job, with
+``-e GATEWAY_AUDIT_REFERENCE_KEY``, only for ``cancel``; every ``cancel``
+requires it. Check each command's exit status and returned
 resource IDs before continuing. The personal database login is authenticated
 and audited by the service; the job does not inherit the app's database
 credentials.
@@ -352,11 +355,15 @@ For Kubernetes, stop traffic in the maintenance window and use the deployment's
 existing Secret or secret-manager mount. Set ``KRATOS_ADMIN_URL``,
 ``GATEWAY_POLICY_TOKEN`` and ``OATHKEEPER_AUDIENCE=api`` on the new application.
 Render Oathkeeper's ``config.yaml`` with the same policy token in place of
-``__GATEWAY_POLICY_TOKEN__``. Keep the placeholder in the ConfigMap; never put
-the rendered token in a ConfigMap or commit the rendered file. Apply the new
-application, Oathkeeper configuration and access rules together. Verify an
-adopted account is admitted, an unadopted account gets 403, and public
-``/_admin`` access is refused before reopening traffic.
+``__GATEWAY_POLICY_TOKEN__``, taking the token from your secret manager. Put
+the rendered file in a Kubernetes Secret, or a secret-manager mount, and point
+Oathkeeper's ``--config`` at that mount. Without this Oathkeeper reads the
+placeholder token and every protected request is refused. The
+``oathkeeper-config`` ConfigMap keeps only the placeholder: never write the
+token into it, and never commit the rendered file. Apply the new application,
+Oathkeeper configuration and access rules together. Verify an adopted account
+is admitted, an unadopted account gets 403, and public ``/_admin`` access is
+refused before reopening traffic.
 
 #### Compose cut-over
 
@@ -425,31 +432,41 @@ checks pass.
 
 #### Rollback if the candidate fails
 
-Keep traffic closed. The previous release has weaker authorization controls:
-it admits linked identities without the gateway policy. First complete a
-mapping review of every new application link against the old release's access
-rules, account exclusions, and keep-out steps before you restore the previous
-application image or gateway. Retain the candidate tooling until account
-deactivation and session revocation are verified. Then restore the preserved
-old image, config directory, rules and audience together with traffic closed.
-Keep the migrations applied and do not rerun or downgrade them.
+Keep ingress closed until the last step here is done. The previous release
+enforces none of the gateway policy: it never reads ``gateway_subject``,
+``gateway_deny`` or service roles. It admits every identity that can sign in
+and is linked to an application user, so revoked, restricted and recovering
+accounts get back in, as do identities you chose not to adopt. Removing
+organization memberships does not keep an account out, because a request that
+selects no organization needs none.
 
-The rollback review below lists identities refused by gateway policy. Use it
-with private Kratos checks for unverified, passwordless, or changed-address
-identities. Complete those keep-out steps before restoring the old release.
+So complete the mapping review and the keep-out steps **before** you restore
+the previous application image. None of them needs a running candidate
+application: run them as one-off jobs from the candidate checkout, with the
+candidate ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` still exported. Keep
+Postgres and Kratos running, and stop the candidate application and gateway:
 
-The previous release enforces none of the gateway policy: it never reads
-``gateway_subject``, ``gateway_deny`` or service roles. It admits every identity
-that can sign in and is linked to an application user, so revoked, restricted
-and recovering accounts get back in, as do identities you chose not to adopt.
-Removing organization memberships does not keep an account out, because a
-request that selects no organization needs none.
+```bash
+docker compose --project-name fastapi-ory stop oathkeeper fastapi-template
+```
 
-Do the keep-out steps below **before** you restore the previous application
-image. ``deactivate`` and the script after it run in the new application
-container, and the previous image has no ``gateway_operator`` command. Stop
-traffic at the gateway or ingress, leave the new application running, and list
-every subject the gateway policy refuses, one row for each refused service:
+First, the mapping review. List every application link the operator job
+created, and decide for each whether the previous release's access rules may
+admit that account:
+
+```sql
+SELECT a.created_at, s.id AS subject_id, s.kratos_identity_id,
+       s.invited_email, a.details->>'user_id' AS application_user_id
+  FROM activity_log a
+  JOIN gateway_subject s ON s.id = a.resource_id
+ WHERE a.resource_type = 'gateway_subject' AND a.details->>'operation' = 'map_user'
+ ORDER BY a.created_at;
+```
+
+Run the queries through
+``./scripts/prepare-kratos.sh --run --project-name fastapi-ory exec postgres psql -U "$POSTGRES_USER" -d app``.
+Next, list every subject the gateway policy refuses, one row for each refused
+service:
 
 ```sql
 WITH judged AS (
@@ -491,21 +508,27 @@ account refused only by ``restrict``, ``remove-role`` or a disabled service. A
 refusal covers one service, but the old release can only refuse the whole
 account. For each account that must stay out:
 
-1. If the subject is ``active`` or ``disabled``, run
-   ``deactivate <subject-uuid>``. After ``recover``, which leaves the Kratos
-   identity active, this makes it inactive and revokes its sessions. On an
-   already deactivated subject it has nothing left to queue and prints
-   ``already_converged``. If it reports
-   unresolved intents, ``reconcile`` or ``retry`` them as listed.
+1. If the subject is ``active`` or ``disabled``, deactivate it with the
+   operator job. After ``recover``, which leaves the Kratos identity active,
+   this makes it inactive and revokes its sessions. On an already deactivated
+   subject it has nothing left to queue and prints ``already_converged``. If it
+   reports unresolved intents, run ``reconcile`` or ``retry`` as listed, in the
+   same job.
+
+   ```bash
+   ./scripts/prepare-kratos.sh --run --project-name fastapi-ory run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL gateway-operator deactivate <subject-uuid>
+   ```
+
 2. ``deactivate`` refuses a ``pending`` subject, and an identity you did not
    adopt has no subject. If there is a Kratos identity ID, use the private admin
    API directly, as below. A subject without one needs no step.
 3. For every identity that must stay out, run the command below and check that
-   it prints ``inactive``. It is safe to repeat.
+   it prints ``inactive``, which it does only after the identity is inactive and
+   its sessions are deleted. It is safe to repeat.
 
 ```bash
-./scripts/prepare-kratos.sh --run --project-name fastapi-ory exec -T \
-  fastapi-template /app/.venv/bin/python - <kratos-identity-uuid> <<'PY'
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory run --rm -T --no-deps \
+  --entrypoint /app/.venv/bin/python gateway-operator - <kratos-identity-uuid> <<'PY'
 import os
 import sys
 
@@ -523,34 +546,42 @@ print(identity.json()["state"])
 PY
 ```
 
-In Kubernetes, run the same Python in the application container. These direct
-calls write no audit row, so record them yourself. When you switch to the new
-release again, a ``pending`` subject cannot be activated until its Kratos
-identity is set back to ``active``, and a deactivated account needs
-``reactivate``.
+In Kubernetes, run the operator command and this Python as one-off Jobs from the
+new image. These direct calls write no audit row, so record them yourself. When
+you switch to the new release again, a ``pending`` subject cannot be activated
+until its Kratos identity is set back to ``active``, and a deactivated account
+needs ``reactivate``. Retain the candidate image, config directory and checkout
+until account deactivation and session revocation are verified.
 
-Do not run the previous image's migration step. It does not contain the
-``157a00000001`` and ``157a00000002`` revisions, so ``alembic upgrade head``
+Then restore the preserved old image, config directory, rules and audience
+together. Do not run the previous image's migration step: it does not contain
+the ``157a00000001`` and ``157a00000002`` revisions, so ``alembic upgrade head``
 fails with ``Can't locate revision identified by '157a00000002'``, and an
-application that waits for that step does not start. Do not try to downgrade
-with the previous image either; it cannot resolve the newer revision. In
-Kubernetes, leave out the migration Job or init container.
+application that waits for that step does not start. Do not downgrade with the
+previous image either; it cannot resolve the newer revision. Leave the additive
+migrations applied. In Kubernetes, leave out the migration Job or init
+container.
 
-With Compose, keep Postgres and Kratos running and recreate only the
-application and gateway, without their dependencies. Run this from a checkout
-of the previous release, which has the old gateway settings. Both releases tag
-the application ``fastapi-kratos-api:local`` by default and the cut-over build
-overwrote that tag, so ``--build`` is required. With the stack's runtime inputs
-exported:
+With Compose, run this from a checkout of the previous release, which has the
+old gateway settings and audience, with the stack's runtime inputs exported.
+Point ``FASTAPI_IMAGE`` at the preserved old tag and ``KRATOS_CONFIG_DIR`` at
+the preserved old config directory; the candidate values are still set in the
+shell that ran the cut-over. Recreate only the application and gateway, without
+their dependencies and without building, so that neither release's image is
+overwritten:
 
 ```bash
-./scripts/prepare-kratos.sh
-docker compose --project-name fastapi-ory --file compose.kratos.yaml \
-  up --build --detach --no-deps fastapi-template oathkeeper
+export FASTAPI_IMAGE=<preserved-old-image-tag>
+export KRATOS_CONFIG_DIR=<preserved-old-config-directory>
+docker image inspect "$FASTAPI_IMAGE" >/dev/null &&
+  docker compose --project-name fastapi-ory --file compose.kratos.yaml \
+    up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper
 ```
 
-If you recorded the previous release's image tag or digest, you can instead set
-``FASTAPI_IMAGE`` to it and leave out ``--build``.
+Verify readiness, that a kept-out account is refused and that an account that
+should have access is admitted, then reopen traffic.
+
+#### Adopting an existing identity
 
 ``adopt`` enrolls exactly the identity you name and makes it active at once.
 It refuses an identity that is inactive, has no verified email address or no
@@ -684,6 +715,15 @@ Each upstream has its own service ID, written literally in its rule. To add
    only the reference upstream, so prepare a second upstream without them.
 4. Run ``enroll reports`` as a one-off operator job, with
    ``--required-role`` to restrict it.
+
+**Migrating existing upstream rules.** A rule copied from ``authenticated:api``
+with both of its mutators, as this guide used to describe, hands that upstream
+the application JWT and the caller's Kratos session cookie on every request.
+``./scripts/prepare-kratos.sh`` now refuses such a rule. Before the switch,
+make sure the upstream reads only the verified identity headers, then replace
+the mutators as in step 1. Both credentials can be replayed against the
+application, so if the upstream or anything it logs to could have kept them,
+revoke the affected Kratos sessions.
 
 The upstream must accept traffic only from the gateway and must have no route
 to private app, policy, Kratos admin, or database services. It needs no
