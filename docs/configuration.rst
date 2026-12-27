@@ -174,9 +174,10 @@ for local development.
    The Ory reference Compose app enables it because the application is private
    to the Compose network. Oathkeeper replaces client identity, role and
    service headers, denies ``/_admin`` and ``/metrics``, and requires a Kratos
-   session, a service policy decision and a signed bearer token on every path
-   that no public or deny rule names. ``X-Selected-Org`` is a caller-selected
-   selector; the application checks membership against the mapped user.
+   session, a service policy decision and a signed bearer token on the
+   protected route groups and the Socket.IO path that the rules list.
+   ``X-Selected-Org`` is a caller-selected selector; the application checks
+   membership against the mapped user.
 
    Unlisted paths are closed. A new router must be added to the
    ``authenticated:api`` match in ``k8s/oathkeeper-rules.yaml``; see
