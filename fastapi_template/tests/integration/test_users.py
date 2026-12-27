@@ -663,16 +663,40 @@ class TestUserValidation:
             assert target_user is None
         assert stored_member.kratos_identity_id == caller_identity_id
 
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            (False, False, False),
+            (False, False, True),
+            (False, True, False),
+            (False, True, True),
+            (True, False, False),
+            (True, False, True),
+            (True, True, False),
+            (True, True, True),
+        ],
+        ids=[
+            "without-org-omitted-link-free-address",
+            "without-org-omitted-link-existing-address",
+            "without-org-null-link-free-address",
+            "without-org-null-link-existing-address",
+            "with-org-omitted-link-free-address",
+            "with-org-omitted-link-existing-address",
+            "with-org-null-link-free-address",
+            "with-org-null-link-existing-address",
+        ],
+    )
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("include_null", [False, True], ids=["omitted", "explicit-null"])
-    async def test_create_user_kratos_identity_omitted_or_null(
+    async def test_gateway_cannot_create_user_with_omitted_or_null_kratos_link(
         self,
         app: FastAPI,
         tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
         session_maker: async_sessionmaker[AsyncSession],
-        include_null: bool,
+        caplog: pytest.LogCaptureFixture,
+        scenario: tuple[bool, bool, bool],
     ) -> None:
-        """Allow public creation when the reserved link is omitted or null."""
+        """Deny valid gateway creation before insert, activity logging, or welcome mail."""
+        selected_org, include_null, address_exists = scenario
         caller_identity_id = uuid4()
         organization, member = await tenant_factory(
             "Kratos Null Organization",
@@ -681,33 +705,108 @@ class TestUserValidation:
             kratos_identity_id=caller_identity_id,
         )
         assert organization.id is not None
+        assert member.id is not None
         app.state.settings = app.state.settings.model_copy(update={"trust_gateway_identity_headers": True})
-        headers = {
-            "X-User-ID": str(caller_identity_id),
-            "X-Email": str(member.email),
-            "X-Selected-Org": str(organization.id),
-        }
-        create_email = f"kratos-null-created-{include_null}@example.com"
-        payload: dict[str, str | None] = {
-            "name": "Kratos Null Request",
-            "email": create_email,
-        }
+        create_email = f"kratos-null-created-{selected_org}-{include_null}-{address_exists}@example.com"
+        if address_exists:
+            async with session_maker() as seed_session:
+                seed_session.add(User(name="Existing Address Owner", email=create_email))
+                await seed_session.commit()
+
+        headers = {"X-User-ID": str(caller_identity_id), "X-Email": str(member.email)}
+        if selected_org:
+            headers["X-Selected-Org"] = str(organization.id)
+        payload: dict[str, str | None] = {"name": "Kratos Null Request", "email": create_email}
         if include_null:
             payload["kratos_identity_id"] = None
+        caplog.set_level(logging.INFO, logger="fastapi_template.core.background_tasks")
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
             response = await http.post("/users", json=payload, headers=headers)
 
         async with session_maker() as verification_session:
-            stored_user = (
-                await verification_session.execute(select(User).where(col(User.email) == create_email))
-            ).scalar_one()
+            users_with_address = list(
+                (await verification_session.scalars(select(User).where(col(User.email) == create_email))).all()
+            )
+            stored_member = await verification_session.get(User, member.id)
+            user_write_activity = await verification_session.scalar(
+                select(col(ActivityLog.id)).where(
+                    col(ActivityLog.resource_type) == "user",
+                    col(ActivityLog.action).in_((ActivityAction.CREATE, ActivityAction.UPDATE)),
+                )
+            )
 
-        assert response.status_code == HTTPStatus.CREATED
-        assert response.json()["kratos_identity_id"] is None
-        assert stored_user.kratos_identity_id is None
+        assert response.status_code == HTTPStatus.FORBIDDEN
+        assert create_email not in response.text
+        assert bool(users_with_address) == address_exists
+        if address_exists:
+            assert users_with_address[0].name == "Existing Address Owner"
+        assert stored_member is not None
+        assert (stored_member.email, stored_member.name, stored_member.kratos_identity_id) == (
+            member.email,
+            member.name,
+            caller_identity_id,
+        )
+        assert user_write_activity is None
+        assert not any(record.message == "sending_welcome_email" for record in caplog.records)
         assert "kratos_identity_id" not in UserCreate.model_fields
         assert "kratos_identity_id" in UserRead.model_fields
+
+    @pytest.mark.parametrize("selected_org", [False, True], ids=["without-org", "with-org"])
+    @pytest.mark.parametrize("email_case", ["different", "mixed", "null", "same"])
+    @pytest.mark.asyncio
+    async def test_gateway_cannot_write_email_on_own_profile(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+        selected_org: bool,
+        email_case: str,
+    ) -> None:
+        """Reject every supplied gateway email before profile changes or activity logging."""
+        selected_organization, caller = await tenant_factory(
+            "Gateway Email Caller Organization",
+            "Gateway Email Caller",
+            "gateway-email-caller@example.com",
+            kratos_identity_id=uuid4(),
+        )
+        assert caller.id is not None
+        assert caller.kratos_identity_id is not None
+        assert selected_organization.id is not None
+        other_email = "gateway-email-owner@example.com"
+        headers = {"X-User-ID": str(caller.kratos_identity_id), "X-Email": str(caller.email)}
+        if selected_org:
+            headers["X-Selected-Org"] = str(selected_organization.id)
+        if email_case == "null":
+            supplied_email: str | None = None
+        elif email_case == "same":
+            supplied_email = str(caller.email)
+        else:
+            supplied_email = other_email
+        payload: dict[str, str | None] = {"email": supplied_email}
+        if email_case == "mixed":
+            payload["name"] = "Rejected Name Change"
+
+        app = _real_identity_app(session_maker)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            response = await http.patch(f"/users/{caller.id}", json=payload, headers=headers)
+
+        async with session_maker() as verification_session:
+            stored_caller = await verification_session.get(User, caller.id)
+            user_write_activity = await verification_session.scalar(
+                select(col(ActivityLog.id)).where(
+                    col(ActivityLog.resource_type) == "user",
+                    col(ActivityLog.action).in_((ActivityAction.CREATE, ActivityAction.UPDATE)),
+                )
+            )
+
+        assert response.status_code == HTTPStatus.FORBIDDEN
+        assert str(caller.email) not in response.text
+        assert other_email not in response.text
+        assert stored_caller is not None
+        assert stored_caller.email == caller.email
+        assert stored_caller.name == caller.name
+        assert stored_caller.kratos_identity_id == caller.kratos_identity_id
+        assert user_write_activity is None
 
     @pytest.mark.asyncio
     async def test_create_user_invalid_email(self, client: AsyncClient) -> None:
