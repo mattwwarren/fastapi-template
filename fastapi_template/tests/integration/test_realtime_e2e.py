@@ -12,6 +12,11 @@ Requires Docker Redis (started by tests/docker-compose.yml).
 from __future__ import annotations
 
 import asyncio
+
+# COPIER:PROFILE-ORY-BEGIN
+import logging
+
+# COPIER:PROFILE-ORY-END
 import socket as stdlib_socket
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping
 from contextlib import (
@@ -2067,11 +2072,17 @@ class TestGatewayRealtime:
         assert user_a.kratos_identity_id is not None
         watcher = realtime_server.get_revocation_watcher(sio)
         assert watcher is not None
+        caplog.set_level(logging.INFO, logger=realtime_server.__name__)
         healthy = await self._connect_gateway(
             port, gateway_disconnect_context.signer.sign(subject=user_a.kratos_identity_id), str(org_a.id)
         )
         healthy_sid = healthy.get_sid()
         healthy_task = watcher._tasks[healthy_sid]
+        # Positive control: the capture sees the event the refused socket must not emit.
+        assert any(
+            record.message == "socketio_connected" and record.__dict__.get("sid") == healthy_sid
+            for record in caplog.records
+        )
         disconnected_sids: list[str] = []
 
         if disconnect_point == "room_entry":
@@ -2115,8 +2126,7 @@ class TestGatewayRealtime:
         assert target_sid != healthy_sid
         assert set(watcher._tasks) == {healthy_sid}
         assert set(watcher._deadlines) == {healthy_sid}
-        tenant_members = [sid for sid, _eio_sid in sio.manager.get_participants("/", f"org:{org_a.id}")]
-        assert target_sid not in tenant_members
+        assert target_sid not in [sid for sid, _eio_sid in sio.manager.get_participants("/", f"org:{org_a.id}")]
         assert not any(record.message == "socketio_connected" for record in caplog.records)
 
         await healthy.disconnect()
