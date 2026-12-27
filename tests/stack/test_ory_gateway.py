@@ -23,6 +23,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from ory_evidence import (
@@ -34,7 +35,7 @@ from ory_evidence import (
     transition,
     write_scenario,
 )
-from ory_stack import EDGE_HOST, TEMPLATE_ROOT, Stack, clean_environment, executable
+from ory_stack import APP_SERVICE, EDGE_HOST, REPLICA_SERVICE, TEMPLATE_ROOT, Stack, clean_environment, executable
 
 STACK_ROOT = Path(__file__).resolve().parent
 SHORT_SESSION_SECONDS = 20
@@ -165,6 +166,52 @@ def test_an_intervening_operator_transition_voids_the_observed_denial(stack: Sta
 
     with pytest.raises(RuntimeError, match="committed denial changed"):
         active_denial(stack, str(commit["revision"]))
+
+
+def test_socket_admission_refusals_through_the_proxy(stack: Stack) -> None:
+    """Both transports refuse a bad selector, and a wrong-audience verifier has no fallback."""
+    name = f"Sockets {secrets.token_hex(4)}"
+    user = {"email": f"socket-{secrets.token_hex(6)}@example.com", "password": secrets.token_urlsafe(24)}
+    created = stack.control("user", user | {"organizations": {name: "member"}})
+    organization = cast(dict[str, str], created["organizations"])[name]
+    valid = {"org_id": organization}
+    refused = {"missing": None, "malformed": {"org_id": "not-a-uuid"}, "foreign": {"org_id": str(uuid.uuid4())}}
+    since = time.monotonic()
+
+    def connect(attempts: dict[str, object], *transports: str) -> dict[str, object]:
+        return stack.control("socket_connect", user | {"attempts": attempts, "transports": list(transports)})
+
+    def seen() -> list[dict[str, Any]]:
+        return observations(stack, since, (APP_SERVICE,))
+
+    def rooms() -> int:
+        return len([r for r in seen() if r["kind"] == "enter" and r["room"].startswith("org:")])
+
+    # Polling needs every request on one replica, and the second shares the service name.
+    stack.compose("stop", REPLICA_SERVICE, label="replica-stop")
+    try:
+        transports = ("websocket", "polling")
+        assert connect({"before": valid, **refused, "after": valid}, *transports) == {
+            f"{transport}_{case}": "admitted" if case in {"before", "after"} else "denied"
+            for transport in transports
+            for case in ("before", *refused, "after")
+        }
+        assert rooms() == 2 * len(transports)
+
+        stack.recreate_application(audience="not-the-gateway-audience")
+        try:
+            since = time.monotonic()
+            payload = valid | {"token": secrets.token_urlsafe(32)}
+            assert connect({"wrong-audience": payload}, "websocket") == {"websocket_wrong-audience": "denied"}
+            # The proxy's own JWT arrived and is sound; only this application's verifier refused it.
+            assert [r["outcome"] for r in seen() if r["kind"] == "signing"] == ["verified"]
+            assert rooms() == 0
+        finally:
+            stack.recreate_application(audience="api")
+        assert connect({"restored": valid}, "websocket") == {"websocket_restored": "admitted"}
+    finally:
+        stack.compose("start", REPLICA_SERVICE, label="replica-start")
+        stack.wait_ready()
 
 
 def test_transport_checks_in_a_real_browser(web: tuple[Path, dict[str, str]]) -> None:

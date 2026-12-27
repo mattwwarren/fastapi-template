@@ -77,10 +77,12 @@ def write_scenario(stack: Stack, scenario: dict[str, Any]) -> None:
     path.write_text(json.dumps(scenario), encoding="utf-8")
 
 
-def observations(stack: Stack, since: float = 0.0) -> list[dict[str, Any]]:
+def observations(
+    stack: Stack, since: float = 0.0, services: tuple[str, ...] = (APP_SERVICE, REPLICA_SERVICE)
+) -> list[dict[str, Any]]:
     """Both replicas' records on their shared monotonic timeline, from ``since`` on."""
     records: list[dict[str, Any]] = []
-    for service in (APP_SERVICE, REPLICA_SERVICE):
+    for service in services:
         output = stack.compose(
             "exec", "-T", service, "sh", "-c", f"cat {OBSERVATION_FILE} 2>/dev/null || true", label="observations"
         )

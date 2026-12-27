@@ -206,7 +206,12 @@ class Stack:
             "command": observed,
             "volumes": [mount],
             "tmpfs": [f"{OBSERVATION_DIRECTORY}:mode=1777"],
-            "environment": {"REDIS_URL": "redis://gate-redis:6379/0", "GATE_REPLICA": "replica-a"},
+            "environment": {
+                "REDIS_URL": "redis://gate-redis:6379/0",
+                "GATE_REPLICA": "replica-a",
+                # A gate replaces it to run the application with a verifier that must refuse the gateway.
+                "OATHKEEPER_AUDIENCE": "${ORY_GATE_AUDIENCE:-api}",
+            },
         }
         revision = run(["git", "rev-parse", "HEAD"], cwd=TEMPLATE_ROOT, label="revision").strip()
         application["build"] = {"labels": {"gate.revision": revision}}
@@ -353,6 +358,12 @@ GRANT gateway_policy_operators TO {login};
         self.env["ORY_SESSION_LIFESPAN"] = session_lifespan
         self.save()
         self.compose("up", "--detach", "--no-deps", "--force-recreate", "kratos", label="kratos-recreate")
+        self.wait_ready()
+
+    def recreate_application(self, *, audience: str) -> None:
+        self.env["ORY_GATE_AUDIENCE"] = audience
+        self.save()
+        self.compose("up", "--detach", "--no-deps", "--force-recreate", APP_SERVICE, label="app-recreate")
         self.wait_ready()
 
     def stop_kratos(self) -> None:

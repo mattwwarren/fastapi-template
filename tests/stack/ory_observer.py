@@ -473,6 +473,63 @@ def _command_rejected_sessions(request: dict[str, Any]) -> dict[str, object]:
     return statuses
 
 
+def _connect_outcome(packets: list[str]) -> str | None:
+    """Read the namespace verdict from Socket.IO packets, ignoring heartbeats."""
+    for packet in packets:
+        if packet.startswith("40"):
+            return "admitted"
+        if packet.startswith("44"):
+            return "denied"
+    return None
+
+
+def _websocket_connect(headers: dict[str, str], connect_packet: str) -> str:
+    client = import_module("websockets.sync.client")
+    context = import_module("ssl").create_default_context(cafile="/etc/ory-config/ory-edge-ca.pem")
+    url = f"wss://ory-gateway.test:{os.environ['ORY_EDGE_PORT']}/ws/socket.io/?EIO=4&transport=websocket"
+    with client.connect(url, ssl=context, additional_headers=headers) as connection:
+        connection.recv(timeout=10)
+        connection.send(connect_packet)
+        while (outcome := _connect_outcome([str(connection.recv(timeout=10))])) is None:
+            pass
+    return outcome
+
+
+def _polling_connect(headers: dict[str, str], connect_packet: str) -> str:
+    flows, _ = _flows()
+    path = "/ws/socket.io/"
+    params = {"EIO": "4", "transport": "polling"}
+    with flows.edge_client() as gateway:
+        opened = gateway.get(path, params=params, headers=headers)
+        opened.raise_for_status()
+        params["sid"] = json.loads(opened.text.removeprefix("0"))["sid"]
+        post = headers | {"Content-Type": "text/plain"}
+        gateway.post(path, params=params, headers=post, content=connect_packet).raise_for_status()
+        while (
+            outcome := _connect_outcome(gateway.get(path, params=params, headers=headers).text.split("\x1e"))
+        ) is None:
+            pass
+        # Close the Engine.IO session so no abandoned poller stays in a room.
+        gateway.post(path, params=params, headers=post, content="1")
+    return outcome
+
+
+def _command_socket_connect(request: dict[str, Any]) -> dict[str, object]:
+    """CONNECT through the proxy with each auth payload, over each requested transport."""
+    flows, _ = _flows()
+    with flows.api_client(flows.KRATOS_PUBLIC) as browser:
+        flows.login(browser, request["email"], request["password"])
+        cookie = f"ory_kratos_session={flows._session_cookie(browser)}"
+    headers = {"Origin": f"https://ory-gateway.test:{os.environ['ORY_EDGE_PORT']}", "Cookie": cookie}
+    connectors = {"websocket": _websocket_connect, "polling": _polling_connect}
+    outcomes: dict[str, object] = {}
+    for name, auth in request["attempts"].items():
+        packet = "40" if auth is None else f"40{json.dumps(auth)}"
+        for transport in request["transports"]:
+            outcomes[f"{transport}_{name}"] = connectors[transport](headers, packet)
+    return outcomes
+
+
 def _command_publish(request: dict[str, Any]) -> dict[str, object]:
     """Publish one event through Redis as an external worker does."""
     socketio = import_module("socketio")
@@ -501,6 +558,7 @@ COMMANDS: dict[str, Callable[[dict[str, Any]], dict[str, object]]] = {
     "receipts": _command_receipts,
     "reports_control": _command_reports_control,
     "publish": _command_publish,
+    "socket_connect": _command_socket_connect,
     "rejected_sessions": _command_rejected_sessions,
 }
 
