@@ -25,6 +25,8 @@ from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 if TYPE_CHECKING:
+    import httpx
+    import jwt
     import socketio
 
 # A tmpfs the gate's Compose override mounts for these records alone.
@@ -57,8 +59,8 @@ def record(kind: str, **fields: object) -> None:
 
 
 @functools.cache
-def _jwks_client() -> Any:  # noqa: ANN401
-    return import_module("jwt").PyJWKClient(GATEWAY_JWKS_URL)
+def _jwks_client() -> jwt.PyJWKClient:
+    return cast("jwt.PyJWKClient", import_module("jwt").PyJWKClient(GATEWAY_JWKS_URL))
 
 
 def _verify_bearer(authorization: str) -> tuple[dict[str, object], str | None]:
@@ -450,7 +452,7 @@ def _command_rejected_sessions(request: dict[str, Any]) -> dict[str, object]:
     flows, _ = _flows()
     origin = f"https://ory-gateway.test:{os.environ['ORY_EDGE_PORT']}"
 
-    def probe(gateway: Any, name: str, value: str) -> int:  # noqa: ANN401
+    def probe(gateway: httpx.Client, name: str, value: str) -> int:
         response = gateway.get("/api/users", headers={"Origin": origin, name: value})
         return int(response.status_code)
 

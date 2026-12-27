@@ -103,8 +103,14 @@ def _closed(at: float = 101.0, reason: str = SERVER_DISCONNECT) -> dict[str, Any
     return _record("disconnect", at, sid="sid-1", reason=reason)
 
 
-def _wait(tmp_path: Path, records: list[dict[str, Any]], scenario: dict[str, Any], **stub: Any) -> dict[str, Any]:  # noqa: ANN401
-    stack = _stack(StubStack(tmp_path, records, **stub), scenario)
+def _wait(
+    tmp_path: Path,
+    records: list[dict[str, Any]],
+    scenario: dict[str, Any],
+    *,
+    snapshots: list[dict[str, object]] | None = None,
+) -> dict[str, Any]:
+    stack = _stack(StubStack(tmp_path, records, snapshots=snapshots), scenario)
     return wait_disconnect(stack, {"revision": REVISION, "timeoutMilliseconds": 0})
 
 
