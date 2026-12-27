@@ -319,13 +319,19 @@ def start_emulator(workdir: Path) -> tuple[subprocess.Popen[bytes], str, str]:
     return process, f"emulator-{port}", name
 
 
-def wait_for_boot(process: subprocess.Popen[bytes], device: Device) -> None:
+def wait_for_boot(process: subprocess.Popen[bytes], device: Device, name: str) -> None:
+    """Wait for boot, then prove the serial is the emulator this run started before anyone changes it."""
     deadline = time.monotonic() + BOOT_SECONDS
     while time.monotonic() < deadline:
         if process.poll() is not None:
             msg = "The emulator exited before it booted"
             raise DeviceError(msg)
         if device.adb("shell", "getprop", "sys.boot_completed", check=False).strip() == "1":
+            # Another emulator may have taken the port, so the serial alone proves nothing.
+            reported = device.adb("emu", "avd", "name", check=False).splitlines()
+            if process.poll() is not None or reported[:1] != [name]:
+                msg = "The serial does not belong to the emulator this run started"
+                raise DeviceError(msg)
             return
         time.sleep(3)
     msg = "The emulator did not boot in time"
@@ -446,12 +452,18 @@ def run_gate(stack_directory: Path, mobile_source: Path) -> None:
     project = generate_mobile(stack.workdir, mobile_source)
     process, serial, name = start_emulator(stack.workdir)
     device = Device(serial)
+    owned = False
     try:
-        wait_for_boot(process, device)
+        wait_for_boot(process, device, name)
+        owned = True
         trust_and_route(device, stack)
         scenario(stack, project, device)
     finally:
-        device.adb("emu", "kill", check=False)
+        # Only a proven serial is told to shut down; otherwise stop just our own process.
+        if owned:
+            device.adb("emu", "kill", check=False)
+        else:
+            process.terminate()
         try:
             process.wait(timeout=90)
         except subprocess.TimeoutExpired:
