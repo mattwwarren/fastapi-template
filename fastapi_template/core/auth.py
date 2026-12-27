@@ -117,6 +117,10 @@ class RefusalReason(StrEnum):
     IDENTITY_MISMATCH = "identity_mismatch"
     NOT_MEMBER = "not_member"
     CONFLICTING_ORG = "conflicting_org"
+    INVALID_IDENTITY = "invalid_identity"
+    MISSING_ORG_SELECTOR = "missing_org_selector"
+    INVALID_ORG_SELECTOR = "invalid_org_selector"
+    TARGET_MISMATCH = "target_mismatch"
 
 
 class TokenValidationError(Exception):
@@ -1357,6 +1361,7 @@ def _parse_user_headers(
         HTTPException: 401 if headers missing, 400 if IDs have invalid format
     """
     if not x_user_id or not x_email:
+        _log_access_refusal(RefusalReason.INVALID_IDENTITY, auth_source=TRUSTED_HEADER_SOURCE)
         msg = "Missing required authentication headers (X-User-ID, X-Email)"
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -1366,21 +1371,22 @@ def _parse_user_headers(
     try:
         user_id = UUID(x_user_id)
     except ValueError as err:
-        msg = f"Invalid user ID format: {x_user_id}"
+        _log_access_refusal(RefusalReason.INVALID_IDENTITY, auth_source=TRUSTED_HEADER_SOURCE)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=msg,
+            detail="Invalid user ID format",
         ) from err
 
     organization_id: UUID | None = None
-    if x_selected_org:
+    if x_selected_org is not None:
         try:
+            # An empty selector is malformed, not absent.
             organization_id = UUID(x_selected_org)
         except ValueError as err:
-            msg = f"Invalid organization ID format: {x_selected_org}"
+            _log_access_refusal(RefusalReason.INVALID_ORG_SELECTOR, auth_source=TRUSTED_HEADER_SOURCE)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=msg,
+                detail="Invalid organization selector",
             ) from err
 
     return user_id, x_email, organization_id
@@ -1399,14 +1405,29 @@ def require_gateway_identity_headers(request: Request) -> Settings:
 
 def _parse_trusted_user_headers(
     request: Request,
-    x_user_id: Annotated[str | None, Header()] = None,
-    x_email: Annotated[str | None, Header()] = None,
-    x_selected_org: Annotated[str | None, Header()] = None,
 ) -> tuple[UUID, str, UUID | None]:
-    """Check the app-local trust switch before parsing any supplied identity value."""
-    if x_user_id is not None or x_email is not None or x_selected_org is not None:
+    """Reject ambiguous trusted values before parsing a gateway identity."""
+    values = {
+        "x-user-id": request.headers.getlist("x-user-id"),
+        "x-email": request.headers.getlist("x-email"),
+        "x-selected-org": request.headers.getlist("x-selected-org"),
+    }
+    has_values = any(items for items in values.values())
+    if has_values:
         require_gateway_identity_headers(request)
-    return _parse_user_headers(x_user_id, x_email, x_selected_org)
+    for name, items in values.items():
+        if len(items) > 1:
+            reason = RefusalReason.INVALID_ORG_SELECTOR if name == "x-selected-org" else RefusalReason.INVALID_IDENTITY
+            _log_access_refusal(reason, auth_source=TRUSTED_HEADER_SOURCE)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Duplicate trusted identity header",
+            )
+    return _parse_user_headers(
+        values["x-user-id"][0] if values["x-user-id"] else None,
+        values["x-email"][0] if values["x-email"] else None,
+        values["x-selected-org"][0] if values["x-selected-org"] else None,
+    )
 
 
 async def get_user_from_headers(
@@ -1527,9 +1548,6 @@ async def get_user_from_headers(
 async def get_user_from_headers_optional(
     request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
-    x_user_id: Annotated[str | None, Header()] = None,
-    x_email: Annotated[str | None, Header()] = None,
-    x_selected_org: Annotated[str | None, Header()] = None,
 ) -> CurrentUser | None:
     """Resolve Oathkeeper identity when any identity header is supplied.
 
@@ -1537,11 +1555,10 @@ async def get_user_from_headers_optional(
     parsed by the required header parser and resolved by the same membership
     path, so incomplete or malformed credentials keep their existing errors.
     """
-    if x_user_id is None and x_email is None and x_selected_org is None:
+    if not any(request.headers.getlist(name) for name in ("x-user-id", "x-email", "x-selected-org")):
         return None
 
-    require_gateway_identity_headers(request)
-    parsed_headers = _parse_user_headers(x_user_id, x_email, x_selected_org)
+    parsed_headers = _parse_trusted_user_headers(request)
     return await get_user_from_headers(request, parsed_headers, session)
 
 

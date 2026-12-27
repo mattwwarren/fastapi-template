@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi_pagination import Page, create_page
 from fastapi_pagination.ext.sqlalchemy import apaginate
 from sqlalchemy import select, text
@@ -56,38 +56,50 @@ async def create_org(
     session.add(membership)
     await session.flush()
 
-    # Return actual users (including the auto-created OWNER membership)
-    users = await list_users_for_organization(session, organization.id)
     response = OrganizationRead.model_validate(organization)
-    response.users = [UserInfo.model_validate(user) for user in users]
+    if not tenant.gateway_mode:
+        # Keep existing non-gateway response behavior. Gateway creation returns
+        # only metadata until the caller explicitly selects the new organization.
+        users = await list_users_for_organization(session, organization.id)
+        response.users = [UserInfo.model_validate(user) for user in users]
     return response
 
 
-@router.get("", response_model=Page[OrganizationRead])
+@router.get(
+    "",
+    response_model=Page[OrganizationRead],
+    dependencies=[Depends(tenant_core.set_repeatable_read)],
+)
 async def list_orgs(
     session: SessionDep,
     params: ParamsDep,
-    tenant: tenant_core.TenantDep,
+    viewer: tenant_core.DiscoveryDep,
 ) -> Page[OrganizationRead]:
-    await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+    """List the caller's organizations.
+
+    A gateway response names members only for the validated selected
+    organization, so discovery before selection discloses no other person.
+    """
     # COPIER:PUBLIC-BEGIN
-    is_shared_tenant = isinstance(tenant, tenant_core.SharedTenantContext)
-    if is_shared_tenant:
-        await tenant_core.revalidate_shared_tenant(session, tenant)
+    shared_tenant = viewer.tenant if isinstance(viewer.tenant, tenant_core.SharedTenantContext) else None
+    if shared_tenant is not None:
+        await tenant_core.revalidate_shared_tenant(session, shared_tenant)
     # COPIER:PUBLIC-END
     statement = (
         select(Organization)
-        .where(col(Organization.id).in_(user_org_ids_stmt(tenant.user_id)))
+        .where(col(Organization.id).in_(user_org_ids_stmt(viewer.user_id)))
         .order_by(col(Organization.created_at))
     )
     # COPIER:PUBLIC-BEGIN
-    if is_shared_tenant:
-        statement = statement.where(col(Organization.id) == tenant.organization_id)
+    if shared_tenant is not None:
+        statement = statement.where(col(Organization.id) == shared_tenant.organization_id)
     # COPIER:PUBLIC-END
     page = await apaginate(session, statement, params)
     organizations = page.items
-    organization_ids = [org.id for org in organizations]
-    users_by_org = await list_users_for_organizations(session, organization_ids)
+    expanded_ids = [org.id for org in organizations]
+    if viewer.gateway_mode:
+        expanded_ids = [org_id for org_id in expanded_ids if org_id == viewer.organization_id]
+    users_by_org = await list_users_for_organizations(session, expanded_ids) if expanded_ids else {}
     items: list[OrganizationRead] = []
     for organization in organizations:
         response = OrganizationRead.model_validate(organization)
@@ -103,6 +115,7 @@ async def get_org(
     session: SessionDep,
     tenant: tenant_core.TenantDep,
 ) -> OrganizationRead:
+    tenant_core.require_tenant_target(tenant, organization_id)
     # COPIER:PUBLIC-BEGIN
     is_shared_tenant = isinstance(tenant, tenant_core.SharedTenantContext)
     if is_shared_tenant:
@@ -139,6 +152,7 @@ async def update_org(
 
     Requires ADMIN role or higher (OWNER).
     """
+    tenant_core.require_tenant_target(tenant, organization_id)
     organization = await get_organization(session, organization_id, user_id=tenant.user_id)
     if not organization:
         raise HTTPException(
@@ -167,6 +181,7 @@ async def delete_org(
     - All documents and resources
     - Cannot be undone
     """
+    tenant_core.require_tenant_target(tenant, organization_id)
     organization = await get_organization(session, organization_id, user_id=tenant.user_id)
     if not organization:
         raise HTTPException(
