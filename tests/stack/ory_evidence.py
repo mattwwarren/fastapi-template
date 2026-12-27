@@ -479,7 +479,7 @@ def build_ui(stack: Stack, react_source: Path) -> Path:
         },
         "installed": {
             "frontendSourceRevision": revision,
-            "sdkVersion": installed_sdk["version"],
+            "sdkVersion": str(installed_sdk["version"]).removeprefix("v"),
             "lockIntegrity": _lock_integrity(project / "package-lock.json"),
         },
     }
