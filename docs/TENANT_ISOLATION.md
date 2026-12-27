@@ -144,6 +144,31 @@ and `issuer` as separate fields. Missing mappings return 401; missing
 membership returns 403. Never infer an identity link from an email match or
 from a subject that happens to equal a UUID.
 
+### Tenant routes behind the gateway
+
+With `TRUST_GATEWAY_IDENTITY_HEADERS=true`, every tenant route authorizes the
+caller itself, whether or not `AuthMiddleware` and `TenantIsolationMiddleware`
+are registered:
+
+- A tenant route requires `X-Selected-Org` (400 without it) and membership of
+  that organization (403 otherwise). When middleware already set a tenant, the
+  header must name the same organization.
+- A route that names an organization answers 404 unless it is the selected one,
+  so a role held in one organization never applies to another.
+- `GET /organizations` may run before a selection. It returns the caller's
+  organizations with empty `users` lists, and expands members only for the
+  selected organization.
+- `GET /memberships` limits rows and totals to the selected organization.
+- Only an owner of the selected organization may create an `OWNER` membership
+  in it. This rule applies with or without gateway trust.
+
+Refusals are logged with a reason code. The log never carries a token or cookie.
+
+A browser sends the Kratos session cookie and a native client sends its opaque
+session token as a bearer. Oathkeeper checks either one with Kratos, applies the
+private service policy and forwards its own signed JWT. The application never
+receives the session token.
+
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 ### 3. TenantDep (Dependency)
 

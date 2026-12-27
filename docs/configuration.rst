@@ -30,6 +30,11 @@ For existing Ory projects, changing ``CORS_ALLOWED_ORIGINS`` updates FastAPI
 and the Socket.IO fallback, not the Kratos browser allowlist. Update Kratos
 origins and return URLs in ``k8s/kratos-config.yaml`` separately.
 
+The local gateway edge listens on ``ORY_EDGE_PORT`` (default 8443) for the
+frontend and API and on ``KRATOS_PORT`` (default 8444) for Kratos. It serves the
+frontend build in ``ORY_UI_ROOT``. When you change ``ORY_EDGE_PORT``, set
+``CORS_ALLOWED_ORIGINS`` to the matching origin.
+
 .. COPIER:PROFILE-ORY-END
 
 Uvicorn Proxy Trust

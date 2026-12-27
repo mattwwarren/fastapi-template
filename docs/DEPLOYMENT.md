@@ -179,6 +179,35 @@ Restore verification checklist:
 - [ ] Public registration remains disabled and courier traffic targets the intended environment.
 - [ ] Verification evidence is redacted; it contains no credentials, tokens, cookies, private keys, or identity data.
 
+### Gateway edge
+
+The reference Compose stack publishes two loopback TLS listeners on
+``ory-gateway.test`` and nothing else:
+
+- ``ORY_EDGE_PORT`` serves the built frontend from ``ORY_UI_ROOT`` (unknown
+  paths return ``index.html``), sends ``/api`` to Oathkeeper with that prefix
+  removed once, and sends ``/ws/socket.io/`` unchanged, including upgrades.
+- ``KRATOS_PORT`` serves the Kratos public flows.
+
+The edge refuses a wrong ``Host`` or SNI, untrusted origins, mixed or duplicate
+session inputs, a caller-supplied ``X-Session-Token`` and token query
+parameters. It removes caller-supplied identity and forwarding headers.
+``prepare-kratos.sh`` writes a throwaway certificate authority to
+``ory-edge-ca.pem`` in ``KRATOS_CONFIG_DIR``. Trust it in test clients only.
+Production needs its own certificate and private ingress with the same route
+and header rules.
+
+The generated ``.env`` sets ``CORS_ALLOWED_ORIGINS`` for port 8443. When you
+change ``ORY_EDGE_PORT``, set ``CORS_ALLOWED_ORIGINS`` to the matching origin,
+or the application refuses every browser socket.
+
+Oathkeeper forwards ``/ws/socket.io/`` without its trailing slash. The
+application restores it; another Socket.IO upstream behind the same rules must
+do the same.
+
+To roll back, set ``TRUST_GATEWAY_IDENTITY_HEADERS=false`` before you restore
+the previous ingress.
+
 ### Private gateway policy and operator access
 
 Apply the application migrations before enabling Oathkeeper policy calls. The
@@ -769,12 +798,12 @@ Each upstream has its own service ID, written literally in its rule. To add
    ``http://<[^/]+>/reports<(/.*)?>`` and ``"service_id": "reports"`` in the
    payload. Never build the service ID from anything the client sends. Replace
    the ``id_token`` and header mutators with one ``header`` mutator. Its
-   ``headers`` map holds exactly eight entries. Keep the exact session-derived
+   ``headers`` map holds exactly nine entries. Keep the exact session-derived
    ``X-User-ID``, ``X-Email``, ``X-Name-First`` and ``X-Name-Last`` templates,
-   and set ``X-User-Role``, ``X-Service-ID``, ``Authorization`` and ``Cookie``
-   to empty strings. Cookie authentication and remote authorization happen
-   before the mutator, so the upstream receives verified identity headers
-   without the app JWT or Kratos session cookie.
+   and set ``X-User-Role``, ``X-Service-ID``, ``Authorization``, ``Cookie`` and
+   ``X-Session-Token`` to empty strings. Authentication and remote authorization
+   happen before the mutator, so the upstream receives verified identity headers
+   without the app JWT, the Kratos session cookie or a native session token.
 2. Add ``reports`` to the excluded paths of the ``authenticated:api`` match, so
    that it ends ``ws/socket\.io|reports)(?:/|$))).*>``.
 3. Run ``./scripts/prepare-kratos.sh``. It accepts the new rule only if the

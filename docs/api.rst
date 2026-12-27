@@ -144,6 +144,14 @@ organization list includes every organization the user belongs to. The
 membership list includes memberships in those organizations, including other
 members of the same organization. Pagination totals count only visible rows.
 
+With gateway identity trust enabled, ``GET /organizations`` also works before an
+organization is selected. Each ``users`` list is empty except for the selected
+organization. ``GET /memberships`` requires ``X-Selected-Org`` and counts only
+that organization.
+
+``POST /memberships`` with role ``OWNER`` returns 403 unless the caller owns the
+selected organization and the membership is for it.
+
 Each request reads its page and, for organizations, expanded users from one
 PostgreSQL ``REPEATABLE READ`` snapshot. A membership change committed before
 the first snapshot-taking query is reflected in that request. A revocation
