@@ -17,16 +17,20 @@ engine and session maker to that app's state.
 Public user creation and identity links
 ---------------------------------------
 
-``POST /users`` creates an unlinked user. Omit ``kratos_identity_id`` or send
-it as ``null``; both return a user with a null link. The field is available in
-user responses as read-only data. Sending any non-null value returns HTTP 422
-with ``VALIDATION_ERROR`` before a user is created. The caller of
-``POST /users`` must already have a linked identity.
+``POST /users`` and ``PATCH /users/{user_id}`` authenticate with gateway
+identity headers. With gateway identity trust disabled, both reject those
+headers with HTTP 401. With it enabled, a mapped caller receives HTTP 403 for
+valid creation when ``kratos_identity_id`` is omitted or null, and a non-null
+value returns HTTP 422 with ``VALIDATION_ERROR``. The routes as shipped
+therefore create no users. Creation succeeds only if the application replaces
+the header authentication with its own and leaves gateway identity trust
+disabled. On self-update, supplying ``email`` (even null or unchanged) returns
+HTTP 403 and rejects the whole update. Omitting ``email`` permits a name-only
+update. User responses expose the identity link as read-only data.
 
-No HTTP route changes an identity link. An operator with database access links
-a user after verifying that the identity belongs to that person. Every
-credentialed request from an identity with no link is rejected with 401, with
-or without a selected organization. Which link is needed depends on how the
+The user API has no route for changing an identity link. Every credentialed
+request from an identity with no link is rejected with HTTP 401, with or
+without a selected organization. Which link is needed depends on how the
 identity is verified.
 
 Kratos identities (the ``X-User-ID`` header and gateway tokens) use
@@ -54,8 +58,9 @@ Direct provider tokens do not use that column. Insert one
 slash, and ``<verified-subject>`` is the token's ``sub`` claim unchanged. The
 pair is unique, so a subject that is already linked cannot be linked again.
 
-Neither statement creates a user. Because ``POST /users`` requires a linked
-caller, create the first user in the database, then link it:
+Neither statement creates a user. Bootstrap the first application user in the
+database because gateway callers cannot use ``POST /users``, then link the
+verified identity with the appropriate method above:
 
 .. code-block:: sql
 
@@ -92,7 +97,11 @@ Kratos registration webhook
 The Ory Kratos registration workflow provisions linked users through
 ``POST /_admin/webhooks/kratos/registration``. Deployment edge rules must
 restrict access to this internal callback; the FastAPI route does not authorize
-the webhook itself.
+the webhook itself. After verifying and activating an invited subject, run
+``uv run python -m fastapi_template.gateway_operator map-user <subject-uuid>``.
+Without ``--user-id``, this creates a linked user from the verified email.
+Occupied addresses require ownership verification before linking an existing
+user with ``--user-id``.
 
 Private service admission
 -------------------------

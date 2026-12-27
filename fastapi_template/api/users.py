@@ -3,7 +3,7 @@
 from typing import cast
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi_pagination import Page, create_page
 from fastapi_pagination.ext.sqlalchemy import apaginate
 from sqlalchemy import text
@@ -42,19 +42,19 @@ async def create_user_endpoint(
     session: SessionDep,
     current_user: CurrentUserFromHeaders,  # noqa: ARG001
     background_tasks: BackgroundTasks,
+    request: Request,
 ) -> UserRead:
-    """Create a new user and send welcome email asynchronously.
+    """Gateway-authenticated callers cannot create users. A valid gateway request returns HTTP 403, including when \
+kratos_identity_id is omitted or null. Supplying a non-null kratos_identity_id returns HTTP 422. On successful \
+creation, the user and activity record are committed together, and a welcome email is sent asynchronously after \
+the response. Email delivery failures are logged and do not affect creation. User creation adds no organization \
+memberships. Use POST /memberships to add them."""
+    if request.app.state.settings.trust_gateway_identity_headers:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Gateway-authenticated callers cannot create users",
+        )
 
-    This endpoint demonstrates the background task pattern:
-    1. Create the user and stage activity in the request transaction.
-    2. Commit the request transaction in the activity decorator.
-    3. Send welcome email after the successful response.
-
-    The API response is returned immediately without waiting for email delivery.
-    Email failures are logged but do not affect user creation.
-
-    User creation does not add organization memberships; use POST /memberships.
-    """
     try:
         user = await create_user(session, payload)
     except IntegrityError as e:
@@ -151,12 +151,23 @@ async def update_user_endpoint(
     payload: UserUpdate,
     session: SessionDep,
     current_user: CurrentUserFromHeaders,
+    request: Request,
 ) -> UserRead:
+    """Update your own profile. Gateway-authenticated callers can update their name by omitting email. Explicitly \
+supplying email in an otherwise valid gateway request returns HTTP 403, even when the value is null or unchanged. \
+The entire update is rejected, including any name change."""
     # Check ownership - users can only modify their own profile
     if current_user.id != user_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cannot modify other users",
+        )
+
+    gateway_email_supplied = "email" in payload.model_dump(exclude_unset=True)
+    if request.app.state.settings.trust_gateway_identity_headers and gateway_email_supplied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Gateway-authenticated callers cannot update email",
         )
 
     user = await get_user(session, user_id)
