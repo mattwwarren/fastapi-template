@@ -269,6 +269,7 @@ async def _complete_pre_request_recovery_retry(
     assert [event["operator_id"] for event in failures] == [operator_a, operator_b]
     assert [event["initiated_by"] for event in failures] == [operator_a, operator_a]
     assert [event["attempt_number"] for event in failures] == [1, 2]
+    assert [event["outcome"] for event in failures] == [GatewayOutcome.RECOVERY_CODE_NOT_REQUESTED] * 2
     unresolved = [
         record
         for record in caplog.records
