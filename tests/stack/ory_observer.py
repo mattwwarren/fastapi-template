@@ -445,6 +445,34 @@ def _command_reports_control(request: dict[str, Any]) -> dict[str, object]:
     return {"receipts_added": gateway._receipts() - before}
 
 
+def _command_rejected_sessions(request: dict[str, Any]) -> dict[str, object]:
+    """Probe the edge with one user's live sessions, then expired and unknown credentials."""
+    flows, _ = _flows()
+    origin = f"https://ory-gateway.test:{os.environ['ORY_EDGE_PORT']}"
+
+    def probe(gateway: Any, name: str, value: str) -> int:  # noqa: ANN401
+        response = gateway.get("/api/users", headers={"Origin": origin, name: value})
+        return int(response.status_code)
+
+    with flows.api_client(flows.KRATOS_PUBLIC) as browser, flows.api_client(flows.KRATOS_PUBLIC) as native:
+        flows.login(browser, request["email"], request["password"])
+        cookie = f"ory_kratos_session={flows._session_cookie(browser)}"
+        bearer = f"Bearer {flows.native_login(native, request['email'], request['password'])[0]}"
+    with flows.edge_client() as gateway:
+        statuses: dict[str, object] = {
+            "live_cookie": probe(gateway, "Cookie", cookie),
+            "live_bearer": probe(gateway, "Authorization", bearer),
+        }
+        time.sleep(request["expiry_seconds"])
+        statuses |= {
+            "expired_cookie": probe(gateway, "Cookie", cookie),
+            "expired_bearer": probe(gateway, "Authorization", bearer),
+            "unknown_cookie": probe(gateway, "Cookie", f"ory_kratos_session={secrets.token_urlsafe(32)}"),
+            "unknown_bearer": probe(gateway, "Authorization", f"Bearer {secrets.token_urlsafe(32)}"),
+        }
+    return statuses
+
+
 def _command_publish(request: dict[str, Any]) -> dict[str, object]:
     """Publish one event through Redis as an external worker does."""
     socketio = import_module("socketio")
@@ -473,6 +501,7 @@ COMMANDS: dict[str, Callable[[dict[str, Any]], dict[str, object]]] = {
     "receipts": _command_receipts,
     "reports_control": _command_reports_control,
     "publish": _command_publish,
+    "rejected_sessions": _command_rejected_sessions,
 }
 
 

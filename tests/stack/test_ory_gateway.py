@@ -16,6 +16,7 @@ import base64
 import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import uuid
@@ -23,10 +24,12 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from ory_evidence import build_ui
+from ory_evidence import build_ui, observations, require_signed
 from ory_stack import EDGE_HOST, TEMPLATE_ROOT, Stack, clean_environment, executable
 
 STACK_ROOT = Path(__file__).resolve().parent
+SHORT_SESSION_SECONDS = 20
+LIVE_SESSIONS = 2
 PLAYWRIGHT_CONFIG = """\
 import { defineConfig, devices } from '@playwright/test'
 import base from './playwright.integration.config'
@@ -109,6 +112,34 @@ def web(stack: Stack) -> tuple[Path, dict[str, str]]:
     )
     (project / "playwright.gate.config.ts").write_text(PLAYWRIGHT_CONFIG, encoding="utf-8")
     return project, environment
+
+
+def test_bearer_signing_and_rejected_sessions(stack: Stack) -> None:
+    """Expired and unknown sessions get 401; what reaches the app is a verified gateway JWT."""
+    password = secrets.token_urlsafe(24)
+    user = {"email": f"signed-{secrets.token_hex(6)}@example.com", "password": password}
+    created = stack.control("user", user)
+    stack.recreate_kratos(session_lifespan=f"{SHORT_SESSION_SECONDS}s")
+    try:
+        statuses = stack.control("rejected_sessions", user | {"expiry_seconds": SHORT_SESSION_SECONDS + 5})
+    finally:
+        stack.recreate_kratos(session_lifespan="24h")
+
+    assert statuses == {
+        "live_cookie": 200,
+        "live_bearer": 200,
+        "expired_cookie": 401,
+        "expired_bearer": 401,
+        "unknown_cookie": 401,
+        "unknown_bearer": 401,
+    }
+    mine = [record for record in observations(stack) if record.get("subject") == created["identity_id"]]
+    # One signed request per live credential, and none for a refused one.
+    assert len([record for record in mine if record["kind"] == "signing"]) == LIVE_SESSIONS
+    for evidence in require_signed(mine):
+        assert (evidence["alg"], evidence["iss"], evidence["aud"]) == ("RS256", "http://oathkeeper:4456/", ["api"])
+        assert evidence["kid"]
+        print(f"ORY_GATE_SIGNING {json.dumps(evidence, sort_keys=True)}")
 
 
 def test_transport_checks_in_a_real_browser(web: tuple[Path, dict[str, str]]) -> None:

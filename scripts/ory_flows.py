@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import secrets
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -1250,31 +1251,39 @@ def _gateway_session_cookie(identity_id: str, email: str, run_password: str) -> 
         return _session_cookie(browser)
 
 
+def native_login(kratos: httpx.Client, email: str, password: str) -> tuple[str, str, str]:
+    """Sign in as a native client; return the opaque session token, session ID and identity ID."""
+    started = kratos.get("/self-service/login/api", headers={"accept": "application/json"})
+    flow = object_value(json_response(started, "Kratos native login flow"), "Kratos native login flow")
+    login_response = kratos.post(
+        "/self-service/login",
+        params={"flow": str(flow.get("id"))},
+        headers={"accept": "application/json"},
+        json={"method": "password", "identifier": email, "password": password},
+    )
+    if login_response.status_code != HTTP_OK:
+        fail("Kratos native login did not return a successful session")
+    login_payload = object_value(json_response(login_response, "Kratos native login"), "Kratos native login")
+    session_token = login_payload.get("session_token")
+    session = object_value(login_payload.get("session"), "Kratos native session")
+    session_id = session.get("id")
+    identity_id = object_value(session.get("identity"), "Kratos native identity").get("id")
+    if (
+        not isinstance(session_token, str)
+        or not session_token
+        or not isinstance(session_id, str)
+        or not isinstance(identity_id, str)
+    ):
+        fail("Kratos native login omitted its opaque session token or identity")
+    return session_token, session_id, identity_id
+
+
 def _exercise_native_bearer_session(identity: GatewayIdentity, run_password: str) -> None:
     """Validate an opaque native session at whoami, then revoke that exact session."""
     with api_client(KRATOS_PUBLIC) as kratos, api_client(KRATOS_ADMIN) as admin, edge_client() as gateway:
-        started = kratos.get("/self-service/login/api", headers={"accept": "application/json"})
-        flow = object_value(json_response(started, "Kratos native login flow"), "Kratos native login flow")
-        login_response = kratos.post(
-            "/self-service/login",
-            params={"flow": str(flow.get("id"))},
-            headers={"accept": "application/json"},
-            json={"method": "password", "identifier": identity.email, "password": run_password},
-        )
-        if login_response.status_code != HTTP_OK:
-            fail("Kratos native login did not return a successful session")
-        login_payload = object_value(json_response(login_response, "Kratos native login"), "Kratos native login")
-        session_token = login_payload.get("session_token")
-        session = object_value(login_payload.get("session"), "Kratos native session")
-        session_id = session.get("id")
-        session_identity = object_value(session.get("identity"), "Kratos native identity")
-        if (
-            not isinstance(session_token, str)
-            or not session_token
-            or not isinstance(session_id, str)
-            or session_identity.get("id") != identity.identity_id
-        ):
-            fail("Kratos native login omitted its opaque session token or identity")
+        session_token, session_id, identity_id = native_login(kratos, identity.email, run_password)
+        if identity_id != identity.identity_id:
+            fail("Kratos native login returned an unexpected identity")
 
         whoami = kratos.get("/sessions/whoami", headers={"X-Session-Token": session_token})
         whoami_payload = object_value(json_response(whoami, "Kratos native whoami"), "Kratos native whoami")
@@ -1298,6 +1307,11 @@ def _exercise_native_bearer_session(identity: GatewayIdentity, run_password: str
             expected_email=identity.email,
             bearer_present=True,
         )
+
+        unknown = gateway.get(
+            "/api/users", headers={"Origin": origin, "Authorization": f"Bearer {secrets.token_urlsafe(32)}"}
+        )
+        _assert_gateway_status(unknown, {HTTP_UNAUTHORIZED}, "unknown native bearer session")
 
         revoked = admin.delete(f"/admin/sessions/{session_id}")
         _assert_gateway_status(revoked, {HTTP_NO_CONTENT}, "native session revocation")
