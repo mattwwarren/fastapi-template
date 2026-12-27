@@ -784,9 +784,26 @@ stored password hash. The policy host reads the latter with
 ``include_credential=password`` on the private admin API and keeps only the
 fact that a hash exists. Restrict that API accordingly.
 
-Oathkeeper refuses a request that matches two access rules. The
-``authenticated:api`` rule therefore excludes each public and denied path by
-name. A new public or internal-deny rule must be added to that exclusion.
+Oathkeeper refuses a request that matches two access rules, so each rule
+names its own paths. The public rules cover ``/health``, ``/ping``, ``/docs``
+and ``/openapi.json``; the deny rules cover ``/_admin`` and ``/metrics``;
+``authenticated:api-socket`` covers Socket.IO; and ``authenticated:api`` lists
+the protected application prefixes. A path no rule names is closed.
+
+#### Adding an API router
+
+``./scripts/prepare-kratos.sh`` reads the routers included by ``api/routes.py``
+and refuses to prepare the gateway until the rules name exactly those prefixes.
+To add a router, for example ``/invoices``:
+
+1. In ``k8s/oathkeeper-rules.yaml`` add ``invoices`` to the prefix group of the
+   ``authenticated:api`` match.
+2. If it uses a method the rule does not list, such as ``PUT``, add the method
+   to ``authenticated:api`` and to every other upstream rule, and to both the
+   ``requested_method`` pattern and the ``Access-Control-Allow-Methods`` header
+   in ``scripts/ory-edge.cfg``.
+3. Run ``./scripts/prepare-kratos.sh``. Its refusal names the prefixes that are
+   missing from the rules or served by no router.
 
 #### Protecting another upstream
 

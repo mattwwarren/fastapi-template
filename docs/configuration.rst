@@ -178,9 +178,10 @@ for local development.
    that no public or deny rule names. ``X-Selected-Org`` is a caller-selected
    selector; the application checks membership against the mapped user.
 
-   A new router is protected without a rule change. A new public or deny rule
-   must also be excluded from the ``authenticated:api`` rule in
-   ``k8s/oathkeeper-rules.yaml``. ``./scripts/test-kratos.sh`` exercises these
+   Unlisted paths are closed. A new router must be added to the
+   ``authenticated:api`` match in ``k8s/oathkeeper-rules.yaml``; see
+   "Adding an API router" in ``docs/DEPLOYMENT.md``.
+   ``./scripts/test-kratos.sh`` exercises these
    boundaries against pinned Oathkeeper v26.2.0 using real Kratos sessions and
    upstream header observation.
 

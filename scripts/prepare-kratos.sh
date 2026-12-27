@@ -94,15 +94,6 @@ LAUNCH_MODE_VARIABLE = "KRATOS_LAUNCH_MODE"
 POLICY_CALLER_VARIABLE = "GATEWAY_POLICY_TOKEN"
 PROTECTED_RULE_PREFIX = "http://<[^/]+>/<((?:"
 PROTECTED_RULE_SUFFIX = ")(?:/.*)?)>"
-REQUIRED_PROTECTED_PREFIXES = {
-    "healthz",
-    "redoc",
-    "realtime",
-    "users",
-    "organizations",
-    "memberships",
-    "documents",
-}
 RESERVED_PROTECTED_PREFIXES = {"_admin", "metrics", "health", "ping", "docs", "openapi.json"}
 RESERVED_UPSTREAM_NAMES = RESERVED_PROTECTED_PREFIXES | {APPLICATION_SERVICE_ID, "ws"}
 
@@ -660,8 +651,6 @@ upstream_urls: list[str] = []
 rule_services: dict[object, str] = {}
 route_inventory = registered_api_routes()
 route_prefixes = set(route_inventory)
-if route_prefixes != REQUIRED_PROTECTED_PREFIXES:
-    raise SystemExit("Oathkeeper route prefixes do not match the included FastAPI routers")
 supported_methods = set().union(*route_inventory.values())
 every_method = supported_methods | {"OPTIONS", "HEAD"}
 admin_methods = every_method | {"PUT"}
@@ -756,9 +745,14 @@ if public_seen != PUBLIC_RULE_URLS or len(admin_rules) != 1 or not protected_rul
     raise SystemExit("Oathkeeper rules must cover public routes, deny admin, and protect application routes")
 if len(metrics_rules) != 1:
     raise SystemExit("Oathkeeper metrics deny rule must stay enabled")
-# Either the catch-all with its socket rule, or prefix rules as the only protected rules.
-if len(socket_rules) != 1 or protected_seen != REQUIRED_PROTECTED_PREFIXES:
-    raise SystemExit("Oathkeeper must cover every registered protected route prefix and both socket transports")
+# The routers are the inventory: a prefix no rule names stays closed, and a rule may name no other.
+if len(socket_rules) != 1 or protected_seen != route_prefixes:
+    missing = ", ".join(sorted(route_prefixes - protected_seen)) or "none"
+    unknown = ", ".join(sorted(protected_seen - route_prefixes)) or "none"
+    raise SystemExit(
+        "Oathkeeper must cover every registered protected route prefix and both socket transports "
+        f"(missing from the rules: {missing}; not served by a router: {unknown})"
+    )
 
 identity_headers = dict.fromkeys(
     (USER_ID_HEADER, EMAIL_HEADER, FIRST_NAME_HEADER, LAST_NAME_HEADER, "X-User-Role", SERVICE_ID_HEADER), ""

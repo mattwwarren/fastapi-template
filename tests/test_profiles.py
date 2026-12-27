@@ -3427,6 +3427,54 @@ def test_ory_preparation_rejects_upstream_credential_forwarding(
     assert {path.name for path in config_dir.iterdir()} == existing_names
 
 
+def _add_ory_router(destination: Path, name: str) -> None:
+    """Include one more API router, as a generated project would."""
+    api = destination / "test_project/api"
+    (api / f"{name}.py").write_text(
+        "from fastapi import APIRouter\n\n"
+        f'router = APIRouter(prefix="/{name}")\n\n\n'
+        '@router.get("")\n'
+        "async def listing() -> list[str]:\n"
+        "    return []\n",
+        encoding="utf-8",
+    )
+    routes = api / "routes.py"
+    routes.write_text(routes.read_text(encoding="utf-8") + f"router.include_router({name}.router)\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("router", "listed", "expected_diagnostic"),
+    [
+        ("invoices", True, None),
+        ("invoices", False, "missing from the rules: invoices; not served by a router: none"),
+        (None, True, "missing from the rules: none; not served by a router: invoices"),
+    ],
+    ids=["router-and-rule", "router-without-rule", "rule-without-router"],
+)
+def test_ory_preparation_binds_protected_prefixes_to_the_routers(
+    router: str | None, listed: bool, expected_diagnostic: str | None, template_path: Path, tmp_path: Path
+) -> None:
+    destination, _, env = _ory_prepare_project(template_path, tmp_path)
+    if router is not None:
+        _add_ory_router(destination, router)
+    if listed:
+
+        def add_prefix(rules: list[object]) -> None:
+            typed = cast(list[dict[str, object]], rules)
+            match = cast(dict[str, object], next(rule for rule in typed if rule["id"] == "authenticated:api")["match"])
+            match["url"] = str(match["url"]).replace("|documents", "|documents|invoices")
+
+        _edit_ory_access_rules(destination, add_prefix)
+
+    prepared = _run_ory_prepare(destination, env)
+
+    if expected_diagnostic is None:
+        assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    else:
+        assert prepared.returncode != 0, prepared.stdout
+        assert expected_diagnostic in prepared.stderr, prepared.stdout + prepared.stderr
+
+
 def _split_ory_protected_rules(rules: list[dict[str, object]], groups: tuple[tuple[str, str], ...]) -> None:
     """Split the explicit API route group and preserve the separate socket rule."""
     api_rule = next(rule for rule in rules if rule["id"] == "authenticated:api")
