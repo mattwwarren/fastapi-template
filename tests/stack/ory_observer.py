@@ -32,6 +32,13 @@ OBSERVATIONS = Path("/gate-state/observations.jsonl")
 POLICY_PATH = "/_admin/internal/check-service"
 SOCKET_EVENT_PREFIX = "2"
 SOCKET_NAMESPACE = "/"
+# The gateway's published identity, held apart from the application's verifier settings
+# so a misconfigured replica cannot change what counts as evidence.
+GATEWAY_JWKS_URL = "http://oathkeeper:4456/.well-known/jwks.json"
+GATEWAY_ISSUER = "http://oathkeeper:4456/"
+GATEWAY_AUDIENCE = "api"
+SIGNING_ALGORITHM = "RS256"
+VERIFIED = "verified"
 
 Scope = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[MutableMapping[str, Any]]]
@@ -47,6 +54,61 @@ def record(kind: str, **fields: object) -> None:
     entry = {"kind": kind, "at": time.monotonic(), "replica": os.environ.get("GATE_REPLICA", "replica-a"), **fields}
     with OBSERVATIONS.open("a", encoding="utf-8") as output:
         output.write(json.dumps(entry, default=str) + "\n")
+
+
+@functools.cache
+def _jwks_client() -> Any:  # noqa: ANN401
+    return import_module("jwt").PyJWKClient(GATEWAY_JWKS_URL)
+
+
+def _verify_bearer(authorization: str) -> tuple[dict[str, object], str | None]:
+    """Check the proxy's bearer against the public JWKS; an unverified claim is never returned."""
+    jwt = import_module("jwt")
+    evidence: dict[str, object] = {"alg": None, "kid": None, "iss": None, "aud": None}
+    if not authorization.startswith("Bearer "):
+        return evidence | {"outcome": "no_bearer"}, None
+    token = authorization.removeprefix("Bearer ")
+    try:
+        header = jwt.get_unverified_header(token)
+        claims = jwt.decode(
+            token,
+            _jwks_client().get_signing_key_from_jwt(token).key,
+            algorithms=[SIGNING_ALGORITHM],
+            issuer=GATEWAY_ISSUER,
+            audience=GATEWAY_AUDIENCE,
+            options={"require": ["exp", "iss", "aud", "sub"]},
+        )
+    except jwt.PyJWTError as error:
+        return evidence | {"outcome": type(error).__name__}, None
+    verified: dict[str, object] = {
+        "alg": header["alg"],
+        "kid": header["kid"],
+        "iss": claims["iss"],
+        "aud": claims["aud"],
+        "outcome": VERIFIED,
+    }
+    return verified, str(claims["sub"])
+
+
+def _record_signing(scope: Scope) -> str | None:
+    """Record what credential reached the application on one protected request."""
+    headers = scope.get("headers", [])
+    values = {
+        name: [value.decode("latin-1") for key, value in headers if key.lower() == name.encode() and value]
+        for name in ("authorization", "x-user-id", "x-session-token", "cookie")
+    }
+    # Public routes blank both, and only the gateway sets either.
+    if not values["authorization"] and not values["x-user-id"]:
+        return None
+    evidence, subject = _verify_bearer(_header(scope, b"authorization") or "")
+    record(
+        "signing",
+        **evidence,
+        subject=subject,
+        subject_matches=subject is not None and values["x-user-id"] == [subject],
+        session_credential=bool(values["x-session-token"] or values["cookie"]),
+    )
+    return subject
 
 
 def _header(scope: Scope, name: bytes) -> str | None:
@@ -82,6 +144,8 @@ class HttpObserver:
                 status.append(message["status"])
             await send(message)
 
+        if not policy and not scope["path"].startswith("/_admin"):
+            _record_signing(scope)
         await self.application(scope, observed_receive, observed_send)
         code = status[0] if status else 0
         if policy:
@@ -98,10 +162,11 @@ class HttpObserver:
             )
 
     async def _upgrade(self, scope: Scope, receive: Receive, send: Send) -> None:
+        subject = _record_signing(scope)
+
         async def observed_send(message: MutableMapping[str, Any]) -> None:
             if message["type"] == "websocket.accept":
-                environ = {"HTTP_AUTHORIZATION": _header(scope, b"authorization") or ""}
-                record("upgrade", subject=_verified_subject(environ))
+                record("upgrade", subject=subject)
             await send(message)
 
         await self.application(scope, receive, observed_send)
@@ -120,7 +185,7 @@ def _observe_sockets(server: socketio.AsyncServer) -> None:
         if event == "connect":
             sid, environ = args[0], args[1]
             auth = next((item for item in args[2:] if isinstance(item, dict)), {})
-            subject = _verified_subject(cast(dict[str, Any], environ))
+            _, subject = _verify_bearer(str(cast(dict[str, Any], environ).get("HTTP_AUTHORIZATION", "")))
             outcome = False
             try:
                 result = await trigger(event, namespace, *args)
@@ -154,17 +219,6 @@ def _observe_sockets(server: socketio.AsyncServer) -> None:
     sio.enter_room = observed_enter
     sio.manager.basic_leave_room = observed_leave
     sio._send_eio_packet = observed_deliver
-
-
-def _verified_subject(environ: dict[str, Any]) -> str | None:
-    """Read the subject of the proxy's bearer for correlation; the app verifies it itself."""
-    jwt = import_module("jwt")
-    authorization = str(environ.get("HTTP_AUTHORIZATION", ""))
-    if not authorization.startswith("Bearer "):
-        return None
-    claims = jwt.decode(authorization.removeprefix("Bearer "), options={"verify_signature": False})
-    subject = claims.get("sub")
-    return str(subject) if subject else None
 
 
 def observed_app() -> Application:

@@ -305,11 +305,27 @@ def _require_isolated(records: list[dict[str, Any]], scenario: dict[str, Any]) -
             raise RuntimeError(msg)
 
 
+def require_signed(records: list[dict[str, Any]]) -> list[dict[str, object]]:
+    """Every protected request carried a verified gateway JWT; return the redacted evidence."""
+    signed = [record for record in records if record["kind"] == "signing"]
+    if not signed:
+        msg = "No protected request left signing evidence"
+        raise RuntimeError(msg)
+    for record in signed:
+        if record["outcome"] != "verified" or not record["subject_matches"] or record["session_credential"]:
+            msg = f"A protected request carried an unverified or raw credential: {record['outcome']}"
+            raise RuntimeError(msg)
+    fields = ("alg", "kid", "iss", "aud", "outcome")
+    distinct = {json.dumps({name: record[name] for name in fields}, sort_keys=True) for record in signed}
+    return [dict(json.loads(item)) for item in sorted(distinct)]
+
+
 def _collect(stack: Stack) -> list[dict[str, Any]]:
     scenario = _scenario(stack)
     _publish(stack, scenario)
     records = observations(stack)
     _require_isolated(records, scenario)
+    require_signed(records)
     current = _Timeline(records, scenario).events() | _signed_out(stack)
     stored: dict[str, Any] = scenario["events"]
     for key, event in current.items():
