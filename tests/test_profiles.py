@@ -3345,8 +3345,19 @@ def _add_ory_upstream(rules: list[dict[str, object]], service: str, *, excluded:
         ),
         (("api", True, "api"), "Oathkeeper upstream rules must each own one unreserved literal path"),
         (("health", True, "health"), "Oathkeeper upstream rules must each own one unreserved literal path"),
+        (("users", True, "users"), "Oathkeeper upstream rules must not overlap an application prefix: users"),
+        (("documents", True, "documents"), "Oathkeeper upstream rules must not overlap an application prefix"),
     ],
-    ids=["documented", "not-excluded", "bound-to-api", "bound-elsewhere", "claims-api", "reserved-path"],
+    ids=[
+        "documented",
+        "not-excluded",
+        "bound-to-api",
+        "bound-elsewhere",
+        "claims-api",
+        "reserved-path",
+        "users",
+        "documents",
+    ],
 )
 def test_ory_preparation_accepts_only_a_disjoint_literal_upstream(
     upstream: tuple[str, bool, str], expected_diagnostic: str | None, template_path: Path, tmp_path: Path

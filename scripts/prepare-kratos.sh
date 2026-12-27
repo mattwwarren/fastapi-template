@@ -741,6 +741,8 @@ for rule in rule_maps:
             validate_http_origin(upstream.get("url"), "Oathkeeper upstream URL", allow_root_path=True)
         )
 
+if shared := sorted(set(rule_services.values()) & (protected_seen | route_prefixes)):
+    raise SystemExit(f"Oathkeeper upstream rules must not overlap an application prefix: {', '.join(shared)}")
 if public_seen != PUBLIC_RULE_URLS or len(admin_rules) != 1 or not protected_rules:
     raise SystemExit("Oathkeeper rules must cover public routes, deny admin, and protect application routes")
 if len(metrics_rules) != 1:
