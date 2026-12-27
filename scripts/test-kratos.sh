@@ -837,10 +837,10 @@ provision_gateway_operator
 legacy_report_observation="$(run_helper gateway-reports-probe)"
 printf 'Legacy reports credential observations: %s\n' "$legacy_report_observation"
 jq -e '
-  (.without_caller_authorization.authorization_nonempty | type == "boolean")
-  and (.without_caller_authorization.cookie_nonempty | type == "boolean")
-  and (.with_caller_authorization.authorization_nonempty | type == "boolean")
-  and (.with_caller_authorization.cookie_nonempty | type == "boolean")
+  (.without_caller_authorization.authorization_nonempty == true)
+  and (.without_caller_authorization.cookie_nonempty == true)
+  and (.with_caller_authorization.authorization_nonempty == true)
+  and (.with_caller_authorization.cookie_nonempty == true)
   and .without_caller_authorization.user_id_present == true
   and .without_caller_authorization.email_present == true
   and .with_caller_authorization.user_id_present == true
