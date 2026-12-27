@@ -20,6 +20,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
+from starlette.middleware.base import RequestResponseEndpoint
+from starlette.responses import Response
 from starlette.types import Message, Receive, Scope, Send
 
 from fastapi_template.core.auth import AuthMiddleware
@@ -30,6 +32,7 @@ from fastapi_template.main import _restore_socket_slash
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
+from fastapi_template.models.shared import CurrentUser
 from fastapi_template.models.user import User
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -519,6 +522,65 @@ async def test_tenant_routes_require_a_selection(
 
     assert response.status_code == HTTPStatus.BAD_REQUEST, response.text
     assert await _snapshot(session_maker) == before
+
+
+@pytest.mark.parametrize("repeated", ["X-User-ID", "X-Email"])
+async def test_gateway_duplicate_identity_headers_are_refused(
+    gateway_client: AsyncClient,
+    tenants: Tenants,
+    repeated: str,
+) -> None:
+    headers = [*tenants.headers.items(), ("X-Selected-Org", str(tenants.own_org))]
+    control = await gateway_client.get("/memberships", headers=headers)
+
+    response = await gateway_client.get("/memberships", headers=[*headers, (repeated, tenants.headers[repeated])])
+
+    assert control.status_code == HTTPStatus.OK, control.text
+    assert response.status_code == HTTPStatus.BAD_REQUEST, response.text
+
+
+@pytest.mark.parametrize(
+    ("disagreement", "expected_status"),
+    [
+        (None, HTTPStatus.OK),
+        ("organization", HTTPStatus.FORBIDDEN),
+        # The identity check refuses another user before the tenant comparison is reached.
+        ("user", HTTPStatus.UNAUTHORIZED),
+    ],
+    ids=["matching", "other-organization", "other-user"],
+)
+async def test_gateway_headers_must_agree_with_the_tenant_middleware(
+    app: FastAPI,
+    multi_org_tenants: MultiOrgTenants,
+    session: AsyncSession,
+    disagreement: str | None,
+    expected_status: HTTPStatus,
+) -> None:
+    other_identity = uuid4()
+    session.add(User(name="Other Caller", email="other-caller@example.com", kratos_identity_id=other_identity))
+    await session.commit()
+    app.state.settings = app.state.settings.model_copy(
+        update={"trust_gateway_identity_headers": True, "enforce_tenant_isolation": True}
+    )
+    app.add_middleware(TenantIsolationMiddleware, configuration=app.state.settings)
+
+    @app.middleware("http")
+    async def authenticated(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        request.state.user = CurrentUser(
+            id=multi_org_tenants.caller_id, subject="token-subject", email="mapped-caller@example.com"
+        )
+        return await call_next(request)
+
+    headers = dict(multi_org_tenants.headers)
+    if disagreement == "organization":
+        headers["X-Selected-Org"] = str(multi_org_tenants.organization_b)
+    if disagreement == "user":
+        headers = {"X-User-ID": str(other_identity), "X-Email": "other-caller@example.com"}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/memberships?org_id={multi_org_tenants.organization_a}", headers=headers)
+
+    assert response.status_code == expected_status, response.text
 
 
 async def test_discovery_without_memberships_is_empty_and_bad_selectors_are_not_absent(
