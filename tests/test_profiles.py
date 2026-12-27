@@ -3241,6 +3241,10 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
     field, value = edits[case]
     (manifest, data_key), path = paths[field]
     _set_ory_embedded_value(destination, manifest, data_key, path, value)
+    if field == "session-url":
+        # Both session authenticators must ask the same whoami.
+        bearer = ("authenticators", "bearer_token", "config", "check_session_url")
+        _set_ory_embedded_value(destination, manifest, data_key, bearer, value)
 
 
 ORY_PROTECTED_URL = r"http://<[^/]+>/<((?:healthz|redoc|realtime|users|organizations|memberships|documents)(?:/.*)?)>"
@@ -3709,6 +3713,11 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         )
         _set_nested_value(
             config,
+            ("authenticators", "bearer_token", "config", "check_session_url"),
+            "http://identity.auth.svc:8443/sessions/whoami",
+        )
+        _set_nested_value(
+            config,
             ("authorizers", "remote_json", "config", "remote"),
             "http://api.apps.svc:8080/_admin/internal/check-service",
         )
@@ -3796,7 +3805,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         ("admin-allow", "admin authorizer must use the deny handler"),
         ("admin-missing-delete", "administrative deny rule must cover every supported HTTP method"),
         ("protected-missing-delete", "protected rules must cover every supported HTTP method"),
-        ("metrics-prefix", "unrecognized or overly broad route match"),
+        ("metrics-prefix", "must exclude public, admin, and metrics paths"),
         ("repeated-prefix", "protected route prefixes must be unique"),
         ("overlapping-rules", "protected rules overlap on a route prefix"),
         ("wildcard-prefix", "unrecognized or overly broad route match"),
