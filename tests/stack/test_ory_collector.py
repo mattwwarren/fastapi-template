@@ -135,6 +135,27 @@ def test_incomplete_termination_evidence_is_refused(tmp_path: Path, records: lis
         _wait(tmp_path, records, _denial())
 
 
+def _evicted(sid: str, replica: str, at: float) -> list[dict[str, Any]]:
+    return [
+        _record("leave", at, replica, sid=sid, room=ROOM),
+        _record("disconnect", at, replica, sid=sid, reason=SERVER_DISCONNECT),
+    ]
+
+
+def test_a_socket_that_one_replica_keeps_is_refused(tmp_path: Path) -> None:
+    records = _evicted("sid-1", "replica-a", 101.0)
+
+    with pytest.raises(RuntimeError, match="not disconnected in time"):
+        _wait(tmp_path, records, _denial(sids=["sid-1", "sid-2"]))
+
+
+def test_the_slower_replica_sets_the_eviction_deadline(tmp_path: Path) -> None:
+    records = _evicted("sid-1", "replica-a", 101.0) + _evicted("sid-2", "replica-b", 161.0)
+
+    with pytest.raises(RuntimeError, match="deadline was exceeded"):
+        _wait(tmp_path, records, _denial(sids=["sid-1", "sid-2"]))
+
+
 def test_an_eviction_with_no_admitted_socket_is_refused(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="No admitted socket"):
         _wait(tmp_path, [_left(), _closed()], _denial(sids=[]))
