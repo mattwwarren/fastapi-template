@@ -441,7 +441,8 @@ command gets both.
 
 Alternatively, once rollback is no longer needed, move the candidate to the
 default tag. First keep the pre-policy image under its own tag, if it has no
-other, then retag:
+other, then retag. The candidate image also keeps ``<candidate-image-tag>``, so
+each image still has a tag of its own:
 
 ```bash
 docker tag fastapi-kratos-api:local <preserved-old-image-tag>
@@ -599,6 +600,26 @@ export KRATOS_CONFIG_DIR=<preserved-old-config-directory>
 docker image inspect "$FASTAPI_IMAGE" >/dev/null &&
   docker compose --project-name fastapi-ory --file compose.kratos.yaml \
     up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper
+```
+
+The ``export`` lines change only this shell. If the cut-over added the
+candidate ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` to the deployment's
+persistent environment, change them in the deployment's persistent environment
+before you reopen traffic: replace them with the preserved old image tag and old
+config directory, or remove them if the old release used the defaults. Otherwise
+a later Compose command from a new shell, such as the token rotation ``up``, a
+restart or a redeploy, runs the candidate image and config directory under the
+old release's Compose file, which breaks the restored service, and a build there
+overwrites the retained candidate image tag.
+
+If you also retagged the candidate to ``fastapi-kratos-api:local``, removing
+``FASTAPI_IMAGE`` still selects the candidate. Either set it persistently to the
+preserved old tag, or first confirm that the candidate image still has its own
+tag, retag the old image back and then remove it:
+
+```bash
+docker image inspect <candidate-image-tag> >/dev/null &&
+  docker tag <preserved-old-image-tag> fastapi-kratos-api:local
 ```
 
 Verify readiness, that a kept-out account is refused and that an account that

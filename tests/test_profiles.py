@@ -2683,6 +2683,10 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
     )
     assert rollback.index("--entrypoint /app/.venv/bin/python gateway-operator - <kratos-identity-uuid>") < restore
     assert "up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper" in rollback[restore:]
+    # The exports die with the shell; candidate values persisted after the switch must go before traffic returns.
+    persist = rollback.index("change them in the deployment's persistent environment", restore)
+    retag_back = rollback.index("docker tag <preserved-old-image-tag> fastapi-kratos-api:local", persist)
+    assert retag_back < rollback.index("then reopen traffic")
     # A build or an exec here would overwrite the candidate tooling or need a running candidate.
     assert "--build" not in rollback
     assert "exec -T fastapi-template" not in rollback
