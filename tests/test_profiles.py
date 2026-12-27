@@ -3522,6 +3522,95 @@ def test_ory_preparation_binds_protected_prefixes_to_the_routers(
         assert expected_diagnostic in prepared.stderr, prepared.stdout + prepared.stderr
 
 
+ORY_SUPPORTED_INCLUDE = "supports only `router.include_router(<module>.router)`"
+ORY_PLAIN_ROUTER = 'router = APIRouter(prefix="/invoices")'
+ORY_PLAIN_INCLUDE = "router.include_router(invoices.router)\n"
+
+
+class OryRouterForm(NamedTuple):
+    """One registration style the route inventory cannot read, and its refusal."""
+
+    module_file: str
+    router_source: str
+    routes_source: str
+    expected_diagnostic: str
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            "from test_project.api.invoices import router as invoices_router\n"
+            "router.include_router(invoices_router)\n",
+            ORY_SUPPORTED_INCLUDE,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            'router.include_router(invoices.router, prefix="/v1")\n',
+            ORY_SUPPORTED_INCLUDE,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            'PREFIX = "/invoices"\nrouter = APIRouter(prefix=PREFIX)',
+            ORY_PLAIN_INCLUDE,
+            "literal string APIRouter prefix in api/invoices.py",
+        ),
+        OryRouterForm(
+            "invoices.py",
+            'router = build_router(prefix="/invoices")',
+            ORY_PLAIN_INCLUDE,
+            "one `router = APIRouter(...)` in api/invoices.py",
+        ),
+        OryRouterForm(
+            "invoices.py",
+            f"{ORY_PLAIN_ROUTER}\nrouter.include_router(APIRouter())",
+            ORY_PLAIN_INCLUDE,
+            "nested include_router in api/invoices.py",
+        ),
+        OryRouterForm("invoices/__init__.py", ORY_PLAIN_ROUTER, ORY_PLAIN_INCLUDE, "no module file api/invoices.py"),
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            f'router = APIRouter(prefix="/v1")\n{ORY_PLAIN_INCLUDE}',
+            "one `router = APIRouter(...)` in api/routes.py",
+        ),
+    ],
+    ids=[
+        "aliased-router",
+        "include-prefix",
+        "computed-prefix",
+        "router-factory",
+        "nested-include",
+        "router-package",
+        "reassigned-root-router",
+    ],
+)
+def test_ory_preparation_refuses_router_forms_it_cannot_read(
+    form: OryRouterForm,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    destination, _, env = _ory_prepare_project(template_path, tmp_path)
+    api = destination / "test_project/api"
+    module = api / form.module_file
+    module.parent.mkdir(exist_ok=True)
+    module.write_text(
+        f'from fastapi import APIRouter\n\n{form.router_source}\n\n\n@router.get("")\n'
+        "async def listing() -> list[str]:\n    return []\n",
+        encoding="utf-8",
+    )
+    routes = api / "routes.py"
+    routes.write_text(routes.read_text(encoding="utf-8") + form.routes_source, encoding="utf-8")
+
+    prepared = _run_ory_prepare(destination, env)
+
+    assert prepared.returncode != 0, prepared.stdout
+    assert form.expected_diagnostic in prepared.stderr, prepared.stdout + prepared.stderr
+
+
 def _split_ory_protected_rules(rules: list[dict[str, object]], groups: tuple[tuple[str, str], ...]) -> None:
     """Split the explicit API route group and preserve the separate socket rule."""
     api_rule = next(rule for rule in rules if rule["id"] == "authenticated:api")

@@ -560,30 +560,69 @@ def protected_prefixes(url: str) -> list[str] | None:
     return prefixes
 
 
+def refuse_inventory(reason: str) -> SystemExit:
+    return SystemExit(f"Oathkeeper route inventory {reason}; see 'Adding an API router' in docs/DEPLOYMENT.md")
+
+
+def include_router_calls(tree: ast.Module) -> list[ast.Call]:
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "include_router"
+    ]
+
+
+def router_prefix(tree: ast.Module, module_name: str) -> str:
+    """Return the literal prefix of a module's `router = APIRouter(...)`, refusing every other form."""
+    assigned = [
+        node.value
+        for node in tree.body
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
+        and any(
+            isinstance(target, ast.Name) and target.id == "router"
+            for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        )
+    ]
+    call = assigned[0] if len(assigned) == 1 else None
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "APIRouter":
+        raise refuse_inventory(f"requires one `router = APIRouter(...)` in api/{module_name}.py")
+    prefix = ""
+    for keyword in call.keywords:
+        if keyword.arg is not None and keyword.arg != "prefix":
+            continue
+        value = keyword.value
+        if keyword.arg is None or not isinstance(value, ast.Constant) or not isinstance(value.value, str):
+            raise refuse_inventory(f"requires a literal string APIRouter prefix in api/{module_name}.py")
+        prefix = value.value
+    return prefix
+
+
 def registered_api_routes() -> dict[str, set[str]]:
     """Read included API router decorators to bind Oathkeeper coverage to FastAPI."""
     api_root = root / "fastapi_template" / "api"
     routes_tree = ast.parse((api_root / "routes.py").read_text(encoding="utf-8"))
+    if router_prefix(routes_tree, "routes"):
+        raise refuse_inventory("does not support a prefix on the APIRouter in api/routes.py")
     included: set[str] = set()
-    for node in ast.walk(routes_tree):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute) or node.func.attr != "include_router":
-            continue
-        argument = node.args[0] if node.args else None
-        if isinstance(argument, ast.Attribute) and argument.attr == "router" and isinstance(argument.value, ast.Name):
-            included.add(argument.value.id)
+    for call in include_router_calls(routes_tree):
+        argument = call.args[0] if len(call.args) == 1 and not call.keywords else None
+        if not (
+            isinstance(argument, ast.Attribute) and argument.attr == "router" and isinstance(argument.value, ast.Name)
+        ):
+            raise refuse_inventory(
+                "supports only `router.include_router(<module>.router)` without other arguments in api/routes.py"
+            )
+        included.add(argument.value.id)
 
     inventory: dict[str, set[str]] = {}
     for module_name in included:
         module_path = api_root / f"{module_name}.py"
+        if not module_path.is_file():
+            raise refuse_inventory(f"found no module file api/{module_name}.py for an included router")
         tree = ast.parse(module_path.read_text(encoding="utf-8"))
-        prefix = ""
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id != "APIRouter":
-                continue
-            prefix_arg = next((keyword.value for keyword in node.keywords if keyword.arg == "prefix"), None)
-            if prefix_arg is not None and isinstance(prefix_arg, ast.Constant) and isinstance(prefix_arg.value, str):
-                prefix = prefix_arg.value
-                break
+        if include_router_calls(tree):
+            raise refuse_inventory(f"does not support a nested include_router in api/{module_name}.py")
+        prefix = router_prefix(tree, module_name)
 
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):

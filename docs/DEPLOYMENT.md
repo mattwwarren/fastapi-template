@@ -794,6 +794,18 @@ the protected application prefixes. A path no rule names is closed.
 
 ``./scripts/prepare-kratos.sh`` reads the routers included by ``api/routes.py``
 and refuses to prepare the gateway until the rules name exactly those prefixes.
+
+It reads source without importing it, so only one form is supported:
+
+- ``api/routes.py`` includes each router as
+  ``router.include_router(<module>.router)``, with no ``prefix`` or other
+  argument, and sets no prefix on its own ``APIRouter``.
+- ``<module>`` is a file ``api/<module>.py``, not a package.
+- That file assigns ``router = APIRouter(...)`` once, writes any ``prefix`` as a
+  literal string, and does not call ``include_router`` itself.
+
+Any other form stops preparation with a message that names it.
+
 To add a router, for example ``/invoices``:
 
 1. In ``k8s/oathkeeper-rules.yaml`` add ``invoices`` to the prefix group of the
