@@ -430,6 +430,29 @@ identity, and refusal of public ``/_admin`` access through controlled probes.
 Confirm Postgres and Kratos remain running. Reopen traffic only after all
 checks pass.
 
+After a successful switch, make the candidate values permanent. Without them
+``compose.kratos.yaml`` uses ``fastapi-kratos-api:local``, which still holds
+the preserved pre-policy image, and ``build/kratos``. A later command from a new
+shell, such as the token rotation ``up`` or a ``gateway-operator`` job, would
+then run the old image and the old config directory, and the service would not
+come back. Add ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` with the candidate
+values to the deployment's persistent environment, so that every later Compose
+command gets both.
+
+Alternatively, once rollback is no longer needed, move the candidate to the
+default tag. First keep the pre-policy image under its own tag, if it has no
+other, then retag:
+
+```bash
+docker tag fastapi-kratos-api:local <preserved-old-image-tag>
+docker tag <candidate-image-tag> fastapi-kratos-api:local
+```
+
+Retagging does not move the config directory. Either keep
+``KRATOS_CONFIG_DIR`` set, or unset it and run every later command through
+``./scripts/prepare-kratos.sh --run`` from the candidate checkout, which
+prepares ``build/kratos`` again from that checkout.
+
 #### Rollback if the candidate fails
 
 Keep ingress closed until the last step here is done. The previous release
