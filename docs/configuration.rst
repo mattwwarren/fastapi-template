@@ -135,8 +135,8 @@ for local development.
    policy inputs deny policy checks. The reference Compose launcher substitutes
    the token into Oathkeeper's in-memory config and passes it as an
    environment-backed secret; with Compose, keep it out of extracted YAML. For a
-   fresh Kubernetes install, follow cut-over step 8 in :doc:`DEPLOYMENT`,
-   rendering exactly one ``__GATEWAY_POLICY_TOKEN__``
+   fresh Kubernetes install, follow the "Kubernetes cut-over" section in
+   :doc:`DEPLOYMENT`, rendering exactly one ``__GATEWAY_POLICY_TOKEN__``
    placeholder from the shared Secret into a private mounted config and point
    Oathkeeper's ``--config`` there. Verify placeholder removal without printing
    the rendered file, keep the source ConfigMap token-free, and rotate/restart
