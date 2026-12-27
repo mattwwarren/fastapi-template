@@ -2928,29 +2928,64 @@ def test_ory_runtime_launcher_injects_token_only_into_compose_environment(tmp_pa
     assert policy_token not in runtime_file.read_text(encoding="utf-8")
 
 
-# Captured from GET /rules on oryd/oathkeeper:v26.2.0: unset lists are null, unset upstream URL is "".
+# Captured from GET /rules on oryd/oathkeeper:v26.2.0 serving k8s/oathkeeper-rules.yaml: unset lists are
+# null, unset upstream URL is "". The gate's own reports overlay rule is left out.
 OATHKEEPER_LOADED_RULES = r"""[
-{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":"http://\u003c[^/]+\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow","config":null},
-"mutators":[{"handler":"header","config":{"headers":{"X-Email":"","X-Name-First":"","X-Name-Last":"","X-Service-ID":"","X-User-ID":"","X-User-Role":""}}}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
-{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH","DELETE","OPTIONS","HEAD"],"url":"http://\u003c[^/]+\u003e/_admin\u003c(/.*)?\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}},
-{"id":"authenticated:api","version":"v26.2.0","description":"",
-"match":{"methods":["GET","POST","PUT","PATCH","DELETE","OPTIONS","HEAD"],"url":"http://\u003c[^/]+\u003e/\u003c(?!(?:health$|ping$|openapi\\.json$|(?:docs|metrics|_admin|ws/socket\\.io)(?:/|$))).*\u003e"},
-"authenticators":[{"handler":"cookie_session","config":null}],
-"authorizer":{"handler":"remote_json","config":{"payload":
-"{\n  \"subject\": {{ print .Subject | toJson }},\n  \"service_id\": \"api\"\n}\n"}},
-"mutators":[{"handler":"id_token","config":null},
-{"handler":"header","config":{"headers":{"X-Email":"{{ print .Extra.identity.traits.email }}",
-"X-User-ID":"{{ print .Subject }}",
-"X-Name-First":"{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}",
-"X-Name-Last":"{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}",
-"X-User-Role":"","X-Service-ID":""}}}],
-"errors":[{"handler":"json","config":null}],
-"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}}
+{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":
+"http://\u003c[^/]+\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":
+"allow","config":null},"mutators":[{"handler":"header","config":{"headers":{"Authorization":"","Cookie":"","X-Email":
+"","X-Name-First":"","X-Name-Last":"","X-Service-ID":"","X-Session-Token":"","X-User-ID":"","X-User-Role":""}}}],
+"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"public:ping","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":
+"http://\u003c[^/]+\u003e/ping"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow",
+"config":null},"mutators":[{"handler":"header","config":{"headers":{"Authorization":"","Cookie":"","X-Email":"",
+"X-Name-First":"","X-Name-Last":"","X-Service-ID":"","X-Session-Token":"","X-User-ID":"","X-User-Role":""}}}],
+"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"public:docs","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":
+"http://\u003c[^/]+\u003e/docs\u003c(/.*)?\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{
+"handler":"allow","config":null},"mutators":[{"handler":"header","config":{"headers":{"Authorization":"","Cookie":"",
+"X-Email":"","X-Name-First":"","X-Name-Last":"","X-Service-ID":"","X-Session-Token":"","X-User-ID":"","X-User-Role":
+""}}}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"public:openapi","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":
+"http://\u003c[^/]+\u003e/openapi.json"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":
+"allow","config":null},"mutators":[{"handler":"header","config":{"headers":{"Authorization":"","Cookie":"","X-Email":
+"","X-Name-First":"","X-Name-Last":"","X-Service-ID":"","X-Session-Token":"","X-User-ID":"","X-User-Role":""}}}],
+"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH",
+"DELETE","OPTIONS","HEAD"],"url":"http://\u003c[^/]+\u003e/_admin\u003c(/.*)?\u003e"},"authenticators":[{"handler":
+"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],
+"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}},
+{"id":"internal:block-metrics","version":"v26.2.0","description":"","match":{"methods":["GET","HEAD","OPTIONS"],
+"url":"http://\u003c[^/]+\u003e/metrics\u003c(/.*)?\u003e"},"authenticators":[{"handler":"noop","config":null}],
+"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":
+"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}},
+{"id":"authenticated:api-socket","version":"v26.2.0","description":"","match":{"methods":["GET","POST"],"url":
+"http://\u003c[^/]+\u003e/ws/socket.io\u003c(/.*)?\u003e"},"authenticators":[{"handler":"cookie_session","config":
+null},{"handler":"bearer_token","config":null}],"authorizer":{"handler":"remote_json","config":{"payload":
+"{\n  \"subject\": {{ print .Subject | toJson }},\n  \"service_id\": \"api\"\n}\n"}},"mutators":[{"handler":
+"id_token","config":null},{"handler":"header","config":{"headers":{"Cookie":"","X-Email":
+"{{ print .Extra.identity.traits.email }}","X-Name-First":
+"{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}","X-Name-Last":
+"{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}","X-Service-ID":"",
+"X-Session-Token":"","X-User-ID":"{{ print .Subject }}","X-User-Role":""}}}],"errors":[{"handler":"json","config":
+null}],"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"authenticated:api","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PATCH","DELETE"],
+"url":
+"http://\u003c[^/]+\u003e/\u003c((?:healthz|redoc|realtime|users|organizations|memberships|documents)(?:/.*)?)\u003e"},
+"authenticators":[{"handler":"cookie_session","config":null},{"handler":"bearer_token","config":null}],"authorizer":{
+"handler":"remote_json","config":{"payload":
+"{\n  \"subject\": {{ print .Subject | toJson }},\n  \"service_id\": \"api\"\n}\n"}},"mutators":[{"handler":
+"id_token","config":null},{"handler":"header","config":{"headers":{"Cookie":"","X-Email":
+"{{ print .Extra.identity.traits.email }}","X-Name-First":
+"{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}","X-Name-Last":
+"{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}","X-Service-ID":"",
+"X-Session-Token":"","X-User-ID":"{{ print .Subject }}","X-User-Role":""}}}],"errors":[{"handler":"json","config":
+null}],"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}}
 ]"""
 
 
 def test_ory_rule_comparison_matches_the_served_rule_shape() -> None:
-    """The live-signature parser preserves the captured v26.2.0 rule shape."""
+    """The shipped rules and what the pinned Oathkeeper serves for them have one signature."""
     source_root = Path(__file__).parents[1]
     spec = importlib.util.spec_from_file_location("ory_flows", source_root / "scripts/ory_flows.py")
     assert spec is not None
@@ -2958,11 +2993,12 @@ def test_ory_rule_comparison_matches_the_served_rule_shape() -> None:
     ory_flows = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = ory_flows
     spec.loader.exec_module(ory_flows)
-    loaded = json.loads(OATHKEEPER_LOADED_RULES)
-    signature = ory_flows.rule_signature(loaded, "observed")
-    assert [entry[0] for entry in signature] == ["admin:block-external", "authenticated:api", "public:health"]
-    api_rule = next(entry for entry in signature if entry[0] == "authenticated:api")
-    assert api_rule[4] == ("cookie_session",)
+    manifest = read_yaml(source_root / "k8s/oathkeeper-rules.yaml")
+    shipped = yaml.safe_load(str(cast(dict[str, object], manifest["data"])["access-rules.yaml"]))
+
+    signature = ory_flows.rule_signature(json.loads(OATHKEEPER_LOADED_RULES), "observed")
+
+    assert signature == ory_flows.rule_signature(shipped, "shipped")
 
 
 def _ory_prepare_project(template_path: Path, tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
