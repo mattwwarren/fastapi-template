@@ -107,8 +107,10 @@ class HttpObserver:
         await self.application(scope, receive, observed_send)
 
 
-def _observe_sockets(sio: socketio.AsyncServer) -> None:
+def _observe_sockets(server: socketio.AsyncServer) -> None:
     """Wrap the real server calls; every wrapper delegates and changes no decision."""
+    # Typed loosely on purpose: the observers replace attributes of the live server.
+    sio: Any = server
     trigger = sio._trigger_event
     leave = sio.manager.basic_leave_room
     enter = sio.enter_room
