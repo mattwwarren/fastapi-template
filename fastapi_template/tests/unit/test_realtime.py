@@ -351,6 +351,8 @@ class TestConnectHandler:
         sio, _ = init_sio(cast(async_sessionmaker[AsyncSession] | None, session_maker), configuration)
         # The connect handler is registered on the sio instance's handlers
         connect_handler = sio.handlers["/"]["connect"]
+        # A direct handler call has no live connection for the server to report.
+        sio.manager.is_connected = MagicMock(return_value=True)
         return sio, connect_handler
 
     @pytest.mark.asyncio
@@ -467,6 +469,7 @@ class TestConnectHandler:
         handler = sio.handlers["/"]["connect"]
         sio.enter_room = AsyncMock()
         sio.save_session = AsyncMock()
+        sio.manager.is_connected = MagicMock(return_value=True)
         selection = {"org_id": str(uuid4())}
 
         with (

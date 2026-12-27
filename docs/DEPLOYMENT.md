@@ -292,6 +292,11 @@ ECS log events on stderr. It reads its own environment:
   apart from the database, or earlier audit rows cannot be matched to an
   address.
 
+For a rejected authenticated login, the CLI's final stderr line reports only
+``identity_query_failed``, ``identity_missing`` or
+``identity_not_authorized``. It does not print the database credential or raw
+query detail.
+
 The reference Compose stack publishes neither Postgres nor the admin API, so
 run operator commands as one-off jobs on its private network. The
 ``gateway-operator`` service uses the application image and is available only
@@ -359,11 +364,14 @@ Render Oathkeeper's ``config.yaml`` with the same policy token in place of
 the rendered file in a Kubernetes Secret, or a secret-manager mount, and point
 Oathkeeper's ``--config`` at that mount. Without this Oathkeeper reads the
 placeholder token and every protected request is refused. The
-``oathkeeper-config`` ConfigMap keeps only the placeholder: never write the
-token into it, and never commit the rendered file. Apply the new application,
-Oathkeeper configuration and access rules together. Verify an adopted account
-is admitted, an unadopted account gets 403, and public ``/_admin`` access is
-refused before reopening traffic.
+``oathkeeper-config`` ConfigMap keeps only the placeholder: require exactly one
+placeholder in the source, and verify none remain in the rendered file without
+printing the config or token. Never write the token into the ConfigMap, and
+never commit the rendered file. Use this same rendering step for fresh
+Kubernetes installs. Apply the new application, Oathkeeper configuration and
+access rules together with the matching application token, and restart both
+workloads together. Verify an adopted account is admitted, an unadopted account
+gets 403, and public ``/_admin`` access is refused before reopening traffic.
 
 #### Compose cut-over
 
@@ -663,6 +671,13 @@ completes a separate email verification. Activate only after confirming those
 steps. Do not enable public registration or store a role in editable Kratos
 traits.
 
+Invitation expiry and account disablement retain the subject row, invited
+address and any bound Kratos identity. The policy uses that binding for current
+identity checks, deny history and later reactivation. No automatic purge runs.
+Operators review stale subjects and use the audited ``cancel`` command only for
+pending invitations whose identity was never bound. Any further erasure policy,
+including backup retention and deletion, belongs to the deployment owner.
+
 Activation admits the account at the gateway, but the application still refuses
 it until the identity is mapped to an application user. Run
 ``map-user <subject-uuid>`` after ``activate``. Without ``--user-id`` it creates
@@ -716,6 +731,15 @@ request whose answer was lost counts too. The error names the time to retry.
 A refused command changes nothing; to cut off an account before then, use
 ``deactivate``. ``grant-role`` and ``remove-role`` are refused while an identity
 or recovery code request is in flight, so that its answer is not discarded.
+
+When the identity lookup or binding check fails before the recovery-code POST
+and the claim and policy are still current, the operator audit records
+``pre_request_failed`` with ``recovery_code_not_requested``, the intent returns
+to pending and its provisional code hold ends, so the operator can run
+``retry <intent-uuid>`` immediately. A failed or unanswered POST, an expired
+claim or changed policy keeps the conservative hold: the code
+may have been issued, so wait the hour plus margin and reconcile it before a
+new code request.
 
 ``deactivate`` and the session revocation in ``recover`` act on the identity ID,
 so they still work after the account holder changes their Kratos email.
@@ -835,6 +859,11 @@ then reports ``blocking_intent_ids``, and ``retry`` or ``reconcile`` on each one
 reads Kratos and retires it. Confirm the
 intent's expected revision still equals the subject's latest revision and
 verify Kratos state before declaring convergence.
+
+Reconciliation can complete an uncertain step while leaving the subject
+uncertain because a later step remains pending, such as a session revocation
+after a state change. Access stays denied until the listed pending step succeeds
+and no unresolved work remains.
 
 The shared policy evaluator checks every protected HTTP request and socket
 handshake. When it cannot reach Postgres or Kratos the policy route answers 503

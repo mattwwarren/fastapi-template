@@ -19,7 +19,9 @@ dependencies = [
 # COPIER:PROFILE-INTEGRATION-BEGIN
   "pyjwt[crypto]>=2.15.0",
   "httpx>=0.28.1",
-  "python-socketio>=5.17.0",
+  # Capped: gateway admission needs a disconnect during connect to be visible.
+  # 5.18.x ignores a client disconnect there, and 5.18+ ignores a server one.
+  "python-socketio>=5.17.0,<5.18",
 # COPIER:PROFILE-INTEGRATION-END
 # COPIER:PROFILE-DEMO-BEGIN
   "python-multipart>=0.0.32",

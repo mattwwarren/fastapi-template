@@ -295,6 +295,22 @@ async def _admit_service(
 # COPIER:PROFILE-ORY-END
 
 
+# COPIER:PROFILE-ORY-BEGIN
+class _GatewayConnectionInvalidatedError(RuntimeError):
+    """A disconnect arrived before gateway admission completed."""
+
+
+def _require_still_connected(sid: str, sio: socketio.AsyncServer) -> None:
+    # The server marks a SID as leaving before it runs the disconnect handler.
+    # python-socketio 5.18+ reports a connecting SID as not connected, hence the
+    # <5.18 cap in pyproject.toml.
+    if not sio.manager.is_connected(sid, "/"):
+        raise _GatewayConnectionInvalidatedError
+
+
+# COPIER:PROFILE-ORY-END
+
+
 async def _connect_gateway(
     sid: str,
     sio: socketio.AsyncServer,
@@ -334,7 +350,10 @@ async def _connect_gateway(
         )
         # COPIER:PROFILE-ORY-BEGIN
         if context.revocation_watcher is not None:
+            # The handler may already have run its unwatch, so check on both sides.
+            _require_still_connected(sid, sio)
             await context.revocation_watcher.watch(sid, snapshot)
+            _require_still_connected(sid, sio)
         # COPIER:PROFILE-ORY-END
     except Exception:
         # A failed watcher registration must not leave a partially admitted socket.

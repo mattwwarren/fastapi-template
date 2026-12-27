@@ -767,7 +767,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.15.0" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.0" },
     { name = "python-multipart", specifier = ">=0.0.32" },
-    { name = "python-socketio", specifier = ">=5.17.0" },
+    { name = "python-socketio", specifier = ">=5.17.0,<5.18" },
     { name = "redis", specifier = ">=8.0.0" },
     { name = "slowapi", specifier = ">=0.1.10" },
     { name = "sqlmodel", specifier = ">=0.0.39" },

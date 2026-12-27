@@ -12,22 +12,26 @@ import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import cast
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from sqlalchemy import select, text, update
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import SQLModel, col
 
 from fastapi_template import gateway_operator
-from fastapi_template.core.config import settings
+from fastapi_template.core.config import Settings, settings
 from fastapi_template.models.activity_log import ActivityLog
 from fastapi_template.models.base import TimestampedTable
 from fastapi_template.models.gateway_policy import (
+    GatewayAuditPhase,
     GatewayDeny,
     GatewayIntentStatus,
     GatewayIntentStep,
+    GatewayOutcome,
     GatewayRemoteIntent,
     GatewayService,
     GatewaySubject,
@@ -35,14 +39,17 @@ from fastapi_template.models.gateway_policy import (
     GatewaySyncStatus,
 )
 from fastapi_template.models.user import User
-from fastapi_template.services import gateway_provisioning
+from fastapi_template.services import gateway_provisioning, kratos_admin
 from fastapi_template.tests.conftest import GatewayOperatorSessions, KratosIdentityTransport
+from fastapi_template.tests.integration.test_gateway_lifecycle import _operator_ids
+from fastapi_template.tests.integration.test_gateway_operator import _change_policy_behind_intent, _set_audit_insert
 
 EMAIL = "invitee@example.com"
 # The user the suite seeds into every test database.
 SEEDED_USER_EMAIL = "testuser@example.com"
 REFERENCE_KEY = "audit-reference-key-for-flow-tests-0123456789"
 PAST = datetime(2020, 1, 1, tzinfo=UTC)
+IDENTITY_LOOKUP_FAILURE = "identity lookup failed"
 
 
 def _url(maker: async_sessionmaker[AsyncSession]) -> str:
@@ -162,6 +169,121 @@ class Operator:
 
     async def audit_text(self) -> str:
         return json.dumps([row.details for row in await self.rows(ActivityLog)])
+
+
+@dataclass
+class _RecoveryRetryState:
+    identity_id: UUID
+    code_id: UUID
+    first_attempt_id: UUID | None
+    first_bound: str
+    identity_lookups: list[UUID]
+    second_attempt_id: UUID | None = None
+
+
+async def _start_pre_request_recovery_retry(operator: Operator) -> _RecoveryRetryState:
+    subject_id = await operator.activated()
+    identity_id = (await operator.subject()).kratos_identity_id
+    assert identity_id is not None
+    await operator.expire_codes()
+    previous_code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.COMPLETED)
+    previous_metadata = dict(previous_code.reconciliation_metadata)
+    cast(dict[str, str], operator.kratos.identities[str(identity_id)]["traits"])["email"] = "moved@example.com"
+    identity_lookup = kratos_admin.get_identity_evidence
+    identity_lookups: list[UUID] = []
+
+    async def count_identity_lookup(
+        configuration: Settings, selected_identity_id: UUID, expected_email: str | None
+    ) -> kratos_admin.KratosIdentityEvidence:
+        identity_lookups.append(selected_identity_id)
+        return await identity_lookup(configuration, selected_identity_id, expected_email)
+
+    operator.monkeypatch.setattr(kratos_admin, "get_identity_evidence", count_identity_lookup)
+    record_code_bound = gateway_provisioning._record_code_bound
+
+    def record_bound_with_unrelated_metadata(intent: GatewayRemoteIntent) -> None:
+        record_code_bound(intent)
+        intent.reconciliation_metadata = {**intent.reconciliation_metadata, "retained_marker": "keep"}
+
+    operator.monkeypatch.setattr(gateway_provisioning, "_record_code_bound", record_bound_with_unrelated_metadata)
+    operator.kratos.requests.clear()
+    first_error = await operator.refused("recover", subject_id)
+    code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.PENDING)
+    code_id = code.id
+    assert code_id is not None
+    first_attempt_id = code.attempt_id
+    first_bound = str(code.reconciliation_metadata[gateway_provisioning.CODE_REDEEMABLE_UNTIL])
+
+    assert "issue_recovery_code failed" in first_error
+    assert f"run retry {code.id} now" in first_error
+    assert code.attempt_number == 1
+    assert code.claim_expires_at is None
+    assert code.safe_outcome == GatewayOutcome.RECOVERY_CODE_NOT_REQUESTED
+    assert datetime.fromisoformat(first_bound) <= datetime.now(UTC)
+    assert code.reconciliation_metadata["retained_marker"] == "keep"
+    assert (await operator.one(GatewayRemoteIntent, id=previous_code.id)).reconciliation_metadata == previous_metadata
+    assert (await operator.subject()).state == GatewaySubjectState.DISABLED
+    assert ("DELETE", f"/admin/identities/{identity_id}/sessions") in operator.kratos.requests
+    assert ("POST", "/admin/recovery/code") not in operator.kratos.requests
+    return _RecoveryRetryState(identity_id, code_id, first_attempt_id, first_bound, identity_lookups)
+
+
+async def _retry_pre_request_failure_as_second_operator(operator: Operator, state: _RecoveryRetryState) -> None:
+    operator.monkeypatch.setenv(
+        "GATEWAY_OPERATOR_DATABASE_URL",
+        operator.logins.operator_b.kw["bind"].url.render_as_string(hide_password=False),
+    )
+    second_error = await operator.refused("retry", state.code_id)
+    current_code = await operator.one(GatewayRemoteIntent, id=state.code_id)
+    state.second_attempt_id = current_code.attempt_id
+    second_bound = str(current_code.reconciliation_metadata[gateway_provisioning.CODE_REDEEMABLE_UNTIL])
+    assert f"run retry {state.code_id} now" in second_error
+    assert state.second_attempt_id != state.first_attempt_id
+    assert current_code.attempt_number == 2
+    assert current_code.claim_expires_at is None
+    assert second_bound != state.first_bound
+    assert datetime.fromisoformat(second_bound) <= datetime.now(UTC)
+    assert ("POST", "/admin/recovery/code") not in operator.kratos.requests
+
+
+async def _complete_pre_request_recovery_retry(
+    operator: Operator, state: _RecoveryRetryState, caplog: pytest.LogCaptureFixture
+) -> None:
+    cast(dict[str, str], operator.kratos.identities[str(state.identity_id)]["traits"])["email"] = EMAIL
+    retried = await operator.run("retry", state.code_id)
+    current = await operator.one(GatewayRemoteIntent, id=state.code_id)
+
+    assert retried["status"] == GatewayIntentStatus.COMPLETED
+    assert current.attempt_number == 3
+    assert current.attempt_id not in {state.first_attempt_id, state.second_attempt_id}
+    assert current.claim_expires_at is None
+    final_bound = current.reconciliation_metadata[gateway_provisioning.CODE_REDEEMABLE_UNTIL]
+    assert isinstance(final_bound, str)
+    assert datetime.fromisoformat(final_bound) > datetime.now(UTC)
+    operator_a, operator_b = _operator_ids(operator.logins)
+    failures = [
+        row.details
+        for row in await operator.rows(ActivityLog)
+        if row.resource_id == state.code_id and row.details["phase"] == GatewayAuditPhase.PRE_REQUEST_FAILED
+    ]
+    assert [event["operator_id"] for event in failures] == [operator_a, operator_b]
+    assert [event["initiated_by"] for event in failures] == [operator_a, operator_a]
+    assert [event["attempt_number"] for event in failures] == [1, 2]
+    assert [event["attempt_id"] for event in failures] == [str(state.first_attempt_id), str(state.second_attempt_id)]
+    assert [event["outcome"] for event in failures] == [GatewayOutcome.RECOVERY_CODE_NOT_REQUESTED] * 2
+    unresolved = [
+        record
+        for record in caplog.records
+        if record.msg == "gateway_remote_intent_unresolved"
+        and getattr(record, "intent_id", None) == str(state.code_id)
+    ]
+    assert [getattr(record, "reason", None) for record in unresolved] == [
+        GatewayOutcome.RECOVERY_CODE_NOT_REQUESTED,
+        GatewayOutcome.RECOVERY_CODE_NOT_REQUESTED,
+    ]
+    # Session revocation reads the identity once; each code attempt reads it again.
+    assert state.identity_lookups == [state.identity_id] * 4
+    assert ("POST", "/admin/recovery/code") in operator.kratos.requests
 
 
 @pytest.fixture
@@ -326,6 +448,9 @@ async def test_applied_change_with_lost_answer_is_confirmed_without_replay(opera
     assert (await operator.run("reconcile", uncertain.id))["status"] == "completed"
     assert [method for method, _path in operator.kratos.requests] == ["GET"]
     assert (await operator.subject()).remote_sync_status == GatewaySyncStatus.UNCERTAIN
+    listed = await operator.run("reconcile")
+    assert listed["status"] == "listed"
+    assert f"step={GatewayIntentStep.REVOKE_SESSIONS} status=pending" in listed[str(pending.id)]
     assert (await operator.run("retry", pending.id))["status"] == "completed"
     assert (await operator.subject()).remote_sync_status == GatewaySyncStatus.RESOLVED
 
@@ -413,6 +538,51 @@ async def test_work_for_a_lapsed_invitation_is_superseded(operator: Operator) ->
     assert (await operator.one(GatewayRemoteIntent, id=code.id)).safe_outcome == "current_policy_mismatch"
 
 
+@pytest.mark.parametrize("changed_field", ["identity_binding", "invitation_generation"])
+async def test_retry_supersedes_code_intent_after_binding_or_generation_changes(
+    operator: Operator, changed_field: str
+) -> None:
+    await operator.invite()
+    code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.COMPLETED)
+    await operator.change(
+        GatewayRemoteIntent,
+        code.id,
+        status=GatewayIntentStatus.PENDING,
+        reconciliation_metadata={gateway_provisioning.CODE_REDEEMABLE_UNTIL: PAST.isoformat()},
+    )
+    subject = await operator.subject()
+    assert subject.id is not None
+    changed = (
+        {"kratos_identity_id": uuid4()}
+        if changed_field == "identity_binding"
+        else {"invitation_generation": subject.invitation_generation + 1}
+    )
+    await operator.change(GatewaySubject, subject.id, **changed)
+    operator.kratos.requests.clear()
+
+    result = await operator.run("retry", code.id)
+
+    assert result["status"] == GatewayIntentStatus.SUPERSEDED
+    assert operator.kratos.requests == []
+    assert (await operator.one(GatewayRemoteIntent, id=code.id)).safe_outcome == GatewayOutcome.CURRENT_POLICY_MISMATCH
+
+
+async def test_recovery_code_retry_waits_for_pending_session_revocation(operator: Operator) -> None:
+    subject_id = await operator.activated()
+    await operator.expire_codes()
+    operator.kratos.fail_session_revocation = True
+
+    await operator.refused("recover", subject_id)
+    revocation = await operator.intent(GatewayIntentStep.REVOKE_SESSIONS, GatewayIntentStatus.UNCERTAIN)
+    code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.PENDING)
+    operator.kratos.requests.clear()
+
+    assert "session revocation must complete" in await operator.refused("retry", code.id)
+    assert (await operator.one(GatewayRemoteIntent, id=code.id)).attempt_number == 0
+    assert operator.kratos.requests == []
+    assert (await operator.one(GatewayRemoteIntent, id=revocation.id)).status == GatewayIntentStatus.UNCERTAIN
+
+
 async def test_recovery_denies_revokes_and_refuses_an_early_second_code(operator: Operator) -> None:
     subject_id = await operator.activated()
     identity_id = (await operator.subject()).kratos_identity_id
@@ -454,6 +624,181 @@ async def test_reinvite_waits_for_the_earlier_code_then_renews(operator: Operato
     assert (await operator.subject()).state == GatewaySubjectState.PENDING
 
 
+async def test_invite_identity_lookup_failure_allows_immediate_reinvite(
+    operator: Operator, caplog: pytest.LogCaptureFixture
+) -> None:
+    operator.kratos.requests.clear()
+    restore_lookup = operator.disrupt("GET")
+    error = await operator.refused("invite", EMAIL)
+    subject = await operator.subject()
+    assert subject.id is not None
+    assert subject.kratos_identity_id is not None
+    failed_code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.PENDING)
+    failed_bound = str(failed_code.reconciliation_metadata[gateway_provisioning.CODE_REDEEMABLE_UNTIL])
+
+    assert "issue_recovery_code failed" in error
+    assert f"run retry {failed_code.id} now" in error
+    assert subject.state == GatewaySubjectState.PENDING
+    assert failed_code.claim_expires_at is None
+    assert datetime.fromisoformat(failed_bound) <= datetime.now(UTC)
+    assert ("POST", "/admin/recovery/code") not in operator.kratos.requests
+
+    restore_lookup()
+    reinvited = await operator.run("reinvite", subject.id)
+    superseded = await operator.one(GatewayRemoteIntent, id=failed_code.id)
+    assert reinvited["recovery_code"]
+    assert superseded.status == GatewayIntentStatus.SUPERSEDED
+    assert ("GET", f"/admin/identities/{subject.kratos_identity_id}") in operator.kratos.requests
+    assert ("POST", "/admin/recovery/code") in operator.kratos.requests
+    unresolved = [
+        record
+        for record in caplog.records
+        if record.msg == "gateway_remote_intent_unresolved"
+        and getattr(record, "intent_id", None) == str(failed_code.id)
+    ]
+    assert [getattr(record, "reason", None) for record in unresolved] == [GatewayOutcome.RECOVERY_CODE_NOT_REQUESTED]
+
+
+async def test_pre_request_recovery_failure_releases_only_its_bound_and_keeps_retry_attribution(
+    operator: Operator, caplog: pytest.LogCaptureFixture
+) -> None:
+    state = await _start_pre_request_recovery_retry(operator)
+    await _retry_pre_request_failure_as_second_operator(operator, state)
+    await _complete_pre_request_recovery_retry(operator, state, caplog)
+
+
+async def test_recover_succeeds_immediately_after_restoring_the_address(operator: Operator) -> None:
+    subject_id = await operator.activated()
+    identity_id = (await operator.subject()).kratos_identity_id
+    assert identity_id is not None
+    await operator.expire_codes()
+    traits = cast(dict[str, str], operator.kratos.identities[str(identity_id)]["traits"])
+    traits["email"] = "moved@example.com"
+    operator.kratos.requests.clear()
+
+    assert "issue_recovery_code failed" in await operator.refused("recover", subject_id)
+    unsent = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.PENDING)
+    assert ("POST", "/admin/recovery/code") not in operator.kratos.requests
+
+    traits["email"] = EMAIL
+    recovered = await operator.run("recover", subject_id)
+
+    assert recovered["recovery_code"] == "synthetic-recovery-code-canary"
+    assert ("POST", "/admin/recovery/code") in operator.kratos.requests
+    superseded = await operator.one(GatewayRemoteIntent, id=unsent.id)
+    assert superseded.status == GatewayIntentStatus.SUPERSEDED
+
+
+@pytest.mark.parametrize("stale_case", ["replaced_attempt", "expired_claim", "changed_revision"])
+async def test_pre_request_failure_preserves_bound_when_claim_is_stale_or_expired(
+    operator: Operator, stale_case: str
+) -> None:
+    await operator.invite()
+    code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.COMPLETED)
+    code_id = code.id
+    assert code_id is not None
+    await operator.change(
+        GatewayRemoteIntent,
+        code_id,
+        status=GatewayIntentStatus.PENDING,
+        reconciliation_metadata={gateway_provisioning.CODE_REDEEMABLE_UNTIL: PAST.isoformat()},
+    )
+    operator.kratos.requests.clear()
+    captured_bound: list[str] = []
+    replaced_attempt_id = uuid4()
+
+    async def fail_evidence(*_args: object) -> kratos_admin.KratosIdentityEvidence:
+        current = await operator.one(GatewayRemoteIntent, id=code.id)
+        captured_bound.append(str(current.reconciliation_metadata[gateway_provisioning.CODE_REDEEMABLE_UNTIL]))
+        if stale_case == "replaced_attempt":
+            await operator.change(GatewayRemoteIntent, code.id, attempt_id=replaced_attempt_id)
+        elif stale_case == "expired_claim":
+            await operator.change(GatewayRemoteIntent, code.id, claim_expires_at=PAST)
+        else:
+            await _change_policy_behind_intent(operator.logins, code_id)
+        raise kratos_admin.KratosAuthorityUnavailableError(IDENTITY_LOOKUP_FAILURE)
+
+    operator.monkeypatch.setattr(kratos_admin, "get_identity_evidence", fail_evidence)
+    error = await operator.refused("retry", code.id)
+    current = await operator.one(GatewayRemoteIntent, id=code.id)
+
+    assert "after the code lifetime" in error
+    assert "run retry" not in error
+    assert current.reconciliation_metadata[gateway_provisioning.CODE_REDEEMABLE_UNTIL] == captured_bound[0]
+    assert current.reconciliation_metadata[gateway_provisioning.CODE_REDEEMABLE_UNTIL] != PAST.isoformat()
+    assert ("POST", "/admin/recovery/code") not in operator.kratos.requests
+    assert not any(
+        row.details["phase"] == GatewayAuditPhase.PRE_REQUEST_FAILED
+        for row in await operator.rows(ActivityLog)
+        if row.resource_id == code.id
+    )
+    if stale_case == "replaced_attempt":
+        assert current.status == GatewayIntentStatus.IN_FLIGHT
+        assert current.attempt_id == replaced_attempt_id
+    else:
+        assert current.status == GatewayIntentStatus.UNCERTAIN
+    if stale_case == "changed_revision":
+        assert (await operator.subject()).revision == code.expected_subject_revision + 1
+
+
+async def test_pre_request_failure_audit_rollback_preserves_committed_claim(
+    operator: Operator, database_url: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    await operator.invite()
+    code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.COMPLETED)
+    code_id = code.id
+    assert code_id is not None
+    await operator.change(
+        GatewayRemoteIntent,
+        code_id,
+        status=GatewayIntentStatus.PENDING,
+        reconciliation_metadata={gateway_provisioning.CODE_REDEEMABLE_UNTIL: PAST.isoformat()},
+    )
+    operator.kratos.requests.clear()
+    snapshots: list[tuple[UUID | None, int, datetime | None, str]] = []
+    login = operator.logins.logins[0]
+
+    async def fail_after_claim(*_args: object) -> kratos_admin.KratosIdentityEvidence:
+        current = await operator.one(GatewayRemoteIntent, id=code.id)
+        assert current.status == GatewayIntentStatus.IN_FLIGHT
+        claim_expires_at = current.claim_expires_at
+        assert claim_expires_at is not None
+        assert claim_expires_at > datetime.now(UTC)
+        bound = str(current.reconciliation_metadata[gateway_provisioning.CODE_REDEEMABLE_UNTIL])
+        snapshots.append((current.attempt_id, current.attempt_number, claim_expires_at, bound))
+        _set_audit_insert(database_url, login, allowed=False)
+        raise kratos_admin.KratosAuthorityUnavailableError(IDENTITY_LOOKUP_FAILURE)
+
+    operator.monkeypatch.setattr(kratos_admin, "get_identity_evidence", fail_after_claim)
+    try:
+        with pytest.raises(ProgrammingError, match="activity_log"):
+            await gateway_provisioning.dispatch_intent(operator.logins.operator_a, settings, code_id)
+    finally:
+        _set_audit_insert(database_url, login, allowed=True)
+
+    current = await operator.one(GatewayRemoteIntent, id=code.id)
+    assert len(snapshots) == 1
+    assert (current.attempt_id, current.attempt_number, current.claim_expires_at) == snapshots[0][:3]
+    assert current.status == GatewayIntentStatus.IN_FLIGHT
+    assert current.reconciliation_metadata[gateway_provisioning.CODE_REDEEMABLE_UNTIL] == snapshots[0][3]
+    claim_audits = [
+        row.details
+        for row in await operator.rows(ActivityLog)
+        if row.resource_id == code.id and row.details["phase"] == GatewayAuditPhase.ATTEMPT_CLAIMED
+    ]
+    assert any(event["attempt_id"] == str(current.attempt_id) for event in claim_audits)
+    assert not any(
+        row.details["phase"] == GatewayAuditPhase.PRE_REQUEST_FAILED
+        for row in await operator.rows(ActivityLog)
+        if row.resource_id == code.id
+    )
+    assert ("POST", "/admin/recovery/code") not in operator.kratos.requests
+    assert not any(
+        record.msg == "gateway_remote_intent_unresolved" and getattr(record, "intent_id", None) == str(code.id)
+        for record in caplog.records
+    )
+
+
 async def test_reinvite_is_only_for_pending_invitations(operator: Operator) -> None:
     subject_id = await operator.activated()
 
@@ -461,7 +806,7 @@ async def test_reinvite_is_only_for_pending_invitations(operator: Operator) -> N
 
 
 async def test_unanswered_code_request_is_retired_only_after_the_code_expires(operator: Operator) -> None:
-    restore = operator.disrupt("POST", "/recovery/code")
+    restore = operator.disrupt("POST", "/recovery/code", applied=True)
     error = await operator.refused("invite", EMAIL)
     restore()
     code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.UNCERTAIN)
@@ -685,7 +1030,7 @@ async def test_unauthorized_database_principal_changes_nothing(
 
     error = await operator.refused("invite", EMAIL)
 
-    assert "identity_not_authorized" in error
+    assert error.splitlines()[-1] == "authenticated operator identity rejected: identity_not_authorized"
     assert await operator.rows(GatewaySubject) == []
     assert await operator.rows(ActivityLog) == []
     assert operator.kratos.requests == []
@@ -697,7 +1042,7 @@ async def test_failed_identity_query_rejects_the_operator(operator: Operator) ->
 
     error = await operator.refused("enroll", "api")
 
-    assert "identity_query_failed" in error
+    assert error.splitlines()[-1] == "authenticated operator identity rejected: identity_query_failed"
     assert "wrong-password-canary" not in error
     assert await operator.rows(GatewayService) == []
 
@@ -707,7 +1052,7 @@ async def test_unexpected_failures_do_not_leak_their_detail(operator: Operator) 
 
     error = await operator.refused("enroll", "api")
 
-    assert "gateway operator operation failed" in error
+    assert error.splitlines()[-1] == "gateway operator operation failed"
     assert "connection-detail-canary" not in error
 
 

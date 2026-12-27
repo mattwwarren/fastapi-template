@@ -73,6 +73,10 @@ UNRESOLVED_STATUSES = (GatewayIntentStatus.PENDING, GatewayIntentStatus.IN_FLIGH
 class OperatorIdentityRejectedError(RuntimeError):
     """The current authenticated database principal cannot mutate policy."""
 
+    def __init__(self, reason: GatewayOutcome) -> None:
+        self.reason = reason.value
+        super().__init__(IDENTITY_REJECTED_MESSAGE)
+
 
 class GatewayOperationRejectedError(RuntimeError):
     """An operator operation conflicts with current policy state."""
@@ -80,6 +84,10 @@ class GatewayOperationRejectedError(RuntimeError):
 
 class GatewayIntentBusyError(GatewayOperationRejectedError):
     """Another remote attempt still owns an unexpired claim."""
+
+
+class _RecoveryCodeNotRequestedError(Exception):
+    """Recovery identity evidence failed before any code request was sent."""
 
 
 OperatorIdentityRejected = OperatorIdentityRejectedError
@@ -174,13 +182,11 @@ async def resolve_operator_id(session: AsyncSession) -> str:
         row = result.one_or_none()
     except Exception as error:
         LOGGER.warning(IDENTITY_REJECTED_EVENT, extra={GatewayField.REASON: GatewayOutcome.IDENTITY_QUERY_FAILED})
-        msg = IDENTITY_REJECTED_MESSAGE
-        raise OperatorIdentityRejected(msg) from error
+        raise OperatorIdentityRejected(GatewayOutcome.IDENTITY_QUERY_FAILED) from error
 
     if row is None:
         LOGGER.warning(IDENTITY_REJECTED_EVENT, extra={GatewayField.REASON: GatewayOutcome.IDENTITY_MISSING})
-        msg = IDENTITY_REJECTED_MESSAGE
-        raise OperatorIdentityRejected(msg)
+        raise OperatorIdentityRejected(GatewayOutcome.IDENTITY_MISSING)
     (
         login,
         current_user,
@@ -208,12 +214,10 @@ async def resolve_operator_id(session: AsyncSession) -> str:
         or not member
     ):
         LOGGER.warning(IDENTITY_REJECTED_EVENT, extra={GatewayField.REASON: GatewayOutcome.IDENTITY_NOT_AUTHORIZED})
-        msg = IDENTITY_REJECTED_MESSAGE
-        raise OperatorIdentityRejected(msg)
+        raise OperatorIdentityRejected(GatewayOutcome.IDENTITY_NOT_AUTHORIZED)
     if UUID(match.group(1)).int == 0:
         LOGGER.warning(IDENTITY_REJECTED_EVENT, extra={GatewayField.REASON: GatewayOutcome.IDENTITY_NOT_AUTHORIZED})
-        msg = IDENTITY_REJECTED_MESSAGE
-        raise OperatorIdentityRejected(msg)
+        raise OperatorIdentityRejected(GatewayOutcome.IDENTITY_NOT_AUTHORIZED)
     return match.group(1)
 
 
@@ -1395,9 +1399,23 @@ async def dispatch_intent(
     try:
         result = await _perform_remote_step(configuration, claim)
     except Exception as error:
-        _log_unresolved(claim.intent_id, GatewayOutcome.REMOTE_ERROR)
-        await _record_remote_failure(session_maker, claim)
-        msg = f"remote step {claim.step} failed for subject {claim.subject_id}; {_failed_step_advice(claim)}"
+        recovery_code_not_requested = isinstance(error, _RecoveryCodeNotRequestedError)
+        # A proven unsent code is named only once its release has committed.
+        if not recovery_code_not_requested:
+            _log_unresolved(claim.intent_id, GatewayOutcome.REMOTE_ERROR)
+        released = await _record_remote_failure(
+            session_maker,
+            claim,
+            recovery_code_not_requested=recovery_code_not_requested,
+        )
+        if released:
+            _log_unresolved(claim.intent_id, GatewayOutcome.RECOVERY_CODE_NOT_REQUESTED)
+            advice = f"run retry {claim.intent_id} now"
+        else:
+            if recovery_code_not_requested:
+                _log_unresolved(claim.intent_id, GatewayOutcome.REMOTE_ERROR)
+            advice = _failed_step_advice(claim)
+        msg = f"remote step {claim.step} failed for subject {claim.subject_id}; {advice}"
         raise GatewayOperationRejected(msg) from error
     try:
         return await _record_remote_success(session_maker, claim, result)
@@ -1573,48 +1591,71 @@ def _bound_email(intended_remote_state: str, invited_email: str) -> str | None:
     return None if intended_remote_state in restricting else invited_email
 
 
+async def _validated_identity_evidence(
+    configuration: Settings, attempt: RemoteAttempt
+) -> tuple[UUID, kratos_admin.KratosIdentityEvidence]:
+    identity_binding = attempt.identity_binding
+    if identity_binding is None:
+        msg = "remote intent identity binding is missing"
+        raise GatewayOperationRejected(msg)
+    expected_email = _bound_email(attempt.intended_remote_state, attempt.email)
+    evidence = await kratos_admin.get_identity_evidence(configuration, identity_binding, expected_email)
+    if evidence.identity_id != identity_binding or (
+        expected_email is not None and evidence.email.strip().casefold() != expected_email.strip().casefold()
+    ):
+        msg = "current Kratos identity evidence does not match the remote intent"
+        raise GatewayOperationRejected(msg)
+    return identity_binding, evidence
+
+
 async def _perform_remote_step(configuration: Settings, attempt: RemoteAttempt) -> dict[str, str]:
     """Perform one bounded Kratos operation outside every database transaction."""
     if attempt.step == GatewayIntentStep.CREATE_IDENTITY:
         identity_id = await kratos_admin.create_identity(configuration, attempt.email)
         return {GatewayField.IDENTITY_ID: str(identity_id)}
-    if attempt.identity_binding is None:
-        msg = "remote intent identity binding is missing"
-        raise GatewayOperationRejected(msg)
-    expected_email = _bound_email(attempt.intended_remote_state, attempt.email)
-    evidence = await kratos_admin.get_identity_evidence(configuration, attempt.identity_binding, expected_email)
-    if evidence.identity_id != attempt.identity_binding or (
-        expected_email is not None and evidence.email.strip().casefold() != expected_email.strip().casefold()
-    ):
-        msg = "current Kratos identity evidence does not match the remote intent"
-        raise GatewayOperationRejected(msg)
+    if attempt.step == GatewayIntentStep.ISSUE_RECOVERY_CODE:
+        try:
+            identity_binding, _evidence = await _validated_identity_evidence(configuration, attempt)
+        except Exception as error:
+            raise _RecoveryCodeNotRequestedError from error
+        return await kratos_admin.issue_recovery_code(configuration, identity_binding)
+    identity_binding, evidence = await _validated_identity_evidence(configuration, attempt)
     if attempt.step == GatewayIntentStep.SET_IDENTITY_STATE:
         if attempt.intended_remote_state == GatewayRemoteState.ACTIVE and (
             not evidence.email_verified or not evidence.password_enrolled
         ):
             msg = "reactivation requires current verified password evidence"
             raise GatewayOperationRejected(msg)
-        await kratos_admin.set_identity_state(configuration, attempt.identity_binding, attempt.intended_remote_state)
+        await kratos_admin.set_identity_state(configuration, identity_binding, attempt.intended_remote_state)
     elif attempt.step == GatewayIntentStep.REVOKE_SESSIONS:
-        await kratos_admin.revoke_identity_sessions(configuration, attempt.identity_binding)
-    elif attempt.step == GatewayIntentStep.ISSUE_RECOVERY_CODE:
-        return await kratos_admin.issue_recovery_code(configuration, attempt.identity_binding)
+        await kratos_admin.revoke_identity_sessions(configuration, identity_binding)
     else:
         msg = "remote intent step is unsupported"
         raise GatewayOperationRejected(msg)
     return {}
 
 
-async def _record_remote_failure(session_maker: async_sessionmaker[AsyncSession], attempt: RemoteAttempt) -> None:
-    """Mark the matching committed attempt uncertain after network failure."""
+async def _record_remote_failure(
+    session_maker: async_sessionmaker[AsyncSession],
+    attempt: RemoteAttempt,
+    *,
+    recovery_code_not_requested: bool = False,
+) -> bool:
+    """Record a failed claim and report whether a proven unsent code was released."""
+    released = False
     async with session_maker() as session, session.begin():
         actor = await resolve_operator_id(session)
         locked = await _locked_intent_and_subject(session, attempt.intent_id)
         if locked is None:
-            return
+            return False
         intent, subject = locked
+        now = datetime.now(UTC)
         open_statuses = {GatewayIntentStatus.IN_FLIGHT, GatewayIntentStatus.UNCERTAIN}
-        if intent.attempt_id != attempt.attempt_id or intent.status not in open_statuses:
+        if (
+            intent.attempt_id != attempt.attempt_id
+            or intent.attempt_number != attempt.attempt_number
+            or intent.status not in open_statuses
+        ):
             _audit(
                 session,
                 AuditEvent(
@@ -1633,6 +1674,41 @@ async def _record_remote_failure(session_maker: async_sessionmaker[AsyncSession]
                     intended_state=intent.intended_remote_state,
                 ),
             )
+        elif (
+            recovery_code_not_requested
+            and intent.status == GatewayIntentStatus.IN_FLIGHT
+            and intent.claim_expires_at is not None
+            and intent.claim_expires_at > now
+            and intent.step == GatewayIntentStep.ISSUE_RECOVERY_CODE
+            and attempt.step == GatewayIntentStep.ISSUE_RECOVERY_CODE
+            and _policy_matches(intent, subject)
+        ):
+            intent.status = GatewayIntentStatus.PENDING
+            intent.claim_expires_at = None
+            intent.safe_outcome = GatewayOutcome.RECOVERY_CODE_NOT_REQUESTED
+            intent.reconciliation_metadata = {
+                **intent.reconciliation_metadata,
+                CODE_REDEEMABLE_UNTIL: now.isoformat(),
+            }
+            _audit(
+                session,
+                AuditEvent(
+                    action=ActivityAction.UPDATE,
+                    resource_type=GatewayResourceType.REMOTE_INTENT,
+                    record_id=attempt.intent_id,
+                    subject_id=intent.subject_id,
+                    operator_id=actor,
+                    initiated_by=attempt.initiated_by,
+                    operation=intent.operation,
+                    phase=GatewayAuditPhase.PRE_REQUEST_FAILED,
+                    outcome=GatewayOutcome.RECOVERY_CODE_NOT_REQUESTED,
+                    attempt_id=attempt.attempt_id,
+                    attempt_number=attempt.attempt_number,
+                    expected_revision=intent.expected_subject_revision,
+                    intended_state=intent.intended_remote_state,
+                ),
+            )
+            released = True
         else:
             intent.status = GatewayIntentStatus.UNCERTAIN
             intent.safe_outcome = GatewayOutcome.REMOTE_ERROR
@@ -1655,6 +1731,7 @@ async def _record_remote_failure(session_maker: async_sessionmaker[AsyncSession]
                     intended_state=intent.intended_remote_state,
                 ),
             )
+    return released
 
 
 async def _stale_state_attempts(session: AsyncSession, subject: GatewaySubject) -> list[UUID]:

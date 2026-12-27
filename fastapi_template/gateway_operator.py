@@ -39,6 +39,7 @@ from fastapi_template.services.gateway_provisioning import (
     IDENTITY_NOT_BOUND_MESSAGE,
     OPERATION_COMPLETED_EVENT,
     GatewayOperationRejected,
+    OperatorIdentityRejectedError,
 )
 from fastapi_template.services.kratos_admin import (
     KratosAuthorityUnavailableError,
@@ -511,6 +512,9 @@ def main() -> int:
     with _operator_logging():
         try:
             result = asyncio.run(_run(args))
+        except OperatorIdentityRejectedError as error:
+            print(f"authenticated operator identity rejected: {error.reason}", file=sys.stderr)
+            return 1
         except (GatewayOperationRejected, KratosAuthorityUnavailableError) as error:
             print(str(error), file=sys.stderr)
             return 1

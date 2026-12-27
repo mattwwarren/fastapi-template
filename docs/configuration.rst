@@ -134,7 +134,13 @@ for local development.
    credentials and a high-entropy token of at least 32 characters. Missing
    policy inputs deny policy checks. The reference Compose launcher substitutes
    the token into Oathkeeper's in-memory config and passes it as an
-   environment-backed secret; do not put it in an extracted YAML file. The
+   environment-backed secret; with Compose, keep it out of extracted YAML. For a
+   fresh Kubernetes install, follow the "Kubernetes cut-over" section in
+   :doc:`DEPLOYMENT`, rendering exactly one ``__GATEWAY_POLICY_TOKEN__``
+   placeholder from the shared Secret into a private mounted config and point
+   Oathkeeper's ``--config`` there. Verify placeholder removal without printing
+   the rendered file, keep the source ConfigMap token-free, and rotate/restart
+   the application and Oathkeeper together. The
    private operator CLI separately requires ``GATEWAY_OPERATOR_DATABASE_URL``
    in its protected process environment, not in the API service config. That
    job also needs ``KRATOS_ADMIN_URL`` for every command that reaches Kratos,
