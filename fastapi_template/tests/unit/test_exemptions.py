@@ -48,6 +48,14 @@ EXEMPTION_CASES = (
     pytest.param("/users", False, False, id="users"),
     pytest.param("/_admin", False, False, id="admin"),
     pytest.param("/Health", False, False, id="case-sensitive"),
+    # COPIER:PROFILE-ORY-BEGIN
+    pytest.param("/_admin/internal/check-service", True, True, id="policy-call"),
+    pytest.param("/_admin/internal/check-service/", False, False, id="policy-call-trailing-slash"),
+    pytest.param("/_admin/internal/check-service/other", False, False, id="policy-call-subpath"),
+    pytest.param("/_admin/internal/check-services", False, False, id="policy-call-prefix-collision"),
+    pytest.param("/_admin/internal", False, False, id="admin-internal"),
+    pytest.param("/_admin/webhooks/kratos/registration", False, False, id="admin-webhook"),
+    # COPIER:PROFILE-ORY-END
 )
 
 

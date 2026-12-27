@@ -7,22 +7,32 @@ These endpoints are called by internal services (Ory Oathkeeper, Kratos) and sho
 never be accessible from the public internet.
 """
 
+import hmac
+import json
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
-from pydantic import BaseModel, ConfigDict, EmailStr
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, ConfigDict, EmailStr, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
-from fastapi_template.core.auth import require_gateway_identity_headers
-from fastapi_template.core.config import Settings
 from fastapi_template.db.session import get_session
+
+# COPIER:PROFILE-ORY-BEGIN
+from fastapi_template.models.gateway_policy import SERVICE_SLUG_PATTERN
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
-from fastapi_template.services.identity_service import IdentityResolver
+from fastapi_template.services.gateway_policy import GatewayDecisionReason, check_service_access
+
+# COPIER:PROFILE-ORY-END
+
+# COPIER:PROFILE-ORY-BEGIN
+POLICY_UNAVAILABLE_DETAIL = "Policy authority unavailable"
+SUBJECT_FORMAT_MESSAGE = "subject must be a canonical UUID"
+# COPIER:PROFILE-ORY-END
 
 # Internal endpoints (called by Ory Oathkeeper authorizer)
 router = APIRouter(prefix="/_admin/internal", tags=["admin-internal"])
@@ -31,105 +41,88 @@ router = APIRouter(prefix="/_admin/internal", tags=["admin-internal"])
 webhooks_router = APIRouter(prefix="/_admin/webhooks/kratos", tags=["admin-webhooks"])
 
 
-@router.get("/check-org-membership")
-async def check_org_membership(
-    gateway_settings: Annotated[Settings, Depends(require_gateway_identity_headers)],
-    x_user_id: Annotated[str, Header()],
-    x_selected_org: Annotated[str, Header()],
+# COPIER:PROFILE-ORY-BEGIN
+class GatewayServiceCheck(BaseModel):
+    """Strict internal Oathkeeper request shape."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    subject: str
+    service_id: str
+
+    @field_validator("subject")
+    @classmethod
+    def canonical_subject(cls, value: str) -> str:
+        try:
+            canonical = str(UUID(value))
+        except ValueError as error:
+            msg = SUBJECT_FORMAT_MESSAGE
+            raise ValueError(msg) from error
+        if value != canonical:
+            msg = SUBJECT_FORMAT_MESSAGE
+            raise ValueError(msg)
+        return value
+
+    @field_validator("service_id")
+    @classmethod
+    def valid_service_id(cls, value: str) -> str:
+        if not SERVICE_SLUG_PATTERN.fullmatch(value):
+            msg = "service_id must be a literal service slug"
+            raise ValueError(msg)
+        return value
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            msg = "duplicate JSON key"
+            raise ValueError(msg)
+        result[key] = value
+    return result
+
+
+@router.post("/check-service", include_in_schema=False)
+async def check_service(
+    request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> dict[str, bool]:
-    """Validate organization membership for Ory Oathkeeper authorizer.
+    """Evaluate live service policy for Oathkeeper's verified identity payload."""
+    configuration = request.app.state.settings
+    if not configuration.kratos_admin_url or not configuration.gateway_policy_token:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=POLICY_UNAVAILABLE_DETAIL)
+    values = request.headers.getlist("x-gateway-policy")
+    # Compared as bytes: compare_digest raises on non-ASCII text, which a header can carry.
+    if len(values) != 1 or not hmac.compare_digest(values[0].encode(), configuration.gateway_policy_token.encode()):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Policy caller rejected")
 
-    SECURITY: This endpoint MUST be blocked from external access via Traefik.
-    Only Ory Oathkeeper (internal cluster traffic) should reach this.
-
-    Ory Oathkeeper calls this endpoint to validate org membership before issuing JWT.
-    If this returns 403, Ory Oathkeeper will not generate a JWT and the request fails.
-
-    Args:
-        x_user_id: User UUID from X-User-ID header (Kratos identity ID)
-        x_selected_org: Organization UUID from X-Selected-Org header
-        session: Database session
-
-    Returns:
-        {"allowed": True} if user is a member of the organization
-
-    Raises:
-        HTTPException: 400 if UUIDs are invalid format
-        HTTPException: 401 if the Kratos identity is unmapped; 403 if user is not a member
-    """
     try:
-        user_id = UUID(x_user_id)
-        org_id = UUID(x_selected_org)
-    except ValueError as err:
-        error_msg = "Invalid UUID format in headers"
+        payload = json.loads(await request.body(), object_pairs_hook=_unique_json_object)
+        checked = GatewayServiceCheck.model_validate(payload)
+    except json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=error_msg,
-        ) from err
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid policy request",
+        ) from None
 
-    return await _check_gateway_membership(session, user_id, org_id, gateway_settings.oathkeeper_issuer)
-
-
-class GatewayMembershipCheck(BaseModel):
-    """Session identity and optional organization selection from remote_json."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    subject: UUID
-    # Caller-chosen text: parsed in the route, because a 422 here surfaces as a gateway 500.
-    org_id: str | None = None
-
-
-async def _check_gateway_membership(
-    session: AsyncSession,
-    subject_id: UUID,
-    organization_id: UUID | None,
-    issuer: str | None,
-) -> dict[str, bool]:
-    """Resolve a Kratos subject and optionally require selected-org membership."""
-    resolver = IdentityResolver()
-    application_user_id = await resolver.resolve_kratos(session, str(subject_id), issuer)
-    if application_user_id is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unknown user identity")
-
-    if organization_id is not None:
-        role = await resolver.membership_role(session, application_user_id, organization_id)
-        if role is None:
+    try:
+        decision = await check_service_access(session, configuration, UUID(checked.subject), checked.service_id)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=POLICY_UNAVAILABLE_DETAIL,
+        ) from None
+    if not decision.allowed:
+        if decision.reason == GatewayDecisionReason.AUTHORITY_UNAVAILABLE:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="User is not a member of the selected organization",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=POLICY_UNAVAILABLE_DETAIL,
             )
-
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Service access denied")
     return {"allowed": True}
 
 
-@router.post("/check-org-membership")
-async def authorize_gateway_request(
-    payload: GatewayMembershipCheck,
-    gateway_settings: Annotated[Settings, Depends(require_gateway_identity_headers)],
-    session: Annotated[AsyncSession, Depends(get_session)],
-) -> dict[str, bool]:
-    """Authorize a session-derived Oathkeeper subject without logging an audit event.
-
-    Oathkeeper's remote_json authorizer understands only 200 and 403 and turns any
-    other status into a 500, so every refusal of the caller is a 403. An absent or
-    empty selector selects no organization.
-    """
-    try:
-        organization_id = UUID(payload.org_id) if payload.org_id else None
-    except ValueError as err:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid organization selection") from err
-
-    try:
-        return await _check_gateway_membership(
-            session,
-            payload.subject,
-            organization_id,
-            gateway_settings.oathkeeper_issuer,
-        )
-    except HTTPException as err:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=err.detail) from err
+# COPIER:PROFILE-ORY-END
 
 
 class KratosIdentityTraits(BaseModel):

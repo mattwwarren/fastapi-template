@@ -123,6 +123,26 @@ for local development.
 
    .. COPIER:PROFILE-INTEGRATION-END
 
+   .. COPIER:PROFILE-ORY-BEGIN
+
+   - ``KRATOS_ADMIN_URL`` - Private Kratos admin origin used for live identity
+     evidence by HTTP and Socket.IO policy checks
+   - ``GATEWAY_POLICY_TOKEN`` - Private caller secret shared by the policy host
+     and Oathkeeper's internal remote authorizer
+
+   Set both policy values together. Use a private admin route with no embedded
+   credentials and a high-entropy token of at least 32 characters. Missing
+   policy inputs deny policy checks. The reference Compose launcher substitutes
+   the token into Oathkeeper's in-memory config and passes it as an
+   environment-backed secret; do not put it in an extracted YAML file. The
+   private operator CLI separately requires ``GATEWAY_OPERATOR_DATABASE_URL``
+   in its protected process environment, not in the API service config. That
+   job also needs ``KRATOS_ADMIN_URL`` for every command that reaches Kratos,
+   and ``GATEWAY_AUDIT_REFERENCE_KEY`` (at least 32 characters) for ``cancel``,
+   which records a keyed hash of the cancelled address.
+
+   .. COPIER:PROFILE-ORY-END
+
    .. COPIER:PROFILE-INTEGRATION-BEGIN
 
    ``TRUST_GATEWAY_IDENTITY_HEADERS`` is a separate opt-in and defaults to
@@ -141,21 +161,17 @@ for local development.
    .. COPIER:PROFILE-ORY-BEGIN
 
    The Ory reference Compose app enables it because the application is private
-   to the Compose network. Oathkeeper clears both identity headers on public
-   routes, denies ``/_admin``, and protects the known API prefixes with a
-   Kratos session, a membership callback, and a signed bearer token.
-   ``X-Selected-Org`` is a caller-selected selector; the callback checks
-   membership against the mapped application user.
+   to the Compose network. Oathkeeper replaces client identity, role and
+   service headers, denies ``/_admin`` and ``/metrics``, and requires a Kratos
+   session, a service policy decision and a signed bearer token on every path
+   that no public or deny rule names. ``X-Selected-Org`` is a caller-selected
+   selector; the application checks membership against the mapped user.
 
-   The gateway answers 404 for any path its rules do not list, including
-   ``/metrics``. Add the prefix of each new router to the ``authenticated:api``
-   rule in ``k8s/oathkeeper-rules.yaml``.
-
-   The callback emits no dedicated audit event. Existing request lifecycle
-   logs expose callback status when enabled, while downstream authentication
-   keeps ownership of ``access_refused`` and ``organization_selected`` events.
-   ``./scripts/test-kratos.sh`` exercises these boundaries against pinned
-   Oathkeeper v26.2.0 using real Kratos sessions and upstream header observation.
+   A new router is protected without a rule change. A new public or deny rule
+   must also be excluded from the ``authenticated:api`` rule in
+   ``k8s/oathkeeper-rules.yaml``. ``./scripts/test-kratos.sh`` exercises these
+   boundaries against pinned Oathkeeper v26.2.0 using real Kratos sessions and
+   upstream header observation.
 
    .. COPIER:PROFILE-ORY-END
 

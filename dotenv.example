@@ -95,7 +95,15 @@ ENFORCE_TENANT_ISOLATION=true
 # This also disables the standalone shared-actor path when configured.
 # OATHKEEPER_JWKS_URL=https://oathkeeper.example.com/.well-known/jwks.json
 # OATHKEEPER_ISSUER=https://oathkeeper.example.com/
-# OATHKEEPER_AUDIENCE=fastapi-template
+# OATHKEEPER_AUDIENCE=api
+# COPIER:PROFILE-ORY-BEGIN
+# --- Gateway service policy (configure both together) ---
+# Private Kratos admin origin. Never expose it to callers.
+# KRATOS_ADMIN_URL=http://kratos:4434
+# Secret Oathkeeper sends as X-Gateway-Policy: at least 32 random characters,
+# for example from `openssl rand -hex 32`. Use the same value in Oathkeeper.
+# GATEWAY_POLICY_TOKEN=<inject from secret manager>
+# COPIER:PROFILE-ORY-END
 # COPIER:PROFILE-DEMO-END
 
 # COPIER:PROFILE-INTEGRATION-BEGIN

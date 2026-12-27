@@ -114,6 +114,12 @@ and `OATHKEEPER_AUDIENCE` together. Set
 `TRUST_GATEWAY_IDENTITY_HEADERS=true` only behind a private gateway that strips
 caller-supplied identity headers and injects verified values. Keep `/_admin`
 private.
+
+The gateway also asks the application whether a subject may use a service.
+Set `KRATOS_ADMIN_URL` (the private Kratos admin origin) and
+`GATEWAY_POLICY_TOKEN` (at least 32 random characters, the same value
+Oathkeeper sends as `X-Gateway-Policy`) together. Without them the policy route
+answers 503 and the gateway refuses protected requests.
 <!-- COPIER:PROFILE-ORY-END -->
 
 **Available Providers**: ory, auth0, keycloak, cognito

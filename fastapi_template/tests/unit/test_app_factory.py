@@ -50,7 +50,13 @@ from starlette.responses import PlainTextResponse
 from fastapi_template.core.auth import AuthMiddleware
 
 # COPIER:PROFILE-INTEGRATION-END
-from fastapi_template.core.config import Settings, settings
+from fastapi_template.core.config import (
+    # COPIER:PROFILE-ORY-BEGIN
+    ConfigurationError,
+    # COPIER:PROFILE-ORY-END
+    Settings,
+    settings,
+)
 from fastapi_template.core.logging import LoggingMiddleware
 
 # COPIER:PROFILE-DEMO-BEGIN
@@ -70,6 +76,10 @@ from fastapi_template.main import (
     app as uvicorn_app,
 )
 
+# COPIER:PROFILE-ORY-BEGIN
+from fastapi_template.realtime.revocation import SocketRevocationWatcher
+
+# COPIER:PROFILE-ORY-END
 # COPIER:PROFILE-DEMO-BEGIN
 from fastapi_template.services.identity_service import IdentityResolver
 
@@ -123,7 +133,7 @@ def test_factory_keeps_the_export_and_instances_independent(
     first_paths = first.openapi()["paths"]
     assert "/health" in first_paths
     # COPIER:PROFILE-ORY-BEGIN
-    assert any(path.startswith("/_admin/internal") for path in first_paths)
+    assert first.url_path_for("check_service") == "/_admin/internal/check-service"
     assert "/_admin/webhooks/kratos/registration" in first_paths
     # COPIER:PROFILE-ORY-END
     # COPIER:PROFILE-DEMO-BEGIN
@@ -330,7 +340,10 @@ async def test_lifespan_passes_the_app_settings_to_socketio(
     with (
         patch("fastapi_template.main.create_db_engine", return_value=engine),
         patch("fastapi_template.main.create_session_maker") as create_maker,
-        patch("fastapi_template.main.init_sio", return_value=(MagicMock(), Starlette())) as init_sio,
+        patch(
+            "fastapi_template.main.realtime_server.init_sio",
+            return_value=(MagicMock(), Starlette()),
+        ) as init_sio,
     ):
         async with application.router.lifespan_context(application):
             pass
@@ -339,6 +352,32 @@ async def test_lifespan_passes_the_app_settings_to_socketio(
 
 
 # COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-ORY-BEGIN
+@pytest.mark.asyncio
+async def test_lifespan_drains_socket_watchers_before_disposing_the_engine(
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    application = create_app(test_settings_factory())
+    order: list[str] = []
+    engine = MagicMock()
+    engine.begin.return_value.__aenter__.return_value = AsyncMock()
+    engine.dispose = AsyncMock(side_effect=lambda: order.append("dispose"))
+    watcher = MagicMock(spec=SocketRevocationWatcher)
+    watcher.close = AsyncMock(side_effect=lambda: order.append("close"))
+
+    with (
+        patch("fastapi_template.main.create_db_engine", return_value=engine),
+        patch("fastapi_template.main.create_session_maker"),
+        patch("fastapi_template.main.realtime_server.init_sio", return_value=(MagicMock(), Starlette())),
+        patch("fastapi_template.main.realtime_server.get_revocation_watcher", return_value=watcher),
+    ):
+        async with application.router.lifespan_context(application):
+            pass
+
+    assert order == ["close", "dispose"]
+
+
+# COPIER:PROFILE-ORY-END
 # COPIER:PROFILE-INTEGRATION-BEGIN
 def _identity_claims(issuer: str, audience: str | None = None) -> dict[str, str]:
     claims = {"sub": str(uuid4()), "email": "probe@example.com", "iss": issuer}
@@ -654,3 +693,30 @@ def test_install_test_auth_removes_the_real_auth_middleware(
 
 
 # COPIER:PROFILE-INTEGRATION-END
+
+
+# COPIER:PROFILE-ORY-BEGIN
+def test_gateway_policy_configuration_is_optional_but_must_be_complete(
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    """Plain Postgres startup stays valid; partial or weak private trust fails."""
+    test_settings_factory().validate_config()
+    test_settings_factory(
+        kratos_admin_url="http://kratos:4434",
+        gateway_policy_token="a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1",
+    ).validate_config()
+    invalid = (
+        {"kratos_admin_url": "http://kratos:4434"},
+        {"gateway_policy_token": "a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1"},
+        {
+            "kratos_admin_url": "http://user:password@kratos:4434",
+            "gateway_policy_token": "a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1",
+        },
+        {"kratos_admin_url": "http://kratos:4434", "gateway_policy_token": "replace-me"},
+    )
+    for overrides in invalid:
+        with pytest.raises(ConfigurationError):
+            test_settings_factory(**overrides).validate_config()
+
+
+# COPIER:PROFILE-ORY-END

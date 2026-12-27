@@ -42,15 +42,17 @@ data:
       remote_json:
         enabled: true
         config:
-          remote: http://fastapi-template:8000/_admin/internal/check-org-membership
+          remote: http://fastapi-template:8000/_admin/internal/check-service
+          payload: "{}"
+          headers:
+            X-Gateway-Policy: "__GATEWAY_POLICY_TOKEN__"
           forward_response_headers_to_upstream: []
-          payload: |
-            {
-              "subject": {{ print .Subject | toJson }},
-              "org_id": {{ if .MatchContext.Header.Get "X-Selected-Org" }}{{ .MatchContext.Header.Get "X-Selected-Org" | toJson }}{{ else }}null{{ end }}
-            }
           retry:
             max_delay: 100ms
+            # Not a deadline: in Oathkeeper v26.2.0 this is the longest pause between
+            # four retries of a 5xx answer. A slow policy call is not cut off; the
+            # policy route bounds itself at five seconds. Raising this only delays
+            # the refusal during an outage (6s makes it take 13s).
             give_up_after: 500ms
 
     mutators:
@@ -63,9 +65,8 @@ data:
           claims: |
             {
               "sub": {{ print .Subject | toJson }},
-              "aud": ["fastapi-template"],
+              "aud": ["api"],
               "email": {{ print .Extra.identity.traits.email | toJson }},
-              "org_id": {{ if .MatchContext.Header.Get "X-Selected-Org" }}{{ .MatchContext.Header.Get "X-Selected-Org" | toJson }}{{ else }}null{{ end }},
               "name": {{ with .Extra.identity.traits.name }}{{ if and .first .last }}{{ printf "%s %s" .first .last | toJson }}{{ else if .first }}{{ .first | toJson }}{{ else }}""{{ end }}{{ else }}""{{ end }}
             }
 

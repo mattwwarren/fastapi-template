@@ -122,9 +122,12 @@ EXPECTED_BEFORE_UPDATE = (
 )
 # Environment names the production guides may use that no settings alias or dotenv.example key declares.
 NON_ALIAS_SETTINGS = frozenset({"APP_NAME", "GOOGLE_APPLICATION_CREDENTIALS"})
-EXPECTED_ORY_RULE_COUNT = 6
 EXPECTED_SOURCE_GETTING_STARTED_WARNINGS = 2
-EXPECTED_CUSTOM_ORY_RULE_COUNT = 7
+EXPECTED_ORY_RULE_COUNT = 8
+PROTECTED_ORY_RULE_COUNT = 2
+GATEWAY_IDENTITY_HEADERS = ("X-User-ID", "X-Email", "X-Name-First", "X-Name-Last", "X-User-Role", "X-Service-ID")
+# Two prefix rules in place of the catch-all and its socket rule.
+EXPECTED_CUSTOM_ORY_RULE_COUNT = 8
 ORY_CONFIG_DIR_MODE = 0o755
 GRAFANA_SERVICE_STATUS_PANEL_ID = 2
 GRAFANA_DATABASE_QUERY_PANEL_ID = 13
@@ -310,7 +313,22 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
 
     ory_files = (
         "api/admin.py",
+        "gateway_operator.py",
+        "services/gateway_policy.py",
+        "services/gateway_provisioning.py",
+        "services/kratos_admin.py",
+        "realtime/revocation.py",
+        "tests/fixtures/kratos_identity.json",
+        "tests/integration/test_gateway_invariant.py",
+        "tests/integration/test_gateway_lifecycle.py",
+        "tests/integration/test_gateway_operator.py",
+        "tests/integration/test_gateway_policy.py",
+        "tests/integration/test_gateway_tenant_isolation.py",
         "tests/integration/test_admin_webhook.py",
+        "tests/unit/test_gateway_kratos_admin.py",
+        "tests/integration/test_gateway_operator_flows.py",
+        "tests/unit/test_gateway_policy.py",
+        "tests/unit/test_gateway_revocation.py",
     )
     for relative_path in ory_files:
         assert (package / relative_path).is_file() is (profile == "ory"), relative_path
@@ -319,14 +337,20 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
     """Check profile-specific migrations, docs and bundled infrastructure."""
     revisions = list((destination / "alembic/versions").glob("*.py"))
-    assert len(revisions) == (9 if profile in DEMO_PROFILES else 0)
+    assert len(revisions) == (11 if profile in DEMO_PROFILES else 0)
     assert (destination / "docs/TENANT_ISOLATION.md").is_file() is (profile in DEMO_PROFILES)
     assert (destination / "docs/copier_auth_configuration.md").is_file() is (profile in INTEGRATION_PROFILES)
     for guide in ("email_service", "log_archival", "reports"):
         path = destination / f"docs/implementing_{guide}.md"
         assert path.is_file() is (profile in INTEGRATION_PROFILES), guide
     assert (destination / "compose.kratos.yaml").is_file() is (profile == "ory")
-    for relative_path in ("scripts/prepare-kratos.sh", "scripts/ory_flows.py", "scripts/test-kratos.sh"):
+    for relative_path in (
+        "scripts/prepare-kratos.sh",
+        "scripts/ory_flows.py",
+        "scripts/ory_policy_flows.py",
+        "scripts/ory_gateway_flows.py",
+        "scripts/test-kratos.sh",
+    ):
         assert (destination / relative_path).is_file() is (profile == "ory"), relative_path
 
     manifests = (
@@ -1452,7 +1476,7 @@ def _assert_ory_cors_guidance(destination: Path, profile: str) -> None:
         "authorizers.remote_json.config.remote",
         "access-rules.yaml",
         "/_admin/webhooks/kratos/registration",
-        "/_admin/internal/check-org-membership",
+        "/_admin/internal/check-service",
         "identity.auth.svc:8443/sessions/whoami",
         "api.apps.svc:8080",
         "issuer",
@@ -2575,16 +2599,22 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     assert cast(dict[str, object], services["oathkeeper"])["image"] == "oryd/oathkeeper:v26.2.0"
     secrets = cast(dict[str, object], compose["secrets"])
     assert secrets["oathkeeper-jwks"] == {"environment": "OATHKEEPER_JWKS"}
+    assert secrets["oathkeeper-runtime-config"] == {"environment": "OATHKEEPER_RUNTIME_CONFIG"}
     assert cast(dict[str, object], services["kratos"])["ports"] == ["127.0.0.1:${KRATOS_PORT:-4433}:4433"]
     app_service = cast(dict[str, object], services["fastapi-template"])
     app_environment = cast(dict[str, object], app_service["environment"])
     assert "ports" not in app_service
     assert "ports" not in cast(dict[str, object], services["oathkeeper"])
     assert app_environment["PROJECT_SLUG"] == "ory_validation"
+    assert app_environment["KRATOS_ADMIN_URL"] == "http://kratos:4434"
+    token_name = "GATEWAY" + "_POLICY_TOKEN"
+    assert app_environment[token_name] == "${" + token_name + ":?Set " + token_name + "}"
+    oathkeeper_environment = cast(dict[str, object], cast(dict[str, object], services["oathkeeper"])["environment"])
+    assert token_name not in oathkeeper_environment
     assert app_environment["TRUST_GATEWAY_IDENTITY_HEADERS"] == "true"
     assert app_environment["OATHKEEPER_JWKS_URL"] == "http://oathkeeper:4456/.well-known/jwks.json"
     assert app_environment["OATHKEEPER_ISSUER"] == "http://oathkeeper:4456/"
-    assert app_environment["OATHKEEPER_AUDIENCE"] == "fastapi-template"
+    assert app_environment["OATHKEEPER_AUDIENCE"] == "api"
 
 
 def _assert_ory_schema_contract(destination: Path) -> None:
@@ -2611,7 +2641,7 @@ def _assert_ory_oathkeeper_contract(destination: Path) -> None:
     oathkeeper_data = cast(dict[str, object], oathkeeper_manifest["data"])
     oathkeeper_text = str(oathkeeper_data["config.yaml"])
     assert "http://kratos:4433/sessions/whoami" in oathkeeper_text
-    assert "http://fastapi-template:8000/_admin/internal/check-org-membership" in oathkeeper_text
+    assert "http://fastapi-template:8000/_admin/internal/check-service" in oathkeeper_text
     assert "file:///run/secrets/jwks.json" in oathkeeper_text
     oathkeeper_config = yaml.safe_load(oathkeeper_text)
     assert isinstance(oathkeeper_config, dict)
@@ -2626,18 +2656,17 @@ def _assert_ory_oathkeeper_contract(destination: Path) -> None:
     authorizers = cast(dict[str, object], oathkeeper_config["authorizers"])
     remote = cast(dict[str, object], authorizers["remote_json"])
     remote_config = cast(dict[str, object], remote["config"])
-    payload = str(remote_config["payload"])
-    assert '"subject": {{ print .Subject | toJson }}' in payload
-    assert '"org_id": {{ if .MatchContext.Header.Get "X-Selected-Org" }}' in payload
-    assert "{{ else }}null{{ end }}" in payload
+    assert remote_config["payload"] == "{}"
+    # A longer retry pause only delays the refusal while the policy host is down.
+    assert remote_config["retry"] == {"max_delay": "100ms", "give_up_after": "500ms"}
     mutators = cast(dict[str, object], oathkeeper_config["mutators"])
     id_token = cast(dict[str, object], mutators["id_token"])
     id_token_config = cast(dict[str, object], id_token["config"])
     claims = str(id_token_config["claims"])
     assert '"sub": {{ print .Subject | toJson }}' in claims
     assert '"email": {{ print .Extra.identity.traits.email | toJson }}' in claims
-    assert '"aud": ["fastapi-template"]' in claims
-    assert '"org_id": {{ if .MatchContext.Header.Get "X-Selected-Org" }}' in claims
+    assert '"aud": ["api"]' in claims
+    assert "org_id" not in claims
     assert '"name": {{ with .Extra.identity.traits.name }}' in claims
     rules_manifest = read_yaml(destination / "k8s/oathkeeper-rules.yaml")
     rules_data = cast(dict[str, object], rules_manifest["data"])
@@ -2663,30 +2692,35 @@ def _assert_ory_oathkeeper_rules_contract(rules_text: str) -> None:
     assert isinstance(rules, list)
     rules_by_id = {rule["id"]: rule for rule in rules}
     public_ids = {"public:health", "public:ping", "public:docs", "public:openapi"}
-    assert set(rules_by_id) == public_ids | {"admin:block-external", "authenticated:api"}
+    protected_ids = {"authenticated:api", "authenticated:api-socket"}
+    deny_ids = {"admin:block-external", "internal:block-metrics"}
+    assert set(rules_by_id) == public_ids | protected_ids | deny_ids
+    blank = dict.fromkeys(GATEWAY_IDENTITY_HEADERS, "")
     for rule_id in public_ids:
         rule = rules_by_id[rule_id]
         assert rule["match"]["methods"] == ["GET"]
         assert rule["authorizer"]["handler"] == "allow"
-        assert rule["mutators"] == [{"handler": "header", "config": {"headers": {"X-User-ID": "", "X-Email": ""}}}]
-    admin = rules_by_id["admin:block-external"]
-    assert admin["authorizer"]["handler"] == "deny"
-    assert "upstream" not in admin
-    assert admin["match"]["methods"] == ["GET", "POST", "PUT", "PATCH", "DELETE"]
-    protected = rules_by_id["authenticated:api"]
-    assert protected["authenticators"] == [{"handler": "cookie_session"}]
-    assert protected["authorizer"]["handler"] == "remote_json"
-    assert protected["match"]["methods"] == ["GET", "POST", "PUT", "PATCH", "DELETE"]
-    assert [item["handler"] for item in protected["mutators"]] == ["id_token", "header"]
-    protected_headers = cast(dict[str, str], protected["mutators"][1]["config"]["headers"])
-    assert protected_headers == {
-        "X-User-ID": "{{ print .Subject }}",
-        "X-Email": "{{ print .Extra.identity.traits.email }}",
-    }
-    assert all(
-        path in protected["match"]["url"]
-        for path in ("users", "organizations", "memberships", "documents", "realtime", "ws", "redoc", "healthz")
-    )
+        assert rule["mutators"] == [{"handler": "header", "config": {"headers": blank}}]
+    for rule_id in deny_ids:
+        assert rules_by_id[rule_id]["authorizer"]["handler"] == "deny"
+        assert "upstream" not in rules_by_id[rule_id]
+    admin_methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]
+    assert rules_by_id["admin:block-external"]["match"]["methods"] == admin_methods
+    assert len(protected_ids) == PROTECTED_ORY_RULE_COUNT
+    for rule_id in protected_ids:
+        protected = rules_by_id[rule_id]
+        assert protected["authenticators"] == [{"handler": "cookie_session"}]
+        assert protected["authorizer"]["handler"] == "remote_json"
+        payload = str(protected["authorizer"]["config"]["payload"])
+        assert '"subject": {{ print .Subject | toJson }}' in payload
+        assert '"service_id": "api"' in payload
+        assert "X-Selected-Org" not in payload
+        assert [item["handler"] for item in protected["mutators"]] == ["id_token", "header"]
+        headers = cast(dict[str, str], protected["mutators"][1]["config"]["headers"])
+        assert set(headers) == set(GATEWAY_IDENTITY_HEADERS)
+        assert headers["X-User-ID"] == "{{ print .Subject }}"
+        assert headers["X-Email"] == "{{ print .Extra.identity.traits.email }}"
+        assert headers["X-User-Role"] == headers["X-Service-ID"] == ""
 
 
 def _assert_ory_webhook_contract(destination: Path) -> None:
@@ -2741,7 +2775,7 @@ def test_ory_rendered_origins_images_schema_and_gateway_contract(
 
 
 def _ory_runtime_env(config_dir: Path) -> dict[str, str]:
-    return os.environ | {
+    runtime_env = os.environ | {
         "KRATOS_CONFIG_DIR": str(config_dir),
         "KRATOS_PORT": "14433",
         "POSTGRES_USER": "ory_reference",
@@ -2750,6 +2784,8 @@ def _ory_runtime_env(config_dir: Path) -> dict[str, str]:
         "SECRETS_COOKIE": "synthetic-cookie-canary-0000000000000000",
         "OATHKEEPER_JWKS": '{"keys":[{"kty":"RSA","d":"synthetic-private-jwk-canary"}]}',
     }
+    runtime_env["GATEWAY" + "_POLICY_TOKEN"] = "synthetic-gateway-token-canary-1234567890"
+    return runtime_env
 
 
 def test_ory_source_tree_prepares_with_runnable_defaults(tmp_path: Path) -> None:
@@ -2762,16 +2798,59 @@ def test_ory_source_tree_prepares_with_runnable_defaults(tmp_path: Path) -> None
     assert kratos["serve"]["public"]["cors"]["allowed_origins"] == ["http://localhost:5173"]
 
 
+def test_ory_runtime_launcher_injects_token_only_into_compose_environment(tmp_path: Path) -> None:
+    """The runtime wrapper substitutes the validated token without creating a secret file."""
+    source_root = Path(__file__).parents[1]
+    config_dir = tmp_path / "runtime-ory"
+    env = _ory_runtime_env(config_dir)
+    token_name = "GATEWAY" + "_POLICY_TOKEN"
+    policy_token = env[token_name]
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'test "$1" = compose\n'
+        'case "$OATHKEEPER_RUNTIME_CONFIG" in *"$GATEWAY_POLICY_TOKEN"*) ;; *) exit 90 ;; esac\n'
+        'case "$OATHKEEPER_RUNTIME_CONFIG" in *__GATEWAY_POLICY_TOKEN__*) exit 91 ;; esac\n'
+        "printf '%s' 'runtime config check passed'\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    launched = subprocess.run(
+        [str(source_root / "scripts/prepare-kratos.sh"), "--run", "--version"],
+        cwd=source_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert launched.returncode == 0, launched.stdout + launched.stderr
+    assert launched.stdout == "runtime config check passed"
+    assert policy_token not in launched.stdout + launched.stderr
+    runtime_file = config_dir / "oathkeeper.yaml"
+    assert "__GATEWAY_POLICY_TOKEN__" in runtime_file.read_text(encoding="utf-8")
+    assert policy_token not in runtime_file.read_text(encoding="utf-8")
+
+
 # Captured from GET /rules on oryd/oathkeeper:v26.2.0: unset lists are null, unset upstream URL is "".
 OATHKEEPER_LOADED_RULES = r"""[
-{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":"http://\u003c[^/]+\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow","config":null},"mutators":[{"handler":"header","config":{"headers":{"X-Email":"","X-User-ID":""}}}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
-{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH","DELETE"],"url":"http://\u003c[^/]+\u003e/_admin\u003c(/.*)?\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}},
+{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":"http://\u003c[^/]+\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow","config":null},
+"mutators":[{"handler":"header","config":{"headers":{"X-Email":"","X-Name-First":"","X-Name-Last":"","X-Service-ID":"","X-User-ID":"","X-User-Role":""}}}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH","DELETE","OPTIONS","HEAD"],"url":"http://\u003c[^/]+\u003e/_admin\u003c(/.*)?\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}},
 {"id":"authenticated:api","version":"v26.2.0","description":"",
-"match":{"methods":["GET","POST","PUT","PATCH","DELETE"],"url":"http://\u003c[^/]+\u003e/\u003c((?:users|organizations|memberships|documents|realtime|ws|redoc|healthz)(?:/.*)?)\u003e"},
-"authenticators":[{"handler":"cookie_session","config":null}],"authorizer":{"handler":"remote_json","config":null},
+"match":{"methods":["GET","POST","PUT","PATCH","DELETE","OPTIONS","HEAD"],"url":"http://\u003c[^/]+\u003e/\u003c(?!(?:health$|ping$|openapi\\.json$|(?:docs|metrics|_admin|ws/socket\\.io)(?:/|$))).*\u003e"},
+"authenticators":[{"handler":"cookie_session","config":null}],
+"authorizer":{"handler":"remote_json","config":{"payload":
+"{\n  \"subject\": {{ print .Subject | toJson }},\n  \"service_id\": \"api\"\n}\n"}},
 "mutators":[{"handler":"id_token","config":null},
 {"handler":"header","config":{"headers":{"X-Email":"{{ print .Extra.identity.traits.email }}",
-"X-User-ID":"{{ print .Subject }}"}}}],
+"X-User-ID":"{{ print .Subject }}",
+"X-Name-First":"{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}",
+"X-Name-Last":"{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}",
+"X-User-Role":"","X-Service-ID":""}}}],
 "errors":[{"handler":"json","config":null}],
 "upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}}
 ]"""
@@ -3053,8 +3132,8 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
         ),
         "invalid-session-port": ("session-url", "http://identity.auth.svc:65536/sessions/whoami"),
         "reference-session": ("session-url", "http://identity.auth.svc:8443/sessions/whoami"),
-        "wrong-membership-path": ("membership-url", "http://fastapi-template:8000/_admin/internal/other"),
-        "reference-membership": ("membership-url", "http://api.apps.svc:8080/_admin/internal/check-org-membership"),
+        "wrong-policy-path": ("membership-url", "http://fastapi-template:8000/_admin/internal/other"),
+        "reference-membership": ("membership-url", "http://api.apps.svc:8080/_admin/internal/check-service"),
         "reference-courier": ("smtp-uri", "smtp://relay.apps.svc:587"),
         "insecure-remote-smtp": ("smtp-uri", "smtp://relay.apps.svc:25/?disable_starttls=true"),
         "reference-public-base": ("public-base", "https://identity.example.org/"),
@@ -3071,12 +3150,25 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
     _set_ory_embedded_value(destination, manifest, data_key, path, value)
 
 
+ORY_CATCH_ALL_URL = (
+    r"http://<[^/]+>/<(?!(?:health$|ping$|openapi\.json$|(?:docs|metrics|_admin|ws/socket\.io)(?:/|$))).*>"
+)
+ORY_REQUIRED_PREFIXES = "users|organizations|memberships|documents|realtime|ws|redoc|healthz"
+# Unsafe prefix lists for a deployment that splits the protected routes.
+ORY_PREFIX_CASES = {
+    "missing-coverage": "users|organizations|memberships|documents|realtime|ws|redoc",
+    "wildcard-prefix": f"{ORY_REQUIRED_PREFIXES}|metric.",
+    "metrics-prefix": f"{ORY_REQUIRED_PREFIXES}|metrics",
+    "repeated-prefix": f"users|{ORY_REQUIRED_PREFIXES}",
+}
+
+
 def _edit_ory_rule_upstream(rule: dict[str, object], url: str, case: str) -> None:
     if case in {"reference-upstream", "bad-upstream"} and "upstream" in rule:
         cast(dict[str, object], rule["upstream"])["url"] = (
             "http://api.apps.svc:8080" if case == "reference-upstream" else "http://bad host:8080"
         )
-    elif case == "upstream-path" and "upstream" in rule and "users|organizations" in url:
+    elif case == "upstream-path" and "upstream" in rule and rule["id"] == "authenticated:api":
         cast(dict[str, object], rule["upstream"])["url"] = "http://api.apps.svc:8080/_admin"
     elif case == "admin-upstream" and "_admin" in url:
         rule["upstream"] = {"url": "http://api.apps.svc:8080"}
@@ -3085,32 +3177,23 @@ def _edit_ory_rule_upstream(rule: dict[str, object], url: str, case: str) -> Non
 def _edit_ory_rule_match(match: dict[str, object], url: str, case: str) -> None:
     if case == "broad-public-match" and url.endswith("/health"):
         match["url"] = "http://<[^/]+>/.*"
-    elif case == "broad-protected-match" and "users|organizations" in url:
+    elif case == "broad-protected-match" and url == ORY_CATCH_ALL_URL:
         match["url"] = "http://<[^/]+>/<.*>"
-    elif (
-        case in {"missing-coverage", "metrics-prefix", "repeated-prefix", "wildcard-prefix"}
-        and "users|organizations" in url
-    ):
-        suffixes = {
-            "missing-coverage": "users|organizations|memberships|documents|realtime|ws|redoc",
-            "wildcard-prefix": "users|organizations|memberships|documents|realtime|ws|redoc|healthz|metric.",
-            "metrics-prefix": "users|organizations|memberships|documents|realtime|ws|redoc|healthz|metrics",
-            "repeated-prefix": "users|users|organizations|memberships|documents|realtime|ws|redoc|healthz",
-        }
-        match["url"] = f"http://<[^/]+>/<((?:{suffixes[case]})(?:/.*)?)>"
+    elif case in ORY_PREFIX_CASES and "users|organizations" in url:
+        match["url"] = f"http://<[^/]+>/<((?:{ORY_PREFIX_CASES[case]})(?:/.*)?)>"
 
 
-def _edit_ory_rule_authentication(rule: dict[str, object], url: str, case: str) -> None:
-    if case == "bypassed-membership" and "users|organizations" in url:
+def _edit_ory_rule_authentication(rule: dict[str, object], case: str) -> None:
+    if case == "bypassed-membership" and rule["id"] == "authenticated:api":
         cast(dict[str, object], rule["authorizer"])["handler"] = "allow"
-    elif case == "reordered-mutators" and "users|organizations" in url:
+    elif case == "reordered-mutators" and rule["id"] == "authenticated:api":
         cast(list[object], rule["mutators"]).reverse()
-    elif case == "unsafe-protected-headers" and "users|organizations" in url:
+    elif case == "unsafe-protected-headers" and rule["id"] == "authenticated:api":
         header_mutator = cast(dict[str, object], cast(list[object], rule["mutators"])[1])
         header_config = cast(dict[str, object], header_mutator["config"])
         headers = cast(dict[str, object], header_config["headers"])
         headers["X-Email"] = "caller-value"
-    elif case == "per-rule-override" and "users|organizations" in url:
+    elif case == "per-rule-override" and rule["id"] == "authenticated:api":
         cast(list[object], rule["authenticators"])[0] = {"handler": "cookie_session", "config": {}}
 
 
@@ -3119,27 +3202,74 @@ def _edit_ory_rule_policy(rule: dict[str, object], url: str, case: str) -> None:
     if case == "admin-allow" and "_admin" in url:
         cast(dict[str, object], rule["authorizer"])["handler"] = "allow"
     elif (case == "admin-missing-delete" and "_admin" in url) or (
-        case == "protected-missing-delete" and "users|organizations" in url
+        case == "protected-missing-delete" and rule["id"] == "authenticated:api"
     ):
         methods.remove("DELETE")
     elif case == "public-post" and url.endswith("/health"):
         methods.append("POST")
-    elif case == "preserve-host-override" and "users|organizations" in url:
+    elif case == "preserve-host-override" and rule["id"] == "authenticated:api":
         cast(dict[str, object], rule["upstream"])["preserve_host"] = True
-    elif case == "strip-path-override" and "users|organizations" in url:
+    elif case == "strip-path-override" and rule["id"] == "authenticated:api":
         cast(dict[str, object], rule["upstream"])["strip_path"] = "/users"
+
+
+def _add_ory_upstream(rules: list[dict[str, object]], service: str, *, excluded: bool, bound: str) -> None:
+    """Protect another upstream the way docs/DEPLOYMENT.md describes."""
+    catch_all = next(rule for rule in rules if rule["id"] == "authenticated:api")
+    added = copy.deepcopy(catch_all)
+    added["id"] = f"authenticated:{service}"
+    added["upstream"] = {"url": f"http://{service}:9000"}
+    cast(dict[str, object], added["match"])["url"] = f"http://<[^/]+>/{service}<(/.*)?>"
+    config = cast(dict[str, str], cast(dict[str, object], added["authorizer"])["config"])
+    config["payload"] = config["payload"].replace('"service_id": "api"', f'"service_id": "{bound}"')
+    if excluded:
+        match = cast(dict[str, str], catch_all["match"])
+        match["url"] = match["url"].replace(r"ws/socket\.io)", rf"ws/socket\.io|{service})")
+    rules.append(added)
+
+
+@pytest.mark.parametrize(
+    ("upstream", "accepted"),
+    [
+        (("reports", True, "reports"), True),
+        (("reports", False, "reports"), False),
+        (("reports", True, "api"), False),
+        (("reports", True, "billing"), False),
+        (("api", True, "api"), False),
+        (("health", True, "health"), False),
+    ],
+    ids=["documented", "not-excluded", "bound-to-api", "bound-elsewhere", "claims-api", "reserved-path"],
+)
+def test_ory_preparation_accepts_only_a_disjoint_literal_upstream(
+    upstream: tuple[str, bool, str], accepted: bool, template_path: Path, tmp_path: Path
+) -> None:
+    service, excluded, bound = upstream
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+
+    def edit_rules(rules: list[object]) -> None:
+        _add_ory_upstream(cast(list[dict[str, object]], rules), service, excluded=excluded, bound=bound)
+
+    _edit_ory_access_rules(destination, edit_rules)
+    prepared = _run_ory_prepare(destination, env)
+
+    assert (prepared.returncode == 0) is accepted, prepared.stderr
+    assert (config_dir / "kratos.json").exists() is accepted
+
+
+def _split_ory_protected_rules(rules: list[dict[str, object]], groups: tuple[tuple[str, str], ...]) -> None:
+    """Replace the catch-all and socket rules with prefix rules, one per group."""
+    catch_all = next(rule for rule in rules if rule["id"] == "authenticated:api")
+    match = cast(dict[str, object], catch_all["match"])
+    split = [
+        {**catch_all, "id": name, "match": {**match, "url": f"http://<[^/]+>/<((?:{prefixes})(?:/.*)?)>"}}
+        for prefixes, name in groups
+    ]
+    rules[:] = [rule for rule in rules if not str(rule["id"]).startswith("authenticated:")] + copy.deepcopy(split)
 
 
 def _append_ory_overlapping_rule(rules: list[dict[str, object]]) -> None:
     """Add a second protected rule, with its own ID, that repeats one prefix."""
-    protected = next(rule for rule in rules if "users|organizations" in str(rule["match"]))
-    match = cast(dict[str, object], protected["match"])
-    overlapping = {
-        **protected,
-        "id": "second-protected",
-        "match": {**match, "url": "http://<[^/]+>/<((?:users)(?:/.*)?)>"},
-    }
-    rules.append(overlapping)
+    _split_ory_protected_rules(rules, ((ORY_REQUIRED_PREFIXES, "first-protected"), ("users", "second-protected")))
 
 
 def _edit_ory_access_rules_for_case(rules: list[object], case: str) -> None:
@@ -3152,12 +3282,15 @@ def _edit_ory_access_rules_for_case(rules: list[object], case: str) -> None:
         _append_ory_overlapping_rule(typed)
         rules[:] = typed
     else:
+        if case in ORY_PREFIX_CASES:
+            _split_ory_protected_rules(typed, ((ORY_REQUIRED_PREFIXES, "prefix-protected"),))
+            rules[:] = typed
         for rule in typed:
             match = cast(dict[str, object], rule["match"])
             url = str(match["url"])
             _edit_ory_rule_upstream(rule, url, case)
             _edit_ory_rule_match(match, url, case)
-            _edit_ory_rule_authentication(rule, url, case)
+            _edit_ory_rule_authentication(rule, case)
             _edit_ory_rule_policy(rule, url, case)
 
 
@@ -3198,6 +3331,31 @@ def _mutate_handler_preparation_input(destination: Path, case: str) -> None:
     _set_ory_embedded_value(destination, "k8s/oathkeeper-config.yaml", "config.yaml", path, value)
 
 
+ORY_GATEWAY_CONTRACT_CASES = ("gateway-trust-disabled", "organization-claim", "literal-policy-token")
+
+
+def _mutate_gateway_contract_input(destination: Path, case: str) -> None:
+    if case == "gateway-trust-disabled":
+        path = destination / "compose.kratos.yaml"
+        compose = read_yaml(path)
+        services = cast(dict[str, object], compose["services"])
+        app = cast(dict[str, object], services["fastapi-template"])
+        environment = cast(dict[str, object], app["environment"])
+        environment["TRUST_GATEWAY_IDENTITY_HEADERS"] = "false"
+        path.write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
+    elif case == "organization-claim":
+        path = destination / "k8s/oathkeeper-config.yaml"
+        manifest = read_yaml(path)
+        data = cast(dict[str, object], manifest["data"])
+        config = str(data["config.yaml"])
+        data["config.yaml"] = config.replace('"aud": ["api"],', '"aud": ["api"], "org_id": null,')
+        path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    elif case == "literal-policy-token":
+        _replace_in_config_map(
+            destination / "k8s/oathkeeper-config.yaml", "config.yaml", "__GATEWAY_POLICY_TOKEN__", "a" * 40
+        )
+
+
 def _mutate_preparation_input(destination: Path, case: str) -> None:
     if case in {"invalid-yaml", "invalid-json", "invalid-rules", "untrusted-public-headers"}:
         _mutate_malformed_preparation_input(destination, case)
@@ -3210,7 +3368,7 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "malformed-session-url",
         "invalid-session-port",
         "reference-session",
-        "wrong-membership-path",
+        "wrong-policy-path",
         "reference-membership",
         "reference-courier",
         "insecure-remote-smtp",
@@ -3260,23 +3418,51 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         _mutate_origin_preparation_input(destination, case)
     elif case in {"invalid-jwks-mount", "disabled-handler"}:
         _mutate_handler_preparation_input(destination, case)
-    elif case == "gateway-trust-disabled":
-        path = destination / "compose.kratos.yaml"
-        compose = read_yaml(path)
-        services = cast(dict[str, object], compose["services"])
-        app = cast(dict[str, object], services["fastapi-template"])
-        environment = cast(dict[str, object], app["environment"])
-        environment["TRUST_GATEWAY_IDENTITY_HEADERS"] = "false"
-        path.write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
-    elif case == "selector-empty-string":
-        path = destination / "k8s/oathkeeper-config.yaml"
-        manifest = read_yaml(path)
-        data = cast(dict[str, object], manifest["data"])
-        config = str(data["config.yaml"])
-        data["config.yaml"] = config.replace("{{ else }}null{{ end }}", '{{ else }}""{{ end }}')
-        path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
+    elif case in ORY_GATEWAY_CONTRACT_CASES:
+        _mutate_gateway_contract_input(destination, case)
+    elif case in ORY_RULE_EDITS:
+        old, new = ORY_RULE_EDITS[case]
+        _replace_in_config_map(destination / "k8s/oathkeeper-rules.yaml", "access-rules.yaml", old, new)
+    elif case == "public-kratos-admin":
+        _publish_kratos_admin(destination)
     else:
         _mutate_kratos_config(destination, case)
+
+
+def _publish_kratos_admin(destination: Path) -> None:
+    path = destination / "compose.kratos.yaml"
+    source = path.read_text(encoding="utf-8")
+    assert "http://kratos:4434" in source
+    path.write_text(source.replace("http://kratos:4434", "https://kratos.example.org"), encoding="utf-8")
+
+
+# Copier renders this file, so the Go template opening braces are never written literally.
+def _go_action(body: str) -> str:
+    return "{" + "{ " + body + " }}"
+
+
+# Unsafe edits to the protected rules: (text to find, replacement).
+ORY_RULE_EDITS = {
+    "service-id-from-header": (
+        '"service_id": "api"',
+        '"service_id": ' + _go_action('print (.MatchContext.Header.Get "X-Service-ID") | toJson'),
+    ),
+    "subject-from-header": (
+        _go_action("print .Subject | toJson"),
+        _go_action('print (.MatchContext.Header.Get "X-User-ID") | toJson'),
+    ),
+    "caller-service-header": ('X-Service-ID: ""', 'X-Service-ID: "api"'),
+    "narrowed-catch-all": ("|ws/socket\\.io)(?:/|$))).*>", "|ws/socket\\.io|users)(?:/|$))).*>"),
+}
+
+
+def _replace_in_config_map(path: Path, key: str, old: str, new: str) -> None:
+    manifest = read_yaml(path)
+    data = cast(dict[str, object], manifest["data"])
+    source = str(data[key])
+    assert old in source, old
+    data[key] = source.replace(old, new)
+    path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -3291,7 +3477,10 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "registration-enabled",
         "untrusted-public-headers",
         "gateway-trust-disabled",
-        "selector-empty-string",
+        "organization-claim",
+        "literal-policy-token",
+        *ORY_RULE_EDITS,
+        "public-kratos-admin",
     ],
 )
 def test_ory_preparation_rejects_malformed_inputs(case: str, template_path: Path, tmp_path: Path) -> None:
@@ -3349,29 +3538,25 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         _set_nested_value(
             config,
             ("authorizers", "remote_json", "config", "remote"),
-            "http://api.apps.svc:8080/_admin/internal/check-org-membership",
+            "http://api.apps.svc:8080/_admin/internal/check-service",
         )
 
     _edit_ory_embedded_yaml(destination, "k8s/oathkeeper-config.yaml", "config.yaml", edit_oathkeeper)
 
     def edit_rules(rules: list[object]) -> None:
-        original = [cast(dict[str, object], rule) for rule in rules]
-        protected = next(rule for rule in original if "users|organizations" in str(rule["match"]))
-        match = cast(dict[str, object], protected["match"])
-        groups = (
-            ("users|organizations|memberships|documents", "custom-primary-routes"),
-            ("realtime|ws|redoc|healthz|reports", "custom-realtime-routes"),
+        typed = [cast(dict[str, object], rule) for rule in rules]
+        _split_ory_protected_rules(
+            typed,
+            (
+                ("users|organizations|memberships|documents", "custom-primary-routes"),
+                ("realtime|ws|redoc|healthz|reports", "custom-realtime-routes"),
+            ),
         )
-        split_rules = [
-            {**protected, "id": name, "match": {**match, "url": f"http://<[^/]+>/<((?:{prefixes})(?:/.*)?)>"}}
-            for prefixes, name in groups
-        ]
-        reordered = [rule for rule in original if rule is not protected] + split_rules
-        for index, rule in enumerate(reordered):
+        for index, rule in enumerate(typed):
             rule["id"] = f"custom-rule-{index}"
             if "upstream" in rule:
                 cast(dict[str, object], rule["upstream"])["url"] = "http://api.apps.svc:8080"
-        rules[:] = list(reversed(reordered))
+        rules[:] = list(reversed(typed))
 
     _edit_ory_access_rules(destination, edit_rules)
     prepared = _run_ory_prepare(destination, env)
@@ -3398,7 +3583,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         "http://identity.auth.svc:8443/sessions/whoami"
     )
     assert _nested_value(oathkeeper, ("authorizers", "remote_json", "config", "remote")) == (
-        "http://api.apps.svc:8080/_admin/internal/check-org-membership"
+        "http://api.apps.svc:8080/_admin/internal/check-service"
     )
     rules = yaml.safe_load(artifacts["access-rules.yaml"])
     assert rules == json.loads(artifacts["access-rules.json"])
@@ -3422,7 +3607,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         ("wrong-session-path", "session check URL must use its required callback path"),
         ("malformed-session-url", "session check URL must not contain credentials"),
         ("invalid-session-port", "session check URL has an invalid host or port"),
-        ("wrong-membership-path", "membership endpoint must use its required callback path"),
+        ("wrong-policy-path", "policy endpoint must use its required callback path"),
         ("invalid-public-base", "Kratos public base URL has an invalid host or port"),
         ("bad-upstream", "upstream URL must not contain whitespace"),
         ("upstream-path", "upstream URL must be an origin without a path"),
@@ -3583,6 +3768,28 @@ def test_ory_app_cors_edits_do_not_change_prepared_kratos_allowlists(
     second = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
     assert first["serve"]["public"]["cors"]["allowed_origins"] == second["serve"]["public"]["cors"]["allowed_origins"]
     assert first["selfservice"]["allowed_return_urls"] == second["selfservice"]["allowed_return_urls"]
+
+
+@pytest.mark.parametrize(
+    "policy_token",
+    ["short", "a" * 32 + '"', "a" * 32 + "\\n", "a" * 32 + "\n  X-Injected: 1", "a" * 32 + " b", "abcdefg" * 6],
+    ids=["short", "quote", "backslash", "newline", "space", "low-variety"],
+)
+def test_ory_launcher_rejects_tokens_that_would_alter_the_configuration(
+    policy_token: str, template_path: Path, tmp_path: Path
+) -> None:
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    failed = subprocess.run(
+        [str(destination / "scripts/prepare-kratos.sh"), "--run", "version"],
+        cwd=destination,
+        env=env | {"GATEWAY_POLICY_TOKEN": policy_token},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert failed.returncode != 0
+    assert "GATEWAY_POLICY_TOKEN" in failed.stderr
+    assert not (config_dir / "kratos.json").exists()
 
 
 @pytest.mark.parametrize(

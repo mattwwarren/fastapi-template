@@ -136,13 +136,22 @@ trust values together and keep the admin API on the private network:
 ```bash
 OATHKEEPER_JWKS_URL=https://oathkeeper.example.com/.well-known/jwks.json
 OATHKEEPER_ISSUER=https://oathkeeper.example.com/
-OATHKEEPER_AUDIENCE=fastapi-template
+OATHKEEPER_AUDIENCE=api
 TRUST_GATEWAY_IDENTITY_HEADERS=true
 ```
 
 Set `TRUST_GATEWAY_IDENTITY_HEADERS=true` only when the gateway strips
 caller-supplied identity headers and injects values it verified itself. Keep
 `/_admin` private; do not publish it through the public application ingress.
+
+The gateway policy also needs `KRATOS_ADMIN_URL` (the private Kratos admin
+origin) and `GATEWAY_POLICY_TOKEN` (at least 32 characters, shared with
+Oathkeeper). Policy checks are denied without them. See the private gateway
+policy section of [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+Oathkeeper's policy call, `POST /_admin/internal/check-service`, carries no
+bearer token, so both middleware exempt that exact path. The route checks
+`X-Gateway-Policy` itself.
 <!-- COPIER:PROFILE-ORY-END -->
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 
@@ -623,7 +632,7 @@ private gateway, and keep `/_admin` private:
 ```bash
 OATHKEEPER_JWKS_URL=https://oathkeeper.example.com/.well-known/jwks.json
 OATHKEEPER_ISSUER=https://oathkeeper.example.com/
-OATHKEEPER_AUDIENCE=fastapi-template
+OATHKEEPER_AUDIENCE=api
 TRUST_GATEWAY_IDENTITY_HEADERS=true
 ```
 <!-- COPIER:PROFILE-ORY-END -->

@@ -175,6 +175,33 @@ def _conditionalize_paths(root: Path) -> None:
     ]
     _extend_directory_paths(package, demo_paths, ["cache", "services", "tests/unit/cache"])
     _extend_directory_paths(package, integration_paths, ["realtime"])
+    ory_service_paths = {
+        "services/gateway_policy.py",
+        "services/kratos_admin.py",
+        "services/gateway_provisioning.py",
+    }
+    demo_paths = [path for path in demo_paths if path not in ory_service_paths]
+    # The policy models travel with the shared migration chain, not with the Ory runtime.
+    demo_paths.append("models/gateway_policy.py")
+    revocation_path = "realtime/revocation.py"
+    integration_paths = [path for path in integration_paths if path != revocation_path]
+    ory_paths.extend(
+        [
+            "gateway_operator.py",
+            *sorted(ory_service_paths),
+            revocation_path,
+            "tests/fixtures/kratos_identity.json",
+            "tests/integration/test_gateway_invariant.py",
+            "tests/integration/test_gateway_lifecycle.py",
+            "tests/integration/test_gateway_operator.py",
+            "tests/integration/test_gateway_tenant_isolation.py",
+            "tests/integration/test_gateway_policy.py",
+            "tests/unit/test_gateway_kratos_admin.py",
+            "tests/integration/test_gateway_operator_flows.py",
+            "tests/unit/test_gateway_policy.py",
+            "tests/unit/test_gateway_revocation.py",
+        ]
+    )
 
     selected: dict[str, tuple[str, str]] = {
         **{str(package / path): (PROFILE_CONDITIONS["DEMO"], "profile-specific template file") for path in demo_paths},
@@ -198,6 +225,8 @@ def _conditionalize_paths(root: Path) -> None:
     ory_files = [
         "compose.kratos.yaml",
         "scripts/ory_flows.py",
+        "scripts/ory_policy_flows.py",
+        "scripts/ory_gateway_flows.py",
         "scripts/prepare-kratos.sh",
         "scripts/test-kratos.sh",
         "k8s/kratos-config.yaml",

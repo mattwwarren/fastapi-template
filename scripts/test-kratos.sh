@@ -18,6 +18,23 @@ report_services() {
   # Not the array-length form: its brace-hash opens a Jinja comment when rendering.
   if [[ -n "${compose[*]-}" ]]; then
     "${compose[@]}" ps --all >&2 || true
+    local log_output
+    log_output="$("${compose[@]}" logs --tail=50 oathkeeper 2>&1 || true)"
+    printf '%s' "$log_output" | python3 -c '
+import os
+import re
+import sys
+
+output = sys.stdin.read()
+# Proxy log lines name identities; keep them out of test diagnostics.
+output = re.sub(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", "<uuid>", output)
+output = re.sub(r"[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9.-]+", "<email>", output)
+for name in ("GATEWAY_POLICY_TOKEN", "GATEWAY_AUDIT_REFERENCE_KEY", "OATHKEEPER_JWKS", "POSTGRES_PASSWORD", "SECRETS_COOKIE", "SECRETS_CIPHER"):
+    secret = os.environ.get(name, "")
+    if secret:
+        output = output.replace(secret, "<redacted>")
+sys.stderr.write(output)
+'
   fi
 }
 
@@ -67,14 +84,33 @@ new_project() {
   export POSTGRES_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
   export SECRETS_COOKIE="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
   export SECRETS_CIPHER="$(python3 -c 'import secrets; print(secrets.token_hex(16), end="")')"
+  export GATEWAY_POLICY_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(36), end="")')"
+  export GATEWAY_AUDIT_REFERENCE_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(36), end="")')"
   export TEST_LOGIN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
   export ORY_TEST_PREFIX="$(python3 -c 'import secrets; print(secrets.token_hex(5), end="")')"
   registration_prefix="$ORY_TEST_PREFIX"
   export OATHKEEPER_JWKS="$(uv run --project "$PROJECT_ROOT" python "$PROJECT_ROOT/scripts/ory_flows.py" jwks)"
-  compose=(docker compose --project-name "$project" --file "$PROJECT_ROOT/compose.kratos.yaml")
+  "$PROJECT_ROOT/scripts/prepare-kratos.sh" --reference
+  export OATHKEEPER_RUNTIME_CONFIG
+  OATHKEEPER_RUNTIME_CONFIG="$(uv run --no-project --with pyyaml python - <<'PY'
+import os
+import re
+from pathlib import Path
+
+source = Path(os.environ["KRATOS_CONFIG_DIR"]) / "oathkeeper.yaml"
+placeholder = "__GATEWAY_POLICY_TOKEN__"
+configuration = source.read_text(encoding="utf-8")
+token = os.environ["GATEWAY_POLICY_TOKEN"]
+if not re.fullmatch(r"[A-Za-z0-9._~-]+", token):
+    raise SystemExit("GATEWAY_POLICY_TOKEN must use only RFC 3986 unreserved characters")
+if configuration.count(placeholder) != 1:
+    raise SystemExit("Oathkeeper runtime token placeholder is missing or duplicated")
+print(configuration.replace(placeholder, token), end="")
+PY
+)"
+  compose=(docker compose -f "$PROJECT_ROOT/compose.kratos.yaml" --project-name "$project")
   compose_started=false
   compose_override=""
-  "$PROJECT_ROOT/scripts/prepare-kratos.sh" --reference
 }
 
 write_registration_override() {
@@ -97,6 +133,50 @@ YAML
   compose+=(--file "$compose_override")
 }
 
+# The policy project's second upstream: a private responder with no database or Ory.
+write_policy_override() {
+  compose_override="$config_dir/policy-test.override.yaml"
+  cat > "$compose_override" <<'YAML'
+services:
+  reports:
+    image: "${FASTAPI_IMAGE:?Set FASTAPI_IMAGE}"
+    command: ["/app/.venv/bin/python", "/app/scripts/ory_policy_flows.py", "responder"]
+YAML
+  compose+=(--file "$compose_override")
+}
+
+# A second protected upstream with its own literal service ID, as docs/DEPLOYMENT.md
+# describes. The catch-all must exclude its path, or two rules would match.
+add_second_upstream() {
+  uv run --no-project --with pyyaml python - <<'PY'
+import copy
+import json
+import os
+from pathlib import Path
+
+import yaml
+
+config_dir = Path(os.environ["KRATOS_CONFIG_DIR"])
+rules = yaml.safe_load((config_dir / "access-rules.yaml").read_text(encoding="utf-8"))
+catch_all = next(rule for rule in rules if rule["id"] == "authenticated:api")
+reports = copy.deepcopy(catch_all)
+reports["id"] = "authenticated:reports"
+reports["upstream"] = {"url": "http://reports:9000"}
+reports["match"]["url"] = "http://<[^/]+>/reports<(/.*)?>"
+payload = reports["authorizer"]["config"]["payload"]
+if '"service_id": "api"' not in payload:
+    raise SystemExit("Protected rule payload no longer binds the api service")
+reports["authorizer"]["config"]["payload"] = payload.replace('"service_id": "api"', '"service_id": "reports"')
+excluded = r"ws/socket\.io)"
+if excluded not in catch_all["match"]["url"]:
+    raise SystemExit("Protected catch-all no longer excludes the socket path")
+catch_all["match"]["url"] = catch_all["match"]["url"].replace(excluded, r"ws/socket\.io|reports)")
+rules.append(reports)
+(config_dir / "access-rules.yaml").write_text(yaml.safe_dump(rules, sort_keys=False), encoding="utf-8")
+(config_dir / "access-rules.json").write_text(json.dumps(rules), encoding="utf-8")
+PY
+}
+
 run_helper() {
   local mode="$1"
   local expected="${2:-}"
@@ -108,7 +188,20 @@ run_helper() {
   if [[ -n "$mappings" ]]; then
     helper_command+=(-e "ORY_EXPECTED_MAPPINGS=$mappings")
   fi
-  if [[ "$mode" == ready || "$mode" == oathkeeper-alive ]]; then
+  if [[ "$mode" == gateway* ]]; then
+    helper_command+=(-e "ORY_OPERATOR_DATABASE_URL=$operator_database_url")
+    helper_command+=(-e "GATEWAY_AUDIT_REFERENCE_KEY=$GATEWAY_AUDIT_REFERENCE_KEY")
+  fi
+  if [[ "$mode" == policy-contract ]]; then
+    "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_policy_flows.py
+  elif [[ "$mode" == gateway-lifecycle || "$mode" == gateway-admitted ]]; then
+    helper_command+=(--interactive)
+    if [[ -n "${ORY_EXPECTED_STATUS:-}" ]]; then
+      helper_command+=(-e "ORY_EXPECTED_STATUS=$ORY_EXPECTED_STATUS")
+    fi
+    "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_gateway_flows.py \
+      "${mode#gateway-}" <<< "$TEST_LOGIN_PASSWORD"
+  elif [[ "$mode" == ready || "$mode" == oathkeeper-alive || "$mode" == policy-fixture ]]; then
     "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_flows.py "$mode"
   else
     helper_command+=(--interactive)
@@ -203,7 +296,7 @@ assert_empty_rules_fail_gate() {
     return 1
   fi
   printf '[]\n' > "$rules_file"
-  if ! "${compose[@]}" up --detach --no-deps oathkeeper; then
+  if ! "${compose[@]}" up --detach --no-deps --force-recreate oathkeeper; then
     echo "Could not start Oathkeeper with the disposable empty rule set" >&2
     report_services
     printf '%s\n' "$original_rules" > "$rules_file"
@@ -235,12 +328,32 @@ assert_empty_rules_fail_gate() {
     return 1
   fi
   printf '%s\n' "$original_rules" > "$rules_file"
-  if ! "${compose[@]}" restart oathkeeper; then
+  if ! "${compose[@]}" up --detach --no-deps --force-recreate oathkeeper; then
     echo "Oathkeeper did not recover after restoring the validated access rules" >&2
     report_services
     return 1
   fi
   wait_until_ready >/dev/null
+}
+
+# One disposable personal operator login, granted as docs/DEPLOYMENT.md describes.
+provision_gateway_operator() {
+  local login password
+  login="gateway_op_$(python3 -c 'import uuid; print(uuid.uuid4().hex, end="")')"
+  password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
+  export ORY_OPERATOR_PASSWORD="$password"
+  "${compose[@]}" exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d app >/dev/null <<SQL
+CREATE ROLE gateway_policy_operators NOLOGIN;
+CREATE ROLE $login LOGIN PASSWORD '$password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+GRANT CONNECT ON DATABASE app TO $login;
+GRANT USAGE ON SCHEMA public TO $login;
+GRANT SELECT, INSERT, UPDATE ON TABLE
+  app_user, gateway_subject, gateway_service, gateway_deny, gateway_remote_intent TO $login;
+GRANT SELECT, INSERT ON TABLE activity_log TO $login;
+GRANT DELETE ON TABLE gateway_subject TO $login;
+GRANT gateway_policy_operators TO $login;
+SQL
+  operator_database_url="postgresql+psycopg://$login:$password@postgres:5432/app"
 }
 
 app_user_count() {
@@ -330,6 +443,7 @@ assert_no_secret_artifacts() {
   local helper_outputs
   helper_outputs="${shared_result:-}${shared_restart:-}${duplicate_result:-}"
   helper_outputs+="${registration_result:-}${gateway_result:-}${registration_restart_result:-}"
+  helper_outputs+="${lifecycle_result:-}${outage_result:-}${persisted_result:-}"
   CHECK_ORY_OUTPUTS="$helper_outputs" python3 - "$PROJECT_ROOT" "$config_dir" <<'PY'
 import os
 import sys
@@ -339,8 +453,11 @@ canaries = [
     os.environ.get("POSTGRES_PASSWORD", ""),
     os.environ.get("SECRETS_COOKIE", ""),
     os.environ.get("SECRETS_CIPHER", ""),
+    os.environ.get("GATEWAY_POLICY_TOKEN", ""),
+    os.environ.get("GATEWAY_AUDIT_REFERENCE_KEY", ""),
     os.environ.get("TEST_LOGIN_PASSWORD", ""),
     os.environ.get("OATHKEEPER_JWKS", ""),
+    os.environ.get("ORY_OPERATOR_PASSWORD", ""),
 ]
 canaries = [value.encode() for value in canaries if value]
 outputs = os.environ.get("CHECK_ORY_OUTPUTS", "").encode()
@@ -372,6 +489,12 @@ if [[ "$shared_count" != 3 ]]; then
   echo "Shared Ory profile did not retain named, unnamed, and inactive identities" >&2
   exit 1
 fi
+policy_fixture="$(run_helper policy-fixture)"
+jq -e 'has("active") and has("inactive") and has("unverified")' <<< "$policy_fixture" >/dev/null || {
+  echo "Pinned Kratos policy fixture capture is incomplete" >&2
+  exit 1
+}
+printf 'Redacted pinned Kratos policy response shapes: %s\n' "$policy_fixture"
 shared_database_before="$(app_user_count)"
 compose_restart
 shared_restart="$(run_helper shared-restart "$shared_identities")"
@@ -405,6 +528,7 @@ registration_result="$(run_helper registration)"
 registration_identities="$(jq -ce '.identities' <<< "$registration_result")"
 assert_registration_rows "$registration_identities"
 registration_database_before="$(database_snapshot "$registration_identities")"
+provision_gateway_operator
 gateway_result="$(run_helper gateway "$registration_identities" "$registration_database_before")"
 compose_restart
 registration_restart_result="$(run_helper registration-restart "$registration_identities")"
@@ -418,5 +542,32 @@ registration_database_after="$(database_snapshot "$registration_identities")"
   exit 1
 }
 assert_no_secret_artifacts
+"${compose[@]}" down --volumes --remove-orphans
+compose_started=false
+docker image rm "$image_name" >/dev/null
+rm -rf -- "$config_dir"
+config_dir=""
 
-echo "Generated Ory stack validation passed for default and isolated registration profiles"
+# Gateway policy: its own disposable project, with registration left disabled.
+new_project policy
+write_policy_override
+add_second_upstream
+compose_up
+policy_contract_result="$(run_helper policy-contract)"
+printf 'Pinned gateway policy contract: %s\n' "$policy_contract_result"
+provision_gateway_operator
+lifecycle_result="$(run_helper gateway-lifecycle)"
+printf 'Pinned gateway lifecycle: %s\n' "$lifecycle_result"
+# Policy storage out of reach: every decision must fail closed, then recover.
+rename_policy_table() {
+  "${compose[@]}" exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d app \
+    -c "ALTER TABLE $1 RENAME TO $2" >/dev/null
+}
+rename_policy_table gateway_service gateway_service_unavailable
+outage_result="$(ORY_EXPECTED_STATUS=500 run_helper gateway-admitted)"
+rename_policy_table gateway_service_unavailable gateway_service
+compose_restart
+persisted_result="$(ORY_EXPECTED_STATUS=200 run_helper gateway-admitted)"
+assert_no_secret_artifacts
+
+echo "Generated Ory stack validation passed for default, isolated registration and gateway policy projects"

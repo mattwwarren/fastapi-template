@@ -173,9 +173,10 @@ export POSTGRES_USER=ory_reference
 export POSTGRES_PASSWORD='<URL-safe local password>'
 export SECRETS_COOKIE='<random local cookie key of at least 32 characters>'
 export SECRETS_CIPHER='<exactly 32 characters>'
+export GATEWAY_POLICY_TOKEN='<random policy caller secret of at least 32 characters>'
 export OATHKEEPER_JWKS='<private JWK set supplied through a secret manager>'
 ./scripts/prepare-kratos.sh --reference
-docker compose --project-name fastapi-ory --file compose.kratos.yaml up --build --detach
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --build --detach
 ```
 
 Preparation validates and extracts the Kratos and Oathkeeper ConfigMaps, the
@@ -192,18 +193,17 @@ The reference app opts into `TRUST_GATEWAY_IDENTITY_HEADERS=true` only on the
 private Compose network. This flag defaults to false for generated application
 settings. Keep it false when callers can reach the app directly; enable it only
 after a private gateway replaces caller-supplied `X-User-ID` and `X-Email`.
-Oathkeeper clears these headers on public routes, denies `/_admin`, and checks
-the session-derived subject plus any `X-Selected-Org` selector before proxying
-protected paths. An absent or empty selector means no organization authority.
-The check covers identity and selection only; the API scopes user reads itself.
-`GET /users` and `GET /users/{id}` expose only the caller, plus the members of
-the selected organization when there is one. A hidden user returns 404. This
-holds even when `ENFORCE_TENANT_ISOLATION` is false.
+Oathkeeper clears these headers on public routes, denies `/_admin` and
+`/metrics`, and asks the policy service about the session-derived subject on
+every other path. The application checks any `X-Selected-Org` selector against
+membership; an absent or empty selector means no organization authority.
+The API scopes user reads itself: `GET /users` and `GET /users/{id}` expose only
+the caller, plus the members of the selected organization when there is one. A
+hidden user returns 404. This holds even when `ENFORCE_TENANT_ISOLATION` is
+false.
 
 Deploy the sanitizing gateway before setting the app trust flag. Roll back by
-turning the flag off before reverting gateway rules. The callback has no
-separate audit event; existing request logs show its result, and downstream
-authentication retains identity-refusal and organization-selection events.
+turning the flag off before reverting gateway rules.
 `./scripts/test-kratos.sh` checks these paths against real Kratos sessions and
 the pinned Oathkeeper v26.2.0, including caller header spoofing and upstream
 header counts.
@@ -226,6 +226,54 @@ traffic only to its private Mailpit service, and removes only its own Compose
 projects, volumes, custom app images, and temporary config. For a manually
 started local stack, `docker compose ... down` preserves its Postgres volume; use
 `down --volumes` only when deleting that reference database intentionally.
+
+The private ``fastapi_template.gateway_operator`` command manages service
+enrollment and invited users. Only the policy host needs the application
+database and private Kratos admin API. A generic HTTP upstream enrolled for a
+service needs neither Ory nor an application database. Keep the operator
+connection separate from ``DATABASE_URL`` and set
+``GATEWAY_OPERATOR_DATABASE_URL`` only in the operator's protected job:
+
+```bash
+export GATEWAY_OPERATOR_DATABASE_URL='postgresql+psycopg://gateway_op_<uuidhex>:<secret>@<private-db-host>/<database>?sslmode=verify-full'
+export KRATOS_ADMIN_URL='http://<private-kratos-admin>:4434'
+export GATEWAY_AUDIT_REFERENCE_KEY='<secret-from-your-secret-manager>'
+uv run python -m fastapi_template.gateway_operator enroll api
+uv run python -m fastapi_template.gateway_operator invite user@example.com
+uv run python -m fastapi_template.gateway_operator activate <subject-uuid>
+uv run python -m fastapi_template.gateway_operator map-user <subject-uuid>
+uv run python -m fastapi_template.gateway_operator revoke api <subject-uuid>
+uv run python -m fastapi_template.gateway_operator restore api <subject-uuid>
+```
+
+Provision one non-reassigned ``gateway_op_<32 lowercase UUID hex digits>``
+Postgres login per operator. Grant it direct membership in
+``gateway_policy_operators`` and only the required table access. Use direct
+certificate-verified TLS and SCRAM authentication; do not use the shared app,
+migration, service or pooler identity. Gateway roles are private policy rows,
+not Kratos traits, and service admission does not create tenant membership.
+The invitation operation creates a passwordless identity and returns a
+one-time, expiring recovery code/link once to the protected operator channel.
+The invited person sets a password and verifies the email before an operator
+activates the subject. ``map-user`` then creates and links an application user,
+or links an existing one with ``--user-id``; without a mapping the application
+refuses the account, and mapping creates no tenant membership. Public
+registration remains disabled. ``reinvite`` and
+``recover`` are refused until the previous one-hour recovery code has expired,
+because Kratos does not revoke it. No access is restored while a session
+revocation is outstanding. ``reactivate`` of a disabled subject always revokes
+sessions first, so a sign-in made while the account was recovering does not
+survive it. The CLI needs ``KRATOS_ADMIN_URL`` for every
+command that reaches Kratos and ``GATEWAY_AUDIT_REFERENCE_KEY`` for ``cancel``.
+``reconcile`` with no intent ID lists unfinished remote work. Results go to
+stdout and ECS log events to stderr.
+
+Every request and Socket.IO handshake checks current policy. Revocation closes
+existing reference-stack sockets on each replica within 60 seconds, including
+idle sockets. Long-lived upstreams need the same bounded local renewal on every
+replica; otherwise deny their upgrades and streams at ingress. See
+``docs/DEPLOYMENT.md`` for login provisioning, audit lookup, migration and
+backup practice, and uncertain remote-operation reconciliation.
 
 <!-- COPIER:PROFILE-ORY-END -->
 ## Quickstart (k3d + DevSpace)

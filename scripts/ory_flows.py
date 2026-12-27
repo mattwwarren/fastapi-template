@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
+from http import HTTPMethod
 from importlib import import_module
 from typing import NoReturn, cast
 from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
@@ -28,11 +32,54 @@ HTTP_NO_CONTENT = 204
 HTTP_BAD_REQUEST = 400
 HTTP_UNAUTHORIZED = 401
 HTTP_FORBIDDEN = 403
+HTTP_NOT_FOUND = 404
 HTTP_INTERNAL_SERVER_ERROR = 500
 HTTP_REDIRECTS = {302, 303, 307, 308}
 MIN_TEST_PASSWORD_LENGTH = 16
 EXPECTED_REGISTRATION_IDENTITIES = 3
 EXPECTED_APPLICATION_MAPPINGS = 2
+API_SERVICE = "api"
+USERS_PATH = "/users"
+ADMIN_IDENTITIES_PATH = "/admin/identities"
+ACTIVE_STATE = "active"
+EMAIL_FIELD = "email"
+ID_FIELD = "id"
+OPERATOR_URL_VARIABLE = "ORY_OPERATOR_DATABASE_URL"
+DRIVER_SUFFIX = "+psycopg"
+DRIVER_MODULE = "psycopg"
+ALREADY_EXISTS_REFUSAL = "already exists"
+INCOMPLETE_IDENTITY_REFUSAL = "active, verified and password-enabled"
+INACTIVE_STATE = "inactive"
+TRAITS_FIELD = "traits"
+VALUE_FIELD = "value"
+CONFIG_FIELD = "config"
+IDENTIFIERS_FIELD = "identifiers"
+REDACTED = "<redacted>"
+POLICY_FIXTURE_LABEL = "Kratos policy fixture"
+LEFTOVER_LABEL = "leftover identity"
+PATCH_OP = "op"
+PATCH_PATH = "path"
+PATCH_REPLACE = "replace"
+CREDENTIAL_KIND = "password"
+COMPLETED_STATE = "completed"
+POLICY_PATH = "/_admin/internal/check-service"
+MALFORMED_IDENTITY = "Kratos identity response is malformed"
+
+
+class OperatorCommand(StrEnum):
+    """Operator CLI command names these checks run."""
+
+    ENROLL = "enroll"
+    REVOKE = "revoke"
+    RESTORE = "restore"
+    INVITE = "invite"
+    ACTIVATE = "activate"
+    REACTIVATE = "reactivate"
+    RECOVER = "recover"
+    REINVITE = "reinvite"
+    ADOPT = "adopt"
+    CANCEL = "cancel"
+    MAP_USER = "map-user"
 
 
 @dataclass(frozen=True)
@@ -141,6 +188,7 @@ type RuleSignature = tuple[
     str | None,
     tuple[str, ...],
     tuple[str, ...],
+    str | None,
 ]
 
 
@@ -157,50 +205,66 @@ def handler_names(value: object, label: str) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _one_rule_signature(raw_rule: object, label: str) -> RuleSignature:
+    rule = object_value(raw_rule, f"{label} rule")
+    rule_id = rule.get(ID_FIELD)
+    if not isinstance(rule_id, str):
+        fail(f"{label} rule has no string ID")
+    match = object_value(rule.get("match"), f"{label} rule match")
+    match_url = match.get("url")
+    methods = match.get("methods")
+    if (
+        not isinstance(match_url, str)
+        or not isinstance(methods, list)
+        or not all(isinstance(method, str) for method in methods)
+    ):
+        fail(f"{label} rule match is malformed")
+    upstream_url = _rule_upstream_url(rule.get("upstream"), label)
+    authorizer_map = object_value(rule.get("authorizer"), f"{label} authorizer")
+    authorizer_name = authorizer_map.get("handler")
+    if authorizer_name is not None and not isinstance(authorizer_name, str):
+        fail(f"{label} rule authorizer is malformed")
+    policy_payload = _rule_policy_payload(authorizer_map.get(CONFIG_FIELD), label)
+    return (
+        rule_id,
+        upstream_url,
+        match_url,
+        tuple(methods),
+        handler_names(rule.get("authenticators") or [], f"{label} authenticators"),
+        authorizer_name,
+        handler_names(rule.get("mutators") or [], f"{label} mutators"),
+        handler_names(rule.get("errors") or [], f"{label} errors"),
+        policy_payload,
+    )
+
+
+def _rule_upstream_url(value: object, label: str) -> str | None:
+    if value is None:
+        return None
+    upstream = object_value(value, f"{label} rule upstream")
+    raw_url = upstream.get("url")
+    if not isinstance(raw_url, str):
+        fail(f"{label} rule upstream URL is malformed")
+    return raw_url or None
+
+
+def _rule_policy_payload(value: object, label: str) -> str | None:
+    if value is None:
+        return None
+    config = object_value(value, f"{label} rule authorizer config")
+    raw_payload = config.get("payload")
+    if raw_payload is None:
+        return None
+    if not isinstance(raw_payload, str):
+        fail(f"{label} remote authorizer payload is malformed")
+    return "\n".join(line.rstrip() for line in raw_payload.strip().splitlines())
+
+
 def rule_signature(value: object, label: str) -> list[RuleSignature]:
+    """Normalize routing and remote-policy payloads for live config comparison."""
     if not isinstance(value, list):
         fail(f"{label} rule inventory is not an array")
-    signatures: list[RuleSignature] = []
-    for raw_rule in value:
-        rule = object_value(raw_rule, f"{label} rule")
-        rule_id = rule.get("id")
-        if not isinstance(rule_id, str):
-            fail(f"{label} rule has no string ID")
-        match = object_value(rule.get("match"), f"{label} rule match")
-        match_url = match.get("url")
-        methods = match.get("methods")
-        if (
-            not isinstance(match_url, str)
-            or not isinstance(methods, list)
-            or not all(isinstance(method, str) for method in methods)
-        ):
-            fail(f"{label} rule match is malformed")
-        upstream = rule.get("upstream")
-        upstream_url: str | None = None
-        # Oathkeeper serializes unset rule parts as null lists and an empty upstream URL.
-        if upstream is not None:
-            upstream_map = object_value(upstream, f"{label} rule upstream")
-            raw_upstream_url = upstream_map.get("url")
-            if not isinstance(raw_upstream_url, str):
-                fail(f"{label} rule upstream URL is malformed")
-            upstream_url = raw_upstream_url or None
-        authorizer_map = object_value(rule.get("authorizer"), f"{label} authorizer")
-        authorizer_name = authorizer_map.get("handler")
-        if authorizer_name is not None and not isinstance(authorizer_name, str):
-            fail(f"{label} rule authorizer is malformed")
-        signatures.append(
-            (
-                rule_id,
-                upstream_url,
-                match_url,
-                tuple(methods),
-                handler_names(rule.get("authenticators") or [], f"{label} authenticators"),
-                authorizer_name,
-                handler_names(rule.get("mutators") or [], f"{label} mutators"),
-                handler_names(rule.get("errors") or [], f"{label} errors"),
-            )
-        )
-    return sorted(signatures)
+    return sorted(_one_rule_signature(rule, label) for rule in value)
 
 
 def configured_origins(kratos_config: Mapping[str, object]) -> list[str]:
@@ -869,6 +933,70 @@ def shared_restart(prefix: str) -> None:
         print(json.dumps({"identities": actual, "restart": "persisted"}))
 
 
+def _redact_identity_traits(identity: JsonObject, alias: str) -> None:
+    traits = identity.get(TRAITS_FIELD)
+    if isinstance(traits, dict):
+        traits[EMAIL_FIELD] = f"policy-{alias}@example.com"
+        name = traits.get("name")
+        if isinstance(name, dict):
+            traits["name"] = {key: REDACTED for key in name}
+
+
+def _redact_identity_addresses(identity: JsonObject, alias: str) -> None:
+    for address_key in ("verifiable_addresses", "recovery_addresses"):
+        addresses = identity.get(address_key)
+        if isinstance(addresses, list):
+            for address in addresses:
+                if isinstance(address, dict) and isinstance(address.get(VALUE_FIELD), str):
+                    address[VALUE_FIELD] = f"policy-{alias}@example.com"
+
+
+def _redact_identity_credentials(identity: JsonObject, alias: str) -> None:
+    credentials = identity.get("credentials")
+    if isinstance(credentials, dict):
+        for credential in credentials.values():
+            if isinstance(credential, dict):
+                identifiers = credential.get(IDENTIFIERS_FIELD)
+                if isinstance(identifiers, list):
+                    credential[IDENTIFIERS_FIELD] = [f"policy-{alias}@example.com" for _ in identifiers]
+                config = credential.get(CONFIG_FIELD)
+                if isinstance(config, dict):
+                    credential[CONFIG_FIELD] = {key: REDACTED for key in config}
+
+
+def redacted_identity(identity: Mapping[str, object], alias: str) -> JsonObject:
+    """Keep the pinned admin response shape while replacing identity values."""
+    redacted = json.loads(json.dumps(identity))
+    if not isinstance(redacted, dict):
+        fail(MALFORMED_IDENTITY)
+    _redact_identity_traits(redacted, alias)
+    _redact_identity_addresses(redacted, alias)
+    _redact_identity_credentials(redacted, alias)
+    redacted[ID_FIELD] = f"00000000-0000-4000-8000-00000000000{alias}"
+    return redacted
+
+
+def capture_policy_fixture(prefix: str) -> None:
+    """Capture redacted responses from the pinned Kratos admin endpoint."""
+    aliases = {ACTIVE_STATE: "named", "unverified": "no-name", INACTIVE_STATE: INACTIVE_STATE}
+    with api_client(KRATOS_ADMIN) as admin:
+        inventory = managed_snapshot(admin, prefix)
+        result: JsonObject = {}
+        for alias, suffix in aliases.items():
+            email = f"{prefix}-{suffix}@example.com"
+            summary = next((item for item in inventory if item.get(EMAIL_FIELD) == email), None)
+            if summary is None or not isinstance(summary.get(ID_FIELD), str):
+                fail("Pinned Kratos policy fixture identity is missing")
+            response = admin.get(
+                f"/admin/identities/{summary[ID_FIELD]}", params={"include_credential": CREDENTIAL_KIND}
+            )
+            if response.status_code != HTTP_OK:
+                fail("Pinned Kratos policy fixture lookup failed")
+            identity = object_value(json_response(response, POLICY_FIXTURE_LABEL), POLICY_FIXTURE_LABEL)
+            result[alias] = redacted_identity(identity, str(len(result) + 1))
+    print(json.dumps(result, sort_keys=True))
+
+
 def registration_duplicate(prefix: str) -> None:
     run_password = password()
     with api_client(KRATOS_ADMIN) as admin:
@@ -1013,9 +1141,10 @@ def _assert_public_gateway_routes(gateway: httpx.Client) -> None:
     ):
         response = gateway.get("/users", headers=headers)
         _assert_gateway_status(response, {HTTP_UNAUTHORIZED, HTTP_FORBIDDEN}, f"protected {label}")
-    for path in ("/metrics", "/unconfigured"):
+    # Every path that no public rule names is denied, listed by a router or not.
+    for path, expected in (("/metrics", HTTP_FORBIDDEN), ("/unconfigured", HTTP_UNAUTHORIZED)):
         response = gateway.get(path)
-        _assert_gateway_status(response, {404}, f"unmatched {path}")
+        _assert_gateway_status(response, {expected}, f"closed {path}")
 
 
 def _named_gateway_identity(identities_expected: list[JsonObject]) -> JsonObject:
@@ -1075,9 +1204,11 @@ def _assert_gateway_admin_routes(
     for method in ("GET", "POST"):
         response = gateway.request(
             method,
-            "/_admin/internal/check-org-membership",
+            POLICY_PATH,
             headers=_gateway_headers(admin_cookie),
-            json={"subject": str(named_identity["id"]), "org_id": None} if method == "POST" else None,
+            json={"subject": str(named_identity[ID_FIELD]), "service_id": API_SERVICE}
+            if method == HTTPMethod.POST
+            else None,
         )
         _assert_gateway_status(response, {HTTP_FORBIDDEN}, f"administrative {method}")
 
@@ -1204,7 +1335,94 @@ def _assert_gateway_nonmember_selectors(
         "/users/debug/headers",
         headers=_gateway_headers(cookie, selected_org="not-a-uuid"),
     )
-    _assert_gateway_status(malformed, {HTTP_FORBIDDEN}, "malformed organization selector")
+    # The gateway no longer reads the selector, so the application answers it.
+    _assert_gateway_status(malformed, {HTTP_BAD_REQUEST}, "malformed organization selector")
+
+
+def _operator(*argv: str, refusal: str | None = None) -> JsonObject:
+    """Run the private operator CLI under the harness's personal database login."""
+    database_url = os.environ.get(OPERATOR_URL_VARIABLE)
+    project_slug = os.environ.get("PROJECT_SLUG")
+    if not database_url or not project_slug:
+        fail("The pinned gateway check needs an operator database login")
+    os.environ["GATEWAY_OPERATOR_DATABASE_URL"] = database_url
+    # Run as a script, this file's directory is on the path but the project root is not.
+    if os.getcwd() not in sys.path:
+        sys.path.append(os.getcwd())
+    command = import_module(f"{project_slug}.gateway_operator")
+    entry = cast(Callable[[], int], command.main)
+    output, errors = io.StringIO(), io.StringIO()
+    previous_argv = sys.argv
+    sys.argv = ["gateway_operator", *argv]
+    try:
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = entry()
+    finally:
+        sys.argv = previous_argv
+    if refusal is not None:
+        if code == 0 or refusal not in errors.getvalue():
+            fail(f"Operator {argv[0]} was not refused for the expected reason")
+        return {}
+    if code != 0:
+        fail(f"Operator {argv[0]} failed: {errors.getvalue().strip().splitlines()[-1:]}")
+    return dict(object_value(json.loads(output.getvalue().strip().splitlines()[-1]), "operator result"))
+
+
+def _verify_address(admin: httpx.Client, identity_id: str) -> None:
+    """Stand in for the invitee's email verification, which other checks exercise."""
+    response = admin.patch(
+        f"/admin/identities/{identity_id}",
+        json=[
+            {PATCH_OP: PATCH_REPLACE, PATCH_PATH: "/verifiable_addresses/0/verified", VALUE_FIELD: True},
+            {PATCH_OP: PATCH_REPLACE, PATCH_PATH: "/verifiable_addresses/0/status", VALUE_FIELD: COMPLETED_STATE},
+        ],
+    )
+    if response.status_code != HTTP_OK:
+        fail(f"Kratos refused the harness address verification with HTTP {response.status_code}")
+
+
+def _adopt_gateway_identities(by_identity: dict[str, JsonObject], cookie: str, named_id: str) -> None:
+    """A signed-in identity has no access until an operator adopts exactly it."""
+    with api_client(OATHKEEPER_PROXY) as gateway:
+        denied = gateway.get(USERS_PATH, headers=_gateway_headers(cookie))
+        _assert_gateway_status(denied, {HTTP_FORBIDDEN}, "identity without a gateway subject")
+    _operator(OperatorCommand.ENROLL, API_SERVICE)
+    _operator(OperatorCommand.ADOPT, named_id, refusal=INCOMPLETE_IDENTITY_REFUSAL)
+    with api_client(KRATOS_ADMIN) as admin:
+        for identity_id in by_identity:
+            _verify_address(admin, identity_id)
+    for identity_id in by_identity:
+        if _operator(OperatorCommand.ADOPT, identity_id).get("status") != ACTIVE_STATE:
+            fail("Operator adopt did not activate a real Kratos identity")
+    _operator(OperatorCommand.ADOPT, named_id, refusal=ALREADY_EXISTS_REFUSAL)
+
+
+def _unresolved_subject_id(email: str) -> str:
+    psycopg = import_module(DRIVER_MODULE)
+    database_url = os.environ[OPERATOR_URL_VARIABLE].replace(DRIVER_SUFFIX, "")
+    with psycopg.connect(database_url) as connection:
+        row = connection.execute("SELECT id FROM gateway_subject WHERE invited_email = %s", (email,)).fetchone()
+    if row is None:
+        fail("The refused invitation left no gateway subject to cancel")
+    return str(row[0])
+
+
+def _exercise_unresolved_invitations(prefix: str, adopted_email: str) -> None:
+    """Cancel invitations Kratos refused, deleting only an empty leftover identity."""
+    orphan_email = f"{prefix}-orphan@example.com"
+    with api_client(KRATOS_ADMIN) as admin:
+        created = admin.post(
+            ADMIN_IDENTITIES_PATH, json={"schema_id": "default", TRAITS_FIELD: {EMAIL_FIELD: orphan_email}}
+        )
+        if created.status_code != HTTP_CREATED:
+            fail("Could not create the harness leftover identity")
+        orphan_id = str(object_value(json_response(created, LEFTOVER_LABEL), LEFTOVER_LABEL).get(ID_FIELD))
+        _operator(OperatorCommand.INVITE, orphan_email, refusal="create_identity failed")
+        subject_id = _unresolved_subject_id(orphan_email)
+        _operator(OperatorCommand.CANCEL, subject_id, "--delete-orphan", orphan_id)
+        if admin.get(f"/admin/identities/{orphan_id}").status_code != HTTP_NOT_FOUND:
+            fail("Operator cancel did not delete the leftover identity")
+    _operator(OperatorCommand.INVITE, adopted_email, refusal=ALREADY_EXISTS_REFUSAL)
 
 
 def gateway_run(prefix: str) -> None:
@@ -1219,6 +1437,8 @@ def gateway_run(prefix: str) -> None:
     with api_client(KRATOS_PUBLIC) as admin_browser:
         login(admin_browser, str(named_identity["email"]), run_password)
         admin_cookie = _session_cookie(admin_browser)
+    _adopt_gateway_identities(by_identity, admin_cookie, str(named_identity[ID_FIELD]))
+    _exercise_unresolved_invitations(prefix, str(named_identity[EMAIL_FIELD]))
     with api_client(OATHKEEPER_PROXY) as gateway:
         _assert_gateway_admin_routes(gateway, named_identity, admin_cookie)
         # The inventory also holds the inactive baseline, which has no application user.
@@ -1252,47 +1472,33 @@ def generate_jwks() -> None:
     print(json.dumps({"keys": [jwk]}, separators=(",", ":")))
 
 
+PREFIXED_MODES: dict[str, Callable[[str], None]] = {
+    "shared": shared_run,
+    "shared-restart": shared_restart,
+    "policy-fixture": capture_policy_fixture,
+    "registration-duplicate": registration_duplicate,
+    "registration": registration_run,
+    "gateway": gateway_run,
+    "registration-restart": registration_restart,
+}
+PLAIN_MODES: dict[str, Callable[[], None]] = {
+    "jwks": generate_jwks,
+    "ready": check_ready,
+    "oathkeeper-alive": check_oathkeeper_alive,
+}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "mode",
-        choices=(
-            "jwks",
-            "ready",
-            "oathkeeper-alive",
-            "shared",
-            "shared-restart",
-            "registration-duplicate",
-            "registration",
-            "gateway",
-            "registration-restart",
-        ),
-    )
+    parser.add_argument("mode", choices=(*PLAIN_MODES, *PREFIXED_MODES))
     parser.add_argument("--prefix", default=os.environ.get("ORY_TEST_PREFIX", ""))
     args = parser.parse_args()
-    if args.mode == "jwks":
-        generate_jwks()
-        return
-    if args.mode == "ready":
-        check_ready()
-        return
-    if args.mode == "oathkeeper-alive":
-        check_oathkeeper_alive()
+    if args.mode in PLAIN_MODES:
+        PLAIN_MODES[args.mode]()
         return
     if not args.prefix or "@" in args.prefix:
         fail("A synthetic ORY_TEST_PREFIX is required")
-    if args.mode == "shared":
-        shared_run(args.prefix)
-    elif args.mode == "shared-restart":
-        shared_restart(args.prefix)
-    elif args.mode == "registration-duplicate":
-        registration_duplicate(args.prefix)
-    elif args.mode == "registration":
-        registration_run(args.prefix)
-    elif args.mode == "gateway":
-        gateway_run(args.prefix)
-    else:
-        registration_restart(args.prefix)
+    PREFIXED_MODES[args.mode](args.prefix)
 
 
 if __name__ == "__main__":

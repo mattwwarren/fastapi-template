@@ -23,6 +23,10 @@ data:
             headers:
               X-User-ID: ""
               X-Email: ""
+              X-Name-First: ""
+              X-Name-Last: ""
+              X-User-Role: ""
+              X-Service-ID: ""
 
     - id: "public:ping"
       upstream:
@@ -41,6 +45,10 @@ data:
             headers:
               X-User-ID: ""
               X-Email: ""
+              X-Name-First: ""
+              X-Name-Last: ""
+              X-User-Role: ""
+              X-Service-ID: ""
 
     - id: "public:docs"
       upstream:
@@ -59,6 +67,10 @@ data:
             headers:
               X-User-ID: ""
               X-Email: ""
+              X-Name-First: ""
+              X-Name-Last: ""
+              X-User-Role: ""
+              X-Service-ID: ""
 
     - id: "public:openapi"
       upstream:
@@ -77,6 +89,10 @@ data:
             headers:
               X-User-ID: ""
               X-Email: ""
+              X-Name-First: ""
+              X-Name-Last: ""
+              X-User-Role: ""
+              X-Service-ID: ""
 
     # Internal endpoints have no upstream and are always denied at the gateway.
     - id: "admin:block-external"
@@ -88,6 +104,8 @@ data:
           - PUT
           - PATCH
           - DELETE
+          - OPTIONS
+          - HEAD
       authenticators:
         - handler: noop
       authorizer:
@@ -97,22 +115,41 @@ data:
       errors:
         - handler: json
 
-    # One protected rule covers only the known application API prefixes.
-    - id: "authenticated:api"
+    - id: "internal:block-metrics"
+      match:
+        url: "http://<[^/]+>/metrics<(/.*)?>"
+        methods:
+          - GET
+          - HEAD
+          - OPTIONS
+      authenticators:
+        - handler: noop
+      authorizer:
+        handler: deny
+      mutators:
+        - handler: noop
+      errors:
+        - handler: json
+
+    # Socket.IO polling and upgrade requests use the same service policy as HTTP.
+    - id: "authenticated:api-socket"
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: "http://<[^/]+>/<((?:users|organizations|memberships|documents|realtime|ws|redoc|healthz)(?:/.*)?)>"
+        url: "http://<[^/]+>/ws/socket.io<(/.*)?>"
         methods:
           - GET
           - POST
-          - PUT
-          - PATCH
-          - DELETE
       authenticators:
         - handler: cookie_session
       authorizer:
         handler: remote_json
+        config:
+          payload: |
+            {
+              "subject": {{ print .Subject | toJson }},
+              "service_id": "api"
+            }
       mutators:
         - handler: id_token
         - handler: header
@@ -120,5 +157,49 @@ data:
             headers:
               X-User-ID: "{{ print .Subject }}"
               X-Email: "{{ print .Extra.identity.traits.email }}"
+              X-Name-First: "{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}"
+              X-Name-Last: "{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}"
+              X-User-Role: ""
+              X-Service-ID: ""
+      errors:
+        - handler: json
+
+    # Every other protected HTTP request checks the explicitly bound api service.
+    # Oathkeeper refuses a request that matches two rules, so this catch-all
+    # excludes every path that a rule above owns.
+    - id: "authenticated:api"
+      upstream:
+        url: "http://fastapi-template:8000"
+      match:
+        url: 'http://<[^/]+>/<(?!(?:health$|ping$|openapi\.json$|(?:docs|metrics|_admin|ws/socket\.io)(?:/|$))).*>'
+        methods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+          - HEAD
+      authenticators:
+        - handler: cookie_session
+      authorizer:
+        handler: remote_json
+        config:
+          payload: |
+            {
+              "subject": {{ print .Subject | toJson }},
+              "service_id": "api"
+            }
+      mutators:
+        - handler: id_token
+        - handler: header
+          config:
+            headers:
+              X-User-ID: "{{ print .Subject }}"
+              X-Email: "{{ print .Extra.identity.traits.email }}"
+              X-Name-First: "{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}"
+              X-Name-Last: "{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}"
+              X-User-Role: ""
+              X-Service-ID: ""
       errors:
         - handler: json

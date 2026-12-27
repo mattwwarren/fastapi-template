@@ -49,6 +49,7 @@ isolation items still apply.
 <!-- COPIER:PROFILE-ORY-BEGIN -->
 - [ ] Configure `OATHKEEPER_JWKS_URL`, `OATHKEEPER_ISSUER` and `OATHKEEPER_AUDIENCE` together.
 - [ ] Keep `TRUST_GATEWAY_IDENTITY_HEADERS=true` only behind Oathkeeper, and keep `/_admin` private.
+- [ ] Set `KRATOS_ADMIN_URL` and `GATEWAY_POLICY_TOKEN` together; policy checks are denied without them.
 <!-- COPIER:PROFILE-ORY-END -->
 
 ### Network Security

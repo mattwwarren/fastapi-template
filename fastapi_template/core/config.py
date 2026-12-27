@@ -9,6 +9,10 @@ from enum import StrEnum
 # COPIER:PROFILE-INTEGRATION-END
 from typing import TYPE_CHECKING
 
+# COPIER:PROFILE-ORY-BEGIN
+from urllib.parse import urlsplit
+
+# COPIER:PROFILE-ORY-END
 from pydantic import (
     Field,
     PrivateAttr,
@@ -28,6 +32,12 @@ if TYPE_CHECKING:
 
 # AUTH_PROVIDER_TYPE value that selects no authentication provider.
 AUTH_PROVIDER_NONE = "none"
+# COPIER:PROFILE-ORY-BEGIN
+MIN_GATEWAY_POLICY_TOKEN_LENGTH = 32
+MIN_GATEWAY_POLICY_TOKEN_DISTINCT_CHARACTERS = 8
+KRATOS_ADMIN_URL_SCHEMES = frozenset({"http", "https"})
+WEAK_GATEWAY_POLICY_TOKENS = {"changeme", "change-me", "replace-me", "secret", "token", "development"}
+# COPIER:PROFILE-ORY-END
 
 
 # COPIER:PROFILE-INTEGRATION-BEGIN
@@ -282,6 +292,15 @@ class Settings(
         alias="OATHKEEPER_AUDIENCE",
         description="Expected audience for Oathkeeper id_token JWTs",
     )
+    # COPIER:PROFILE-ORY-BEGIN
+    kratos_admin_url: str | None = Field(default=None, alias="KRATOS_ADMIN_URL")
+    gateway_policy_token: str | None = Field(default=None, alias="GATEWAY_POLICY_TOKEN")
+    gateway_audit_reference_key: str | None = Field(
+        default=None,
+        alias="GATEWAY_AUDIT_REFERENCE_KEY",
+        description="Operator-job secret for the keyed hash that identifies a cancelled invitation in audit rows",
+    )
+    # COPIER:PROFILE-ORY-END
     # COPIER:PUBLIC-BEGIN
     public_single_tenant: bool = Field(
         default=False,
@@ -494,6 +513,32 @@ class Settings(
                 "OATHKEEPER_JWKS_URL, OATHKEEPER_ISSUER, and OATHKEEPER_AUDIENCE must be configured together"
             )
 
+    # COPIER:PROFILE-ORY-BEGIN
+    def _validate_gateway_policy_config(self, errors: list[str]) -> None:
+        """Require a complete private policy trust configuration when enabled."""
+        if bool(self.kratos_admin_url) != bool(self.gateway_policy_token):
+            errors.append("KRATOS_ADMIN_URL and GATEWAY_POLICY_TOKEN must be configured together")
+        if self.kratos_admin_url:
+            parsed = urlsplit(self.kratos_admin_url)
+            if (
+                parsed.scheme not in KRATOS_ADMIN_URL_SCHEMES
+                or not parsed.netloc
+                or parsed.username
+                or parsed.password
+            ):
+                errors.append("KRATOS_ADMIN_URL must be a private HTTP(S) origin without embedded credentials")
+        if self.gateway_policy_token:
+            token = self.gateway_policy_token
+            normalized = token.strip().lower()
+            if (
+                len(token) < MIN_GATEWAY_POLICY_TOKEN_LENGTH
+                or normalized in WEAK_GATEWAY_POLICY_TOKENS
+                or len(set(token)) < MIN_GATEWAY_POLICY_TOKEN_DISTINCT_CHARACTERS
+            ):
+                errors.append("GATEWAY_POLICY_TOKEN must contain at least 32 non-placeholder characters")
+
+    # COPIER:PROFILE-ORY-END
+
     # COPIER:PROFILE-DEMO-END
 
     # COPIER:PROFILE-DEMO-BEGIN
@@ -552,7 +597,9 @@ class Settings(
             ConfigurationError: If critical configuration is missing or invalid
 
         Example:
-            # In main.py lifespan
+
+        .. code-block:: python
+
             warnings = settings.validate_config()
             for warning in warnings:
                 logger.warning("config_warning", extra={"detail": warning})
@@ -566,6 +613,9 @@ class Settings(
 
         # COPIER:PROFILE-DEMO-BEGIN
         self._validate_gateway_trust_config(errors)
+        # COPIER:PROFILE-ORY-BEGIN
+        self._validate_gateway_policy_config(errors)
+        # COPIER:PROFILE-ORY-END
         # COPIER:PROFILE-DEMO-END
         # COPIER:PROFILE-INTEGRATION-BEGIN
         self._validate_auth_config(errors, warnings)
