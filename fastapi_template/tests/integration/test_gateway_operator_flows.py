@@ -665,6 +665,28 @@ async def test_pre_request_recovery_failure_releases_only_its_bound_and_keeps_re
     await _complete_pre_request_recovery_retry(operator, state, caplog)
 
 
+async def test_recover_succeeds_immediately_after_restoring_the_address(operator: Operator) -> None:
+    subject_id = await operator.activated()
+    identity_id = (await operator.subject()).kratos_identity_id
+    assert identity_id is not None
+    await operator.expire_codes()
+    traits = cast(dict[str, str], operator.kratos.identities[str(identity_id)]["traits"])
+    traits["email"] = "moved@example.com"
+    operator.kratos.requests.clear()
+
+    assert "issue_recovery_code failed" in await operator.refused("recover", subject_id)
+    unsent = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.PENDING)
+    assert ("POST", "/admin/recovery/code") not in operator.kratos.requests
+
+    traits["email"] = EMAIL
+    recovered = await operator.run("recover", subject_id)
+
+    assert recovered["recovery_code"] == "synthetic-recovery-code-canary"
+    assert ("POST", "/admin/recovery/code") in operator.kratos.requests
+    superseded = await operator.one(GatewayRemoteIntent, id=unsent.id)
+    assert superseded.status == GatewayIntentStatus.SUPERSEDED
+
+
 @pytest.mark.parametrize("stale_case", ["replaced_attempt", "expired_claim", "changed_revision"])
 async def test_pre_request_failure_preserves_bound_when_claim_is_stale_or_expired(
     operator: Operator, stale_case: str
