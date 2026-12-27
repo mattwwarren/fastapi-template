@@ -148,6 +148,10 @@ The gateway policy also needs `KRATOS_ADMIN_URL` (the private Kratos admin
 origin) and `GATEWAY_POLICY_TOKEN` (at least 32 characters, shared with
 Oathkeeper). Policy checks are denied without them. See the private gateway
 policy section of [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+Oathkeeper's policy call, `POST /_admin/internal/check-service`, carries no
+bearer token, so both middleware exempt that exact path. The route checks
+`X-Gateway-Policy` itself.
 <!-- COPIER:PROFILE-ORY-END -->
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 
