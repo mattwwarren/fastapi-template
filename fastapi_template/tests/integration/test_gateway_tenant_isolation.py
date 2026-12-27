@@ -425,7 +425,7 @@ async def test_gateway_selector_failures_are_logged_without_input_values(
     assert duplicate_selector.status_code == HTTPStatus.BAD_REQUEST
     refusals = [record for record in caplog.records if record.message == "access_refused"]
     assert [str(record.__dict__["reason"]) for record in refusals] == [
-        "invalid_org_selector",
+        "missing_org_selector",
         "invalid_org_selector",
     ]
     assert all(record.levelno == logging.WARNING for record in refusals)

@@ -1378,9 +1378,9 @@ def _parse_user_headers(
         ) from err
 
     organization_id: UUID | None = None
-    if x_selected_org is not None:
+    # An empty selector selects nothing, so it grants no organization authority.
+    if x_selected_org:
         try:
-            # An empty selector is malformed, not absent.
             organization_id = UUID(x_selected_org)
         except ValueError as err:
             _log_access_refusal(RefusalReason.INVALID_ORG_SELECTOR, auth_source=TRUSTED_HEADER_SOURCE)
