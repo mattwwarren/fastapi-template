@@ -64,6 +64,11 @@ A profile cannot be changed by `copier update`. A project generated before
 profiles existed must pass one explicitly: `ory` if its provider was Ory,
 `external` or `ory` if it otherwise used
 authentication or tenant isolation, otherwise `standalone`.
+
+Warning: Selecting standalone for a legacy public demo project can delete
+template-managed files and directories such as `core/auth.py`, `api/users.py`
+and `realtime/` if present. Commit or back up your work first. For the published
+snapshot workflow, follow [Updating from Template](#updating-from-template).
 <!-- COPIER:MAINTAINER-END -->
 
 ## Quick Start
@@ -71,8 +76,11 @@ authentication or tenant isolation, otherwise `standalone`.
 For local React development, FastAPI allows `http://localhost:5173` by
 default. Set the Copier `cors_origins` answer during generation, or update
 `CORS_ALLOWED_ORIGINS` in `.env` for an existing project. Use a comma-separated
-list for multiple origins. Socket.IO inherits this list unless
-`SOCKETIO_CORS_ORIGINS` is set. See the [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract)
+list for multiple origins.
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+Socket.IO inherits this list unless `SOCKETIO_CORS_ORIGINS` is set.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+See the [stack contract](https://github.com/mattwwarren/fastapi-template/blob/main/ARCHITECTURE.md#stack-contract)
 for shared ports, OpenAPI generation order, and realtime event behavior.
 
 <!-- COPIER:PROFILE-ORY-BEGIN -->
@@ -104,10 +112,10 @@ curl -F 'file=@notes.txt' http://localhost:8000/documents
 curl http://localhost:8000/documents/DOCUMENT_ID
 ```
 
-Set `PUBLIC_SINGLE_TENANT=false` to opt out. Complete Oathkeeper gateway trust
-also disables public mode. The shared actor does not satisfy dependencies that
-require an authenticated principal. The shared user and workspace rows remain
-in the database after opting out.
+Set `PUBLIC_SINGLE_TENANT=false` to opt out. Leave provider auth and gateway
+trust settings unset for shared mode. The shared actor does not satisfy
+dependencies that require an authenticated principal. The shared user and
+workspace rows remain in the database after opting out.
 <!-- COPIER:PROFILE-STANDALONE-END -->
 <!-- COPIER:PROFILE-MINIMAL-BEGIN -->
 This project has no authentication or tenant isolation. Protect exposed
@@ -237,7 +245,7 @@ uv run pytest
 uv run pytest --cov=fastapi_template --cov-report=term-missing
 
 # Run specific test file
-uv run pytest fastapi_template/tests/integration/test_health.py
+uv run pytest fastapi_template/tests/integration/test_health.py --no-cov
 ```
 
 ### Code Quality
@@ -259,25 +267,182 @@ pre-commit run --all-files
 
 ## Updating from Template
 
-When the template receives improvements, update your project:
+Existing profiles cannot be changed in place. Keep the recorded profile when
+updating a project that already has one. A project generated before profiles
+existed has no recorded profile; choose a compatible profile explicitly. For
+legacy public demo projects, select `standalone`. Choose `ory` if the provider
+was Ory, or `external` or `ory` if the project otherwise used authentication or
+tenant isolation. Create a separate minimal project. If the compatible profile
+is unknown, stop and restore the original answers or migrate into a separate
+project.
+
+Warning: Selecting standalone for a legacy public demo project can delete
+template-managed files and directories such as `core/auth.py`, `api/users.py`
+and `realtime/` if present. Commit or back up your work first. Review the
+template before using `--trust`.
+
+The published `copier` ref is replaced with an untagged snapshot. The previous
+template commit in `.copier-answers.yml` can disappear, and Copier can reject a
+downgrade before it prints the template's warning. Renaming or repinning the
+same commit does not fix version ordering. Stop the in-place update if its old
+revision is unavailable or Copier rejects the downgrade. Start from the
+intended clean project branch with `.copier-answers.yml` and all relevant files
+committed, and keep a backup. Set `template_url` below to the source recorded in
+your answers file; this example uses the published FastAPI template. A recorded
+`gh:OWNER/REPO` or `gl:OWNER/REPO` can be pasted as is: plain Git cannot resolve
+those Copier shorthands, so the block expands them to the GitHub or GitLab URL.
+
+Capture the project commit and published template commit once. Fetch the exact
+published commit into a scratch directory, confirm it has the `profile`
+question, and inspect that exact source before running trusted template code.
+The fetch check stops if the published branch moved between lookup and review.
+The saved project commit is separate from the template revision.
 
 ```bash
-cd my-new-service
+set -euo pipefail
+repo="$(git rev-parse --show-toplevel)"
+prefix="$(git rev-parse --show-prefix)"
+status="$(git -C "$repo" status --porcelain --untracked-files=all)"
+test -z "$status"
+project_head="$(git -C "$repo" rev-parse --verify HEAD)"
+template_url="https://github.com/mattwwarren/fastapi-template.git"
+case "$template_url" in
+  gh:*) template_url="${template_url#gh:}"; template_url="https://github.com/${template_url%.git}.git" ;;
+  gl:*) template_url="${template_url#gl:}"; template_url="https://gitlab.com/${template_url%.git}.git" ;;
+esac
+template_sha="$(git ls-remote --exit-code "$template_url" refs/heads/copier | awk 'NR == 1 {print $1}')"
+if [[ ! "$template_sha" =~ ^[0-9a-f]{40,64}$ ]]; then
+  printf '%s\n' 'Stop: could not capture one published template commit.' >&2
+  exit 1
+fi
+preview="$(mktemp -d)"
+mkdir "$preview/current" "$preview/candidate" "$preview/template-source"
+printf '%s\n' "$project_head" > "$preview/project-head"
+printf '%s\n' "$template_sha" > "$preview/template-sha"
+git init --quiet "$preview/template-source"
+git -C "$preview/template-source" remote add origin "$template_url"
+git -C "$preview/template-source" fetch --quiet --depth=1 origin refs/heads/copier
+fetched_sha="$(git -C "$preview/template-source" rev-parse FETCH_HEAD)"
+if [ "$fetched_sha" != "$template_sha" ]; then
+  printf '%s\n' 'Stop: published template changed during review. Start a new preview.' >&2
+  exit 1
+fi
+git -C "$preview/template-source" checkout --quiet --detach "$template_sha"
+template_config="$preview/template-source/copier"
+template_config+=".yaml"
+if ! grep -q '^profile:' "$template_config"; then
+  printf '%s\n' 'Stop: this template revision has no profile question.' >&2
+  exit 1
+fi
+tree="$project_head"
+if [ -n "$prefix" ]; then
+  tree="$project_head:${prefix%/}"
+fi
+git -C "$repo" archive "$tree" | tar -x -C "$preview/current"
+cp "$preview/current/.copier-answers.yml" "$preview/candidate/.copier-answers.yml"
+printf 'Preview: %s\nTemplate revision: %s\n' "$preview" "$template_sha"
+```
 
-# Preview changes
-copier update --pretend
+Inspect the complete source at `$preview/template-source` and review it before
+using `--trust`. If the source is acceptable, regenerate only the candidate.
+This example selects `standalone` for a legacy public demo; use the recorded or
+compatible profile for other projects. Never force regeneration in the working
+project. Keep the same shell session so `preview` remains set, or set it to the
+printed preview path before continuing.
 
-# Apply updates (interactive merge)
-copier update
+```bash
+set -euo pipefail
+template_sha="$(cat "$preview/template-sha")"
+copier recopy --trust --skip-tasks --force --vcs-ref "$template_sha" \
+  --data profile=standalone "$preview/candidate"
+```
 
-# Review and resolve any conflicts
-git diff
-git add -A && git commit -m "chore: update from template"
+Open `$preview/candidate/.copier-answers.yml` and verify `_src_path` is the
+expected source, `project_slug` matches the project, and `profile` is the
+compatible choice. Set `candidate_commit` to its `_commit` value and resolve it
+with `git -C "$preview/template-source" rev-parse "${candidate_commit}^{commit}"`.
+Copier may store an abbreviated commit, but it must resolve to the full SHA in
+`$preview/template-sha`. Stop if validation fails, the selected profile differs,
+or the exact revision became unavailable.
+Review the candidate again, then compare it with the captured project tree. A
+missing path is only a removal candidate because it may be project-owned.
+
+```bash
+set -euo pipefail
+set +e
+git diff --no-index --no-renames --name-status "$preview/current" "$preview/candidate"
+all_status=$?
+git diff --no-index --no-renames --name-status --diff-filter=D \
+  "$preview/current" "$preview/candidate"
+deletions_status=$?
+set -e
+if [ "$all_status" -gt 1 ] || [ "$deletions_status" -gt 1 ]; then
+  printf '%s\n' 'Stop: comparison failed; regenerate the preview.' >&2
+  exit 1
+fi
+```
+
+Exit 1 from either diff means files differ; exit 0 means no differences. Any
+larger exit code is an error. Keep the exact candidate and saved project HEAD
+until review and adoption finish.
+
+Immediately before the first edit in the original project, run this check from
+that project directory. It fails closed if HEAD changed, the tree became dirty,
+or the saved baseline is missing. This separate check lets you reject a stale
+comparison after either a clean intervening commit or an uncommitted edit.
+
+```bash
+set -euo pipefail
+reviewed_head="$(cat "$preview/project-head")"
+current_head="$(git rev-parse --verify HEAD)"
+status="$(git status --porcelain --untracked-files=all)"
+if [ -z "$reviewed_head" ] || [ "$current_head" != "$reviewed_head" ] || [ -n "$status" ]; then
+  printf '%s\n' 'Stop. The project changed since preview. Regenerate and review the comparison before adoption.' >&2
+  exit 1
+fi
+```
+
+A failed check invalidates the comparison and deletion list. Preserve
+intervening work, return to the intended clean branch, create a fresh preview
+from its current commit, and repeat source review, candidate validation, and
+comparison. Do not refresh only the saved SHA or apply an earlier deletion
+list. After the check succeeds, selectively port reviewed changes from that
+candidate. Preserve custom files and secrets, review each removal, adopt the
+candidate answers only with the matching template changes, and run setup and
+verification before committing. Do not rerender from a moving ref during
+adoption.
+
+For a trusted, versioned source with reachable history and an ordered target,
+an in-place update can be previewed in a disposable project copy and applied
+with the same pinned tag or commit. Keep the published moving `copier` ref out
+of this path:
+
+```bash
+target="v2.0.0"
+profile="standalone" # the recorded profile, or a compatible one
+(
+  set -euo pipefail
+  prefix="$(git rev-parse --show-prefix)"
+  preview="$(mktemp -d)"
+  git clone --quiet "$(git rev-parse --show-toplevel)" "$preview"
+  cd "$preview/$prefix"
+  copier update --trust --skip-tasks --defaults --vcs-ref "$target" --data "profile=$profile"
+  git status --short
+  git diff --name-only --diff-filter=D --relative
+  printf 'Review the disposable copy: %s\n' "$preview"
+)
+```
+
+The last list names the files the update deletes. After reviewing the copy with
+`git diff`, apply the same target and profile from the original project:
+
+```bash
+copier update --trust --defaults --vcs-ref "$target" --data "profile=$profile"
 ```
 
 ## Project Structure
 
-This tree shows standalone output. In nested generation,
+This tree uses profile-specific entries. In nested generation,
 `.github/workflows/ci.yml` is not discovered by GitHub; use the filters above.
 
 ```
@@ -285,17 +450,35 @@ my-new-service/
 ├── fastapi_template/         # Python package and tests
 │   ├── api/                  # API endpoints
 │   │   ├── health.py         # Health check endpoint
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+│   │   ├── documents.py      # Document endpoints
+│   │   ├── organizations.py  # Organization endpoints
+│   │   ├── memberships.py    # Membership endpoints
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 │   │   ├── users.py          # User endpoints
+│   │   ├── realtime_schemas.py # Socket.IO event schemas
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 │   │   └── routes.py         # Router aggregation
 │   ├── core/                 # Core utilities
 │   │   ├── config.py         # Settings via pydantic-settings
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+│   │   ├── permissions.py    # Demo route authorization
+│   │   ├── storage_providers.py # Document storage backends
+│   │   ├── tenants.py        # Tenant context
+<!-- COPIER:PROFILE-DEMO-END -->
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 │   │   ├── auth.py           # Authentication
+│   │   ├── http_client.py    # Provider HTTP client
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 │   │   └── middleware.py     # Request middleware
 │   ├── db/                   # Database
 │   │   ├── session.py        # Async session management
 │   │   └── base.py           # SQLAlchemy base
-│   ├── models/               # SQLAlchemy models
-│   ├── services/             # Business logic layer
+│   ├── models/               # SQLModel models and schemas
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+│   ├── services/             # Demo business logic, including user_service.py
+<!-- COPIER:PROFILE-DEMO-END -->
 │   └── main.py               # FastAPI application
 ├── alembic/                  # Database migrations
 ├── tests/                    # Test suite
@@ -308,6 +491,7 @@ my-new-service/
 
 ## Key Patterns
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Service Layer
 
 Business logic lives in `services/`, not in API endpoints:
@@ -331,6 +515,7 @@ async def create_user(
     service = UserService(session)
     return await service.create_user(data)
 ```
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 ### Configuration
 
@@ -339,10 +524,10 @@ Settings are loaded from environment variables via pydantic-settings:
 ```python
 # core/config.py
 class Settings(BaseSettings):
-    database_url: str
-    debug: bool = False
+    database_url: str = Field(alias="DATABASE_URL")
+    environment: str = "local"
 
-    model_config = SettingsConfigDict(env_file=".env")
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
 settings = Settings()
 ```

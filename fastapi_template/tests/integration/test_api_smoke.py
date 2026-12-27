@@ -1,7 +1,7 @@
 """Smoke tests for API integration.
 
 These tests verify basic API functionality against a real database.
-Run with: uv run pytest fastapi_template/tests/integration/test_api_smoke.py -v
+Run with: uv run pytest fastapi_template/tests/integration/test_api_smoke.py -v --no-cov
 """
 
 import pytest

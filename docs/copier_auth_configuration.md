@@ -26,17 +26,43 @@ Configure authentication via environment variables in your `.env` file:
 # .env
 
 # Authentication provider selection
-AUTH_PROVIDER_TYPE=ory  # Options: none, ory, auth0, keycloak, cognito
+AUTH_PROVIDER_TYPE=keycloak  # Options: none, ory, auth0, keycloak, cognito
 
-# When authentication is enabled:
-AUTH_PROVIDER_URL=https://your-auth-provider.com
-AUTH_PROVIDER_ISSUER=https://your-auth-provider.com/
+# Direct provider settings (only used when AUTH_PROVIDER_TYPE is not none):
+AUTH_PROVIDER_URL=https://keycloak.example.com/realms/your-realm
+AUTH_PROVIDER_ISSUER=https://keycloak.example.com/realms/your-realm
+AUTH_PROVIDER_AUDIENCE=your-api-client-id  # Optional, case-sensitive JWT aud
 JWT_ALGORITHM=RS256
-JWT_PUBLIC_KEY=-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----
+# Needed to validate locally, and whenever an audience is set (except Cognito):
+JWT_PUBLIC_KEY="-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
+KEYCLOAK_CLIENT_ID=api-client
+KEYCLOAK_CLIENT_SECRET=<inject from secret manager>
 
 # When authentication is disabled:
 # AUTH_PROVIDER_TYPE=none
 # AUTH_PROVIDER_URL and other auth vars are optional
+```
+
+``AUTH_PROVIDER_AUDIENCE`` applies to direct provider JWTs. When unset, a token
+without ``aud`` can validate, while a token carrying ``aud`` is rejected by
+PyJWT because no expected audience was supplied. When set, JWT verification is
+strict: use ``JWT_PUBLIC_KEY`` or Cognito JWKS, and a failed JWT check is final.
+``OATHKEEPER_AUDIENCE`` is separate and applies only to gateway-signed JWTs.
+
+Keycloak can use ``JWT_PUBLIC_KEY`` alone for local validation. Introspection
+requires both client fields above and an HTTPS realm URL. Store the secret in
+your deployment secret manager. Cognito can omit ``JWT_PUBLIC_KEY`` and fetch
+its JWKS from ``AUTH_PROVIDER_URL``.
+
+For Cognito, ``AUTH_PROVIDER_AUDIENCE`` checks only the ``aud`` claim. ID tokens
+carry the app client ID there. Access tokens have no ``aud`` unless resource
+binding is used, and then it holds the resource URL. Ordinary access tokens
+carry ``client_id`` instead, so every one gets 401 once an audience is set.
+Deployments that accept plain access tokens should leave it unset:
+
+```bash
+AUTH_PROVIDER_TYPE=cognito
+# AUTH_PROVIDER_AUDIENCE=<Cognito app client ID>  # ID tokens only
 ```
 
 ### Trusting HTTP identity headers
@@ -60,7 +86,7 @@ STORAGE_PROVIDER=local
 STORAGE_LOCAL_PATH=./uploads
 
 # AWS S3 (production)
-STORAGE_PROVIDER=s3
+STORAGE_PROVIDER=aws_s3
 STORAGE_AWS_BUCKET=my-document-bucket
 STORAGE_AWS_REGION=us-east-1
 
@@ -109,6 +135,7 @@ The settings are defined in `fastapi_template/core/config.py`:
 
 ```python
 # fastapi_template/core/config.py
+from pydantic import SecretStr
 
 class Settings(BaseSettings):
     # ... existing fields ...
@@ -127,6 +154,21 @@ class Settings(BaseSettings):
     auth_provider_issuer: str | None = Field(
         default=None,
         alias="AUTH_PROVIDER_ISSUER",
+    )
+
+    auth_provider_audience: str | None = Field(
+        default=None,
+        alias="AUTH_PROVIDER_AUDIENCE",
+    )
+
+    keycloak_client_id: str | None = Field(
+        default=None,
+        alias="KEYCLOAK_CLIENT_ID",
+    )
+
+    keycloak_client_secret: SecretStr | None = Field(
+        default=None,
+        alias="KEYCLOAK_CLIENT_SECRET",
     )
 
     jwt_algorithm: str = Field(
@@ -295,7 +337,7 @@ from fastapi_template.tests.mocks.auth_providers import (
 cd fastapi_template
 
 # Copy the example environment file
-cp .env.example .env
+cp dotenv.example .env
 
 # Edit .env with your settings:
 # - Set DATABASE_URL
@@ -322,7 +364,7 @@ uv run fastapi dev fastapi_template/main.py
 open http://localhost:8000/docs
 
 # Run tests
-uv run pytest tests/ -v
+uv run pytest -v
 ```
 
 ## Advanced Configuration
@@ -371,20 +413,11 @@ async def validate_token(token: str) -> dict:
 ## Testing Auth Providers
 
 ```bash
-# Test Ory
-pytest tests/test_auth_ory.py
+# Token validation unit tests
+uv run pytest fastapi_template/tests/unit/test_auth_unit.py --no-cov
 
-# Test Auth0
-pytest tests/test_auth_auth0.py
-
-# Test Keycloak
-pytest tests/test_auth_keycloak.py
-
-# Test Cognito
-pytest tests/test_auth_cognito.py
-
-# Test all
-pytest tests/test_auth_*.py
+# Authentication security tests (needs Docker)
+uv run pytest fastapi_template/tests/integration/test_auth_security.py -m "" --no-cov
 ```
 
 ## See Also

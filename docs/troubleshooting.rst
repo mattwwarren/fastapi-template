@@ -24,9 +24,21 @@ Alembic cannot import the project package in the image
        -e DATABASE_URL=postgresql+psycopg://app:app@postgres:5432/app_test \
        test:latest /app/.venv/bin/alembic upgrade head
 
+.. COPIER:PROFILE-DEMO-BEGIN
+
 "relation does not exist" in tests
   The test harness uses Alembic migrations. Confirm the migration exists and
   pytest-alembic runs without errors. Check the containerized Postgres logs.
+
+.. COPIER:PROFILE-DEMO-END
+
+.. COPIER:PROFILE-MINIMAL-BEGIN
+
+"relation does not exist" in tests
+  The test harness uses Alembic migrations. Confirm the migration exists and
+  ``alembic upgrade head`` succeeds. Check the containerized Postgres logs.
+
+.. COPIER:PROFILE-MINIMAL-END
 
 DevSpace cannot find pods
   Confirm the image selector matches the Helm chart label and that the build
@@ -64,6 +76,8 @@ Logging level mismatch
   Set ``LOG_LEVEL`` in the service environment and restart the app. Uvicorn
   reads it when loading the shipped ``<project_package>/core/logging.yaml``.
 
+.. COPIER:PROFILE-DEMO-BEGIN
+
 Membership role enum errors in existing projects
 ------------------------------------------------
 Projects generated before this fix may have stored ``OWNER``, ``ADMIN`` or
@@ -77,3 +91,5 @@ Alembic, then start the fixed application:
    UPDATE membership SET role = lower(role) WHERE role IN ('OWNER','ADMIN','MEMBER');
 
 Freshly generated projects do not need this repair.
+
+.. COPIER:PROFILE-DEMO-END

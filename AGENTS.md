@@ -17,7 +17,9 @@
 - `fastapi_template/main.py` FastAPI app
 - `fastapi_template/api/` routers
 - `fastapi_template/models/` SQLModel models
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 - `fastapi_template/services/` CRUD helpers
+<!-- COPIER:PROFILE-DEMO-END -->
 - `fastapi_template/db/` async engine/session
 - `alembic/` migrations
 - `k8s/` app manifests

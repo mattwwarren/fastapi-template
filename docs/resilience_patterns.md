@@ -362,8 +362,10 @@ async def resilient_auth_check(
         return False
 ```
 
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
 ## Implementation in FastAPI
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Auth Provider Integration
 
 ```python
@@ -396,6 +398,7 @@ async def validate_token_remote(token: str) -> dict:
         return validate_token_local(token)  # Fallback
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ### Storage Service Integration
 
 ```python
@@ -427,6 +430,7 @@ async def upload_with_resilience(
         )
 ```
 
+<!-- COPIER:PROFILE-DEMO-END -->
 ## Monitoring Circuit Breaker Health
 
 ```python
@@ -497,6 +501,7 @@ async def get_user_avatar(user_id: UUID) -> str:
 
 ## See Also
 
+- [Tenacity](https://tenacity.readthedocs.io/) - Retry library
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 - [Testing External Services](testing_external_services.md) - Mocking external calls
 <!-- COPIER:PROFILE-DEMO-END -->

@@ -16,7 +16,13 @@ File and package layout:
 - ``fastapi_template/main.py``: FastAPI app wiring.
 - ``fastapi_template/api/``: API endpoints.
 - ``fastapi_template/models/``: SQLModel tables + read/write schemas.
+
+.. COPIER:PROFILE-DEMO-BEGIN
+
 - ``fastapi_template/services/``: DB-facing CRUD helpers.
+
+.. COPIER:PROFILE-DEMO-END
+
 - ``fastapi_template/db/``: async engine/session and Alembic model registry.
 - ``fastapi_template/tests/``: package test suites; the repo-root
   ``tests/docker-compose.yml`` provides Postgres and Redis on dynamic host

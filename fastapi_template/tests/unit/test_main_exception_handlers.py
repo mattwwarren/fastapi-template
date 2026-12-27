@@ -1,13 +1,14 @@
 """Tests for main.py exception handlers and lifespan events.
 
 Tests the global exception handlers that provide consistent
-error responses across the API.
+error responses across the API. Handler tests invoke these adapters directly
+and do not need the database fixtures overridden by unit/conftest.py.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,12 +16,16 @@ import pytest
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ValidationError, field_validator
 from pydantic_core import InitErrorDetails, PydanticCustomError
+from starlette.requests import Request
+from starlette.responses import Response
 
 from fastapi_template.core.config import ConfigurationError, Settings
 from fastapi_template.main import (
+    _rate_limit_exception_handler,
     generic_exception_handler,
     lifespan,
     pydantic_validation_exception_handler,
+    type_error_exception_handler,
     validation_exception_handler,
     value_error_exception_handler,
 )
@@ -175,6 +180,81 @@ class TestValueErrorExceptionHandler:
         assert response.status_code == HTTPStatus.BAD_REQUEST
         body = bytes(response.body).decode()
         assert "Invalid value provided" in body
+
+
+class TestTypeErrorExceptionHandler:
+    """Tests for TypeError handler."""
+
+    @pytest.mark.asyncio
+    async def test_returns_400_with_message(self) -> None:
+        request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
+        exc = TypeError("Invalid limit")
+
+        response = await type_error_exception_handler(request, exc)
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        body = json.loads(bytes(response.body))
+        assert body == {
+            "status_code": HTTPStatus.BAD_REQUEST,
+            "error_code": "INVALID_TYPE",
+            "message": "Invalid limit",
+        }
+
+    @pytest.mark.asyncio
+    async def test_returns_400_with_default_message_for_empty_error(self) -> None:
+        request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
+        exc = TypeError("")
+
+        response = await type_error_exception_handler(request, exc)
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        body = json.loads(bytes(response.body))
+        assert body == {
+            "status_code": HTTPStatus.BAD_REQUEST,
+            "error_code": "INVALID_TYPE",
+            "message": "Invalid type provided",
+        }
+
+
+@pytest.mark.parametrize(
+    ("handler", "diagnostic"),
+    [
+        pytest.param(
+            validation_exception_handler,
+            "Request validation handler received an unexpected exception",
+            id="request-validation",
+        ),
+        pytest.param(
+            pydantic_validation_exception_handler,
+            "Pydantic validation handler received an unexpected exception",
+            id="pydantic-validation",
+        ),
+        pytest.param(
+            value_error_exception_handler,
+            "ValueError handler received an unexpected exception",
+            id="value-error",
+        ),
+        pytest.param(
+            type_error_exception_handler,
+            "TypeError handler received an unexpected exception",
+            id="type-error",
+        ),
+        pytest.param(
+            _rate_limit_exception_handler,
+            "Rate limit handler received an unexpected exception",
+            id="rate-limit",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_typed_exception_handlers_reject_unrelated_errors(
+    handler: Callable[[Request, Exception], Awaitable[Response]],
+    diagnostic: str,
+) -> None:
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": []})
+
+    with pytest.raises(TypeError, match=f"^{diagnostic}$"):
+        await handler(request, RuntimeError("unrelated failure"))
 
 
 class TestGenericExceptionHandler:

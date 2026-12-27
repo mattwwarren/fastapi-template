@@ -1,27 +1,34 @@
 """Contract tests for generated application profiles.
 
-Git isolation inventory: ``tests/test_tasks.py::isolated_git`` masks developer
-Git config for task tests, while its ``_git``, ``_git_path``, ``_init_repo`` and
-``_init_repo_with_worktree`` helpers cover setup-task repositories. This module
-uses a local isolated Git environment because it renders the separate committed
-Copier source. It does not extract a shared helper. Generated app fixtures live
+Git isolation inventory: this module's autouse ``isolated_git`` fixture masks
+developer Git config while it renders the separate committed Copier source.
+``tests/conftest.py::isolated_git`` is a separate opt-in fixture used by task
+tests. This module does not extract a shared helper. Generated app fixtures live
 in ``fastapi_template/tests/conftest.py``: every profile keeps the plain ASGI
 ``client``; demo profiles keep ``tenant_factory``; integration profiles keep
 authenticated clients and user/org seeding; standalone keeps public-context
-configuration without auth header injection.
+configuration without auth header injection. Snapshot tests reuse ``read_yaml``,
+``keep_env``, ``rendered_files``, and ``offline_setup_tasks``. ``rendered_files``
+omits ``.copier-answers.yml`` and ``.env``, so snapshot coverage compares those
+bytes separately. The module-local ``isolated_git`` fixture shadows the opt-in
+fixture in ``tests/conftest.py``.
 """
 
 from __future__ import annotations
 
 import ast
 import base64
+import builtins
 import copy
 import importlib.util
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import tomllib
 from collections.abc import Callable, Mapping
@@ -30,16 +37,100 @@ from typing import NamedTuple, cast
 
 import pytest
 import yaml
+from sqlalchemy.engine import make_url
 
 PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
+POSTGRES_SERVICE_PORT = 5432
+APPLICATION_SECRET_CONSUMER_COUNT = 2
+# The in-cluster URL comes from postgres-secret; this placeholder names no real Service or credentials.
+STALE_DATABASE_URL = "postgresql+psycopg://user:pass@db:5432/app"
+UPDATE_GUIDANCE_BASH_BLOCK_COUNT = 6
+STORAGE_OVERRIDE = "dependency_overrides[get_storage_service]"
+STORAGE_OVERRIDE_FIXTURE = "recording_storage"
+# These fixtures patch core.storage.get_storage_service, which the route never looks up.
+PATCHED_STORAGE_MOCKS = {"mock_s3_storage", "mock_azure_storage", "mock_gcs_storage"}
+GuideFunction = ast.FunctionDef | ast.AsyncFunctionDef
+DEMO_METRICS = {
+    "users_created_total",
+    "organizations_created_total",
+    "document_upload_size_bytes",
+    "database_query_duration_seconds",
+}
+# Declared in core/metrics.py, but no application code increments it.
+UNRECORDED_METRICS = frozenset({"activity_log_entries_created"})
+INVALID_METRICS = (
+    "documents_uploaded_total",
+    "db_query_duration_seconds",
+    "http_requests_duration_seconds",
+    "users_updated_total",
+    *UNRECORDED_METRICS,
+)
+LEGACY_WARNING_TEXT = (
+    "Warning: Selecting standalone for a legacy public demo project can delete "
+    "template-managed files and directories such as core/auth.py, api/users.py "
+    "and realtime/ if present. Commit or back up your work first. Review the "
+    "template before using --trust. Preview all changes and deletions from a "
+    "clean working tree. The published copier ref is a replaceable snapshot. "
+    "If the previous revision is unavailable or Copier rejects a downgrade, stop "
+    "the in-place update. Follow Updating from Template in GETTING-STARTED.md to "
+    "run copier recopy in a separate temporary directory using your committed "
+    ".copier-answers.yml. Never run forced regeneration in your working project. "
+    "Verify the candidate source, revision, project slug and compatible profile "
+    "before adopting changes. Stop if the target lacks profiles. Review removals "
+    "individually and port only the changes you approve from that candidate. If "
+    "your project HEAD changes or the working tree becomes dirty, regenerate and "
+    "review the comparison before adopting anything. Use copier update only with "
+    "a trusted, versioned source, reachable history and the same pinned target for "
+    "preview and application."
+)
+LEGACY_WARNING_MARKDOWN = (
+    "Warning: Selecting standalone for a legacy public demo project can delete "
+    "template-managed files and directories such as `core/auth.py`, `api/users.py` "
+    "and `realtime/` if present. Commit or back up your work first."
+)
+# The part of the warning that any guide naming the legacy selection has to carry.
+LEGACY_DELETION_RST = (
+    "Warning: Selecting standalone for a legacy public demo project can delete "
+    "template-managed files and directories such as ``core/auth.py``, ``api/users.py`` "
+    "and ``realtime/`` if present. Commit or back up your work first."
+)
+EXPECTED_BEFORE_UPDATE = (
+    "Profiles cannot be changed by an update. Keep the recorded profile. If your "
+    "project was generated before profiles existed, select a compatible profile "
+    "explicitly with --data profile=NAME. Choose ory if your provider was Ory, "
+    "external or ory if you otherwise used authentication or tenant isolation, "
+    "or standalone for a legacy public demo project. Create a new minimal project "
+    "separately. If you cannot determine the compatible profile, stop and restore "
+    "the original answers or generate a separate project. Warning: Selecting "
+    "standalone for a legacy public demo project can delete template-managed files "
+    "and directories such as core/auth.py, api/users.py and realtime/ if present. "
+    "Commit or back up your work first. Review the template before using --trust. "
+    "Preview all changes and deletions from a clean working tree. The published "
+    "copier ref is a replaceable snapshot. If the previous revision is unavailable "
+    "or Copier rejects a downgrade, stop the in-place update. Follow Updating from "
+    "Template in GETTING-STARTED.md to run copier recopy in a separate temporary "
+    "directory using your committed .copier-answers.yml. Never run forced "
+    "regeneration in your working project. Verify the candidate source, revision, "
+    "project slug and compatible profile before adopting changes. Stop if the target "
+    "lacks profiles. Review removals individually and port only the changes you "
+    "approve from that candidate. If your project HEAD changes or the working tree "
+    "becomes dirty, regenerate and review the comparison before adopting anything. "
+    "Use copier update only with a trusted, versioned source, reachable history and "
+    "the same pinned target for preview and application."
+)
+# Environment names the production guides may use that no settings alias or dotenv.example key declares.
+NON_ALIAS_SETTINGS = frozenset({"APP_NAME", "GOOGLE_APPLICATION_CREDENTIALS"})
+EXPECTED_SOURCE_GETTING_STARTED_WARNINGS = 2
 EXPECTED_ORY_RULE_COUNT = 8
 PROTECTED_ORY_RULE_COUNT = 2
 GATEWAY_IDENTITY_HEADERS = ("X-User-ID", "X-Email", "X-Name-First", "X-Name-Last", "X-User-Role", "X-Service-ID")
 # Two prefix rules in place of the catch-all and its socket rule.
 EXPECTED_CUSTOM_ORY_RULE_COUNT = 8
 ORY_CONFIG_DIR_MODE = 0o755
+GRAFANA_SERVICE_STATUS_PANEL_ID = 2
+GRAFANA_DATABASE_QUERY_PANEL_ID = 13
 LEGACY_METADATA = {"project_name": "Test Project", "project_slug": "test_project"}
 # dotenv.example exactly as the pre-profile template (9649bfa) rendered it.
 PRE_PROFILE_DOTENV = Path(__file__).parent / "fixtures/pre_profile_dotenv.txt"
@@ -175,6 +266,8 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         "api/health.py",
         "api/ping.py",
         "tests/unit/test_app_factory.py",
+        "tests/unit/test_main_exception_handlers.py",
+        "tests/unit/test_model_base.py",
         "core/metrics.py",
         "db/session.py",
     )
@@ -201,6 +294,7 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         assert (package / relative_path).is_file() is (profile in DEMO_PROFILES), relative_path
     assert (package / "tests/integration/test_migration_scaffold.py").is_file() is (profile == "minimal")
     assert (package / "services/single_tenant.py").is_file() is (profile == "standalone")
+    assert (package / "services/CLAUDE.md").is_file() is (package / "services/user_service.py").is_file()
     assert (package / "tests/integration/test_public_single_tenant.py").is_file() is (profile == "standalone")
 
     integration_files = (
@@ -276,6 +370,9 @@ def _assert_profile_dotenv_sections(destination: Path, profile: str) -> None:
     assert ("TRUST_GATEWAY_IDENTITY_HEADERS=false" in dotenv) is (profile in INTEGRATION_PROFILES)
     assert ("# File Uploads" in dotenv) is (profile in DEMO_PROFILES)
     assert ("# Tenant Isolation" in dotenv) is (profile in DEMO_PROFILES)
+    # kubectl --from-env-file keeps an inline comment as part of the value.
+    inline = [line for line in dotenv.splitlines() if re.match(r"\s*[^#\s][^=]*=.*\s#", line)]
+    assert not inline, f"{profile}: dotenv.example: inline comments {inline}"
 
 
 def _yaml_values(node: object, key: str, location: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], object]]:
@@ -353,6 +450,7 @@ def _assert_profile_architecture(destination: Path, profile: str) -> None:
     assert ("RBAC" in guide) is (profile in DEMO_PROFILES)
     for term in ("CachePiiViolationError", "cache_set", "docs/caching.md", "tests/unit/cache/"):
         assert (term in guide) is (profile in DEMO_PROFILES), term
+    _assert_architecture_layers(guide, profile)
 
 
 def _assert_profile_readme_endpoints(destination: Path, profile: str) -> None:
@@ -391,6 +489,960 @@ def _assert_gateway_identity_header_guidance(destination: Path, profile: str) ->
         normalized = " ".join(contents.split()).lower()
         assert ("trust_gateway_identity_headers" in normalized) is integration, relative_path
         assert ("cannot verify network topology" in normalized) is integration, relative_path
+
+
+def _assert_offload_guidance(destination: Path, profile: str) -> None:
+    """Check that every profile told to keep async endpoints is also told to offload blocking calls."""
+    guide = (destination / "CLAUDE.md").read_text(encoding="utf-8")
+    assert "to_thread" in guide, f"{profile}: CLAUDE.md: to_thread"
+
+
+def _assert_minimal_api_sections(destination: Path, profile: str) -> None:
+    """Check that API guidance relying on demo code is absent from other profiles."""
+    api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
+    for term in ("## Error Handling", "decorated endpoint"):
+        assert (term in api) is (profile in DEMO_PROFILES), f"{profile}: test_project/api/CLAUDE.md: {term}"
+
+
+def _assert_tenant_scoped_pagination(destination: Path, profile: str) -> None:
+    """Check that the list query example filters by the caller's organization."""
+    api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
+    term = "col(Document.organization_id) == tenant.organization_id"
+    assert (term in api) is (profile in DEMO_PROFILES), f"{profile}: test_project/api/CLAUDE.md: {term}"
+
+
+def _assert_neutral_constraint(destination: Path, profile: str) -> None:
+    """Check that the minimal models guide names no user table."""
+    if profile == "minimal":
+        models = (destination / "test_project/models/CLAUDE.md").read_text(encoding="utf-8")
+        assert "app_user" not in models, f"{profile}: test_project/models/CLAUDE.md: app_user"
+
+
+def _assert_quickstart_services_step(destination: Path, profile: str) -> None:
+    """Check that only profiles shipping services are told to write them."""
+    quickstart = (destination / "QUICKSTART.md").read_text(encoding="utf-8")
+    term = "test_project/services/"
+    assert (term in quickstart) is (profile in DEMO_PROFILES), f"{profile}: QUICKSTART.md: {term}"
+
+
+def _assert_quickstart_metrics_spacing(destination: Path, profile: str) -> None:
+    """Check that the latency note is its own paragraph, with a single blank line before it."""
+    quickstart = (destination / "QUICKSTART.md").read_text(encoding="utf-8")
+    blank_lines = re.search(r"\n(\n*)HTTP request latency", quickstart)
+    assert blank_lines, f"{profile}: QUICKSTART.md: HTTP request latency"
+    assert len(blank_lines[1]) == 1, f"{profile}: QUICKSTART.md: {len(blank_lines[1])} blank lines before latency"
+
+
+def _assert_middleware_steps(destination: Path, profile: str) -> None:
+    """Check that every place a guide enables the middleware names both, in order."""
+    order = "`TenantIsolationMiddleware` call above the `AuthMiddleware` call"
+    integration = profile in INTEGRATION_PROFILES
+    for name, places in (("docs/PRODUCTION_CHECKLIST.md", 1), ("QUICKSTART.md", 2), ("CONFIGURATION-GUIDE.md", 2)):
+        guide = " ".join((destination / name).read_text(encoding="utf-8").split())
+        found = guide.count(order)
+        assert found == (places if integration else 0), f"{profile}: {name}: middleware order stated {found} times"
+        assert "provider middleware" not in guide.lower(), f"{profile}: {name}: unnamed provider middleware"
+
+
+def _assert_gateway_validation_paths(destination: Path, profile: str) -> None:
+    """Check that Ory guidance separates gateway validation from direct provider validation."""
+    for name in ("docs/PRODUCTION_CHECKLIST.md", "QUICKSTART.md", "CONFIGURATION-GUIDE.md"):
+        guide = " ".join((destination / name).read_text(encoding="utf-8").split())
+        for term in ("two validation paths", "verify_gateway_token", "Leave `AUTH_PROVIDER_TYPE=none`"):
+            assert (term in guide) is (profile == "ory"), f"{profile}: {name}: {term}"
+
+
+def _assert_schema_and_test_claims(destination: Path, profile: str) -> None:
+    """Claim the updated_at trigger only where it ships; every profile ships security tests."""
+    demo = profile in DEMO_PROFILES
+    claims = (
+        ("test_project/models/CLAUDE.md", "`updated_at` trigger advances the value", demo),
+        ("test_project/models/CLAUDE.md", "no `updated_at` trigger", not demo),
+        ("README.md", "maintained by a Postgres trigger", demo),
+        ("README.md", "DB-managed `updated_at`", demo),
+        ("README.md", "no `updated_at` trigger", not demo),
+        ("ARCHITECTURE.md", "`updated_at` is maintained by a Postgres trigger", demo),
+        ("ARCHITECTURE.md", "no `updated_at` trigger", not demo),
+        ("docs/decision_log.rst", "handled by Postgres triggers", demo),
+        ("docs/PRODUCTION_CHECKLIST.md", '-k "security or sql_injection or xss or auth"', True),
+    )
+    wrong = [
+        f"{profile}: {name}: {term!r} expected={expected}"
+        for name, term, expected in claims
+        if (term in " ".join((destination / name).read_text(encoding="utf-8").split())) is not expected
+    ]
+    assert not wrong, "\n".join(wrong)
+
+
+def _assert_configuration_reference(destination: Path, profile: str) -> None:
+    """Check the Sphinx configuration reference against what the profile ships."""
+    text = " ".join((destination / "docs/configuration.rst").read_text(encoding="utf-8").split())
+    where = f"{profile}: docs/configuration.rst"
+    assert LEGACY_DELETION_RST in text, f"{where}: legacy selection warning"
+    for term in ("Updating from Template", "<../GETTING-STARTED.md#updating-from-template>"):
+        assert term in text, f"{where}: {term}"
+    # Only the integration profiles ship provider sign-in and a gateway token verifier.
+    for term in (
+        "Authentication Settings",
+        "OATHKEEPER_JWKS_URL",
+        "OATHKEEPER_ISSUER",
+        "OATHKEEPER_AUDIENCE",
+        "gateway JWT verification",
+    ):
+        assert (term in text) is (profile in INTEGRATION_PROFILES), f"{where}: {term}"
+
+
+def _assert_snapshot_guidance(text: str, where: str) -> None:
+    """Keep isolated snapshot review, pinning, and stale-baseline checks rendered."""
+    normalized = " ".join(text.split())
+    for term in (
+        "git ls-remote --exit-code",
+        "template_sha",
+        "fetched_sha",
+        'archive "$tree" | tar -x -C "$preview/current"',
+        'copier recopy --trust --skip-tasks --force --vcs-ref "$template_sha"',
+        "git diff --no-index --no-renames --name-status",
+        "reviewed_head",
+        "git status --porcelain --untracked-files=all",
+        "same pinned tag or commit",
+    ):
+        assert term in normalized, f"{where}: missing snapshot recovery detail {term}"
+    _assert_update_commands_pinned(text, where)
+
+
+def _copier_update_commands(text: str) -> list[str]:
+    """Collect every runnable ``copier update`` from Markdown or reStructuredText."""
+    joined = re.sub(r"\\\n[ \t]*", " ", text)
+    fences = re.findall(r"(?ms)^[ \t]*```[\w-]*\n(.*?)^[ \t]*```", joined)
+    lines = [line for fence in fences for line in fence.splitlines()]
+    lines += [line for line in joined.splitlines() if line.startswith("   ")]
+    commands = [
+        match.group(0)
+        for line in lines
+        if not line.lstrip().startswith("#")
+        for match in re.finditer(r"copier\s+update\b[^`]*", line)
+    ]
+    # Inline code that carries flags is a command too; a bare name is prose.
+    commands += re.findall(r"`(copier\s+update\s+-[^`]*)`", joined)
+    return commands
+
+
+def _assert_update_commands_pinned(text: str, where: str) -> None:
+    """Reject an update that names the moving published ref or names no ref."""
+    for command in _copier_update_commands(text):
+        ref = re.search(r"--vcs-ref[= ]+(\S+)", command)
+        value = ref.group(1).strip("\"'") if ref else "copier"
+        assert value != "copier", f"{where}: unpinned update against the published ref: {command}"
+
+
+def _assert_update_guides_pinned(root: Path, where: str) -> None:
+    """Check every guide that can tell a user to update."""
+    for name in ("GETTING-STARTED.md", "README.md", "INSTANCES.md", "docs/configuration.rst"):
+        if (root / name).is_file():
+            _assert_update_commands_pinned((root / name).read_text(encoding="utf-8"), f"{where} {name}")
+
+
+def _assert_profile_documentation(destination: Path, profile: str) -> None:
+    """Check conditional package references and retained rendered guidance."""
+    api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
+    core = (destination / "test_project/core/CLAUDE.md").read_text(encoding="utf-8")
+    models = (destination / "test_project/models/CLAUDE.md").read_text(encoding="utf-8")
+    root = (destination / "CLAUDE.md").read_text(encoding="utf-8")
+    getting_started = (destination / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    project_tree = getting_started.split("## Project Structure", 1)[1].split("## Key Patterns", 1)[0]
+    user_example = getting_started.split("## Key Patterns", 1)[1]
+
+    assert "health.router" in api, f"{profile}: test_project/api/CLAUDE.md: health.router"
+    assert "SessionDep" in api, f"{profile}: test_project/api/CLAUDE.md: SessionDep"
+    assert "config.py" in core, f"{profile}: test_project/core/CLAUDE.md: config.py"
+    assert 'environment: str = "local"' in core, f"{profile}: test_project/core/CLAUDE.md: environment default"
+    assert 'env_file_encoding="utf-8"' in core, f"{profile}: test_project/core/CLAUDE.md: env file encoding"
+    assert "TimestampedTable" in models, f"{profile}: test_project/models/CLAUDE.md: TimestampedTable"
+
+    conditional_terms = (
+        ("test_project/api/CLAUDE.md", api, "TenantDep", profile in DEMO_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "ParamsDep", profile in DEMO_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "services/CLAUDE.md", profile in DEMO_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "CurrentUserFromHeaders", profile in INTEGRATION_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "list_users_endpoint", profile in INTEGRATION_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "UserRead", profile in INTEGRATION_PROFILES),
+        ("test_project/api/CLAUDE.md", api, "users.router", profile in INTEGRATION_PROFILES),
+        ("test_project/core/CLAUDE.md", core, "tenants.py", profile in DEMO_PROFILES),
+        ("test_project/core/CLAUDE.md", core, "permissions.py", profile in DEMO_PROFILES),
+        ("test_project/core/CLAUDE.md", core, "auth.py", profile in INTEGRATION_PROFILES),
+        ("test_project/models/CLAUDE.md", models, "class User(", profile in DEMO_PROFILES),
+        ("test_project/models/CLAUDE.md", models, "shared.py", profile in DEMO_PROFILES),
+        (
+            "test_project/models/CLAUDE.md",
+            models,
+            "tests/integration/test_timestamp_triggers.py",
+            profile in DEMO_PROFILES,
+        ),
+        ("CLAUDE.md", root, "core/storage_providers.py", profile in DEMO_PROFILES),
+        (
+            "GETTING-STARTED.md tree",
+            project_tree,
+            "users.py          # User endpoints",
+            profile in INTEGRATION_PROFILES,
+        ),
+        (
+            "GETTING-STARTED.md tree",
+            project_tree,
+            "auth.py           # Authentication",
+            profile in INTEGRATION_PROFILES,
+        ),
+        ("GETTING-STARTED.md tree", project_tree, "user_service.py", profile in DEMO_PROFILES),
+        ("GETTING-STARTED.md user example", user_example, "api/users.py", profile in INTEGRATION_PROFILES),
+    )
+    for name, text, term, expected in conditional_terms:
+        assert (term in text) is expected, f"{profile}: {name}: {term}"
+
+    package_links = re.findall(r"\]\((test_project/[^)#]+)(?:#[^)]*)?\)", root)
+    if profile in DEMO_PROFILES:
+        assert package_links, f"{profile}: CLAUDE.md: no package links"
+    missing_links = [link for link in package_links if not (destination / link).is_file()]
+    assert not missing_links, f"{profile}: CLAUDE.md: links to missing files {missing_links}"
+
+    _assert_template_update_guidance(getting_started, profile)
+    _assert_update_guides_pinned(destination, profile)
+    assert "debug: bool = False" not in getting_started, f"{profile}: GETTING-STARTED.md: debug: bool = False"
+    _assert_project_tree(destination / "test_project", profile, project_tree)
+    _assert_guide_example_names(destination / "test_project", profile)
+    _assert_offload_guidance(destination, profile)
+    _assert_minimal_api_sections(destination, profile)
+    _assert_tenant_scoped_pagination(destination, profile)
+    _assert_neutral_constraint(destination, profile)
+    _assert_quickstart_services_step(destination, profile)
+    _assert_quickstart_metrics_spacing(destination, profile)
+    _assert_middleware_steps(destination, profile)
+    _assert_gateway_validation_paths(destination, profile)
+    _assert_socketio_mentions(destination, profile)
+    _assert_deployment_settings(destination, profile)
+    _assert_testing_guide(destination, profile)
+    _assert_services_references(destination, profile)
+    _assert_shipped_test_claims(destination, profile)
+    _assert_alert_rules(destination, profile)
+    _assert_deployment_metrics(destination, profile)
+    _assert_provider_auth_guides(destination, profile)
+    _assert_absent_code_guidance(destination, profile)
+    _assert_guide_file_references(destination, profile)
+    rendered_docs = (
+        "TESTING_GUIDE.md",
+        "CLAUDE.md",
+        "GETTING-STARTED.md",
+        "QUICKSTART.md",
+        "CONFIGURATION-GUIDE.md",
+        "docs/PRODUCTION_CHECKLIST.md",
+        "docs/alerting_rules.md",
+        "docs/metrics.rst",
+        "docs/resilience_patterns.md",
+        "docs/DEPLOYMENT.md",
+        "test_project/api/CLAUDE.md",
+        "test_project/core/CLAUDE.md",
+        "test_project/models/CLAUDE.md",
+    )
+    for name in rendered_docs:
+        text = (destination / name).read_text(encoding="utf-8")
+        assert "COPIER:PROFILE-" not in text, f"{profile}: {name}: leaked profile marker"
+        empty = _empty_headings(text)
+        assert not empty, f"{profile}: {name}: empty conditional headings {empty}"
+
+
+def _assert_template_update_guidance(getting_started: str, profile: str) -> None:
+    """Keep the generated project update section safe and complete."""
+    update_section = getting_started.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    assert LEGACY_WARNING_MARKDOWN in " ".join(update_section.split()), (
+        f"{profile}: GETTING-STARTED.md: legacy update warning"
+    )
+    _assert_snapshot_guidance(update_section, f"{profile}: GETTING-STARTED.md")
+    for term in ("Existing profiles cannot be changed in place", "no recorded profile"):
+        assert term in update_section, f"{profile}: GETTING-STARTED.md: {term}"
+
+
+def _assert_socketio_mentions(destination: Path, profile: str) -> None:
+    """Check that only profiles with realtime code are told about Socket.IO."""
+    integration = profile in INTEGRATION_PROFILES
+    configured = ("README.md", "GETTING-STARTED.md", "CONFIGURATION-GUIDE.md")
+    for name in (*configured, "docs/caching.md", "docs/TENANT_ISOLATION.md"):
+        path = destination / name
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert ("Socket.IO" in text) is integration, f"{profile}: {name}: Socket.IO"
+        if name in configured:
+            found = "SOCKETIO_CORS_ORIGINS" in text
+            assert found is integration, f"{profile}: {name}: SOCKETIO_CORS_ORIGINS"
+
+
+def _assert_deployment_settings(destination: Path, profile: str) -> None:
+    """Check that the deployment guide only asks for settings this profile reads."""
+    guide = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    for term, expected in (
+        ("JWT_PUBLIC_KEY", profile in INTEGRATION_PROFILES),
+        ("AUTH_PROVIDER_URL", profile in INTEGRATION_PROFILES),
+        ("STORAGE_", profile in DEMO_PROFILES),
+    ):
+        assert (term in guide) is expected, f"{profile}: docs/DEPLOYMENT.md: {term}"
+    for fence in re.findall(r"(?ms)^```bash\n(.*?)^```", guide):
+        broken = re.search(r"\\\n[ \t]*(?:#|<!--|\n|\Z)", fence)
+        assert not broken, f"{profile}: docs/DEPLOYMENT.md: broken line continuation in {fence[:60]!r}"
+    kubernetes = guide.split("## Kubernetes Deployment", 1)[1].split("## Manual Deployment", 1)[0]
+    assert STALE_DATABASE_URL not in kubernetes, f"{profile}: placeholder database URL in the in-cluster path"
+    namespace_match = re.search(r"(?m)^kubectl create namespace (\S+)$", kubernetes)
+    assert namespace_match is not None, f"{profile}: namespace creation command"
+    namespace = namespace_match.group(1)
+    application_secret = f"{namespace}-secrets"
+    namespace_index = namespace_match.start()
+    generator_index = kubernetes.index(f"./scripts/ensure-db-secret.sh {namespace}")
+    application_secret_index = kubernetes.index(f"kubectl create secret generic {application_secret}")
+    assert namespace_index < generator_index < application_secret_index, f"{profile}: Secret preparation order"
+    assert kubernetes.count(f"./scripts/ensure-db-secret.sh {namespace}") == 1, (
+        f"{profile}: duplicate database Secret generation"
+    )
+    external = kubernetes.split("#### External database", 1)[1].split("\n```\n", 1)[0]
+    assert f"kubectl create secret generic {application_secret} \\\n  --from-env-file=.env.prod" in external, (
+        f"{profile}: external database has no application Secret command"
+    )
+    assert f"kubectl create namespace {namespace}" in external, f"{profile}: external database namespace"
+    service = read_yaml(destination / "k8s/postgres-service.yaml")
+    service_metadata = cast(dict[str, object], service["metadata"])
+    service_spec = cast(dict[str, object], service["spec"])
+    assert service_metadata["name"] == "postgres", f"{profile}: PostgreSQL Service name"
+    ports = cast(list[dict[str, object]], service_spec["ports"])
+    assert any(port["port"] == POSTGRES_SERVICE_PORT for port in ports), f"{profile}: PostgreSQL Service port"
+    _assert_database_secret_handoff(destination, profile, kubernetes, namespace)
+    assert guide.count(f"name: {application_secret}") >= APPLICATION_SECRET_CONSUMER_COUNT, (
+        f"{profile}: application deployment and migration Job do not share the Secret"
+    )
+    assert f"--env-from=secret/{application_secret}" in kubernetes, (
+        f"{profile}: migration command does not use application Secret"
+    )
+    _assert_kubernetes_jwt_key(destination, profile)
+
+
+def _assert_database_secret_handoff(destination: Path, profile: str, kubernetes: str, namespace: str) -> None:
+    """Run the documented helper against a stub cluster holding the script's Secret."""
+    generator = (destination / "scripts/ensure-db-secret.sh").read_text(encoding="utf-8")
+    name_match = re.search(r'(?m)^SECRET_NAME="([^"]+)"$', generator)
+    assert name_match is not None, f"{profile}: ensure-db-secret.sh Secret name"
+    keys = re.findall(r"--from-literal=(\w+)=", generator)
+    assert sorted(keys) == ["POSTGRES_DB", "POSTGRES_PASSWORD", "POSTGRES_USER"], f"{profile}: Secret keys {keys}"
+    values = {"POSTGRES_USER": "db@user", "POSTGRES_PASSWORD": "p@:/#w", "POSTGRES_DB": "app db"}
+    block = next(
+        fence
+        for fence in re.findall(r"(?ms)^```bash\n(.*?)^```", kubernetes)
+        if f"python3 - {namespace} .env.prod" in fence
+    )
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        scratch = root / "scratch"
+        scratch.mkdir()
+        (root / ".env.prod").write_text("LOG_LEVEL=info\nDATABASE_URL=first\nDATABASE_URL =second\n", encoding="utf-8")
+        encoded = {key: base64.b64encode(values[key].encode()).decode() for key in keys}
+        (root / "secret.json").write_text(json.dumps({"data": encoded}), encoding="utf-8")
+        stub = root / "kubectl"
+        stub.write_text(
+            f"""#!{sys.executable}
+import pathlib, sys
+root = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+if args[:2] == ["get", "secret"]:
+    expected = [{name_match.group(1)!r}, "--namespace", {namespace!r}, "--output=json"]
+    if (root / "fail-get").exists() or args[2:] != expected:
+        sys.exit(1)
+    print((root / "secret.json").read_text())
+else:
+    source = next(a.partition("=")[2] for a in args if a.startswith("--from-env-file="))
+    (root / "created.env").write_text(pathlib.Path(source).read_text())
+    (root / "created.args").write_text(" ".join(a for a in args if not a.startswith("--from-env-file=")))
+""",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(scratch)}
+
+        def run() -> subprocess.CompletedProcess[str]:
+            return subprocess.run([bash, "-c", block], cwd=root, env=env, capture_output=True, text=True, check=False)
+
+        result = run()
+        assert result.returncode == 0, f"{profile}: {result.stderr}"
+        # kubectl --from-env-file takes the rest of the line literally, so the space needs no quoting.
+        database_url = f"postgresql+psycopg://db%40user:p%40%3A%2F%23w@postgres:{POSTGRES_SERVICE_PORT}/app db"
+        assert (root / "created.env").read_text(encoding="utf-8") == (
+            f"LOG_LEVEL=info\nDATABASE_URL={database_url}\n"
+        ), f"{profile}: application Secret input"
+        # SQLAlchemy percent-decodes the user and password, not the database name.
+        parsed = make_url(database_url)
+        assert {
+            "POSTGRES_USER": parsed.username,
+            "POSTGRES_PASSWORD": parsed.password,
+            "POSTGRES_DB": parsed.database,
+        } == values, f"{profile}: application reads other credentials than the Secret holds"
+        assert (root / "created.args").read_text(encoding="utf-8") == (
+            f"create secret generic {namespace}-secrets --namespace {namespace}"
+        ), f"{profile}: application Secret command"
+        assert values["POSTGRES_PASSWORD"] not in result.stdout + result.stderr, f"{profile}: password printed"
+        assert not list(scratch.iterdir()), f"{profile}: plaintext file left behind"
+
+        (root / "created.env").unlink()
+        valid_secret = (root / "secret.json").read_text(encoding="utf-8")
+        unusable = {**encoded, "POSTGRES_DB": base64.b64encode(b"app?db").decode()}
+        (root / "secret.json").write_text(json.dumps({"data": unusable}), encoding="utf-8")
+        rejected = run()
+        assert rejected.returncode != 0, f"{profile}: database name with '?' accepted"
+        assert "POSTGRES_DB" in rejected.stderr, f"{profile}: unclear rejection: {rejected.stderr}"
+        assert not (root / "created.env").exists(), f"{profile}: Secret created for an unusable database name"
+        assert not list(scratch.iterdir()), f"{profile}: plaintext file left behind after rejection"
+        (root / "secret.json").write_text(valid_secret, encoding="utf-8")
+
+        (root / "fail-get").touch()
+        assert run().returncode != 0, f"{profile}: helper failure ignored"
+        assert not (root / "created.env").exists(), f"{profile}: Secret created after the helper failed"
+        assert not list(scratch.iterdir()), f"{profile}: plaintext file left behind after failure"
+
+
+def _assert_kubernetes_jwt_key(destination: Path, profile: str) -> None:
+    """Check that the key reaches the pod from a PEM file, in a command kubectl accepts."""
+    where = f"{profile}: docs/DEPLOYMENT.md"
+    guide = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    if profile not in INTEGRATION_PROFILES:
+        assert not re.search(r"name: \S+-jwt\b", guide), f"{where}: loads a JWT secret"
+        return
+    section = guide.split("## Kubernetes Deployment", 1)[1].split("## Manual Deployment", 1)[0]
+    commands = re.sub(r"\\\n\s*", " ", section).splitlines()
+    (keyed,) = [line for line in commands if "--from-file=JWT_PUBLIC_KEY=" in line]
+    # kubectl rejects --from-env-file together with --from-file or --from-literal.
+    assert "--from-env-file" not in keyed, f"{where}: {keyed}"
+    secret = keyed.split("create secret generic ", 1)[1].split()[0]
+    assert f"name: {secret}\n" in section, f"{where}: deployment does not load {secret}"
+    # JWT_PUBLIC_KEY is optional, so a project without the PEM file must still start.
+    assert re.search(rf"name: {secret}\n\s+optional: true\n", section), f"{where}: {secret} is required"
+    assert "--from-literal=JWT_PUBLIC_KEY" not in section, f"{where}: inline PEM"
+    assert "literally" in section, f"{where}: env file quoting"
+
+
+def _assert_upload_examples_await(destination: Path, profile: str) -> None:
+    """Check that the testing guide's examples compile and await every client request."""
+    if profile == "minimal":
+        assert not (destination / "docs/testing_external_services.md").exists(), (
+            f"{profile}: external-services guide should not be rendered"
+        )
+        return
+    where = f"{profile}: docs/testing_external_services.md"
+    guide = (destination / "docs/testing_external_services.md").read_text(encoding="utf-8")
+    fences = re.findall(r"(?ms)^```python\n(.*?)^```", guide)
+    assert fences, f"{where}: no python examples"
+    document_uploads = 0
+    for fence in fences:
+        # compile rejects await outside an async function; ast.parse accepts it.
+        module = compile(fence, where, "exec", ast.PyCF_ONLY_AST)
+        compile(fence, where, "exec")
+        for function in ast.walk(module):
+            if isinstance(function, ast.AsyncFunctionDef) and function.name.startswith("test_"):
+                marks = [ast.unparse(mark) for mark in function.decorator_list]
+                assert "pytest.mark.asyncio" in marks, f"{where}: {function.name} has no asyncio mark"
+        _assert_async_requests_are_awaited(module, where)
+        document_uploads += sum(
+            _assert_document_upload_call(node, where) for node in ast.walk(module) if isinstance(node, ast.Call)
+        )
+    assert document_uploads, f"{where}: no POST /documents upload example"
+    _assert_download_examples_select_provider(fences, where)
+    _assert_upload_examples_install_storage_override(fences, where)
+    _assert_failure_examples_match_api(guide, profile, where)
+    assert "/documents/upload" not in guide, f"{where}: obsolete document upload route"
+    assert "/files/upload" not in guide, f"{where}: obsolete file upload route"
+
+
+def _assert_download_examples_select_provider(fences: list[str], where: str) -> None:
+    """A redirect is only real once the example selects a cloud provider itself."""
+    redirects = 0
+    for fence in fences:
+        for function in ast.parse(fence).body:
+            if not isinstance(function, ast.AsyncFunctionDef):
+                continue
+            body = ast.unparse(function)
+            if "status_code == 302" not in body:
+                continue
+            redirects += 1
+            assert "settings.storage_provider" in body, (
+                f"{where}: {function.name} expects a redirect without settings.storage_provider"
+            )
+            downloads = [
+                node.lineno
+                for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and any(ast.unparse(keyword) == "follow_redirects=False" for keyword in node.keywords)
+            ]
+            assert downloads, f"{where}: {function.name} follows the redirect"
+            assert _installs_storage_override_before(function, min(downloads)), (
+                f"{where}: {function.name} expects a redirect without installing {STORAGE_OVERRIDE}"
+            )
+    assert redirects, f"{where}: no cloud redirect download example"
+
+
+def _storage_override_installs(function: GuideFunction) -> list[int]:
+    """Return the lines that assign a double's factory to the storage override.
+
+    Reading the override with ``.get`` or restoring a saved one in ``finally``
+    mentions the same subscript without routing the API anywhere.
+    """
+    return [
+        node.lineno
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Lambda)
+        and any(ast.unparse(target).endswith(STORAGE_OVERRIDE) for target in node.targets)
+    ]
+
+
+def _installs_storage_override_before(function: GuideFunction, line: int) -> bool:
+    """An install after the request leaves that request on the real storage service."""
+    return any(installed < line for installed in _storage_override_installs(function))
+
+
+def _guide_functions(fences: list[str]) -> list[GuideFunction]:
+    """Return every top-level function the guide's Python examples define."""
+    return [
+        node
+        for fence in fences
+        for node in ast.parse(fence).body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    ]
+
+
+def _argument_names(function: GuideFunction) -> set[str]:
+    return {argument.arg for argument in function.args.args}
+
+
+def _is_fixture(function: GuideFunction) -> bool:
+    return any(ast.unparse(mark).startswith("pytest.fixture") for mark in function.decorator_list)
+
+
+def _is_storage_double(name: str) -> bool:
+    return "storage" in name and name != "get_storage_service"
+
+
+def _fixtures_built_on(fixtures: list[GuideFunction], names: set[str]) -> set[str]:
+    """Add the fixtures that request any of the names, directly or through another fixture."""
+    built = set(names)
+    while True:
+        dependents = {fixture.name for fixture in fixtures if built & _argument_names(fixture)} - built
+        if not dependents:
+            return built
+        built |= dependents
+
+
+def _assert_upload_examples_install_storage_override(fences: list[str], where: str) -> None:
+    """An upload example that inspects a storage double must route the API to it.
+
+    The documents route binds ``get_storage_service`` when it is imported, so a
+    double only receives the upload through ``app.dependency_overrides``.
+    """
+    functions = _guide_functions(fences)
+    fixtures = [function for function in functions if _is_fixture(function)]
+    installers = _fixtures_built_on(
+        fixtures,
+        {fixture.name for fixture in fixtures if _storage_override_installs(fixture)},
+    )
+    assert STORAGE_OVERRIDE_FIXTURE in installers, f"{where}: {STORAGE_OVERRIDE_FIXTURE} does not install the override"
+    storage_fixtures = _fixtures_built_on(
+        fixtures,
+        {
+            name
+            for fixture in fixtures
+            for name in _argument_names(fixture) | {fixture.name}
+            if _is_storage_double(name)
+        },
+    )
+    checked = 0
+    for function in functions:
+        calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)]
+        uploads = [call.lineno for call in calls if _assert_document_upload_call(call, where)]
+        if not uploads:
+            continue
+        arguments = _argument_names(function)
+        names = arguments | {node.id for node in ast.walk(function) if isinstance(node, ast.Name)}
+        patched = sorted(names & PATCHED_STORAGE_MOCKS)
+        assert not patched, f"{where}: {function.name} uploads with {patched}, which the route never calls"
+        doubles = {name for name in names if _is_storage_double(name)} | (names & storage_fixtures)
+        if not doubles:
+            continue
+        installed = _installs_storage_override_before(function, min(uploads)) or bool(arguments & installers)
+        assert installed, f"{where}: {function.name} uploads without installing {sorted(doubles)}"
+        checked += 1
+    assert checked, f"{where}: no upload example inspects a storage double"
+
+
+def _assert_failure_examples_match_api(guide: str, profile: str, where: str) -> None:
+    """Keep the cross-tenant example on the API's real status and two tenants."""
+    if profile == "standalone":
+        fixture = guide.split("def failing_s3_storage(app):", 1)[1].split("\n```", 1)[0]
+        assert "dependency_overrides[get_storage_service] = lambda: storage" in fixture, (
+            f"{where}: failing storage mock is never installed"
+        )
+    if profile not in INTEGRATION_PROFILES:
+        return
+    example = guide.split("async def test_cross_tenant_storage_access", 1)[1].split("\n```", 1)[0]
+    for term in (
+        "upload_response.status_code == 201",
+        "response.status_code == 404",
+        "X-User-ID",
+        "X-Selected-Org",
+        "acting_as(org_a_with_user_a)",
+        "acting_as(org_b_with_user_b)",
+    ):
+        assert term in example, f"{where}: cross-tenant example missing {term}"
+
+
+def _assert_async_requests_are_awaited(module: ast.AST, where: str) -> None:
+    """Require example client calls to be awaited or returned by their helper."""
+    awaited = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Await)}
+    returned = {id(node.value) for node in ast.walk(module) if isinstance(node, ast.Return)}
+    request_pattern = r"(client\.(get|post|delete)|authenticated_s3_client)\("
+    for node in ast.walk(module):
+        if isinstance(node, ast.Call) and re.match(request_pattern, ast.unparse(node)):
+            assert id(node) in awaited | returned, f"{where}: not awaited: {ast.unparse(node)}"
+
+
+def _assert_document_upload_call(node: ast.Call, where: str) -> bool:
+    """Validate a concrete upload route and return whether it targets documents."""
+    call_name = ast.unparse(node.func)
+    route_index = {"client.post": 0, "authenticated_s3_client": 1}.get(call_name)
+    if route_index is None or len(node.args) <= route_index:
+        return False
+    route_node = node.args[route_index]
+    if not isinstance(route_node, ast.Constant) or not isinstance(route_node.value, str):
+        return False
+    route = route_node.value
+    assert route != "/documents/upload", f"{where}: obsolete document upload route"
+    assert route != "/files/upload", f"{where}: obsolete file upload route"
+    assert not route.startswith("/files"), f"{where}: invalid document upload route {route}"
+    assert not (route.startswith("/documents/") and "upload" in route), (
+        f"{where}: invalid document upload route {route}"
+    )
+    if route != "/documents":
+        return False
+    files = next((keyword.value for keyword in node.keywords if keyword.arg == "files"), None)
+    if isinstance(files, ast.Dict) and files.keys:
+        has_file_field = any(isinstance(key, ast.Constant) and key.value == "file" for key in files.keys)
+        assert has_file_field, f"{where}: multipart field must be file: {ast.unparse(node)}"
+    return True
+
+
+def _assert_testing_guide(destination: Path, profile: str) -> None:
+    """Check that the testing guide names only tests, routes and models this profile ships."""
+    guide = (destination / "TESTING_GUIDE.md").read_text(encoding="utf-8")
+    where = f"{profile}: TESTING_GUIDE.md"
+    test_files = list((destination / "test_project/tests").rglob("test_*.py"))
+    missing = sorted(set(re.findall(r"\btest_\w+\.py\b", guide)) - {path.name for path in test_files})
+    assert not missing, f"{where}: test files not in the project {missing}"
+    assert "test_health.py" in guide, f"{where}: test_health.py"
+    tests = "".join(path.read_text(encoding="utf-8") for path in test_files)
+    unknown = sorted(name for name in re.findall(r"`(Test[A-Z]\w+)`", guide) if f"class {name}" not in tests)
+    assert not unknown, f"{where}: test classes not in the project {unknown}"
+    for term, shipped in (
+        ("/users", profile in INTEGRATION_PROFILES),
+        ("/organizations", profile in DEMO_PROFILES),
+        ("/memberships", profile in DEMO_PROFILES),
+        ("select(User)", profile in DEMO_PROFILES),
+        ("test_read_organization", profile in DEMO_PROFILES),
+    ):
+        assert shipped or term not in guide, f"{where}: {term}"
+
+
+def _assert_services_references(destination: Path, profile: str) -> None:
+    """Check that only profiles shipping services are pointed at them."""
+    for name in (
+        "README.md",
+        "ARCHITECTURE.md",
+        "AGENTS.md",
+        "docs/architecture.rst",
+        "docs/conventions.rst",
+        "docs/howto_add_feature.rst",
+    ):
+        found = re.search(r"(?<![\w-])services/", (destination / name).read_text(encoding="utf-8"))
+        assert bool(found) is (profile in DEMO_PROFILES), f"{profile}: {name}: services/"
+
+
+def _assert_shipped_test_claims(destination: Path, profile: str) -> None:
+    """Check that the architecture and how-to guides claim only checks this profile ships."""
+    demo = profile in DEMO_PROFILES
+    guide = (destination / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    for term in ("log_activity_decorator", "test_migrations.py", "pytest-alembic` guards"):
+        assert (term in guide) is demo, f"{profile}: ARCHITECTURE.md: {term}"
+    named = set(re.findall(r"test_project/tests/[\w/]+\.py", guide))
+    missing = sorted(name for name in named if not (destination / name).is_file())
+    assert not missing, f"{profile}: ARCHITECTURE.md: test files not in the project {missing}"
+    howto = (destination / "docs/howto_add_feature.rst").read_text(encoding="utf-8")
+    assert ("pytest-alembic drift" in howto) is demo, f"{profile}: docs/howto_add_feature.rst: pytest-alembic drift"
+    for name in ("README.md", "docs/decision_log.rst", "docs/troubleshooting.rst"):
+        text = (destination / name).read_text(encoding="utf-8")
+        drift = re.search(r"drift detection|schema drift|pytest-alembic", text)
+        assert bool(drift) is demo, f"{profile}: {name}: migration drift checks"
+    readme = (destination / "README.md").read_text(encoding="utf-8")
+    assert "pytest-docker" in readme, f"{profile}: README.md: pytest-docker"
+    assert ("List endpoints use" in readme) is demo, f"{profile}: README.md: list endpoints"
+
+
+def _assert_deployment_metrics(destination: Path, profile: str) -> None:
+    """Check that the deployment guide names and greps only registered metrics."""
+    guide = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    section = guide.split("### Prometheus Metrics", 1)[1].split("### Log Aggregation", 1)[0]
+    declared = _declared_metrics(destination / "test_project")
+    named = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", section))
+    assert named == declared - UNRECORDED_METRICS, f"{profile}: docs/DEPLOYMENT.md: metrics {sorted(named)}"
+    for term in ("/metrics", "OpenTelemetry"):
+        assert term in section, f"{profile}: docs/DEPLOYMENT.md: {term}"
+    prose = " ".join(section.split())
+    standalone_note = (
+        "In shared mode, `users_created_total`, `organizations_created_total`, "
+        "`memberships_created_total` and `active_memberships_gauge` have no samples, "
+        "because shared mode refuses the writes that record them."
+    )
+    assert (standalone_note in prose) is (profile == "standalone"), f"{profile}: docs/DEPLOYMENT.md: shared mode note"
+    cache_note = "The `cache_*` series have samples only after your own code calls the cache helpers."
+    assert (cache_note in prose) is (profile in DEMO_PROFILES), f"{profile}: docs/DEPLOYMENT.md: cache note"
+    for term in re.findall(r"/metrics \| grep (\S+)", guide):
+        assert any(term in metric for metric in declared), f"{profile}: docs/DEPLOYMENT.md: grep {term}"
+
+
+def _assert_architecture_layers(guide: str, profile: str) -> None:
+    """Check that layer prose and invariants name only layers this profile ships."""
+    demo = profile in DEMO_PROFILES
+    integration = profile in INTEGRATION_PROFILES
+    services = re.search(r"\bservices\b", guide)
+    assert bool(services) is demo, f"{profile}: ARCHITECTURE.md: services"
+    invariants = guide.split("## Invariants", 1)[1].split("## 7. Principles", 1)[0]
+    numbers = [int(number) for number in re.findall(r"(?m)^(\d+)\. ", invariants)]
+    assert numbers == list(range(1, len(numbers) + 1)), f"{profile}: ARCHITECTURE.md: invariant numbers {numbers}"
+    for text, term, expected in (
+        (guide, "[auth]", integration),
+        (guide, "[tenant]", demo),
+        (invariants, "HTTP client", integration),
+        (invariants, "cache", demo),
+        (invariants, "storage SDKs", demo),
+        (guide, "pagination, cache", demo),
+        (guide, "counters/histograms recorded", demo),
+    ):
+        assert (term in text) is expected, f"{profile}: ARCHITECTURE.md: {term}"
+
+
+def _assert_provider_auth_guides(destination: Path, profile: str) -> None:
+    """Check that standalone guides describe no provider authentication."""
+    if profile == "minimal":
+        return
+    provider_auth = re.compile(
+        r"AuthMiddleware|JWT|Bearer|valid token|\"/users\""
+        r"|mock_(ory|auth0|keycloak|cognito)|[Aa]uth(entication)? provider"
+    )
+    for name in ("docs/TENANT_ISOLATION.md", "docs/testing_external_services.md", "docs/deployment_variants.md"):
+        text = (destination / name).read_text(encoding="utf-8")
+        found = provider_auth.search(text)
+        assert bool(found) is (profile in INTEGRATION_PROFILES), f"{profile}: {name}: {found and found[0]}"
+    isolation = (destination / "docs/TENANT_ISOLATION.md").read_text(encoding="utf-8")
+    shared = profile == "standalone"
+    assert ("PUBLIC_SINGLE_TENANT=true" in isolation) is shared, f"{profile}: docs/TENANT_ISOLATION.md: shared mode"
+    _assert_shared_workspace_guides(destination, profile)
+    _assert_upload_examples_await(destination, profile)
+
+
+def _assert_shared_workspace_guides(destination: Path, profile: str) -> None:
+    """Check that only integration profiles are told about many tenants, sign-in or auth attempts."""
+    integration = profile in INTEGRATION_PROFILES
+    for name, pattern in (
+        ("docs/deployment_variants.md", r"multi-tenant[^.\n]*default"),
+        ("docs/deployment_variants.md", r"/login|current_user|sign(s|ed)? ?in to"),
+        ("docs/caching.md", r"multi-tenan"),
+        ("docs/activity_logging.md", r"auth attempts"),
+        # No shipped Settings field declares these, and unknown env-file keys stop startup.
+        ("docs/deployment_variants.md", r"DEPLOYMENT_MODE"),
+        ("docs/deployment_variants.md", r"DEFAULT_ORGANIZATION_ID"),
+        # These need removable tenant filtering or more than one organization.
+        ("docs/deployment_variants.md", r"test_single_tenant_no_org_filtering"),
+        ("docs/deployment_variants.md", r"add_tenant_to_shared_instance"),
+        ("docs/deployment_variants.md", r"migrate_customer_to_single_tenant"),
+    ):
+        text = (destination / name).read_text(encoding="utf-8")
+        found = re.search(pattern, text, re.IGNORECASE)
+        assert bool(found) is integration, f"{profile}: {name}: {pattern}"
+    variants = (destination / "docs/deployment_variants.md").read_text(encoding="utf-8")
+    assert ("shared workspace" in variants.lower()) is not integration, f"{profile}: docs/deployment_variants.md"
+    env_examples = [block for block in re.findall(r"(?ms)^```bash\n(.*?)^```", variants) if "# .env" in block]
+    assert env_examples or not integration, f"{profile}: docs/deployment_variants.md: .env examples"
+    for block in env_examples:
+        for name in ("DEPLOYMENT_MODE", "DEFAULT_ORGANIZATION_ID"):
+            active = re.search(rf"(?m)^\s*(?:export\s+)?{name}\s*=", block)
+            assert not active, f"{profile}: docs/deployment_variants.md: .env example sets {name}"
+            if name in block:
+                assert "not a shipped setting" in block, f"{profile}: docs/deployment_variants.md: {name}"
+
+
+def test_source_rst_markers_do_not_swallow_content() -> None:
+    """A marker comment must stand alone, or reStructuredText absorbs what follows."""
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    problems: list[str] = []
+    names = ("architecture", "configuration", "conventions", "decision_log", "howto_add_feature", "troubleshooting")
+    for name in names:
+        path = docs / f"{name}.rst"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for index, line in enumerate(lines):
+            if not line.lstrip().startswith(".. COPIER:"):
+                continue
+            where = f"{path.name}:{index + 1}"
+            neighbours = lines[max(index - 1, 0) : index] + lines[index + 1 : index + 2]
+            if any(neighbour.strip() for neighbour in neighbours):
+                problems.append(f"{where}: no blank line around marker")
+            following = next((other for other in lines[index + 1 :] if other.strip()), "")
+            if len(following) - len(following.lstrip()) > len(line) - len(line.lstrip()):
+                problems.append(f"{where}: comment absorbs the indented text after it")
+    assert not problems, "\n".join(problems)
+
+
+def _assert_absent_code_guidance(destination: Path, profile: str) -> None:
+    """Check that shared guides mention profile code only where it ships."""
+    demo = profile in DEMO_PROFILES
+    for name, term, expected in (
+        ("docs/resilience_patterns.md", "core/auth.py", profile in INTEGRATION_PROFILES),
+        ("docs/resilience_patterns.md", "core/storage.py", demo),
+        ("docs/troubleshooting.rst", "Membership role", demo),
+        ("CLAUDE.md", "Service layer for business logic", demo),
+    ):
+        text = (destination / name).read_text(encoding="utf-8")
+        assert (term in text) is expected, f"{profile}: {name}: {term}"
+
+
+def _rendered_guides(destination: Path) -> list[Path]:
+    """List every Markdown and reStructuredText file in a rendered project."""
+    return sorted([*destination.rglob("*.md"), *destination.rglob("*.rst")])
+
+
+def _assert_guide_file_references(destination: Path, profile: str) -> None:
+    """Check that guides leak no markers and link or copy only files that exist."""
+    problems: list[str] = []
+    for path in _rendered_guides(destination):
+        name = path.relative_to(destination).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if re.search(r"COPIER:PROFILE-[A-Z]+-(BEGIN|END)", text) and not name.startswith(".claude/"):
+            problems.append(f"{name}: leaked profile marker")
+        for missing in (".env.example", "k8s/postgres-secret.yaml"):
+            if missing in text and not name.startswith(".claude/"):
+                problems.append(f"{name}: {missing}")
+        if name.startswith(".claude/"):
+            continue
+        prose = re.sub(r"(?ms)^[ \t]*```.*?^[ \t]*```", "", text)
+        for link in re.findall(r"\]\((?!https?:|mailto:|#)([^)#\s]+)", prose):
+            if not (path.parent / link).exists():
+                problems.append(f"{name}: broken link {link}")
+    assert not problems, f"{profile}: " + "\n".join(problems)
+
+
+def _alert_names(guide: Path) -> tuple[str, list[str]]:
+    """Parse the Prometheus rules fence and return its text and alert names."""
+    fence = re.search(r"(?ms)^### prometheus-rules.yaml\n+```yaml\n(.*?)^```", guide.read_text(encoding="utf-8"))
+    assert fence, f"{guide}: no prometheus-rules.yaml fence"
+    groups = yaml.safe_load(fence[1])["groups"]
+    return fence[1], [rule["alert"] for group in groups for rule in group["rules"]]
+
+
+def _assert_alert_rules(destination: Path, profile: str) -> None:
+    """Check that the alert rules parse and include the query alert only with its metric."""
+    rules, alerts = _alert_names(destination / "docs/alerting_rules.md")
+    demo = profile in DEMO_PROFILES
+    assert ("SlowDatabaseQueries" in alerts) is demo, f"{profile}: docs/alerting_rules.md: SlowDatabaseQueries"
+    assert ("# Slow Database Queries" in rules) is demo, f"{profile}: docs/alerting_rules.md: query alert comment"
+
+
+def test_source_alert_rules_parse_as_yaml() -> None:
+    """The source repository's copy of the alert rules is usable without rendering."""
+    _, alerts = _alert_names(Path(__file__).resolve().parents[1] / "docs/alerting_rules.md")
+    assert "SlowDatabaseQueries" in alerts
+
+
+def _package_names(package: Path) -> set[str]:
+    """Collect every name the rendered package defines, assigns or imports outside its tests."""
+    names = set(dir(builtins))
+    for path in package.rglob("*.py"):
+        if "tests" in path.relative_to(package).parts:
+            continue
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(module):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                names.add(node.name)
+            elif isinstance(node, ast.Import | ast.ImportFrom):
+                names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        for statement in module.body:
+            targets = statement.targets if isinstance(statement, ast.Assign) else []
+            if isinstance(statement, ast.AnnAssign):
+                targets = [statement.target]
+            names.update(target.id for target in targets if isinstance(target, ast.Name))
+    return names
+
+
+def _assert_guide_example_names(package: Path, profile: str) -> None:
+    """Check that the API guide examples only use functions and schemas this profile ships."""
+    guide = (package / "api/CLAUDE.md").read_text(encoding="utf-8")
+    code = "\n".join(re.findall(r"(?ms)^```python\n(.*?)^```", guide))
+    assert code, f"{profile}: api/CLAUDE.md: no python examples"
+    code = re.sub(r'"[^"\n]*"|#[^\n]*', "", code)
+    used = set(re.findall(r"(?<![.\w])([a-z_]\w*)\s*\(", code))
+    used.update(re.findall(r"(?<![.\w])([A-Z][a-z]\w*)", code))
+    unknown = sorted(used - _package_names(package))
+    assert not unknown, f"{profile}: api/CLAUDE.md: names not in the package {unknown}"
+
+
+def _empty_headings(text: str) -> list[str]:
+    """Find Markdown headings with neither body text nor a deeper subheading."""
+    prose = re.sub(r"(?ms)^[ \t]*```.*?^[ \t]*```[ \t]*$", "code block", text)
+    lines = [line for line in prose.splitlines() if line.strip()]
+    empty: list[str] = []
+    for line, following in zip(lines, [*lines[1:], None], strict=True):
+        heading = re.match(r"(#{1,6}) ", line)
+        if heading is None:
+            continue
+        next_heading = None if following is None else re.match(r"(#{1,6}) ", following)
+        if following is None or (next_heading and len(next_heading[1]) <= len(heading[1])):
+            empty.append(line)
+    return empty
+
+
+def _assert_project_tree(package: Path, profile: str, project_tree: str) -> None:
+    """Check the tree's branch shape and that every file it and the package guides name ships."""
+    entries = [(match.start(), line) for line in project_tree.splitlines() if (match := re.search("[├└]── ", line))]
+    for index, (column, line) in enumerate(entries):
+        following = next((other for other, _ in entries[index + 1 :] if other <= column), None)
+        expected = "├" if following == column else "└"
+        assert line[column] == expected, f"{profile}: GETTING-STARTED.md tree: branch {line}"
+
+    shipped = [path.relative_to(package).as_posix() for path in package.rglob("*.py")]
+    guides = {"GETTING-STARTED.md tree": project_tree}
+    for name in ("api/CLAUDE.md", "core/CLAUDE.md", "models/CLAUDE.md"):
+        guides[f"test_project/{name}"] = (package / name).read_text(encoding="utf-8")
+    for guide, text in guides.items():
+        for reference in re.findall(r"[\w/]+\.py\b", text):
+            found = any(path == reference or path.endswith(f"/{reference}") for path in shipped)
+            assert found, f"{profile}: {guide}: {reference} is not in the package"
+
+
+def _declared_metrics(package: Path) -> set[str]:
+    """Read literal metric names from top-level Prometheus constructors."""
+    source = (package / "core/metrics.py").read_text(encoding="utf-8")
+    module = ast.parse(source)
+    declared: set[str] = set()
+    for statement in module.body:
+        if not isinstance(statement, ast.Assign) or not isinstance(statement.value, ast.Call):
+            continue
+        constructor = statement.value.func
+        if not isinstance(constructor, ast.Name) or constructor.id not in {"Counter", "Gauge", "Histogram"}:
+            continue
+        if not statement.value.args:
+            continue
+        metric_name = ast.literal_eval(statement.value.args[0])
+        if isinstance(metric_name, str):
+            declared.add(metric_name)
+    return declared
 
 
 def _assert_ory_cors_guidance(destination: Path, profile: str) -> None:
@@ -441,25 +1493,441 @@ def _assert_ory_cors_guidance(destination: Path, profile: str) -> None:
 
 
 def _assert_profile_guide_metrics(destination: Path, profile: str) -> None:
-    """Check that the guides list custom metrics only where core/metrics.py defines them."""
-    demo_metrics = {
-        "CONFIGURATION-GUIDE.md": (
-            "users_created_total",
-            "organizations_created_total",
-            "documents_uploaded_total",
-            "db_query_duration_seconds",
-        ),
-        "QUICKSTART.md": (
-            "users_created_total",
-            "organizations_created_total",
-            "documents_uploaded_total",
-            "Database query duration",
+    """Check that both Markdown lists match the rendered metric registrations."""
+    declared = _declared_metrics(destination / "test_project")
+    expected = DEMO_METRICS if profile in DEMO_PROFILES else set()
+    for name in ("CONFIGURATION-GUIDE.md", "QUICKSTART.md"):
+        guide = (destination / name).read_text(encoding="utf-8")
+        if "Demo profiles also register:" in guide:
+            section = guide.split("Demo profiles also register:", 1)[1].split("HTTP request latency", 1)[0]
+            listed = set(re.findall(r"`([a-z][a-z0-9_]+)`", section))
+        else:
+            listed = set()
+        assert listed == expected, f"{profile}: {name}: expected {sorted(expected)}, found {sorted(listed)}"
+        assert listed <= declared, f"{profile}: {name}: unregistered metrics {sorted(listed - declared)}"
+        for metric in sorted(DEMO_METRICS):
+            assert (metric in guide) is (profile in DEMO_PROFILES), f"{profile}: {name}: {metric}"
+        for metric in INVALID_METRICS:
+            assert metric not in guide, f"{profile}: {name}: {metric}"
+        assert "ENABLE_METRICS" in guide, f"{profile}: {name}: ENABLE_METRICS"
+        assert "optional OpenTelemetry instrumentation" in guide, f"{profile}: {name}: optional HTTP metrics"
+
+    metrics_rst = (destination / "docs/metrics.rst").read_text(encoding="utf-8")
+    alert_rules = (destination / "docs/alerting_rules.md").read_text(encoding="utf-8")
+    deployment = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    for metric in UNRECORDED_METRICS:
+        assert metric not in deployment, f"{profile}: docs/DEPLOYMENT.md: {metric}"
+    for name, text in (("docs/metrics.rst", metrics_rst), ("docs/alerting_rules.md", alert_rules)):
+        for metric in INVALID_METRICS:
+            assert metric not in text, f"{profile}: {name}: {metric}"
+    assert "ENABLE_METRICS" in metrics_rst, f"{profile}: docs/metrics.rst: ENABLE_METRICS"
+    assert "optional OpenTelemetry" in metrics_rst, f"{profile}: docs/metrics.rst: optional HTTP metrics"
+    rst_metric_names = set(re.findall(r"\*\*([a-z][a-z0-9_]+)\*\*", metrics_rst))
+    assert rst_metric_names <= declared, (
+        f"{profile}: docs/metrics.rst: unregistered metrics {sorted(rst_metric_names - declared)}"
+    )
+    for name, text, term in (
+        ("docs/metrics.rst", metrics_rst, "users_created_total"),
+        ("docs/metrics.rst", metrics_rst, "database_query_duration_seconds"),
+        ("docs/metrics.rst", metrics_rst, "database_query_duration_seconds_bucket"),
+        ("docs/alerting_rules.md", alert_rules, "database_query_duration_seconds_bucket"),
+    ):
+        assert (term in text) is (profile in DEMO_PROFILES), f"{profile}: {name}: {term}"
+    assert "does not register by default" in alert_rules, f"{profile}: docs/alerting_rules.md: prerequisites"
+
+
+def _guide_setting_names(guide: str) -> set[str]:
+    """Collect env names assigned in code fences or written as backticked ALL_CAPS_WITH_UNDERSCORE tokens."""
+    fences = "\n".join(re.findall(r"(?ms)^[ \t]*```[^\n]*\n(.*?)^[ \t]*```", guide))
+    names = set(re.findall(r"(?m)^[ \t#]*([A-Z][A-Z0-9_]*)=", fences))
+    names.update(re.findall(r"`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?=[`=])", guide))
+    return names
+
+
+def _assert_guide_setting_names(destination: Path, profile: str) -> None:
+    """Check that the production guides name only settings this profile reads."""
+    settings = (destination / "test_project/core/config.py").read_text(encoding="utf-8")
+    dotenv = (destination / "dotenv.example").read_text(encoding="utf-8")
+    known = set(re.findall(r'alias="([A-Z][A-Z0-9_]+)"', settings)) | NON_ALIAS_SETTINGS
+    known.update(re.findall(r"(?m)^(?:# )?([A-Z][A-Z0-9_]*)=", dotenv))
+    for name in ("docs/PRODUCTION_CHECKLIST.md", "CONFIGURATION-GUIDE.md", "QUICKSTART.md"):
+        unknown = sorted(_guide_setting_names((destination / name).read_text(encoding="utf-8")) - known)
+        assert not unknown, f"{profile}: {name}: settings this profile does not read {unknown}"
+
+
+def _assert_profile_production_guidance(destination: Path, profile: str) -> None:
+    """Check applicable production settings against rendered settings and dotenv."""
+    guides = {
+        name: (destination / name).read_text(encoding="utf-8")
+        for name in ("docs/PRODUCTION_CHECKLIST.md", "CONFIGURATION-GUIDE.md", "QUICKSTART.md")
+    }
+    checklist = guides["docs/PRODUCTION_CHECKLIST.md"]
+    configuration = guides["CONFIGURATION-GUIDE.md"]
+    production_guides = "".join(guides.values())
+    settings = (destination / "test_project/core/config.py").read_text(encoding="utf-8")
+    dotenv = (destination / "dotenv.example").read_text(encoding="utf-8")
+    aliases = set(re.findall(r'alias="([A-Z][A-Z0-9_]+)"', settings))
+    dotenv_values = {
+        name: value.strip()
+        for line in dotenv.splitlines()
+        if (parts := line.strip().partition("="))[1]
+        for name, value in [(parts[0], parts[2])]
+        if name and not name.startswith("#")
+    }
+    where = f"{profile}: docs/PRODUCTION_CHECKLIST.md"
+
+    for name in ("DATABASE_URL", "ENABLE_METRICS"):
+        assert name in aliases, f"{profile}: test_project/core/config.py: {name} alias"
+        assert name in checklist, f"{where}: {name}"
+    assert "settings.validate_config()" in checklist, f"{where}: settings.validate_config()"
+    for guide, text in guides.items():
+        for term in ("settings.validate()", "METRICS_ENABLED", "All 16 SQL injection tests", "152/152"):
+            assert term not in text, f"{profile}: {guide}: {term}"
+        for metric in INVALID_METRICS:
+            assert metric not in text, f"{profile}: {guide}: {metric}"
+
+    integration = profile in INTEGRATION_PROFILES
+    demo = profile in DEMO_PROFILES
+    for name in ("AUTH_PROVIDER_URL", "AUTH_PROVIDER_ISSUER", "JWT_PUBLIC_KEY"):
+        assert (name in checklist) is integration, f"{where}: {name}"
+        assert (name in production_guides) is integration, f"{profile}: production guide setting {name}"
+    for name in ("AuthMiddleware", "TenantIsolationMiddleware"):
+        assert (name in checklist) is integration, f"{where}: {name}"
+    for name in ("OATHKEEPER_JWKS_URL", "OATHKEEPER_ISSUER", "OATHKEEPER_AUDIENCE", "TRUST_GATEWAY_IDENTITY_HEADERS"):
+        assert (name in checklist) is (profile == "ory"), f"{where}: {name}"
+        assert (name in production_guides) is (profile == "ory"), f"{profile}: production guide setting {name}"
+    assert ("JWT_ALGORITHM" in production_guides) is integration, f"{profile}: production guide setting JWT_ALGORITHM"
+    assert ("AUTH_PROVIDER_TYPE" in configuration) is demo, f"{profile}: CONFIGURATION-GUIDE.md: AUTH_PROVIDER_TYPE"
+    assert ("AUTH_PROVIDER_TYPE" in aliases) is demo, f"{profile}: config.py: AUTH_PROVIDER_TYPE alias"
+    standalone = profile == "standalone"
+    assert ("PUBLIC_SINGLE_TENANT" in production_guides) is standalone, f"{profile}: guides: PUBLIC_SINGLE_TENANT"
+    assert ("PUBLIC_SINGLE_TENANT" in aliases) is standalone, f"{profile}: config.py: PUBLIC_SINGLE_TENANT alias"
+    assert ("ENFORCE_TENANT_ISOLATION" in aliases) is demo, f"{profile}: config.py: ENFORCE_TENANT_ISOLATION alias"
+    for name in ("STORAGE_PROVIDER", "MAX_FILE_SIZE_BYTES"):
+        assert (name in production_guides) is demo, f"{profile}: production guide setting {name}"
+        assert (name in checklist) is demo, f"{where}: {name}"
+        assert (name in aliases) is demo, f"{profile}: test_project/core/config.py: {name} alias"
+    assert ("ENFORCE_TENANT_ISOLATION" in checklist) is demo, f"{where}: ENFORCE_TENANT_ISOLATION"
+
+    _assert_profile_specific_production_guidance(profile, production_guides, checklist, aliases, dotenv_values)
+    _assert_quickstart_test_paths(destination, profile, guides["QUICKSTART.md"])
+    _assert_guide_setting_names(destination, profile)
+
+
+def _assert_quickstart_test_paths(destination: Path, profile: str, quickstart: str) -> None:
+    """Check that every test path the Quick Start runs exists in the rendered project."""
+    for target in re.findall(r"uv run pytest[ \t]+([^\s`#-][^\s`]*)", quickstart):
+        assert (destination / target.partition("::")[0]).exists(), f"{profile}: QUICKSTART.md: {target}"
+
+
+def _assert_profile_specific_production_guidance(
+    profile: str,
+    production_guides: str,
+    checklist: str,
+    aliases: set[str],
+    dotenv_values: dict[str, str],
+) -> None:
+    """Check production guidance required by each profile's access model."""
+    integration = profile in INTEGRATION_PROFILES
+    where = f"{profile}: docs/PRODUCTION_CHECKLIST.md"
+    config = f"{profile}: test_project/core/config.py"
+
+    if profile == "minimal":
+        for name in ("AUTH_PROVIDER_TYPE", "PUBLIC_SINGLE_TENANT", "ENFORCE_TENANT_ISOLATION"):
+            assert name not in production_guides, f"minimal: unsupported setting {name}"
+        assert "network edge" in checklist, f"{where}: network edge"
+    if profile == "standalone":
+        for name in ("PUBLIC_SINGLE_TENANT", "ENFORCE_TENANT_ISOLATION", "AUTH_PROVIDER_TYPE"):
+            assert name in checklist, f"{where}: missing shared access setting {name}"
+            assert name in aliases, f"{config}: {name} alias"
+        _assert_shared_mode_values(profile, checklist, dotenv_values)
+
+    if integration:
+        for name in ("AUTH_PROVIDER_URL", "AUTH_PROVIDER_ISSUER", "JWT_PUBLIC_KEY", "JWT_ALGORITHM"):
+            assert name in aliases, f"{config}: {name} alias"
+        assert "remote validation is acceptable" in production_guides, f"{profile}: guides: remote validation"
+        assert "ENFORCE_TENANT_ISOLATION=true" in checklist, f"{where}: ENFORCE_TENANT_ISOLATION=true"
+    if profile == "ory":
+        for name in ("OATHKEEPER_JWKS_URL", "OATHKEEPER_ISSUER", "OATHKEEPER_AUDIENCE"):
+            assert name in aliases, f"{config}: {name} alias"
+        for term in ("TRUST_GATEWAY_IDENTITY_HEADERS=true", "`/_admin`"):
+            assert term in checklist, f"{where}: {term}"
+
+
+def _assert_shared_mode_values(profile: str, checklist: str, dotenv_values: dict[str, str]) -> None:
+    """Check the shared access values that the checklist and dotenv.example must agree on."""
+    for name, expected in (("PUBLIC_SINGLE_TENANT", "true"), ("ENFORCE_TENANT_ISOLATION", "false")):
+        assert dotenv_values.get(name) == expected, f"{profile}: dotenv.example: {name}"
+    provider = dotenv_values.get("AUTH_PROVIDER_TYPE")
+    assert provider in {None, "none"}, f"{profile}: dotenv.example: AUTH_PROVIDER_TYPE={provider}"
+    for term in ("AUTH_PROVIDER_TYPE=none", "do not configure gateway trust"):
+        assert term in checklist, f"{profile}: docs/PRODUCTION_CHECKLIST.md: {term}"
+
+
+def _exported_metric_names(package: Path, expect_database_histogram: bool) -> set[str]:
+    """Read exact sample names from one isolated profile's metrics endpoint."""
+    source = textwrap.dedent(
+        """
+        import asyncio
+        import importlib.util
+        import sys
+
+        spec = importlib.util.spec_from_file_location("profile_metrics", sys.argv[1])
+        assert spec is not None and spec.loader is not None
+        metrics = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(metrics)
+        histogram = getattr(metrics, "database_query_duration_seconds", None)
+        expected_histogram = sys.argv[2] == "true"
+        assert (histogram is not None) is expected_histogram
+        if expected_histogram:
+            histogram.labels(query_type="select").observe(0.05)
+
+        async def main():
+            status = None
+            body_parts = []
+
+            async def receive():
+                return {"type": "http.request", "body": b""}
+
+            async def send(message):
+                nonlocal status
+                if message["type"] == "http.response.start":
+                    status = message.get("status")
+                elif message["type"] == "http.response.body":
+                    body = message.get("body", b"")
+                    if body:
+                        body_parts.append(body)
+
+            scope = {
+                "type": "http",
+                "method": "GET",
+                "path": "/metrics",
+                "query_string": b"",
+                "headers": [],
+            }
+            await metrics.metrics_app(scope, receive, send)
+            assert status == 200, status
+            body = b"".join(body_parts).decode("utf-8")
+            names = {
+                line.split("{", 1)[0].split(None, 1)[0]
+                for line in body.splitlines()
+                if line and not line.startswith("#")
+            }
+            assert names
+            print("\\n".join(sorted(names)))
+
+        asyncio.run(main())
+        """
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            source,
+            str(package / "core/metrics.py"),
+            str(expect_database_histogram).lower(),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return set(result.stdout.splitlines())
+
+
+def _walk_dashboard_panels(value: object) -> list[dict[str, object]]:
+    """Return every dashboard panel, including panels nested in rows."""
+    assert isinstance(value, list)
+    result: list[dict[str, object]] = []
+    for panel_value in value:
+        assert isinstance(panel_value, dict)
+        panel = cast(dict[str, object], panel_value)
+        result.append(panel)
+        if "panels" in panel:
+            result.extend(_walk_dashboard_panels(panel["panels"]))
+    return result
+
+
+def _grafana_panels_by_id(
+    dashboard: dict[str, object],
+    profile: str,
+    is_demo: bool,
+) -> dict[int, dict[str, object]]:
+    """Validate dashboard panel identity and return panels keyed by ID."""
+    assert dashboard.get("uid") == "fastapi-template"
+    panel_values = dashboard.get("panels")
+    panels = _walk_dashboard_panels(panel_values)
+    panels_by_id: dict[int, dict[str, object]] = {}
+    for panel in panels:
+        panel_id = panel.get("id")
+        assert isinstance(panel_id, int), f"{profile} panel has invalid id {panel_id!r}"
+        assert panel_id not in panels_by_id, f"{profile} has duplicate panel id {panel_id}"
+        panels_by_id[panel_id] = panel
+
+    expected_ids = (
+        {1, GRAFANA_SERVICE_STATUS_PANEL_ID, GRAFANA_DATABASE_QUERY_PANEL_ID}
+        if is_demo
+        else {
+            1,
+            GRAFANA_SERVICE_STATUS_PANEL_ID,
+        }
+    )
+    assert set(panels_by_id) == expected_ids, f"{profile} panel IDs: {set(panels_by_id)}"
+    assert panels_by_id[1].get("title") == "Overview"
+    assert panels_by_id[1].get("type") == "row"
+    assert panels_by_id[GRAFANA_SERVICE_STATUS_PANEL_ID].get("title") == "Service Status"
+    assert panels_by_id[GRAFANA_SERVICE_STATUS_PANEL_ID].get("type") == "stat"
+    if is_demo:
+        assert panels_by_id[GRAFANA_DATABASE_QUERY_PANEL_ID].get("title") == "Database Query Time"
+        assert panels_by_id[GRAFANA_DATABASE_QUERY_PANEL_ID].get("type") == "timeseries"
+
+    return panels_by_id
+
+
+def _assert_grafana_dashboard_targets(
+    panels_by_id: dict[int, dict[str, object]],
+    profile: str,
+    is_demo: bool,
+    metric_names: set[str],
+) -> None:
+    """Check panel query expressions against one profile's exporter."""
+    database_bucket = "database_query_duration_seconds_bucket"
+    assert (database_bucket in metric_names) is is_demo, f"{profile}: database histogram export does not match profile"
+    expected_expressions = {
+        GRAFANA_SERVICE_STATUS_PANEL_ID: 'up{job="$job"}',
+        GRAFANA_DATABASE_QUERY_PANEL_ID: (
+            'histogram_quantile(0.95, sum(rate(database_query_duration_seconds_bucket{job="$job"}[5m])) by (le))'
         ),
     }
-    for name, metrics in demo_metrics.items():
-        guide = (destination / name).read_text(encoding="utf-8")
-        for metric in metrics:
-            assert (metric in guide) is (profile in DEMO_PROFILES), f"{name}: {metric}"
+    expected_datasource = {"type": "prometheus", "uid": "${datasource}"}
+    for panel_id, panel in panels_by_id.items():
+        if panel.get("type") == "row":
+            assert panel.get("targets", []) in (None, []), f"{profile} panel {panel_id} has row targets"
+            continue
+        assert panel.get("datasource") == expected_datasource, f"{profile} panel {panel_id} datasource"
+        targets = panel.get("targets")
+        assert isinstance(targets, list), f"{profile} panel {panel_id} targets must be a list"
+        for target_value in targets:
+            assert isinstance(target_value, dict), f"{profile} panel {panel_id} has invalid target"
+            target = cast(dict[str, object], target_value)
+            expression = target.get("expr")
+            context = f"{profile} panel {panel_id} refId {target.get('refId')} expression {expression!r}"
+            assert target.get("refId") == "A", context
+            assert expression == expected_expressions.get(panel_id), context
+            assert isinstance(expression, str), context
+            assert target.get("datasource") == expected_datasource, context
+            if panel_id == GRAFANA_DATABASE_QUERY_PANEL_ID:
+                assert target.get("legendFormat") == "P95 Query Time", context
+                metric_match = re.search(r"rate\(([A-Za-z_:][A-Za-z0-9_:]*)\{", expression)
+                assert metric_match is not None, context
+                assert metric_match.group(1) in metric_names, context
+        target_summary = ", ".join(
+            f"refId {target.get('refId')} expression {target.get('expr')!r}"
+            for target in targets
+            if isinstance(target, dict)
+        )
+        assert len(targets) == 1, (
+            f"{profile} panel {panel_id} expected one target A, found {len(targets)}: {target_summary}"
+        )
+
+
+def _assert_grafana_database_panel_units(panels_by_id: dict[int, dict[str, object]], is_demo: bool) -> None:
+    """Check the database query panel reports durations in seconds."""
+    if is_demo:
+        field_config = panels_by_id[GRAFANA_DATABASE_QUERY_PANEL_ID].get("fieldConfig")
+        assert isinstance(field_config, dict)
+        defaults = field_config.get("defaults")
+        assert isinstance(defaults, dict)
+        assert defaults.get("unit") == "s"
+
+
+def _assert_grafana_dashboard_variables(dashboard: dict[str, object], expected_job: str) -> None:
+    """Check the dashboard datasource and job variables."""
+    templating = dashboard.get("templating")
+    assert isinstance(templating, dict)
+    variable_values = templating.get("list")
+    assert isinstance(variable_values, list)
+    variables = [cast(dict[str, object], value) for value in variable_values if isinstance(value, dict)]
+    names = [variable.get("name") for variable in variables]
+    assert names == ["datasource", "job"], f"unexpected dashboard variables: {names}"
+    datasource_variable, job_variable = variables
+    assert datasource_variable.get("type") == "datasource"
+    assert datasource_variable.get("query") == "prometheus"
+    current = job_variable.get("current")
+    assert isinstance(current, dict)
+    assert current.get("text") == expected_job
+    assert current.get("value") == expected_job
+    assert job_variable.get("definition") == "label_values(up, job)"
+    query = job_variable.get("query")
+    assert isinstance(query, dict)
+    assert query.get("query") == "label_values(up, job)"
+    datasource = job_variable.get("datasource")
+    assert isinstance(datasource, dict)
+    assert datasource.get("type") == "prometheus"
+    assert datasource.get("uid") == "${datasource}"
+
+
+def _assert_grafana_dashboard_annotations(dashboard: dict[str, object]) -> None:
+    """Allow only Grafana's built-in annotation, which queries no metrics."""
+    annotations = dashboard.get("annotations")
+    assert isinstance(annotations, dict)
+    built_in = {
+        "builtIn": 1,
+        "datasource": {"type": "grafana", "uid": "-- Grafana --"},
+        "enable": True,
+        "hide": True,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard",
+    }
+    assert annotations.get("list") == [built_in], f"unexpected dashboard annotations: {annotations.get('list')}"
+
+
+def _assert_grafana_dashboard_document(
+    dashboard: dict[str, object],
+    profile: str,
+    is_demo: bool,
+    expected_job: str,
+    metric_names: set[str],
+) -> None:
+    """Check dashboard panels, variables and annotations against one profile's exporter."""
+    panels_by_id = _grafana_panels_by_id(dashboard, profile, is_demo)
+    _assert_grafana_dashboard_targets(panels_by_id, profile, is_demo, metric_names)
+    _assert_grafana_database_panel_units(panels_by_id, is_demo)
+    _assert_grafana_dashboard_variables(dashboard, expected_job)
+    _assert_grafana_dashboard_annotations(dashboard)
+
+
+def _assert_grafana_dashboard(
+    destination: Path,
+    package: Path,
+    profile: str,
+    is_demo: bool,
+    expected_job: str,
+) -> set[str]:
+    """Check one source or rendered dashboard against its own metrics export."""
+    metric_names = _exported_metric_names(package, is_demo)
+    dashboard_value = json.loads((destination / "k8s/grafana-dashboard.json").read_text(encoding="utf-8"))
+    assert isinstance(dashboard_value, dict)
+    _assert_grafana_dashboard_document(
+        cast(dict[str, object], dashboard_value),
+        profile,
+        is_demo,
+        expected_job,
+        metric_names,
+    )
+    return metric_names
+
+
+def _assert_slow_database_alert(root: Path, metric_names: set[str]) -> None:
+    """Keep the documented slow-query alert aligned with the exporter."""
+    alert_rules = (root / "docs/alerting_rules.md").read_text(encoding="utf-8")
+    assert "- alert: SlowDatabaseQueries" in alert_rules
+    alert_example = alert_rules.split("- alert: SlowDatabaseQueries", 1)[1].split("\n      - alert:", 1)[0]
+    expected_bucket = "database_query_duration_seconds_bucket"
+    assert f"sum(rate({expected_bucket}[5m])) by (le)" in alert_example
+    assert "db_query_duration_seconds_bucket" not in alert_example
+    assert expected_bucket in metric_names
 
 
 def _assert_profile_guide_imports(destination: Path, profile: str) -> None:
@@ -499,6 +1967,12 @@ def _assert_profile_runtime_source(package: Path, profile: str) -> None:
     assert ("storage_provider:" in config_source) is (profile in DEMO_PROFILES)
     assert ("auth_provider_type:" in config_source) is (profile in DEMO_PROFILES)
     assert ("jwt_algorithm:" in config_source) is (profile in INTEGRATION_PROFILES)
+    for setting in (
+        "auth_provider_audience:",
+        "keycloak_client_id:",
+        "keycloak_client_secret:",
+    ):
+        assert (setting in config_source) is (profile in INTEGRATION_PROFILES)
     assert ("trust_gateway_identity_headers:" in config_source) is (profile in INTEGRATION_PROFILES)
     assert ("oathkeeper_jwks_url:" in config_source) is (profile in DEMO_PROFILES)
     assert ("public_single_tenant:" in config_source) is (profile == "standalone")
@@ -537,6 +2011,32 @@ def _assert_profile_postgres_references(destination: Path, profile: str) -> None
 def _assert_profile_summary(result: subprocess.CompletedProcess[str], profile: str) -> None:
     """Check the rendered profile summary and next steps."""
     summary = result.stdout + result.stderr
+    quick_start = summary.split("Quick Start:", 1)[1].split("Configuration Summary:", 1)[0]
+    quick_start_lines = [line.strip() for line in quick_start.splitlines() if line.strip()]
+    expected_quick_start = [
+        "1. Open a terminal in the generated project directory.",
+        "2. Edit .env and set DATABASE_URL to your PostgreSQL connection URL.",
+    ]
+    if profile in DEMO_PROFILES:
+        expected_quick_start.append("3. Run uv run alembic upgrade head before starting the server.")
+        expected_quick_start.extend(
+            (
+                "4. Start development server:",
+                "uv run fastapi dev test_project/main.py",
+                "5. View API docs: http://localhost:8000/docs",
+            )
+        )
+    else:
+        expected_quick_start.extend(
+            (
+                "3. Start development server:",
+                "uv run fastapi dev test_project/main.py",
+                "4. View API docs: http://localhost:8000/docs",
+            )
+        )
+    assert quick_start_lines == expected_quick_start, f"{profile}: Quick Start: {quick_start_lines!r}"
+    assert "_copier_conf.dst_path" not in summary
+    assert "From the generated project directory" not in summary
     summary_section = summary.split("Configuration Summary:", 1)[1].split("Next Steps:", 1)[0]
     assert "Profile: " + profile in summary_section
     assert "Development port: 8000" in summary_section
@@ -546,9 +2046,6 @@ def _assert_profile_summary(result: subprocess.CompletedProcess[str], profile: s
     for other_profile, details in SUMMARY_DETAILS.items():
         if other_profile != profile:
             assert all(detail not in summary_section for detail in details)
-    assert "http://localhost:8000/docs" in summary
-    if profile != "minimal":
-        assert summary.index("From the generated project directory") < summary.index("alembic upgrade head")
     assert ("uv run alembic upgrade head before starting the server" in summary) is (profile != "minimal")
 
 
@@ -562,7 +2059,14 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
     assert profile_question["choices"] == list(PROFILES)
     assert textwrap.dedent(str(profile_question["help"])).strip() == PROFILE_HELP
 
-    workflow = read_yaml(Path(__file__).resolve().parents[1] / ".github/workflows/validate-template.yml")
+    workflow_path = Path(__file__).resolve().parents[1] / ".github/workflows/validate-template.yml"
+    workflow = read_yaml(workflow_path)
+    workflow_keys = cast(dict[object, object], workflow)
+    triggers = cast(dict[str, object], workflow_keys.get("on", workflow_keys.get(True)))
+    push = cast(dict[str, object], triggers["push"])
+    push_paths = cast(list[object], push["paths"])
+    assert "docs/PRODUCTION_CHECKLIST.md" in push_paths
+
     jobs = cast(dict[str, object], workflow["jobs"])
     validate_job = cast(dict[str, object], jobs["validate"])
     strategy = cast(dict[str, object], validate_job["strategy"])
@@ -578,6 +2082,20 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
     assert all(row["full_gates"] is True for row in rows)
 
     steps = cast(list[dict[str, object]], validate_job["steps"])
+    (minimal_pytest_step,) = [
+        step for step in steps if step.get("name") == "Minimal project passes documented pytest commands"
+    ]
+    assert minimal_pytest_step["if"] == "matrix.name == 'minimal'"
+    minimal_pytest_run = str(minimal_pytest_step["run"])
+    assert "set -euo pipefail" in minimal_pytest_run
+    assert "unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT" in minimal_pytest_run
+    assert 'cd "$GENERATED_PROJECT_DIR"' in minimal_pytest_run
+    assert "uv run pytest" in [line.strip() for line in minimal_pytest_run.splitlines()]
+    assert 'uv run pytest -v -k "security or sql_injection or xss or auth" --no-cov' in minimal_pytest_run
+    assert 'mv .coverage "$RUNNER_TEMP/minimal-default.covdata"' in minimal_pytest_run
+    assert 'tee "$RUNNER_TEMP/minimal-security-pytest.log"' in minimal_pytest_run
+    assert "test_security_cors_rejects_unlisted_origin" in minimal_pytest_run
+
     (provider_step,) = [step for step in steps if str(step.get("name", "")).startswith("Provider suite passes alone")]
     assert provider_step["if"] == "matrix.name == 'auth-auth0' || matrix.name == 'auth-ory'"
     alone, _, auth0_only = str(provider_step["run"]).partition('if [[ "${{ matrix.name }}" == "auth-auth0" ]]; then')
@@ -595,6 +2113,222 @@ def test_profile_question_and_workflow_rows_match(template_path: Path) -> None:
     ]
     assert ory_stack_step["if"] == "matrix.name == 'auth-ory'"
     assert "./scripts/test-kratos.sh" in str(ory_stack_step["run"])
+
+
+def test_legacy_update_warning_matches_source_guidance(template_path: Path) -> None:
+    """Keep the Copier update message, source selection guides and staged update guidance aligned."""
+    config = read_yaml(template_path / "copier.yaml")
+    assert " ".join(str(config["_message_before_update"]).split()) == EXPECTED_BEFORE_UPDATE
+
+    # Staging strips the maintainer blocks that hold the selection paragraphs.
+    source_root = Path(__file__).resolve().parents[1]
+    for name, expected in (("README.md", 1), ("GETTING-STARTED.md", EXPECTED_SOURCE_GETTING_STARTED_WARNINGS)):
+        guide = " ".join((source_root / name).read_text(encoding="utf-8").split())
+        assert guide.count(LEGACY_WARNING_MARKDOWN) == expected, f"{name}: legacy selection warning"
+
+    staged = " ".join((template_path / "GETTING-STARTED.md").read_text(encoding="utf-8").split())
+    assert staged.count(LEGACY_WARNING_MARKDOWN) == 1, "staged GETTING-STARTED.md: legacy update warning"
+    staged_getting = (template_path / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    staged_section = staged_getting.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    _assert_snapshot_guidance(staged_section, "staged GETTING-STARTED.md")
+
+    _assert_update_guides_pinned(source_root, "source")
+    _assert_update_guides_pinned(template_path, "staged")
+
+    source_getting = (source_root / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    source_section = source_getting.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    _assert_snapshot_guidance(source_section, "source GETTING-STARTED.md")
+    configuration = " ".join((source_root / "docs/configuration.rst").read_text(encoding="utf-8").split())
+    assert "<../GETTING-STARTED.md#updating-from-template>" in configuration
+    assert "published ``copier`` ref is a replaceable snapshot" in configuration
+    instances = " ".join((source_root / "INSTANCES.md").read_text(encoding="utf-8").split())
+    assert "Updating from Template" in instances
+    assert "never force regeneration" in instances
+
+
+@pytest.mark.parametrize(
+    "guidance",
+    [
+        "```bash\ncopier update --trust --defaults --vcs-ref copier\n```",
+        "```bash\ncopier update --vcs-ref=copier --trust\n```",
+        "```bash\ncopier update --trust \\\n  --vcs-ref 'copier'\n```",
+        "```bash\ncd project && copier update --trust\n```",
+        "```\ncopier update\n```",
+        "Run `copier update --trust` to update.",
+        ".. code-block:: bash\n\n   copier update --defaults --vcs-ref copier --trust\n",
+    ],
+)
+def test_update_guard_rejects_moving_or_missing_ref(guidance: str) -> None:
+    """The guard holds for any flag order and for an omitted ref."""
+    with pytest.raises(AssertionError, match="unpinned update"):
+        _assert_update_commands_pinned(guidance, "sample")
+
+
+RECORDING_STORAGE_FIXTURE = """
+@pytest.fixture
+def recording_storage(app):
+    storage = AsyncMock()
+    app.dependency_overrides[get_storage_service] = lambda: storage
+    yield storage
+"""
+
+
+@pytest.mark.parametrize(
+    ("example", "message"),
+    [
+        (
+            "async def test_upload(mock_s3_storage, client):\n"
+            "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    assert len(mock_s3_storage['uploaded_files']) == 1\n",
+            "which the route never calls",
+        ),
+        (
+            "async def test_upload(client):\n"
+            "    storage = AsyncMock()\n"
+            "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    storage.upload.assert_awaited_once()\n",
+            "uploads without installing",
+        ),
+        (
+            "@pytest.fixture\n"
+            "def authenticated_s3_client(mock_s3_storage, client):\n"
+            "    return lambda method, path, **kwargs: getattr(client, method)(path, **kwargs)\n"
+            "\n"
+            "async def test_upload(authenticated_s3_client):\n"
+            "    await authenticated_s3_client('post', '/documents', files={'file': ('a.pdf', b'a')})\n",
+            "uploads without installing",
+        ),
+        (
+            "async def test_upload(client, app):\n"
+            "    mock_storage = AsyncMock()\n"
+            "    original_override = app.dependency_overrides.get(get_storage_service)\n"
+            "    try:\n"
+            "        await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    finally:\n"
+            "        if original_override:\n"
+            "            app.dependency_overrides[get_storage_service] = original_override\n"
+            "        else:\n"
+            "            app.dependency_overrides.pop(get_storage_service, None)\n",
+            "uploads without installing",
+        ),
+        (
+            "async def test_upload(client, app):\n"
+            "    mock_storage = AsyncMock()\n"
+            "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+            "    app.dependency_overrides[get_storage_service] = lambda: mock_storage\n",
+            "uploads without installing",
+        ),
+    ],
+)
+def test_storage_override_check_rejects_uninstalled_doubles(example: str, message: str) -> None:
+    """An upload example fails the guide check unless its double reaches the route."""
+    with pytest.raises(AssertionError, match=message):
+        _assert_upload_examples_install_storage_override([RECORDING_STORAGE_FIXTURE, example], "sample")
+
+
+REDIRECT_DOWNLOAD_EXAMPLE = """
+async def test_download(client, app):
+    mock_storage = AsyncMock()
+    original_override = app.dependency_overrides.get(get_storage_service)
+    app.dependency_overrides[get_storage_service] = lambda: mock_storage
+    try:
+        with patch("fastapi_template.api.documents.settings.storage_provider", StorageProvider.AZURE):
+            response = await client.get("/documents/1", follow_redirects=False)
+    finally:
+        if original_override:
+            app.dependency_overrides[get_storage_service] = original_override
+        else:
+            app.dependency_overrides.pop(get_storage_service, None)
+    assert response.status_code == 302
+"""
+STORAGE_INSTALL_LINE = "    app.dependency_overrides[get_storage_service] = lambda: mock_storage\n"
+
+
+def test_download_check_accepts_installed_double() -> None:
+    """The redirect example passes while it installs its double before the download."""
+    _assert_download_examples_select_provider([REDIRECT_DOWNLOAD_EXAMPLE], "sample")
+
+
+@pytest.mark.parametrize(
+    "example",
+    [
+        REDIRECT_DOWNLOAD_EXAMPLE.replace(STORAGE_INSTALL_LINE, ""),
+        REDIRECT_DOWNLOAD_EXAMPLE.replace(STORAGE_INSTALL_LINE, "").replace(
+            "    assert response.status_code == 302\n",
+            "    assert response.status_code == 302\n" + STORAGE_INSTALL_LINE,
+        ),
+    ],
+    ids=["restore-only", "installed-after-download"],
+)
+def test_download_check_rejects_uninstalled_doubles(example: str) -> None:
+    """Reading and restoring the override does not route the download to a double."""
+    assert "dependency_overrides.get(get_storage_service)" in example
+    assert "dependency_overrides[get_storage_service] = original_override" in example
+    with pytest.raises(AssertionError, match="expects a redirect without installing"):
+        _assert_download_examples_select_provider([example], "sample")
+
+
+def _guide_without_install(guide: str, example: str) -> str:
+    """Drop the override install line from one named example of the guide."""
+    head, marker, tail = guide.partition(f"async def {example}(")
+    assert marker, f"{example}: not in the guide"
+    assert STORAGE_INSTALL_LINE in tail.split("\n```", 1)[0], f"{example}: no inline install to remove"
+    return head + marker + tail.replace(STORAGE_INSTALL_LINE, "", 1)
+
+
+def _guide_fences(guide: str) -> list[str]:
+    return re.findall(r"(?ms)^```python\n(.*?)^```", guide)
+
+
+@pytest.mark.parametrize(
+    ("example", "check", "message"),
+    [
+        (name, check, message)
+        for name, downloads in (
+            ("test_document_upload_s3_failure", False),
+            ("test_blob_download_azure", True),
+            ("test_storage_unavailable", False),
+            ("test_download_document", True),
+            ("test_storage_failure_handling", False),
+        )
+        for check, message in (
+            (_assert_upload_examples_install_storage_override, "uploads without installing"),
+            (_assert_download_examples_select_provider, "expects a redirect without installing"),
+        )
+        if downloads or check is _assert_upload_examples_install_storage_override
+    ],
+)
+def test_storage_checks_fail_when_a_guide_example_loses_its_install(
+    example: str,
+    check: Callable[[list[str], str], None],
+    message: str,
+) -> None:
+    """Each inline example of the source guide is held to its own install line."""
+    guide = (Path(__file__).resolve().parents[1] / "docs/testing_external_services.md").read_text(encoding="utf-8")
+    check(_guide_fences(guide), "source")
+    mutated = _guide_without_install(guide, example)
+    assert mutated.count(STORAGE_OVERRIDE) == guide.count(STORAGE_OVERRIDE) - 1
+    with pytest.raises(AssertionError, match=f"{example} {message}"):
+        check(_guide_fences(mutated), "source")
+
+
+def test_storage_override_check_accepts_fixture_and_direct_override() -> None:
+    """The check accepts the fixture, a fixture built on it, and an inline override."""
+    examples = [
+        RECORDING_STORAGE_FIXTURE,
+        "@pytest.fixture\n"
+        "def mock_services(recording_storage):\n"
+        "    return {'storage': recording_storage}\n"
+        "\n"
+        "async def test_composite(mock_services, client):\n"
+        "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n"
+        "    mock_services['storage'].upload.assert_awaited_once()\n",
+        "async def test_inline(client, app):\n"
+        "    mock_storage = AsyncMock()\n"
+        "    app.dependency_overrides[get_storage_service] = lambda: mock_storage\n"
+        "    await client.post('/documents', files={'file': ('a.pdf', b'a')})\n",
+    ]
+    _assert_upload_examples_install_storage_override(examples, "sample")
 
 
 TOCTREE_ENTRIES = (
@@ -650,6 +2384,109 @@ def test_source_toctrees_list_every_entry(tmp_path: Path) -> None:
     assert "isn't included in any toctree" not in build.stderr, build.stderr
 
 
+def test_grafana_dashboard_matches_exported_metrics() -> None:
+    """Keep the source dashboard, alert example and exporter in sync."""
+    root = Path(__file__).resolve().parents[1]
+    package = root / "fastapi_template"
+    metric_names = _assert_grafana_dashboard(
+        root,
+        package,
+        "source",
+        True,
+        "{{ project_slug }}",
+    )
+    _assert_slow_database_alert(root, metric_names)
+
+    dashboard_value = json.loads((root / "k8s/grafana-dashboard.json").read_text(encoding="utf-8"))
+    assert isinstance(dashboard_value, dict)
+    dashboard = cast(dict[str, object], dashboard_value)
+    stale_bucket_dashboard = copy.deepcopy(dashboard)
+    stale_panels = cast(list[dict[str, object]], stale_bucket_dashboard["panels"])
+    database_panel = next(panel for panel in stale_panels if panel.get("id") == GRAFANA_DATABASE_QUERY_PANEL_ID)
+    database_targets = cast(list[dict[str, object]], database_panel["targets"])
+    database_targets[0]["expr"] = (
+        'histogram_quantile(0.95, sum(rate(db_query_duration_seconds_bucket{job="$job"}[5m])) by (le))'
+    )
+    with pytest.raises(AssertionError, match=r"source panel 13 refId A"):
+        _assert_grafana_dashboard_document(
+            stale_bucket_dashboard,
+            "source",
+            True,
+            "{{ project_slug }}",
+            metric_names,
+        )
+
+    extra_target_dashboard = copy.deepcopy(dashboard)
+    extra_panels = cast(list[dict[str, object]], extra_target_dashboard["panels"])
+    service_panel = next(panel for panel in extra_panels if panel.get("id") == GRAFANA_SERVICE_STATUS_PANEL_ID)
+    service_targets = cast(list[object], service_panel["targets"])
+    service_targets.append({"expr": "unregistered_metric", "refId": "B"})
+    with pytest.raises(AssertionError, match=r"source panel 2 refId B expression 'unregistered_metric'"):
+        _assert_grafana_dashboard_document(
+            extra_target_dashboard,
+            "source",
+            True,
+            "{{ project_slug }}",
+            metric_names,
+        )
+
+    extra_variable_dashboard = copy.deepcopy(dashboard)
+    templating = cast(dict[str, list[object]], extra_variable_dashboard["templating"])
+    templating["list"].append(
+        {"name": "handler", "type": "query", "query": "label_values(http_requests_total, handler)"}
+    )
+    with pytest.raises(AssertionError, match="dashboard variables"):
+        _assert_grafana_dashboard_document(
+            extra_variable_dashboard,
+            "source",
+            True,
+            "{{ project_slug }}",
+            metric_names,
+        )
+
+    annotation_dashboard = copy.deepcopy(dashboard)
+    annotations = cast(dict[str, list[object]], annotation_dashboard["annotations"])
+    annotations["list"].append({"name": "restarts", "expr": "changes(http_requests_total[5m])"})
+    with pytest.raises(AssertionError, match="dashboard annotations"):
+        _assert_grafana_dashboard_document(
+            annotation_dashboard,
+            "source",
+            True,
+            "{{ project_slug }}",
+            metric_names,
+        )
+
+
+def _assert_profile_compose_provider_environment(destination: Path, profile: str) -> None:
+    deployment_doc = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    compose_example = re.search(
+        r"### 2\. Create docker-compose\.prod\.yml\s+```yaml\s+(.*?)\s+```",
+        deployment_doc,
+        re.DOTALL,
+    )
+    assert compose_example is not None
+    compose = yaml.safe_load(compose_example.group(1))
+    assert isinstance(compose, dict)
+    services = cast(dict[str, object], compose["services"])
+    api = cast(dict[str, object], services["api"])
+    environment = cast(list[object], api["environment"])
+    provider_variables = (
+        "AUTH_PROVIDER_AUDIENCE",
+        "KEYCLOAK_CLIENT_ID",
+        "KEYCLOAK_CLIENT_SECRET",
+    )
+    keys = [str(entry).split("=", 1)[0] for entry in environment]
+    if profile in INTEGRATION_PROFILES:
+        for variable in provider_variables:
+            assert keys.count(variable) == 1
+            assert variable in environment
+    else:
+        for variable in provider_variables:
+            assert variable not in keys
+        for variable in ("KEYCLOAK_CLIENT_ID", "KEYCLOAK_CLIENT_SECRET"):
+            assert variable not in deployment_doc
+
+
 @pytest.mark.parametrize("profile", PROFILES)
 def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     profile: str,
@@ -666,10 +2503,37 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     assert_copy_succeeded(result, profile)
 
     package = destination / "test_project"
+    _assert_grafana_dashboard(
+        destination,
+        package,
+        profile,
+        profile in DEMO_PROFILES,
+        "test_project",
+    )
+    if profile == "minimal":
+        checklist = (destination / "docs/PRODUCTION_CHECKLIST.md").read_text(encoding="utf-8")
+        assert "`uv run pytest`" in checklist
+        assert 'uv run pytest -v -k "security or sql_injection or xss or auth" --no-cov' in checklist.splitlines()
+
+        project_config = tomllib.loads((destination / "pyproject.toml").read_text(encoding="utf-8"))
+        tool_config = cast(dict[str, object], project_config["tool"])
+        pytest_config = cast(dict[str, object], tool_config["pytest"])
+        pytest_options = cast(dict[str, object], pytest_config["ini_options"])
+        addopts = shlex.split(str(pytest_options["addopts"]))
+        assert "--cov=test_project" in addopts
+        assert "--cov-fail-under=90" in addopts
+        assert "--no-cov" not in addopts
+
+    # The generated project's end-of-file hook rejects extra blank lines.
+    dashboard_text = (destination / "k8s/grafana-dashboard.json").read_text(encoding="utf-8")
+    assert dashboard_text.startswith("{")
+    assert dashboard_text.endswith("}\n")
+    assert not dashboard_text.endswith("\n\n")
     _assert_profile_package_files(package, profile)
     _assert_profile_support_files(destination, profile)
     _assert_profile_dependencies(destination, profile)
     _assert_profile_dotenv_sections(destination, profile)
+    _assert_profile_compose_provider_environment(destination, profile)
     _assert_profile_gateway_trust(destination, profile)
     _assert_profile_runtime_source(package, profile)
     _assert_profile_postgres_references(destination, profile)
@@ -677,6 +2541,10 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_architecture(destination, profile)
     _assert_profile_readme_endpoints(destination, profile)
     _assert_profile_readme_claims(destination, profile)
+    _assert_schema_and_test_claims(destination, profile)
+    _assert_profile_documentation(destination, profile)
+    _assert_configuration_reference(destination, profile)
+    _assert_profile_production_guidance(destination, profile)
     _assert_gateway_identity_header_guidance(destination, profile)
     _assert_ory_cors_guidance(destination, profile)
     _assert_profile_guide_metrics(destination, profile)
@@ -2043,7 +3911,12 @@ def commit_project(destination: Path) -> None:
         git(destination, *arguments)
 
 
-def legacy_project(template_path: Path, destination: Path, answers: Mapping[str, bool | str]) -> Path:
+def legacy_project(
+    template_path: Path,
+    destination: Path,
+    answers: Mapping[str, bool | str],
+    legacy_files: tuple[str, ...] = (),
+) -> Path:
     """Generate from a pre-profile revision whose successor is the current template.
 
     The legacy revision asks the retired questions, so ``copier update`` runs
@@ -2061,16 +3934,25 @@ def legacy_project(template_path: Path, destination: Path, answers: Mapping[str,
     (source / "{{_copier_conf.answers_file}}.jinja").write_text(
         "{{ _copier_answers|to_nice_yaml -}}\n", encoding="utf-8"
     )
+    for name in legacy_files:
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_text("legacy\n", encoding="utf-8")
     commit_project(source)
     git(source, "tag", "v1.0.0")
 
     for child in source.iterdir():
-        if child.name != ".git":
+        if child.name == ".git":
+            continue
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
             child.unlink()
     shutil.copytree(template_path, source, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
     git(source, "add", "--all")
     git(source, "commit", "--quiet", "--message", "profiles")
     git(source, "tag", "v2.0.0")
+    # The published template lives on this branch, which the documented commands name.
+    git(source, "branch", "copier")
 
     copier = shutil.which("copier")
     assert copier is not None
@@ -2081,6 +3963,378 @@ def legacy_project(template_path: Path, destination: Path, answers: Mapping[str,
     )
     commit_project(destination)
     return destination
+
+
+def _reset_snapshot_source(source: Path, template_path: Path | None) -> str:
+    """Replace prior template history with one untagged publication-shaped commit."""
+    for child in source.iterdir():
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    if template_path is not None:
+        shutil.copytree(template_path, source, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
+    else:
+        config = {"project_name": "Test Project", "project_slug": "test_project", "auth_enabled": False}
+        (source / "copier.yaml").write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+        (source / "{{_copier_conf.answers_file}}.jinja").write_text(
+            "{{ _copier_answers|to_nice_yaml -}}\n", encoding="utf-8"
+        )
+    commit_project(source)
+    git(source, "branch", "--move", "copier")
+    git(source, "remote", "add", "origin", str(source))
+    revision = git(source, "rev-parse", "refs/heads/copier").strip()
+    assert git(source, "rev-list", "--count", "refs/heads/copier").strip() == "1"
+    assert git(source, "rev-list", "--parents", "-n", "1", "refs/heads/copier").split() == [revision]
+    return revision
+
+
+def _snapshot_guidance_blocks(template_path: Path) -> tuple[str, ...]:
+    """Read the runnable blocks from the staged update procedure."""
+    getting_started = (template_path / "GETTING-STARTED.md").read_text(encoding="utf-8")
+    update_section = getting_started.split("## Updating from Template", 1)[1].split("## Project Structure", 1)[0]
+    blocks = tuple(re.findall(r"(?ms)^```bash\n(.*?)^```", update_section))
+    assert len(blocks) == UPDATE_GUIDANCE_BASH_BLOCK_COUNT, (
+        f"expected {UPDATE_GUIDANCE_BASH_BLOCK_COUNT} update-procedure Bash blocks, found {len(blocks)}"
+    )
+    return blocks
+
+
+def _run_guidance_bash(
+    script: str,
+    cwd: Path,
+    environment: Mapping[str, str],
+) -> subprocess.CompletedProcess[str]:
+    """Run one copied guidance block with only its documented shell state."""
+    bash = shutil.which("bash")
+    assert bash is not None
+    env = dict(os.environ)
+    env.update(environment)
+    return subprocess.run([bash, "-ec", script], cwd=cwd, env=env, capture_output=True, text=True, check=False)
+
+
+def _run_snapshot_preview(
+    blocks: tuple[str, ...],
+    source: Path,
+    destination: Path,
+    preview_root: Path,
+) -> Path:
+    """Run the documented exact-revision capture and isolated recopy blocks."""
+    source_url = 'template_url="https://github.com/mattwwarren/fastapi-template.git"'
+    local_source = f"template_url={shlex.quote(str(source))}"
+    capture = blocks[0].replace(source_url, local_source)
+    assert capture != blocks[0], "snapshot guidance source URL changed"
+    result = _run_guidance_bash(capture, destination, {"TMPDIR": str(preview_root)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    preview_match = re.search(r"(?m)^Preview: (.+)$", result.stdout)
+    revision_match = re.search(r"(?m)^Template revision: ([0-9a-f]{40,64})$", result.stdout)
+    assert preview_match is not None, result.stdout + result.stderr
+    assert revision_match is not None, result.stdout + result.stderr
+    preview = Path(preview_match.group(1))
+    assert revision_match.group(1) == git(source, "rev-parse", "refs/heads/copier").strip()
+    recopy = _run_guidance_bash(blocks[1], destination, {"preview": str(preview)})
+    assert recopy.returncode == 0, recopy.stdout + recopy.stderr
+    comparison = _run_guidance_bash(blocks[2], destination, {"preview": str(preview)})
+    assert comparison.returncode == 0, comparison.stdout + comparison.stderr
+    removal = f"D\t{preview}/current/test_project/core/auth.py"
+    assert removal in comparison.stdout.splitlines(), comparison.stdout
+    return preview
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expanded"),
+    [
+        ("gh:owner/repo", "https://github.com/owner/repo.git"),
+        ("gh:owner/repo.git", "https://github.com/owner/repo.git"),
+        ("gl:owner/repo", "https://gitlab.com/owner/repo.git"),
+        ("https://example.invalid/repo.git", "https://example.invalid/repo.git"),
+    ],
+)
+def test_snapshot_guidance_expands_copier_source_shorthand(
+    recorded: str,
+    expanded: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Turn the recorded Copier shorthand into a URL plain Git can resolve."""
+    capture = _snapshot_guidance_blocks(template_path)[0]
+    expansion = re.search(r'(?ms)^case "\$template_url" in\n.*?^esac$', capture)
+    assert expansion is not None, "snapshot guidance no longer expands source shorthand"
+    assert capture.index(expansion.group(0)) < capture.index("git ls-remote")
+    script = expansion.group(0) + "\nprintf '%s' \"$template_url\""
+    result = _run_guidance_bash(script, tmp_path, {"template_url": recorded})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expanded
+
+
+class _SnapshotWorkspace(NamedTuple):
+    """Paths for a generated project copied into a clean Git repository."""
+
+    source: Path
+    repository: Path
+    destination: Path
+    edited_file: Path
+    project_only: Path
+    answers_path: Path
+    env_file: Path
+
+
+class _SnapshotBaseline(NamedTuple):
+    """Byte snapshots of files outside the published template candidate."""
+
+    project: dict[str, bytes]
+    answers: bytes
+    env: bytes
+
+
+def _create_snapshot_workspace(
+    template_path: Path,
+    tmp_path: Path,
+    subdirectory: str,
+) -> _SnapshotWorkspace:
+    """Create a legacy project with committed local changes and a private env file."""
+    project = legacy_project(
+        template_path,
+        tmp_path / "legacy-project",
+        {"auth_enabled": False, "multi_tenant": False},
+        legacy_files=("test_project/core/auth.py", "test_project/main.py"),
+    )
+    source = project.with_name(f"{project.name}-source")
+    repository = tmp_path / "repository"
+    destination = repository / subdirectory if subdirectory else repository
+    if subdirectory:
+        repository.mkdir()
+        destination.parent.mkdir(parents=True)
+    shutil.copytree(project, destination, ignore=shutil.ignore_patterns(".git"))
+    commit_project(repository)
+
+    edited_file = destination / "test_project/main.py"
+    edited_file.write_text("locally edited and committed\n", encoding="utf-8")
+    project_only = destination / "test_project/local_work.py"
+    project_only.write_text("project-owned file\n", encoding="utf-8")
+    git(repository, "add", "--all")
+    git(repository, "commit", "--quiet", "--message", "local project edits")
+    answers_path = destination / ".copier-answers.yml"
+    env_file = keep_env(destination, b"DATABASE_URL=postgresql+psycopg://local:local@db:5432/local\n")
+    assert git(repository, "status", "--porcelain", "--untracked-files=all") == ""
+    return _SnapshotWorkspace(source, repository, destination, edited_file, project_only, answers_path, env_file)
+
+
+def _capture_snapshot_baseline(workspace: _SnapshotWorkspace) -> _SnapshotBaseline:
+    """Capture project files plus files omitted by rendered_files()."""
+    return _SnapshotBaseline(
+        rendered_files(workspace.destination),
+        workspace.answers_path.read_bytes(),
+        workspace.env_file.read_bytes(),
+    )
+
+
+def _assert_snapshot_candidate(
+    preview: Path,
+    workspace: _SnapshotWorkspace,
+    target_revision: str,
+    baseline: _SnapshotBaseline,
+) -> None:
+    """Verify the candidate records the pinned source and leaves the real project untouched."""
+    project_head = (preview / "project-head").read_text(encoding="utf-8").strip()
+    assert project_head == git(workspace.repository, "rev-parse", "HEAD").strip()
+    assert (preview / "template-sha").read_text(encoding="utf-8").strip() == target_revision
+    assert (preview / "current/.copier-answers.yml").read_bytes() == baseline.answers
+    candidate_answers = read_yaml(preview / "candidate/.copier-answers.yml")
+    assert Path(str(candidate_answers["_src_path"])).resolve() == workspace.source.resolve()
+    candidate_revision = str(candidate_answers["_commit"])
+    assert target_revision.startswith(candidate_revision), "candidate does not record the pinned template revision"
+    assert git(workspace.source, "rev-parse", f"{candidate_revision}^{{commit}}").strip() == target_revision
+    assert candidate_answers["project_slug"] == LEGACY_METADATA["project_slug"]
+    assert candidate_answers["profile"] == "standalone"
+    assert rendered_files(workspace.destination) == baseline.project
+    assert workspace.answers_path.read_bytes() == baseline.answers
+    assert workspace.env_file.read_bytes() == baseline.env
+
+
+def _assert_preview_rejected_without_changes(
+    result: subprocess.CompletedProcess[str],
+    workspace: _SnapshotWorkspace,
+    project_before: dict[str, bytes],
+    answers_before: bytes,
+    env_before: bytes,
+) -> None:
+    """Check the stale guard rejects and preserves all project-owned bytes."""
+    assert result.returncode != 0
+    assert "project changed since preview" in result.stderr
+    assert rendered_files(workspace.destination) == project_before
+    assert workspace.answers_path.read_bytes() == answers_before
+    assert workspace.env_file.read_bytes() == env_before
+
+
+def _assert_clean_head_advance_is_rejected(
+    blocks: tuple[str, ...],
+    preview: Path,
+    workspace: _SnapshotWorkspace,
+) -> None:
+    """Reject a stale review even when the changed project tree is clean."""
+    (workspace.repository / "post-preview.txt").write_text("committed after preview\n", encoding="utf-8")
+    git(workspace.repository, "add", "--", "post-preview.txt")
+    git(workspace.repository, "commit", "--quiet", "--message", "advance project after preview")
+    assert git(workspace.repository, "status", "--porcelain", "--untracked-files=all") == ""
+    expected_project = rendered_files(workspace.destination)
+    expected_answers = workspace.answers_path.read_bytes()
+    expected_env = workspace.env_file.read_bytes()
+    result = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(preview)})
+    _assert_preview_rejected_without_changes(result, workspace, expected_project, expected_answers, expected_env)
+
+
+def _assert_dirty_tree_is_rejected(
+    blocks: tuple[str, ...],
+    preview: Path,
+    workspace: _SnapshotWorkspace,
+) -> None:
+    """Reject tracked and untracked edits made after a successful preview."""
+    clean_edit = workspace.edited_file.read_bytes()
+    workspace.edited_file.write_text("uncommitted edit after preview\n", encoding="utf-8")
+    untracked_file = workspace.destination / "local-untracked.txt"
+    untracked_file.write_text("untracked after preview\n", encoding="utf-8")
+    expected_project = rendered_files(workspace.destination)
+    expected_answers = workspace.answers_path.read_bytes()
+    expected_env = workspace.env_file.read_bytes()
+    project_head = git(workspace.repository, "rev-parse", "HEAD").strip()
+    assert git(workspace.repository, "status", "--porcelain", "--untracked-files=all")
+    result = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(preview)})
+    _assert_preview_rejected_without_changes(result, workspace, expected_project, expected_answers, expected_env)
+    assert git(workspace.repository, "rev-parse", "HEAD").strip() == project_head
+    workspace.edited_file.write_bytes(clean_edit)
+    untracked_file.unlink()
+    assert git(workspace.repository, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+def _selectively_adopt_snapshot(preview: Path, workspace: _SnapshotWorkspace) -> None:
+    """Port only reviewed generated answers and one selected deletion."""
+    obsolete_file = workspace.destination / "test_project/core/auth.py"
+    assert obsolete_file.is_file()
+    candidate_answers = (preview / "candidate/.copier-answers.yml").read_bytes()
+    edited_bytes = workspace.edited_file.read_bytes()
+    project_only_bytes = workspace.project_only.read_bytes()
+    obsolete_file.unlink()
+    workspace.answers_path.write_bytes(candidate_answers)
+    assert read_yaml(workspace.answers_path)["profile"] == "standalone"
+    assert workspace.answers_path.read_bytes() == candidate_answers
+    assert workspace.edited_file.read_bytes() == edited_bytes
+    assert workspace.project_only.read_bytes() == project_only_bytes
+    assert workspace.env_file.read_bytes() == b"DATABASE_URL=postgresql+psycopg://local:local@db:5432/local\n"
+    assert not obsolete_file.exists()
+
+
+@pytest.mark.parametrize("subdirectory", ["", "services/api"])
+@pytest.mark.usefixtures("offline_setup_tasks")
+def test_snapshot_preview_rejects_stale_project_and_selectively_adopts(
+    subdirectory: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Pin a one-commit source and reject changed project baselines in both layouts."""
+    workspace = _create_snapshot_workspace(template_path, tmp_path, subdirectory)
+    old_revision = str(read_yaml(workspace.answers_path)["_commit"])
+    target_revision = _reset_snapshot_source(workspace.source, template_path)
+    unavailable = subprocess.run(
+        [
+            shutil.which("git") or "git",
+            "-C",
+            str(workspace.source),
+            "cat-file",
+            "-e",
+            f"{old_revision}^{{commit}}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert unavailable.returncode != 0, "replaced snapshot unexpectedly retained the old revision"
+
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    blocks = _snapshot_guidance_blocks(template_path)
+    baseline = _capture_snapshot_baseline(workspace)
+    preview = _run_snapshot_preview(blocks, workspace.source, workspace.destination, preview_root)
+    _assert_snapshot_candidate(preview, workspace, target_revision, baseline)
+    accepted = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(preview)})
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+
+    _assert_clean_head_advance_is_rejected(blocks, preview, workspace)
+    fresh_preview = _run_snapshot_preview(blocks, workspace.source, workspace.destination, preview_root)
+    accepted = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(fresh_preview)})
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    _assert_dirty_tree_is_rejected(blocks, fresh_preview, workspace)
+
+    final_preview = _run_snapshot_preview(blocks, workspace.source, workspace.destination, preview_root)
+    accepted = _run_guidance_bash(blocks[3], workspace.destination, {"preview": str(final_preview)})
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    _selectively_adopt_snapshot(final_preview, workspace)
+
+
+@pytest.mark.usefixtures("offline_setup_tasks")
+def test_snapshot_preview_stops_before_recopy_without_profile_question(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """A source without the profile question fails before candidate generation."""
+    project = legacy_project(
+        template_path,
+        tmp_path / "legacy-no-profile",
+        {"auth_enabled": False, "multi_tenant": False},
+    )
+    source = project.with_name(f"{project.name}-source")
+    revision = _reset_snapshot_source(source, None)
+    assert "profile:" not in (source / "copier.yaml").read_text(encoding="utf-8")
+    assert git(source, "rev-parse", "refs/heads/copier").strip() == revision
+
+    blocks = _snapshot_guidance_blocks(template_path)
+    source_url = 'template_url="https://github.com/mattwwarren/fastapi-template.git"'
+    capture = blocks[0].replace(source_url, f"template_url={shlex.quote(str(source))}")
+    assert capture != blocks[0]
+    preview_root = tmp_path / "previews"
+    preview_root.mkdir()
+    answers_path = project / ".copier-answers.yml"
+    answers_before = answers_path.read_bytes()
+    project_before = rendered_files(project)
+    result = _run_guidance_bash(capture, project, {"TMPDIR": str(preview_root)})
+    assert result.returncode != 0
+    assert "this template revision has no profile question" in result.stderr
+    assert rendered_files(project) == project_before
+    assert answers_path.read_bytes() == answers_before
+    candidates = [path / "candidate" for path in preview_root.iterdir()]
+    assert candidates
+    assert all(not list(candidate.iterdir()) for candidate in candidates)
+
+
+@pytest.mark.parametrize("subdirectory", ["", "services/api"])
+@pytest.mark.usefixtures("offline_setup_tasks")
+def test_versioned_update_blocks_preview_then_apply_the_same_target(
+    subdirectory: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Run the guide's versioned preview and apply blocks on the tagged fixture."""
+    answers: dict[str, bool | str] = {"auth_enabled": False, "multi_tenant": False}
+    repository = tmp_path / "repository"
+    destination = repository / subdirectory
+    project = legacy_project(
+        template_path, tmp_path / "legacy", answers, legacy_files=("{{project_slug}}/core/auth.py",)
+    )
+    shutil.copytree(project, destination, ignore=shutil.ignore_patterns(".git"))
+    commit_project(repository)
+    preview_block, apply_block = _snapshot_guidance_blocks(template_path)[4:]
+
+    preview_root = tmp_path / "preview"
+    preview_root.mkdir()
+    preview = _run_guidance_bash(preview_block, destination, {"TMPDIR": str(preview_root)})
+    assert preview.returncode == 0, preview.stdout + preview.stderr
+    assert git(repository, "status", "--porcelain") == ""
+
+    applied = _run_guidance_bash(apply_block, destination, {"target": "v2.0.0", "profile": "standalone"})
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    deleted = git(destination, "diff", "--name-only", "--diff-filter=D", "--relative").splitlines()
+    assert deleted == ["test_project/core/auth.py"]
+    assert deleted[0] in preview.stdout.splitlines(), preview.stdout
 
 
 def test_fresh_render_rejects_obsolete_auth_inputs(template_path: Path, tmp_path: Path) -> None:
@@ -2097,10 +4351,17 @@ def test_invalid_profile_is_rejected(template_path: Path, tmp_path: Path) -> Non
     assert not (tmp_path / "invalid" / "test_project").exists()
 
 
-def test_same_profile_update_matches_fresh_output(template_path: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("profile", PROFILES)
+def test_same_profile_update_matches_fresh_output(profile: str, template_path: Path, tmp_path: Path) -> None:
     """Updating without changing the profile keeps the project unchanged."""
-    destination = tmp_path / "same-profile"
-    assert_copy_succeeded(copy_project(template_path, destination, profile="external"), "external")
+    destination = tmp_path / f"same-profile-{profile}"
+    result = copy_project(
+        template_path,
+        destination,
+        profile=None if profile == "standalone" else profile,
+    )
+    assert_copy_succeeded(result, profile)
+    _assert_profile_summary(result, profile)
     commit_project(destination)
     copier = shutil.which("copier")
     assert copier is not None
@@ -2112,6 +4373,7 @@ def test_same_profile_update_matches_fresh_output(template_path: Path, tmp_path:
         check=False,
     )
     assert update.returncode == 0, update.stdout + update.stderr
+    _assert_profile_summary(update, profile)
     assert git(destination, "status", "--porcelain") == ""
 
 
@@ -2157,8 +4419,12 @@ def update_project(
 
 def keep_env(destination: Path, content: bytes) -> Path:
     """Write an untracked ``.env`` the way a developer's project holds one."""
-    (destination / ".git/info").mkdir(exist_ok=True)
-    (destination / ".git/info/exclude").write_text(".env\n", encoding="utf-8")
+    git_dir = Path(git(destination, "rev-parse", "--absolute-git-dir").strip())
+    (git_dir / "info").mkdir(exist_ok=True)
+    exclude = git_dir / "info/exclude"
+    old_excludes = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+    if ".env" not in old_excludes.splitlines():
+        exclude.write_text(f"{old_excludes}.env\n", encoding="utf-8")
     env_file = destination / ".env"
     env_file.write_bytes(content)
     return env_file
@@ -2211,6 +4477,8 @@ def test_legacy_profile_mapping_requires_compatible_explicit_selection(
         env_file = keep_env(destination, custom_env)
         update = update_project(destination, "--data", f"profile={target_profile}")
         assert update.returncode == 0, update.stdout + update.stderr
+        if target_profile == "standalone":
+            assert LEGACY_WARNING_TEXT in " ".join((update.stdout + update.stderr).split())
         assert env_file.read_bytes() == custom_env
 
         recorded = read_yaml(destination / ".copier-answers.yml")

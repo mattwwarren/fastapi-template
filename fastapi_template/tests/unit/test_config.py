@@ -13,7 +13,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import (
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    SecretStr,
+    # COPIER:PROFILE-INTEGRATION-END
+    ValidationError,
+)
 
 from fastapi_template.core.config import ConfigurationError, Settings
 
@@ -523,6 +528,126 @@ class TestValidateConfig:
         warnings = settings.validate_config()
 
         assert not any("OTEL_EXPORTER_OTLP_ENDPOINT" in w for w in warnings)
+
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
+class TestProviderAudienceAndKeycloakConfiguration:
+    """Provider audience and confidential Keycloak client configuration."""
+
+    def test_aliases_defaults_and_masked_secret(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.chdir(tmp_path)
+        for name in (
+            "AUTH_PROVIDER_AUDIENCE",
+            "KEYCLOAK_CLIENT_ID",
+            "KEYCLOAK_CLIENT_SECRET",
+            "AUTH_PROVIDER_TYPE",
+            "AUTH_PROVIDER_URL",
+            "AUTH_PROVIDER_ISSUER",
+            "JWT_PUBLIC_KEY",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        defaults = Settings()
+        assert defaults.auth_provider_audience is None
+        assert defaults.keycloak_client_id is None
+        assert defaults.keycloak_client_secret is None
+
+        monkeypatch.setenv("AUTH_PROVIDER_TYPE", "keycloak")
+        monkeypatch.setenv("AUTH_PROVIDER_URL", "https://keycloak.example.com/realms/test")
+        monkeypatch.setenv("AUTH_PROVIDER_ISSUER", "https://keycloak.example.com/realms/test")
+        monkeypatch.setenv("AUTH_PROVIDER_AUDIENCE", "app-client")
+        monkeypatch.setenv("JWT_PUBLIC_KEY", "test-public-key")
+        monkeypatch.setenv("KEYCLOAK_CLIENT_ID", "api-client")
+        monkeypatch.setenv("KEYCLOAK_CLIENT_SECRET", "test-only-secret")
+        configured = Settings()
+        assert configured.auth_provider_audience == "app-client"
+        assert configured.keycloak_client_id == "api-client"
+        assert configured.keycloak_client_secret == SecretStr("test-only-secret")
+        assert "test-only-secret" not in repr(configured.keycloak_client_secret)
+
+    @pytest.mark.parametrize(
+        ("provider", "audience", "public_key", "error"),
+        [
+            ("ory", "   ", "test-key", "AUTH_PROVIDER_AUDIENCE"),
+            ("auth0", "api-client", None, "JWT_PUBLIC_KEY"),
+            ("cognito", "api-client", None, None),
+            ("none", " ", None, None),
+        ],
+    )
+    def test_audience_verification_requirements(
+        self,
+        provider: str,
+        audience: str,
+        public_key: str | None,
+        error: str | None,
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        settings = test_settings_factory(
+            auth_provider_type=provider,
+            auth_provider_url="https://provider.example.com",
+            auth_provider_issuer="https://provider.example.com/",
+            auth_provider_audience=audience,
+            jwt_public_key=public_key,
+        )
+        if error is None:
+            settings.validate_config()
+        else:
+            with pytest.raises(ConfigurationError, match=error):
+                settings.validate_config()
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            (None, None, None, "https://keycloak.example.com/realms/test", "KEYCLOAK_CLIENT_ID"),
+            (None, "api-client", SecretStr("test-only-secret"), "https://keycloak.example.com/realms/test", None),
+            ("test-key", None, None, "https://keycloak.example.com/realms/test", None),
+            ("test-key", "api-client", None, "https://keycloak.example.com/realms/test", "KEYCLOAK_CLIENT_SECRET"),
+            (
+                "test-key",
+                " ",
+                SecretStr("test-only-secret"),
+                "https://keycloak.example.com/realms/test",
+                "KEYCLOAK_CLIENT_ID",
+            ),
+            (
+                "test-key",
+                "api-client",
+                SecretStr(" "),
+                "https://keycloak.example.com/realms/test",
+                "KEYCLOAK_CLIENT_SECRET",
+            ),
+            (
+                "test-key",
+                "api-client",
+                SecretStr("test-only-secret"),
+                "http://keycloak.example.com/realms/test",
+                "AUTH_PROVIDER_URL must use HTTPS",
+            ),
+        ],
+    )
+    def test_keycloak_credential_requirements(
+        self,
+        case: tuple[str | None, str | None, SecretStr | None, str, str | None],
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        public_key, client_id, client_secret, url, error = case
+        settings = test_settings_factory(
+            auth_provider_type="keycloak",
+            auth_provider_url=url,
+            auth_provider_issuer=url,
+            jwt_public_key=public_key,
+            keycloak_client_id=client_id,
+            keycloak_client_secret=client_secret,
+        )
+        if error is None:
+            settings.validate_config()
+        else:
+            with pytest.raises(ConfigurationError) as error_info:
+                settings.validate_config()
+            assert error in str(error_info.value)
+            assert "test-only-secret" not in str(error_info.value)
+
+
+# COPIER:PROFILE-INTEGRATION-END
 
 
 class TestOtelConfig:

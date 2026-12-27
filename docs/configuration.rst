@@ -87,17 +87,24 @@ for local development.
 
    .. COPIER:PROFILE-DEMO-BEGIN
 
-   .. rubric:: Authentication Settings
-
    .. COPIER:PROFILE-INTEGRATION-BEGIN
 
-   - ``AUTH_PROVIDER_TYPE`` - Auth provider (``none``, ``ory``, ``auth0``, ``keycloak``, ``cognito``)
-   - ``AUTH_PROVIDER_URL`` - Auth provider base URL
-   - ``AUTH_PROVIDER_ISSUER`` - Expected JWT issuer
-   - ``JWT_ALGORITHM`` - JWT signing algorithm (default: ``RS256``)
-   - ``JWT_PUBLIC_KEY`` - Public key for JWT validation
+   .. rubric:: Authentication Settings
 
-   .. COPIER:PROFILE-INTEGRATION-END
+   - ``AUTH_PROVIDER_TYPE`` - Auth provider (``none``, ``ory``, ``auth0``, ``keycloak``, ``cognito``)
+   - ``AUTH_PROVIDER_URL`` - Provider base URL or Keycloak realm URL
+   - ``AUTH_PROVIDER_ISSUER`` - Expected JWT issuer
+   - ``AUTH_PROVIDER_AUDIENCE`` - Optional, case-sensitive expected audience for direct JWTs
+   - ``JWT_ALGORITHM`` - JWT signing algorithm (default: ``RS256``)
+   - ``JWT_PUBLIC_KEY`` - Optional PEM key for local JWT validation; Cognito can use JWKS instead
+   - ``KEYCLOAK_CLIENT_ID`` - Confidential Keycloak client ID for introspection
+   - ``KEYCLOAK_CLIENT_SECRET`` - Secret-store value for Keycloak introspection
+
+   ``AUTH_PROVIDER_AUDIENCE`` applies to direct provider JWTs, not Oathkeeper
+   gateway tokens. When unset, JWTs without ``aud`` may validate and JWTs that
+   carry ``aud`` are rejected by PyJWT. When set, an expected audience requires
+   ``JWT_PUBLIC_KEY`` or Cognito JWKS; JWT rejection is final and cannot fall
+   through to provider introspection.
 
    - ``OATHKEEPER_JWKS_URL`` - Public JWKS endpoint for gateway-signed JWTs
    - ``OATHKEEPER_ISSUER`` - Expected issuer for gateway JWTs
@@ -105,6 +112,16 @@ for local development.
 
    Configure all three Oathkeeper settings together. They enable gateway JWT
    verification.
+
+   ``OATHKEEPER_AUDIENCE`` is separate from ``AUTH_PROVIDER_AUDIENCE`` and
+   applies only to gateway-signed tokens.
+
+   Keycloak can validate tokens locally with ``JWT_PUBLIC_KEY`` and no client
+   secret. Remote introspection requires both ``KEYCLOAK_CLIENT_ID`` and
+   ``KEYCLOAK_CLIENT_SECRET`` and an HTTPS ``AUTH_PROVIDER_URL``. Keep the
+   client secret in the deployment secret store.
+
+   .. COPIER:PROFILE-INTEGRATION-END
 
    .. COPIER:PROFILE-ORY-BEGIN
 
@@ -231,10 +248,21 @@ answers in the generated ``.copier-answers.yml``. The profile cannot be changed
 by an update; a project generated before profiles existed must pass one
 explicitly with ``--data profile=...``: ``ory`` if its provider was Ory,
 ``external`` or ``ory`` if it otherwise used authentication or tenant isolation,
-otherwise ``standalone``. Commit this file with the
-project. Generate from a Git-backed template to track its revision, then run
-``copier update --defaults --trust --vcs-ref <tag-or-commit>`` from a clean
-working tree using a trusted, versioned template. Projects without
+otherwise ``standalone``.
+
+Warning: Selecting standalone for a legacy public demo project can delete
+template-managed files and directories such as ``core/auth.py``,
+``api/users.py`` and ``realtime/`` if present. Commit or back up your work first.
+The published ``copier`` ref is a replaceable snapshot; its old revision can be
+unavailable and Copier can reject a downgrade before displaying this warning.
+Follow the isolated preview and selective adoption steps in the
+`Updating from Template section of GETTING-STARTED.md
+<../GETTING-STARTED.md#updating-from-template>`_.
+
+Review template code before using ``--trust``. Use ``copier update`` only for a
+trusted, versioned source with reachable history and an ordered target, and use
+the same pinned tag or commit for preview and application. A published moving
+ref is not an in-place update target. Projects without
 ``.copier-answers.yml`` must be regenerated before they can be updated.
 
    .. rubric:: Feature Flags

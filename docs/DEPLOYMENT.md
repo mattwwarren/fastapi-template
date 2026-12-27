@@ -738,8 +738,11 @@ services:
       - AUTH_PROVIDER_TYPE=${AUTH_PROVIDER_TYPE}
       - AUTH_PROVIDER_URL=${AUTH_PROVIDER_URL}
       - AUTH_PROVIDER_ISSUER=${AUTH_PROVIDER_ISSUER}
-<!-- COPIER:PROFILE-INTEGRATION-END -->
+      - AUTH_PROVIDER_AUDIENCE
+      - KEYCLOAK_CLIENT_ID
+      - KEYCLOAK_CLIENT_SECRET
       - JWT_PUBLIC_KEY=${JWT_PUBLIC_KEY}
+<!-- COPIER:PROFILE-INTEGRATION-END -->
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS}
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
       - STORAGE_PROVIDER=${STORAGE_PROVIDER}
@@ -761,11 +764,17 @@ services:
           memory: 512M
 ```
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+Leave unused provider variables unset. Set `KEYCLOAK_CLIENT_ID` and
+`KEYCLOAK_CLIENT_SECRET` together from deployment configuration when using
+Keycloak.
+
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 ### 3. Deploy
 
 ```bash
 # Create .env file with production values
-cp .env.example .env.prod
+cp dotenv.example .env.prod
 # Edit .env.prod with your production values
 
 # Deploy
@@ -794,21 +803,117 @@ docker push your-registry.com/fastapi_template:v1.0.0
 
 ### 2. Create Kubernetes Secret
 
+Create the namespace before its database Secret. For in-cluster PostgreSQL,
+`ensure-db-secret.sh` creates `postgres-secret` once and leaves an existing
+Secret unchanged, so rerunning it reuses the same credentials. For an external
+database, create the namespace but skip `ensure-db-secret.sh` and the helper
+below; use [the external-database block](#external-database) instead.
+
 ```bash
 # Create namespace
 kubectl create namespace fastapi_template
 
-# Create secret from .env file
+# Generate the in-cluster database Secret if it does not already exist
+./scripts/ensure-db-secret.sh fastapi_template
+```
+
+An authorized operator can build the application Secret input without printing
+or putting database credentials in command arguments. The helper below reads
+and base64-decodes `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB` from
+`postgres-secret` in the same namespace. It percent-encodes the user and
+password, and uses the database name as is, because SQLAlchemy decodes only
+the user and password. A database name containing `?` cannot be carried in the
+URL, so the helper stops before it creates anything. It keeps
+the other `.env.prod` entries, and replaces any existing `DATABASE_URL` entry
+with exactly one resolved URL. Shell expressions in an env file are literal;
+`kubectl` does not expand `$(...)` there. Keep shell tracing disabled and do
+not commit the temporary file.
+
+```bash
+(
+set -euo pipefail
+set +x
+umask 077
+secret_env="$(mktemp)"
+trap 'rm -f "$secret_env"' EXIT
+python3 - fastapi_template .env.prod "$secret_env" <<'PY'
+import base64
+import json
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import quote
+
+namespace, source_path, output_path = sys.argv[1:]
+secret = subprocess.run(
+    ["kubectl", "get", "secret", "postgres-secret", "--namespace", namespace, "--output=json"],
+    check=True,
+    capture_output=True,
+    text=True,
+)
+encoded = json.loads(secret.stdout)["data"]
+
+def secret_text(name: str) -> str:
+    return base64.b64decode(encoded[name], validate=True).decode("utf-8")
+
+user = quote(secret_text("POSTGRES_USER"), safe="")
+password = quote(secret_text("POSTGRES_PASSWORD"), safe="")
+database = secret_text("POSTGRES_DB")
+if "?" in database:
+    sys.exit("POSTGRES_DB contains '?', which DATABASE_URL cannot carry in the database name.")
+database_url = f"postgresql+psycopg://{user}:{password}@postgres:5432/{database}"
+other_lines = [
+    line
+    for line in Path(source_path).read_text(encoding="utf-8").splitlines()
+    if line.partition("=")[0].strip() != "DATABASE_URL"
+]
+Path(output_path).write_text(
+    "\n".join([*other_lines, f"DATABASE_URL={database_url}", ""]), encoding="utf-8"
+)
+PY
+kubectl create secret generic fastapi_template-secrets --from-env-file="$secret_env" \
+  --namespace fastapi_template
+)
+```
+
+The subshell stops at the first failure, so a failed helper never creates an
+empty Secret, and it removes the plaintext file when it exits.
+
+#### External database
+
+Skip only `ensure-db-secret.sh` and the helper above. The namespace is still
+required, so run `kubectl create namespace fastapi_template` first. Put the
+provider's `DATABASE_URL` in `.env.prod`, then create the application Secret:
+
+```bash
 kubectl create secret generic fastapi_template-secrets \
   --from-env-file=.env.prod \
   --namespace fastapi_template
-
-# Or create secret manually
-kubectl create secret generic fastapi_template-secrets \
-  --namespace fastapi_template \
-  --from-literal=DATABASE_URL='postgresql+psycopg://user:pass@db:5432/app' \
-  --from-literal=JWT_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----...'
 ```
+
+The application deployment and migration Job both load
+`fastapi_template-secrets`, so they use the same `DATABASE_URL`. The optional
+JWT Secret below remains separate.
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+
+A second secret is needed only for local key validation, where the app checks
+tokens against `JWT_PUBLIC_KEY`. Without that key the app starts without this
+secret, so skip the command below. `AUTH_PROVIDER_AUDIENCE` requires the key for
+every provider except Cognito.
+
+If you do set the key, keep `JWT_PUBLIC_KEY` out of `.env.prod` for this step:
+kubectl keeps the quotes and `\n` escapes in an env file literally, so the pod
+would get an invalid PEM. Whichever command you used above, also create a second
+secret from the multi-line PEM file. It is separate because kubectl rejects
+`--from-file` together with `--from-env-file`; the deployment below loads both
+secrets and marks this one optional.
+
+```bash
+kubectl create secret generic fastapi_template-jwt \
+  --from-file=JWT_PUBLIC_KEY=jwt_public_key.pem \
+  --namespace fastapi_template
+```
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 ### 3. Create Deployment Manifest
 
@@ -844,6 +949,11 @@ spec:
           envFrom:
             - secretRef:
                 name: fastapi_template-secrets
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+            - secretRef:
+                name: fastapi_template-jwt
+                optional: true
+<!-- COPIER:PROFILE-INTEGRATION-END -->
           env:
             - name: ENVIRONMENT
               value: "production"
@@ -916,7 +1026,6 @@ spec:
 
 ```bash
 # Apply database manifests (if using in-cluster postgres)
-kubectl apply -f k8s/postgres-secret.yaml -n fastapi_template
 kubectl apply -f k8s/postgres-service.yaml -n fastapi_template
 kubectl apply -f k8s/postgres-statefulset.yaml -n fastapi_template
 
@@ -975,7 +1084,7 @@ uv sync --frozen
 ### 2. Configure Environment
 
 ```bash
-cp .env.example .env
+cp dotenv.example .env
 # Edit .env with production values
 ```
 
@@ -1196,11 +1305,35 @@ uv run alembic downgrade <revision_id>
 
 ### Prometheus Metrics
 
-The application exposes metrics at `/metrics`:
+The application exposes metrics at `/metrics` when `ENABLE_METRICS=true` (the
+default).
 
-- `http_requests_total` - Total HTTP requests
-- `http_request_duration_seconds` - Request latency histogram
-- `db_connection_pool_size` - Database connection pool status
+<!-- COPIER:PROFILE-DEMO-BEGIN -->
+Demo business metrics:
+
+- `users_created_total` - Users created
+- `organizations_created_total` - Organizations created
+- `memberships_created_total` - Memberships created
+- `active_memberships_gauge` - Current active memberships
+- `document_upload_size_bytes` - Uploaded document sizes, in bytes
+- `database_query_duration_seconds` - Database query latency, in seconds
+- `cache_hits_total` - Cache hits
+- `cache_misses_total` - Cache misses
+- `cache_errors_total` - Cache backend and serialization errors
+- `cache_operation_duration_seconds` - Cache operation latency, in seconds
+
+The `cache_*` series have samples only after your own code calls the cache
+helpers.
+
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+In shared mode, `users_created_total`, `organizations_created_total`,
+`memberships_created_total` and `active_memberships_gauge` have no samples,
+because shared mode refuses the writes that record them.
+
+<!-- COPIER:PROFILE-STANDALONE-END -->
+<!-- COPIER:PROFILE-DEMO-END -->
+HTTP request latency requires optional OpenTelemetry instrumentation; it is
+not registered by the default application metrics.
 
 ### Log Aggregation
 
@@ -1233,8 +1366,12 @@ docker logs fastapi_template
 
 # Common issues:
 # - DATABASE_URL not set or invalid
+# COPIER:PROFILE-INTEGRATION-BEGIN
 # - AUTH_PROVIDER_URL required when AUTH_PROVIDER_TYPE != none
+# COPIER:PROFILE-INTEGRATION-END
+# COPIER:PROFILE-DEMO-BEGIN
 # - STORAGE_* variables required for cloud storage providers
+# COPIER:PROFILE-DEMO-END
 ```
 
 ### Database Connection Failures
@@ -1245,9 +1382,11 @@ docker exec fastapi_template python -c "
 from fastapi_template.core.config import settings
 print(f'Connecting to: {settings.database_url.split(\"@\")[-1]}')
 "
+# COPIER:PROFILE-DEMO-BEGIN
 
-# Check connection pool status via metrics
-curl http://localhost:8000/metrics | grep db_
+# Check database query latency via metrics
+curl http://localhost:8000/metrics | grep database_query_duration_seconds
+# COPIER:PROFILE-DEMO-END
 ```
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->

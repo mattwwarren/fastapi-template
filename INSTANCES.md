@@ -151,44 +151,33 @@ Once you've generated a project, you can track and update it:
 
 Generated projects contain a `.copier-answers.yml` file that tracks:
 - Source template location
-- Template version (commit hash)
+- Template revision (`_commit`), which belongs to the template repository
 - Configuration choices made during generation
 
 ### Updating a Generated Project
 
-To pull in template improvements:
-
-```bash
-cd /path/to/your-project
-
-# Check current status
-git status  # Should be clean
-
-# Pull template changes
-copier update --trust
-
-# Run verification
-uv run ruff check .
-uv run mypy .
-uv run pytest
-
-# Commit the update
-git commit -m "Merge template improvements"
-```
+The published `copier` branch is replaced with an untagged snapshot. Its old
+commit can disappear, and Copier may reject the downgrade before showing the
+template warning. Follow the isolated preview and selective adoption procedure
+in [Updating from Template](GETTING-STARTED.md#updating-from-template). Review
+the exact template commit before using `--trust`; never force regeneration in
+the working project.
 
 ### Drift Checking
 
-Monitor if your project is behind the template by comparing the `_commit` in `.copier-answers.yml` against the current template HEAD:
+Use `_commit` in `.copier-answers.yml` to identify the template revision used
+for generation. It is not a commit in the generated project's Git history, so
+do not compare it with `git log` in that project. For a published snapshot,
+capture and review the new template SHA before regenerating an isolated
+candidate.
 
 ```bash
-# Check what commit your project was generated from
-grep "_commit:" /path/to/your-project/.copier-answers.yml
-
-# See what changed since then
-git log --oneline <that-commit>..HEAD
+# Review the saved source and template revision
+grep -E '^(_src_path|_commit):' .copier-answers.yml
 ```
 
-To update: `cd /path/to/your-project && copier update --trust`
+Only use `copier update` with a trusted, versioned source whose history is
+reachable, and pin the same tag or commit for preview and application.
 
 ---
 
@@ -196,49 +185,24 @@ To update: `cd /path/to/your-project && copier update --trust`
 
 ### Standard Update (Backward-Compatible Changes)
 
+Use this path only for trusted, versioned sources with reachable history and
+an ordered target. Preview in a disposable project copy, then use the exact
+same pinned target in the clean original project:
+
 ```bash
-cd /path/to/your-project
+target="v2.0.0"
+# In a disposable copy:
+copier update --trust --skip-tasks --defaults --vcs-ref "$target"
 
-# Check current status
-git status  # Should be clean
-
-# Pull template changes
-copier update --trust
-
-# Run verification
-uv run ruff check .
-uv run mypy .
-uv run pytest
-
-# Commit the update
-git commit -m "Merge template improvements"
+# After reviewing the disposable copy, in the original project:
+copier update --trust --defaults --vcs-ref "$target"
 ```
 
 ### Conflict Resolution
 
-If `copier update` detects conflicts:
-
-```bash
-cd /path/to/your-project
-copier update --trust
-# Conflict detected!
-
-# Check status
-git status
-
-# Resolve conflicts
-vim <conflicted-file>
-# Edit conflict markers (<<<<<<<, =======, >>>>>>>)
-
-# Mark as resolved
-git add <conflicted-file>
-
-# Complete merge
-git commit -m "Merge template changes, resolve conflicts"
-
-# Verify
-uv run pytest
-```
+If `copier update` detects conflicts, keep the working tree and answers file
+intact while resolving them. For the moving published snapshot, stop and use
+the isolated regeneration procedure in the generated-project guide instead.
 
 **Tips**:
 - Template often has best practices - prefer template version

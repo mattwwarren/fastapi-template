@@ -50,6 +50,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
 from fastapi_template.core.config import (
+    AuthProviderType,
     Settings,
     gateway_trust_configured,
     gateway_trust_values,
@@ -62,6 +63,10 @@ from fastapi_template.core.logging import get_logging_context
 from fastapi_template.db.session import get_session
 from fastapi_template.models.shared import CurrentUser
 from fastapi_template.services.identity_service import IdentityResolver
+
+# Explicit re-export: callers import the provider enum from here; config.py owns it
+# because this module imports config.py.
+__all__ = ["AuthProviderType"]
 
 LOGGER = logging.getLogger(__name__)
 
@@ -79,16 +84,6 @@ JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour cache for JWKS
 _jwks_cache: dict[str, Any] | None = None
 _jwks_cache_url: str | None = None
 _jwks_cache_expires: datetime | None = None
-
-
-class AuthProviderType(StrEnum):
-    """Supported authentication provider types."""
-
-    NONE = "none"
-    ORY = "ory"
-    AUTH0 = "auth0"
-    KEYCLOAK = "keycloak"
-    COGNITO = "cognito"
 
 
 class GatewayTokenFailure(StrEnum):
@@ -228,11 +223,10 @@ def _log_access_refusal(
 
 
 async def _verify_token_local(token: str, configuration: Settings | None = None) -> dict[str, Any] | None:
-    """Verify JWT token using local public key validation (RS256).
+    """Verify JWT using the configured local key and provider claims.
 
-    This validates the token signature, expiration, and issuer without
-    making a network call to the auth provider. Faster but requires
-    keeping the public key in sync.
+    This validates the token signature, expiration, issuer, and optional
+    provider audience without making a network call.
 
     Args:
         token: JWT token string
@@ -267,6 +261,7 @@ async def _verify_token_local(token: str, configuration: Settings | None = None)
             selected.jwt_public_key,
             algorithms=[selected.jwt_algorithm],
             issuer=selected.auth_provider_issuer,
+            audience=selected.auth_provider_audience,
             leeway=TOKEN_EXPIRY_LEEWAY_SECONDS,
         )
     except jwt.ExpiredSignatureError:
@@ -522,11 +517,12 @@ async def _verify_token_remote_keycloak(
     Returns:
         Token claims if valid, None if invalid
 
-    Example Keycloak configuration:
+    Example Keycloak introspection configuration:
         AUTH_PROVIDER_TYPE=keycloak
         AUTH_PROVIDER_URL=https://keycloak.example.com/realms/your-realm
         AUTH_PROVIDER_ISSUER=https://keycloak.example.com/realms/your-realm
-        JWT_PUBLIC_KEY=<your-keycloak-public-key>
+        KEYCLOAK_CLIENT_ID=<confidential-client-id>
+        KEYCLOAK_CLIENT_SECRET=<secret-store-value>
     """
     selected = configuration if configuration is not None else settings
     if not selected.auth_provider_url:
@@ -537,6 +533,19 @@ async def _verify_token_remote_keycloak(
         )
         return None
 
+    client_id = selected.keycloak_client_id
+    client_secret = selected.keycloak_client_secret
+    if (
+        not client_id
+        or not client_id.strip()
+        or client_secret is None
+        or not client_secret.get_secret_value().strip()
+        or not selected.auth_provider_url.lower().startswith("https://")
+    ):
+        context = _auth_logging_context()
+        LOGGER.warning("keycloak_introspection_not_configured", extra=context)
+        return None
+
     introspection_url = f"{selected.auth_provider_url}/protocol/openid-connect/token/introspect"
 
     try:
@@ -545,6 +554,7 @@ async def _verify_token_remote_keycloak(
                 introspection_url,
                 data={"token": token},
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
+                auth=httpx.BasicAuth(client_id, client_secret.get_secret_value()),
             )
 
             if response.status_code != SUCCESSFUL_HTTP_STATUS:
@@ -801,7 +811,8 @@ async def _verify_token_remote_cognito(
         return None
 
     # Verify and decode token
-    return _decode_jwt_with_key(token, public_key, configuration=selected)
+    policy = JWTDecodePolicy(audience=selected.auth_provider_audience)
+    return _decode_jwt_with_key(token, public_key, policy=policy, configuration=selected)
 
 
 def _log_gateway_rejection(reason: str) -> None:
@@ -945,6 +956,21 @@ async def verify_gateway_token(
     return claims
 
 
+async def _verify_token_with_audience(token: str, configuration: Settings) -> dict[str, Any] | None:
+    """Run only a JWT verifier when the provider audience is configured."""
+    if configuration.jwt_public_key:
+        return await _verify_token_local(token, configuration)
+    if configuration.auth_provider_type == AuthProviderType.COGNITO:
+        return await _verify_token_remote_cognito(token, configuration)
+
+    context = _auth_logging_context()
+    LOGGER.warning(
+        "jwt_audience_without_verification_key",
+        extra={**context, "auth_provider_type": configuration.auth_provider_type},
+    )
+    return None
+
+
 async def verify_token(token: str, configuration: Settings | None = None) -> dict[str, Any] | None:
     """Verify JWT token and return decoded claims.
 
@@ -952,10 +978,9 @@ async def verify_token(token: str, configuration: Settings | None = None) -> dic
     local validation (using public key) and remote validation (calling
     provider introspection endpoints).
 
-    Validation strategy:
-    1. Try local validation if JWT_PUBLIC_KEY is configured (faster)
-    2. Fall back to remote validation based on AUTH_PROVIDER_TYPE
-    3. Return None if all validation methods fail
+    When AUTH_PROVIDER_AUDIENCE is configured, validate with JWT_PUBLIC_KEY,
+    or use Cognito JWKS when no static key is configured. A failed JWT check
+    is final. Without an audience, preserve provider fallback.
 
     Args:
         token: JWT token string from Authorization header
@@ -977,12 +1002,12 @@ async def verify_token(token: str, configuration: Settings | None = None) -> dic
         LOGGER.debug("auth_disabled", extra={**context, "auth_provider_type": "none"})
         return None
 
+    if selected.auth_provider_audience is not None:
+        return await _verify_token_with_audience(token, selected)
+
     # Try local validation first (faster, no network call)
     if selected.jwt_public_key:
-        if configuration is None:
-            claims = await _verify_token_local(token)
-        else:
-            claims = await _verify_token_local(token, selected)
+        claims = await _verify_token_local(token, selected)
         if claims:
             return claims
 
@@ -995,8 +1020,6 @@ async def verify_token(token: str, configuration: Settings | None = None) -> dic
     }
     validator = provider_validators.get(AuthProviderType(selected.auth_provider_type))
     if validator:
-        if configuration is None:
-            return await validator(token)
         return await validator(token, selected)
 
     context = get_logging_context()

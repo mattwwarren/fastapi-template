@@ -21,7 +21,8 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI, HTTPException, Request
-from httpx import ASGITransport, AsyncClient, RequestError, Response
+from httpx import ASGITransport, AsyncClient, BasicAuth, RequestError, Response
+from pydantic import SecretStr
 from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -582,9 +583,14 @@ class TestAuth0Provider:
 
     @pytest.mark.asyncio
     async def test_auth0_invalid_audience(
-        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock
+        self,
+        auth_client: AsyncClient,
+        auth_settings: Settings,
+        verify_spy: AsyncMock,
+        provider_user: User,
+        mock_http_client_factory: MockHTTPClientFactory,
     ) -> None:
-        """Verify Auth0 token with wrong audience is rejected."""
+        """Reject wrong audience even when a reachable Auth0 fallback accepts the token."""
         # Create token with wrong audience
         wrong_audience_claims = {
             "sub": PROVIDER_SUBJECT,
@@ -600,15 +606,22 @@ class TestAuth0Provider:
         auth_settings.jwt_public_key = TEST_SECRET
         auth_settings.jwt_algorithm = "HS256"
         auth_settings.auth_provider_issuer = TEST_ISSUER
-        auth_settings.auth_provider_url = None
-
-        response = await auth_client.get(
-            PROTECTED_ENDPOINT,
-            headers={"Authorization": f"Bearer {wrong_aud_token}"},
+        auth_settings.auth_provider_audience = "expected-api-audience"
+        auth_settings.auth_provider_url = "https://test.auth0.com"
+        reachable_provider = mock_http_client_factory(
+            get_response={"sub": PROVIDER_SUBJECT, "email": provider_user.email},
+            get_status=SUCCESSFUL_HTTP_STATUS,
         )
-        # Token will be invalid due to audience mismatch (if validated)
+
+        with patch("fastapi_template.core.auth.http_client", return_value=reachable_provider):
+            response = await auth_client.get(
+                PROTECTED_ENDPOINT,
+                headers={"Authorization": f"Bearer {wrong_aud_token}"},
+            )
+
         assert response.status_code == HTTPStatus.UNAUTHORIZED
         verify_spy.assert_awaited_once()
+        reachable_provider.get.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_auth0_issuer_mismatch(
@@ -659,6 +672,8 @@ class TestKeycloakProvider:
         auth_settings.auth_provider_type = AuthProviderType.KEYCLOAK
         auth_settings.auth_provider_url = "https://keycloak.example.com/realms/test-realm"
         auth_settings.jwt_public_key = None
+        auth_settings.keycloak_client_id = "test-api-client"
+        auth_settings.keycloak_client_secret = SecretStr("test-only-secret")
 
         with patch("fastapi_template.core.auth.http_client") as mock_http_client:
             mock_client = AsyncMock()
@@ -678,6 +693,9 @@ class TestKeycloakProvider:
             assert response.json() == {"id": str(provider_user.id), "subject": PROVIDER_SUBJECT}
             verify_spy.assert_awaited_once()
             mock_client.post.assert_awaited_once()
+            post_call = mock_client.post.await_args
+            assert post_call is not None
+            assert isinstance(post_call.kwargs["auth"], BasicAuth)
 
     @pytest.mark.asyncio
     async def test_keycloak_realm_configuration(
@@ -691,6 +709,8 @@ class TestKeycloakProvider:
         auth_settings.auth_provider_type = AuthProviderType.KEYCLOAK
         auth_settings.auth_provider_url = expected_url
         auth_settings.jwt_public_key = None
+        auth_settings.keycloak_client_id = "test-api-client"
+        auth_settings.keycloak_client_secret = SecretStr("test-only-secret")
 
         with patch("fastapi_template.core.auth.http_client") as mock_http_client:
             mock_client = AsyncMock()
@@ -716,6 +736,9 @@ class TestKeycloakProvider:
             mock_client.post.assert_awaited_once()
             introspection_url = f"{expected_url}/protocol/openid-connect/token/introspect"
             assert [call.args for call in mock_client.post.await_args_list] == [(introspection_url,)]
+            post_call = mock_client.post.await_args
+            assert post_call is not None
+            assert isinstance(post_call.kwargs["auth"], BasicAuth)
 
     @pytest.mark.asyncio
     async def test_keycloak_offline_token(
@@ -734,6 +757,8 @@ class TestKeycloakProvider:
         auth_settings.auth_provider_type = AuthProviderType.KEYCLOAK
         auth_settings.auth_provider_url = "https://keycloak.example.com/realms/test-realm"
         auth_settings.jwt_public_key = None
+        auth_settings.keycloak_client_id = "test-api-client"
+        auth_settings.keycloak_client_secret = SecretStr("test-only-secret")
 
         with patch("fastapi_template.core.auth.http_client") as mock_http_client:
             mock_client = AsyncMock()
@@ -752,6 +777,9 @@ class TestKeycloakProvider:
             assert response.status_code == HTTPStatus.OK
             verify_spy.assert_awaited_once()
             mock_client.post.assert_awaited_once()
+            post_call = mock_client.post.await_args
+            assert post_call is not None
+            assert isinstance(post_call.kwargs["auth"], BasicAuth)
 
 
 class TestCognitoProvider:
@@ -759,34 +787,47 @@ class TestCognitoProvider:
 
     @pytest.mark.asyncio
     async def test_cognito_jwks_validation(
-        self, auth_client: AsyncClient, auth_settings: Settings, verify_spy: AsyncMock, provider_user: User
+        self,
+        auth_client: AsyncClient,
+        auth_settings: Settings,
+        verify_spy: AsyncMock,
+        provider_user: User,
+        rsa_key_pair_factory: Callable[[], tuple[rsa.RSAPrivateKey, str]],
     ) -> None:
-        """Verify Cognito JWKS validation succeeds with valid token."""
-        # Cognito uses local JWT validation, so create valid token
-        cognito_claims = {
-            "sub": PROVIDER_SUBJECT,
-            "email": VALID_USER_EMAIL,
-            "email_verified": True,
-            "token_use": "access",
-            "exp": FUTURE_TOKEN_CLAIM_EXP,
-            "iat": int(time.time()),
-            "iss": TEST_ISSUER,
-        }
-        cognito_token = jwt.encode(cognito_claims, TEST_SECRET, algorithm="HS256")
-
+        """Check direct Cognito JWT audience and reject mismatches without JWKS fallback."""
+        private_key, public_key = rsa_key_pair_factory()
+        expected_audience = "cognito-app-client"
         auth_settings.auth_provider_type = AuthProviderType.COGNITO
         auth_settings.auth_provider_url = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX"
-        auth_settings.jwt_public_key = TEST_SECRET
-        auth_settings.jwt_algorithm = "HS256"
+        auth_settings.jwt_public_key = public_key
+        auth_settings.jwt_algorithm = "RS256"
         auth_settings.auth_provider_issuer = TEST_ISSUER
+        auth_settings.auth_provider_audience = expected_audience
 
-        response = await auth_client.get(
-            PRINCIPAL_PROBE,
-            headers={"Authorization": f"Bearer {cognito_token}"},
-        )
-        assert response.status_code == HTTPStatus.OK
-        assert response.json() == {"id": str(provider_user.id), "subject": PROVIDER_SUBJECT}
-        verify_spy.assert_awaited_once()
+        def token(audience: str | None) -> str:
+            claims: dict[str, Any] = {
+                "sub": PROVIDER_SUBJECT,
+                "email": provider_user.email,
+                "email_verified": True,
+                "token_use": "access",
+                "exp": FUTURE_TOKEN_CLAIM_EXP,
+                "iat": int(time.time()),
+                "iss": TEST_ISSUER,
+            }
+            if audience is not None:
+                claims["aud"] = audience
+            return jwt.encode(claims, private_key, algorithm="RS256")
+
+        with patch("fastapi_template.core.auth._fetch_jwks_for_cognito", new_callable=AsyncMock) as jwks_fetch:
+            responses = [
+                await auth_client.get(PRINCIPAL_PROBE, headers={"Authorization": f"Bearer {token(aud)}"})
+                for aud in (expected_audience, None, "wrong-audience")
+            ]
+
+        assert [response.status_code for response in responses] == [200, 401, 401]
+        assert responses[0].json() == {"id": str(provider_user.id), "subject": PROVIDER_SUBJECT}
+        assert verify_spy.await_count == 3
+        jwks_fetch.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_cognito_user_pool_validation(

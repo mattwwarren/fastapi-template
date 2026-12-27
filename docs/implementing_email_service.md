@@ -39,7 +39,7 @@ async def send_welcome_email_task(user_id: UUID, email: str) -> None:
 Create a `.env` file with the following variables based on your chosen provider:
 
 ```bash
-# .env.example for Email Service
+# .env entries for Email Service
 
 # Provider Selection (choose one: sendgrid, ses, mailgun, smtp)
 EMAIL_PROVIDER=sendgrid
