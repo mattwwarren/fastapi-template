@@ -86,6 +86,7 @@ new_project() {
   image_name="ory-${suffix}:local"
   export FASTAPI_IMAGE="$image_name"
   export KRATOS_PORT="$(generate_port)"
+  export ORY_EDGE_PORT="$(generate_port)"
   export KRATOS_CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ory-config.XXXXXX")"
   config_dir="$KRATOS_CONFIG_DIR"
   chmod 700 "$config_dir"
@@ -196,7 +197,7 @@ run_operator_job() {
 }
 
 # A second protected upstream with its own literal service ID, as docs/DEPLOYMENT.md
-# describes. The catch-all must exclude its path, or two rules would match.
+# describes. Its literal path is separately matched and bound to its service ID.
 add_second_upstream() {
   local credential_mode="${1:-sanitized}"
   uv run --no-project --with pyyaml python - "$credential_mode" <<'PY'
@@ -211,10 +212,10 @@ import yaml
 config_dir = Path(os.environ["KRATOS_CONFIG_DIR"])
 credential_mode = sys.argv[1]
 rules = yaml.safe_load((config_dir / "access-rules.yaml").read_text(encoding="utf-8"))
-catch_all = next(rule for rule in rules if rule["id"] == "authenticated:api")
+api_rule = next(rule for rule in rules if rule["id"] == "authenticated:api")
 reports = next((rule for rule in rules if rule["id"] == "authenticated:reports"), None)
 if reports is None:
-    reports = copy.deepcopy(catch_all)
+    reports = copy.deepcopy(api_rule)
     reports["id"] = "authenticated:reports"
     reports["upstream"] = {"url": "http://reports:9000"}
     reports["match"]["url"] = "http://<[^/]+>/reports<(/.*)?>"
@@ -222,19 +223,16 @@ if reports is None:
     if '"service_id": "api"' not in payload:
         raise SystemExit("Protected rule payload no longer binds the api service")
     reports["authorizer"]["config"]["payload"] = payload.replace('"service_id": "api"', '"service_id": "reports"')
-    excluded = r"ws/socket\.io)"
-    if excluded not in catch_all["match"]["url"]:
-        raise SystemExit("Protected catch-all no longer excludes the socket path")
-    catch_all["match"]["url"] = catch_all["match"]["url"].replace(excluded, r"ws/socket\.io|reports)")
     rules.append(reports)
 # Only the reports mutators differ between the modes, so a mode can be reapplied.
 if credential_mode == "sanitized":
-    header = copy.deepcopy(catch_all["mutators"][1])
+    header = copy.deepcopy(api_rule["mutators"][1])
     header["config"]["headers"]["Authorization"] = ""
     header["config"]["headers"]["Cookie"] = ""
     reports["mutators"] = [header]
 elif credential_mode == "legacy":
-    reports["mutators"] = copy.deepcopy(catch_all["mutators"])
+    reports["mutators"] = copy.deepcopy(api_rule["mutators"])
+    reports["mutators"][1]["config"]["headers"].pop("Cookie", None)
 else:
     raise SystemExit(f"Unsupported reports credential mode: {credential_mode}")
 (config_dir / "access-rules.yaml").write_text(yaml.safe_dump(rules, sort_keys=False), encoding="utf-8")

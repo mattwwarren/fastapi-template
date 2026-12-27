@@ -41,7 +41,7 @@ PROXY_ROUTES = (
     (HTTPMethod.GET, "/metrics", HTTPStatus.FORBIDDEN),
     (HTTPMethod.GET, "/metrics/", HTTPStatus.FORBIDDEN),
     (HTTPMethod.GET, "/users", HTTPStatus.UNAUTHORIZED),
-    (HTTPMethod.GET, "/healthz-extra", HTTPStatus.UNAUTHORIZED),
+    (HTTPMethod.GET, "/healthz-extra", HTTPStatus.NOT_FOUND),
     (HTTPMethod.GET, "/ws/socket.io/?EIO=4&transport=polling", HTTPStatus.UNAUTHORIZED),
 )
 SUBJECT_ID = "00000000-0000-4000-8000-000000000157"

@@ -37,9 +37,11 @@ chmod 755 "$KRATOS_CONFIG_DIR"
 export PROJECT_ROOT KRATOS_CONFIG_DIR
 export KRATOS_LAUNCH_MODE="$RUN_COMPOSE"
 
-uv run --no-project --with pyyaml python - "$@" <<'PY'
+uv run --no-project --with pyyaml --with cryptography python - "$@" <<'PY'
 import argparse
+import ast
 import base64
+import datetime
 import ipaddress
 import json
 import os
@@ -50,11 +52,17 @@ from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
 
 import yaml
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 root = Path(os.environ["PROJECT_ROOT"])
 config_dir = Path(os.environ["KRATOS_CONFIG_DIR"])
 
-REFERENCE_PUBLIC_BASE_URL = "http://localhost:4433/"
+REFERENCE_PUBLIC_BASE_URL = "https://ory-gateway.test:8444/"
+REFERENCE_FRONTEND_ORIGIN = "https://ory-gateway.test:8443"
 REFERENCE_ADMIN_BASE_URL = "http://kratos-admin:4434"
 REFERENCE_WEBHOOK_URL = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
 REFERENCE_SESSION_URL = "http://kratos:4433/sessions/whoami"
@@ -73,13 +81,6 @@ WEAK_POLICY_TOKENS = {"changeme", "change-me", "replace-me", "secret", "token", 
 ADMIN_RULE_URL = "http://<[^/]+>/_admin<(/.*)?>"
 METRICS_RULE_URL = "http://<[^/]+>/metrics<(/.*)?>"
 SOCKET_RULE_URL = "http://<[^/]+>/ws/socket.io<(/.*)?>"
-# Deny by default: the catch-all owns every path that no other rule names.
-CATCH_ALL_RULE_HEAD = r"http://<[^/]+>/<(?!(?:health$|ping$|openapi\.json$|(?:docs|metrics|_admin|ws/socket\.io"
-CATCH_ALL_RULE_TAIL = r")(?:/|$))).*>"
-# The catch-all also excludes the path of every further upstream, each named once.
-CATCH_ALL_RULE_PATTERN = re.compile(
-    re.escape(CATCH_ALL_RULE_HEAD) + r"((?:\|[a-z][a-z0-9-]{0,62})*)" + re.escape(CATCH_ALL_RULE_TAIL)
-)
 # Another upstream owns one literal path, which is also its service ID.
 UPSTREAM_RULE_PATTERN = re.compile(re.escape("http://<[^/]+>/") + r"([a-z][a-z0-9-]{0,62})" + re.escape("<(/.*)?>"))
 APPLICATION_SERVICE_ID = "api"
@@ -94,14 +95,13 @@ POLICY_CALLER_VARIABLE = "GATEWAY_POLICY_TOKEN"
 PROTECTED_RULE_PREFIX = "http://<[^/]+>/<((?:"
 PROTECTED_RULE_SUFFIX = ")(?:/.*)?)>"
 REQUIRED_PROTECTED_PREFIXES = {
+    "healthz",
+    "redoc",
+    "realtime",
     "users",
     "organizations",
     "memberships",
     "documents",
-    "realtime",
-    "ws",
-    "redoc",
-    "healthz",
 }
 RESERVED_PROTECTED_PREFIXES = {"_admin", "metrics", "health", "ping", "docs", "openapi.json"}
 RESERVED_UPSTREAM_NAMES = RESERVED_PROTECTED_PREFIXES | {APPLICATION_SERVICE_ID, "ws"}
@@ -173,13 +173,13 @@ def validate_http_endpoint(value: object, description: str, expected_path: str) 
 
 
 def validate_browser_origin(value: object) -> str:
-    parsed = parse_url(value, "Kratos browser origin", {"http", "https"})
+    parsed = parse_url(value, "Kratos browser origin", {"https"})
     host_pattern = (
         r"(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
         r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)"
     )
     if parsed.path or re.fullmatch(host_pattern, parsed.hostname or "") is None:
-        raise SystemExit("Kratos browser origins must match the Copier HTTP(S) origin format")
+        raise SystemExit("Kratos browser origins must be explicit HTTPS origins")
     if ":" in parsed.netloc:
         port_text = parsed.netloc.rsplit(":", maxsplit=1)[1]
         port_pattern = r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
@@ -221,10 +221,22 @@ except json.JSONDecodeError as error:
     raise SystemExit("OATHKEEPER_JWKS must contain a private JWKS JSON object") from error
 jwk_set = mapping(jwks, "OATHKEEPER_JWKS")
 keys = jwk_set.get("keys")
-if not isinstance(keys, list) or not keys or not any(
-    isinstance(key, Mapping) and isinstance(key.get("d"), str) for key in keys
-):
-    raise SystemExit("OATHKEEPER_JWKS must contain at least one private signing key")
+private_signing_keys = [
+    mapping(key, "OATHKEEPER_JWKS key")
+    for key in keys
+    if isinstance(key, Mapping)
+    and key.get("kty") == "RSA"
+    and key.get("alg") == "RS256"
+    and key.get("use") == "sig"
+    and isinstance(key.get("kid"), str)
+    and key.get("kid")
+    and isinstance(key.get("d"), str)
+] if isinstance(keys, list) else []
+if not private_signing_keys:
+    raise SystemExit("OATHKEEPER_JWKS must contain an RSA RS256 private signing key with a kid")
+signing_kids = [key["kid"] for key in private_signing_keys]
+if len(signing_kids) != len(set(signing_kids)):
+    raise SystemExit("OATHKEEPER_JWKS signing key kids must be unique")
 
 if os.environ.get(LAUNCH_MODE_VARIABLE) == "true":
     policy_token = os.environ.get(POLICY_CALLER_VARIABLE, "")
@@ -239,9 +251,12 @@ if os.environ.get(LAUNCH_MODE_VARIABLE) == "true":
     if not re.fullmatch(r"[A-Za-z0-9._~-]+", policy_token):
         raise SystemExit("GATEWAY_POLICY_TOKEN must use only RFC 3986 unreserved characters")
 
-port = os.environ.get("KRATOS_PORT", "4433")
+port = os.environ.get("KRATOS_PORT", "8444")
 if not port.isdecimal() or not 1 <= int(port) <= 65535:
     raise SystemExit("KRATOS_PORT must be an integer from 1 to 65535")
+edge_port = os.environ.get("ORY_EDGE_PORT", "8443")
+if not edge_port.isdecimal() or not 1 <= int(edge_port) <= 65535:
+    raise SystemExit("ORY_EDGE_PORT must be an integer from 1 to 65535")
 
 
 # Copier renders this file, so the Go template opening braces are never written literally.
@@ -339,9 +354,14 @@ if not jsonnet_source.strip():
 
 serve = mapping(kratos_config.get("serve"), "Kratos serve configuration")
 public = mapping(serve.get("public"), "Kratos public serve configuration")
-public_base_url = validate_http_origin(
-    public.get("base_url"), "Kratos public base URL", allow_root_path=True
+raw_public_base_url = public.get("base_url")
+public_base_url = (
+    REFERENCE_PUBLIC_BASE_URL
+    if raw_public_base_url == "http://localhost:4433/"
+    else validate_http_origin(raw_public_base_url, "Kratos public base URL", allow_root_path=True)
 )
+if not public_base_url.startswith("https://"):
+    raise SystemExit("Kratos public base URL must use HTTPS")
 admin = mapping(serve.get("admin"), "Kratos admin serve configuration")
 admin_base_url = validate_http_origin(
     admin.get("base_url"), "Kratos admin base URL", allow_root_path=True
@@ -355,7 +375,25 @@ if (
     or not origin_values
 ):
     raise SystemExit("Kratos must use explicit credentialed browser origins")
-origins = [validate_browser_origin(origin) for origin in origin_values]
+if origin_values == ["http://localhost:5173"]:
+    origins = [REFERENCE_FRONTEND_ORIGIN]
+else:
+    origins = [validate_browser_origin(origin) for origin in origin_values]
+if origins == [REFERENCE_FRONTEND_ORIGIN] and selfservice.get("allowed_return_urls") == ["http://localhost:5173"]:
+    selfservice = dict(selfservice)
+    selfservice["allowed_return_urls"] = [REFERENCE_FRONTEND_ORIGIN]
+    selfservice["default_browser_return_url"] = f"{REFERENCE_FRONTEND_ORIGIN}/"
+    flows = dict(flows)
+    for flow_name in ("error", "settings", "recovery", "verification", "login", "registration"):
+        flow_config = dict(mapping(flows.get(flow_name), f"Kratos {flow_name} flow"))
+        flow_config["ui_url"] = f"{REFERENCE_FRONTEND_ORIGIN}/{flow_name}"
+        flows[flow_name] = flow_config
+    logout_config = dict(mapping(flows.get("logout"), "Kratos logout flow"))
+    logout_after = dict(mapping(logout_config.get("after"), "Kratos logout after"))
+    logout_after["default_browser_return_url"] = f"{REFERENCE_FRONTEND_ORIGIN}/login"
+    logout_config["after"] = logout_after
+    flows["logout"] = logout_config
+    selfservice["flows"] = flows
 if selfservice.get("allowed_return_urls") != origins:
     raise SystemExit("Kratos browser return allowlist must match its trusted origins")
 default_return = selfservice.get("default_browser_return_url")
@@ -453,6 +491,20 @@ if (
     or cookie_session_config.get("preserve_query") is not True
 ):
     raise SystemExit("Oathkeeper session checks must use GET and preserve the protected request path and query")
+bearer_token = mapping(authenticators.get("bearer_token"), "Oathkeeper bearer_token")
+bearer_config = mapping(bearer_token.get("config"), "Oathkeeper bearer_token config")
+if (
+    bearer_token.get("enabled") is not True
+    or bearer_config.get("check_session_url") != session_url
+    or bearer_config.get("token_from") != {"header": "Authorization"}
+    # prefix matches the token after "Bearer " is stripped, so any value narrows it.
+    or "prefix" in bearer_config
+    or bearer_config.get("force_method") != "GET"
+    or bearer_config.get("preserve_path") is not True
+    or bearer_config.get("preserve_query") is not True
+    or bearer_config.get("subject_from") != "identity.id"
+):
+    raise SystemExit("Oathkeeper bearer_token must validate opaque Kratos sessions through whoami")
 if access_rules_config.get("matching_strategy") != "regexp":
     raise SystemExit("Oathkeeper access rules must use regexp matching to keep rules disjoint")
 authorizers = mapping(oathkeeper_config.get("authorizers"), "Oathkeeper authorizers")
@@ -481,6 +533,7 @@ claims = id_token_config.get("claims")
 if (
     not isinstance(claims, str)
     or f'"sub": {subject_json}' not in claims
+    or '"iss": "http://oathkeeper:4456/"' not in claims
     or '"aud": ["api"]' not in claims
     or f'"email": {go_action("print .Extra.identity.traits.email | toJson")}' not in claims
     or "org_id" in claims
@@ -514,6 +567,57 @@ def protected_prefixes(url: str) -> list[str] | None:
     if any(prefix.casefold() in RESERVED_PROTECTED_PREFIXES for prefix in prefixes):
         raise SystemExit("Oathkeeper protected rules must exclude public, admin, and metrics paths")
     return prefixes
+
+
+def registered_api_routes() -> dict[str, set[str]]:
+    """Read included API router decorators to bind Oathkeeper coverage to FastAPI."""
+    api_root = root / "fastapi_template" / "api"
+    routes_tree = ast.parse((api_root / "routes.py").read_text(encoding="utf-8"))
+    included: set[str] = set()
+    for node in ast.walk(routes_tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute) or node.func.attr != "include_router":
+            continue
+        argument = node.args[0] if node.args else None
+        if isinstance(argument, ast.Attribute) and argument.attr == "router" and isinstance(argument.value, ast.Name):
+            included.add(argument.value.id)
+
+    inventory: dict[str, set[str]] = {}
+    for module_name in included:
+        module_path = api_root / f"{module_name}.py"
+        tree = ast.parse(module_path.read_text(encoding="utf-8"))
+        prefix = ""
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id != "APIRouter":
+                continue
+            prefix_arg = next((keyword.value for keyword in node.keywords if keyword.arg == "prefix"), None)
+            if prefix_arg is not None and isinstance(prefix_arg, ast.Constant) and isinstance(prefix_arg.value, str):
+                prefix = prefix_arg.value
+                break
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for decorator in node.decorator_list:
+                if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Attribute):
+                    continue
+                if not isinstance(decorator.func.value, ast.Name) or decorator.func.value.id != "router":
+                    continue
+                method = decorator.func.attr.upper()
+                if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"}:
+                    continue
+                path_arg = decorator.args[0] if decorator.args else ast.Constant(value="")
+                if not isinstance(path_arg, ast.Constant) or not isinstance(path_arg.value, str):
+                    raise SystemExit("Oathkeeper route inventory requires literal router paths")
+                path = f"{prefix}{path_arg.value}" or "/"
+                first_segment = path.strip("/").split("/", maxsplit=1)[0]
+                if first_segment in {"health", "ping"}:
+                    continue
+                inventory.setdefault(first_segment, set()).add(method)
+
+    if not inventory:
+        raise SystemExit("FastAPI router inventory is empty")
+    inventory["redoc"] = {"GET"}
+    return inventory
 
 
 def require_simple_handler(reference: object, expected: str, description: str) -> None:
@@ -550,14 +654,17 @@ public_rules: list[Mapping[str, object]] = []
 admin_rules: list[Mapping[str, object]] = []
 metrics_rules: list[Mapping[str, object]] = []
 socket_rules: list[Mapping[str, object]] = []
-catch_all_rules: list[Mapping[str, object]] = []
 protected_rules: list[Mapping[str, object]] = []
 upstream_urls: list[str] = []
 # Rule ID to the service an upstream rule must bind; every other protected rule binds the application.
 rule_services: dict[object, str] = {}
-excluded_upstreams: list[str] = []
-supported_methods = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+route_inventory = registered_api_routes()
+route_prefixes = set(route_inventory)
+if route_prefixes != REQUIRED_PROTECTED_PREFIXES:
+    raise SystemExit("Oathkeeper route prefixes do not match the included FastAPI routers")
+supported_methods = set().union(*route_inventory.values())
 every_method = supported_methods | {"OPTIONS", "HEAD"}
+admin_methods = every_method | {"PUT"}
 
 for rule in rule_maps:
     if not set(rule).issubset(rule_keys):
@@ -580,7 +687,7 @@ for rule in rule_maps:
         public_seen.add(match_url)
         public_rules.append(rule)
     elif match_url == ADMIN_RULE_URL:
-        if set(methods_for_rule) != every_method:
+        if set(methods_for_rule) != admin_methods:
             raise SystemExit("Oathkeeper administrative deny rule must cover every supported HTTP method")
         admin_rules.append(rule)
     elif match_url == METRICS_RULE_URL:
@@ -591,12 +698,6 @@ for rule in rule_maps:
         if set(methods_for_rule) != {"GET", "POST"}:
             raise SystemExit("Oathkeeper socket rule must cover polling and upgrade requests")
         socket_rules.append(rule)
-        protected_rules.append(rule)
-    elif catch_all_match := CATCH_ALL_RULE_PATTERN.fullmatch(match_url):
-        excluded_upstreams = [name for name in catch_all_match[1].split("|") if name]
-        if set(methods_for_rule) != every_method:
-            raise SystemExit(METHOD_COVERAGE_MESSAGE)
-        catch_all_rules.append(rule)
         protected_rules.append(rule)
     elif upstream_match := UPSTREAM_RULE_PATTERN.fullmatch(match_url):
         service = upstream_match[1]
@@ -610,7 +711,7 @@ for rule in rule_maps:
         prefixes = protected_prefixes(match_url)
         if prefixes is None:
             raise SystemExit("Oathkeeper rule contains an unrecognized or overly broad route match")
-        if not supported_methods <= set(methods_for_rule) <= every_method:
+        if set(methods_for_rule) != supported_methods:
             raise SystemExit(METHOD_COVERAGE_MESSAGE)
         if protected_seen.intersection(prefixes):
             raise SystemExit("Oathkeeper protected rules overlap on a route prefix")
@@ -656,17 +757,13 @@ if public_seen != PUBLIC_RULE_URLS or len(admin_rules) != 1 or not protected_rul
 if len(metrics_rules) != 1:
     raise SystemExit("Oathkeeper metrics deny rule must stay enabled")
 # Either the catch-all with its socket rule, or prefix rules as the only protected rules.
-if catch_all_rules or socket_rules:
-    if len(catch_all_rules) != 1 or len(socket_rules) != 1 or protected_seen:
-        raise SystemExit("Oathkeeper catch-all must be paired with one socket rule and no prefix rules")
-elif not REQUIRED_PROTECTED_PREFIXES.issubset(protected_seen):
-    raise SystemExit("Oathkeeper protected rules must cover every required application prefix")
-if sorted(excluded_upstreams) != sorted(rule_services.values()):
-    raise SystemExit("Oathkeeper catch-all must exclude exactly the paths of the other upstream rules")
+if len(socket_rules) != 1 or protected_seen != REQUIRED_PROTECTED_PREFIXES:
+    raise SystemExit("Oathkeeper must cover every registered protected route prefix and both socket transports")
 
-blank_identity_headers = dict.fromkeys(
+identity_headers = dict.fromkeys(
     (USER_ID_HEADER, EMAIL_HEADER, FIRST_NAME_HEADER, LAST_NAME_HEADER, "X-User-Role", SERVICE_ID_HEADER), ""
 )
+blank_identity_headers = identity_headers | {"Authorization": "", "Cookie": "", "X-Session-Token": ""}
 
 
 def name_header(part: str) -> str:
@@ -679,13 +776,15 @@ def name_header(part: str) -> str:
     )
 
 
-session_identity_headers = blank_identity_headers | {
+session_identity_headers = identity_headers | {
     USER_ID_HEADER: go_action("print .Subject"),
     EMAIL_HEADER: go_action("print .Extra.identity.traits.email"),
     FIRST_NAME_HEADER: name_header("first"),
     LAST_NAME_HEADER: name_header("last"),
+    "Cookie": "",
+    "X-Session-Token": "",
 }
-upstream_identity_headers = session_identity_headers | {"Authorization": "", "Cookie": ""}
+upstream_identity_headers = session_identity_headers | {"Authorization": ""}
 
 for public_rule in public_rules:
     public_authenticators = public_rule.get("authenticators")
@@ -726,9 +825,10 @@ for description, deny_rule in (("admin", admin_rules[0]), ("metrics", metrics_ru
 policy_payloads: set[str] = set()
 for protected_rule in protected_rules:
     protected_authenticators = protected_rule.get("authenticators")
-    if not isinstance(protected_authenticators, list) or len(protected_authenticators) != 1:
-        raise SystemExit("Oathkeeper protected rules must use only the Kratos cookie session")
-    require_simple_handler(protected_authenticators[0], "cookie_session", "Oathkeeper protected authenticator")
+    if not isinstance(protected_authenticators, list) or len(protected_authenticators) != 2:
+        raise SystemExit("Oathkeeper protected rules must support both Kratos cookie and bearer sessions")
+    require_simple_handler(protected_authenticators[0], "cookie_session", "Oathkeeper cookie authenticator")
+    require_simple_handler(protected_authenticators[1], "bearer_token", "Oathkeeper bearer authenticator")
     authorizer = mapping(protected_rule.get("authorizer"), "Oathkeeper protected authorizer")
     if authorizer.get("handler") != "remote_json":
         raise SystemExit("Oathkeeper protected authorizer must use the remote_json handler")
@@ -803,8 +903,12 @@ kratos_config = dict(kratos_config)
 serve = dict(serve)
 public = dict(public)
 if public_base_url == REFERENCE_PUBLIC_BASE_URL:
-    # localhost, not 127.0.0.1: browser cookies must be same-site with the UI origin.
-    public["base_url"] = f"http://localhost:{port}/"
+    public["base_url"] = f"https://ory-gateway.test:{port}/"
+    cors_config = dict(cors)
+    cors_config["allowed_origins"] = (
+        [f"https://ory-gateway.test:{edge_port}"] if origins == [REFERENCE_FRONTEND_ORIGIN] else origins
+    )
+    public["cors"] = cors_config
 serve["public"] = public
 if admin_base_url == REFERENCE_ADMIN_BASE_URL:
     admin = {**admin, "base_url": "http://kratos:4434"}
@@ -820,6 +924,21 @@ if reference_inputs and "haveibeenpwned_enabled" not in password_config:
 password_method = {**password_method, "config": password_config}
 selfservice = dict(selfservice)
 selfservice["methods"] = {**password_methods, "password": password_method}
+if origins == [REFERENCE_FRONTEND_ORIGIN]:
+    runtime_origin = f"https://ory-gateway.test:{edge_port}"
+    selfservice["allowed_return_urls"] = [runtime_origin]
+    selfservice["default_browser_return_url"] = f"{runtime_origin}/"
+    runtime_flows = dict(flows)
+    for flow_name in ("error", "settings", "recovery", "verification", "login", "registration"):
+        flow_config = dict(mapping(runtime_flows.get(flow_name), f"Kratos {flow_name} flow"))
+        flow_config["ui_url"] = f"{runtime_origin}/{flow_name}"
+        runtime_flows[flow_name] = flow_config
+    logout_config = dict(logout)
+    logout_after_config = dict(logout_after)
+    logout_after_config["default_browser_return_url"] = f"{runtime_origin}/login"
+    logout_config["after"] = logout_after_config
+    runtime_flows["logout"] = logout_config
+    selfservice["flows"] = runtime_flows
 kratos_config["selfservice"] = selfservice
 
 packages = [
@@ -836,8 +955,27 @@ compose_services = mapping(mapping(compose_source, "Compose file").get("services
 app_service = mapping(compose_services.get("fastapi-template"), "Compose application service")
 app_environment = mapping(app_service.get("environment"), "Compose application environment")
 oathkeeper_service = mapping(compose_services.get("oathkeeper"), "Compose Oathkeeper service")
-if "ports" in app_service or "ports" in oathkeeper_service:
-    raise SystemExit("The application and Oathkeeper proxy must remain private to the Compose network")
+kratos_service = mapping(compose_services.get("kratos"), "Compose Kratos service")
+edge_service = mapping(compose_services.get("ory-edge"), "Compose HTTPS edge service")
+ui_service = mapping(compose_services.get("ory-ui"), "Compose private static UI service")
+edge_ports = edge_service.get("ports")
+if (
+    any("ports" in service for service in (app_service, oathkeeper_service, kratos_service, ui_service))
+    or not isinstance(edge_ports, list)
+    or len(edge_ports) != 2
+    or any(not isinstance(port_mapping, str) or not port_mapping.startswith("127.0.0.1:") for port_mapping in edge_ports)
+):
+    raise SystemExit("Only the HTTPS edge may publish loopback ports; application and Ory services stay private")
+kratos_command = kratos_service.get("command")
+if not isinstance(kratos_command, list) or "--dev" in kratos_command:
+    raise SystemExit("Compose Kratos must run without development mode to issue Secure cookies")
+if edge_service.get("image") != "haproxy:3.2.29-alpine":
+    raise SystemExit("Compose must pin the HAProxy edge image")
+edge_source = (root / "scripts/ory-edge.cfg").read_text(encoding="utf-8")
+if any(edge_source.count(f"bind :{marker} ssl") != 1 for marker in ("__ORY_EDGE_PORT__", "__KRATOS_PORT__")):
+    raise SystemExit("HAProxy edge listeners must use the two runtime TLS ports")
+if edge_source.count("__TRUSTED_ORIGINS__") != 2:
+    raise SystemExit("HAProxy edge must check exact origins on both TLS listeners")
 if app_environment.get("PROJECT_SLUG") != packages[0].name:
     raise SystemExit("Compose PROJECT_SLUG must name the application package")
 if (
@@ -845,6 +983,7 @@ if (
     or app_environment.get("OATHKEEPER_JWKS_URL") != "http://oathkeeper:4456/.well-known/jwks.json"
     or app_environment.get("OATHKEEPER_ISSUER") != "http://oathkeeper:4456/"
     or app_environment.get("OATHKEEPER_AUDIENCE") != APPLICATION_SERVICE_ID
+    or app_environment.get("CORS_ALLOWED_ORIGINS") != "${CORS_ALLOWED_ORIGINS:-https://ory-gateway.test:${ORY_EDGE_PORT:-8443}}"
 ):
     raise SystemExit("The private reference app must opt into gateway identity and JWT trust")
 
@@ -865,6 +1004,90 @@ write_output(config_dir / "oathkeeper.yaml", oathkeeper_source, mode=0o644)
 write_output(config_dir / "access-rules.yaml", rules_source, mode=0o644)
 write_output(config_dir / "access-rules.json", json.dumps(parsed_rules, indent=2) + "\n")
 write_output(config_dir / "init.sql", postgres_init.rstrip() + "\n", mode=0o644)
+trusted_origins = [f"https://ory-gateway.test:{edge_port}"] if origins == [REFERENCE_FRONTEND_ORIGIN] else origins
+edge_configuration = edge_source.replace("__ORY_EDGE_PORT__", edge_port)
+edge_configuration = edge_configuration.replace("__KRATOS_PORT__", port)
+edge_configuration = edge_configuration.replace("__TRUSTED_ORIGINS__", " ".join(trusted_origins))
+if "__ORY_EDGE_PORT__" in edge_configuration or "__KRATOS_PORT__" in edge_configuration or "__TRUSTED_ORIGINS__" in edge_configuration:
+    raise SystemExit("HAProxy edge configuration contains an unrendered runtime value")
+write_output(config_dir / "ory-edge.cfg", edge_configuration, mode=0o644)
+
+
+def certificate_builder(subject: str, issuer: str, public_key: rsa.RSAPublicKey) -> x509.CertificateBuilder:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)]))
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer)]))
+        .public_key(public_key)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(days=7))
+    )
+
+
+def edge_certificate_usable() -> bool:
+    """Keep a live edge's certificate: replacing it would strand clients of the running listener."""
+    try:
+        authority = x509.load_pem_x509_certificate((config_dir / "ory-edge-ca.pem").read_bytes())
+        leaf = x509.load_pem_x509_certificate((config_dir / "ory-edge.pem").read_bytes())
+        leaf.verify_directly_issued_by(authority)
+    except (OSError, ValueError, TypeError, InvalidSignature):
+        return False
+    return leaf.not_valid_after_utc > datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)
+
+
+def key_usage(*, signs_certificates: bool) -> x509.KeyUsage:
+    return x509.KeyUsage(
+        digital_signature=not signs_certificates,
+        content_commitment=False,
+        key_encipherment=not signs_certificates,
+        data_encipherment=False,
+        key_agreement=False,
+        key_cert_sign=signs_certificates,
+        crl_sign=signs_certificates,
+        encipher_only=False,
+        decipher_only=False,
+    )
+
+
+if not edge_certificate_usable():
+    # A throwaway local CA: its key is discarded, so it can never sign anything else.
+    ca_name = "Ory reference local CA"
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_certificate = (
+        certificate_builder(ca_name, ca_name, ca_key.public_key())
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(key_usage(signs_certificates=True), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+    edge_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    edge_certificate = (
+        certificate_builder("ory-gateway.test", ca_name, edge_key.public_key())
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.DNSName("ory-gateway.test"), x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+            ),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(key_usage(signs_certificates=False), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+    edge_pem = edge_certificate.public_bytes(serialization.Encoding.PEM) + edge_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption(),
+    )
+    write_output(config_dir / "ory-edge.pem", edge_pem.decode("ascii"), mode=0o600)
+    write_output(
+        config_dir / "ory-edge-ca.pem",
+        ca_certificate.public_bytes(serialization.Encoding.PEM).decode("ascii"),
+        mode=0o644,
+    )
 status_stream = sys.stderr if os.environ.get(LAUNCH_MODE_VARIABLE) == "true" else sys.stdout
 print(f"Prepared validated Ory configs in {config_dir}", file=status_stream)
 PY

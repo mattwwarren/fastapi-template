@@ -29,6 +29,18 @@ data:
           only:
             - ory_kratos_session
 
+      bearer_token:
+        enabled: true
+        config:
+          check_session_url: http://kratos:4433/sessions/whoami
+          token_from:
+            header: Authorization
+          preserve_path: true
+          preserve_query: true
+          force_method: GET
+          extra_from: "@this"
+          subject_from: "identity.id"
+
       noop:
         enabled: true
 
@@ -65,6 +77,7 @@ data:
           claims: |
             {
               "sub": {{ print .Subject | toJson }},
+              "iss": "http://oathkeeper:4456/",
               "aud": ["api"],
               "email": {{ print .Extra.identity.traits.email | toJson }},
               "name": {{ with .Extra.identity.traits.name }}{{ if and .first .last }}{{ printf "%s %s" .first .last | toJson }}{{ else if .first }}{{ .first | toJson }}{{ else }}""{{ end }}{{ else }}""{{ end }}
