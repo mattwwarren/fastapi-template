@@ -12,11 +12,6 @@ Requires Docker Redis (started by tests/docker-compose.yml).
 from __future__ import annotations
 
 import asyncio
-
-# COPIER:PROFILE-ORY-BEGIN
-import logging
-
-# COPIER:PROFILE-ORY-END
 import socket as stdlib_socket
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Generator, Mapping
 from contextlib import (
@@ -2072,7 +2067,7 @@ class TestGatewayRealtime:
         assert user_a.kratos_identity_id is not None
         watcher = realtime_server.get_revocation_watcher(sio)
         assert watcher is not None
-        caplog.set_level(logging.INFO, logger=realtime_server.__name__)
+        caplog.set_level("INFO", logger=realtime_server.__name__)
         healthy = await self._connect_gateway(
             port, gateway_disconnect_context.signer.sign(subject=user_a.kratos_identity_id), str(org_a.id)
         )
