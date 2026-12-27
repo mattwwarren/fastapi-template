@@ -327,10 +327,23 @@ def wait_for_boot(process: subprocess.Popen[bytes], device: Device) -> None:
     raise DeviceError(msg)
 
 
+def become_root(device: Device) -> None:
+    """``adb root`` can fail while adbd is still settling after boot, so retry it."""
+    deadline = time.monotonic() + UI_SECONDS
+    while True:
+        device.adb("root", check=False)
+        device.adb("wait-for-device")
+        if device.adb("shell", "id", "-u", check=False).strip() == "0":
+            return
+        if time.monotonic() > deadline:
+            msg = "The emulator image did not grant root"
+            raise DeviceError(msg)
+        time.sleep(3)
+
+
 def trust_and_route(device: Device, stack: Stack) -> None:
     """Trust the run's CA system-wide and send the gate hostname to the loopback edge."""
-    device.adb("root")
-    device.adb("wait-for-device")
+    become_root(device)
     openssl = executable("openssl")
     digest = subprocess.run(
         [openssl, "x509", "-in", str(stack.ca_file), "-subject_hash_old", "-noout"],
