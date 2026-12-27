@@ -2660,12 +2660,11 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
         f"{launcher} up --detach --no-deps --force-recreate fastapi-template oathkeeper",
     )
     assert all(command in normalized_upgrade for command in ordered_commands)
-    assert normalized_upgrade.index(ordered_commands[0]) < normalized_upgrade.index(ordered_commands[1])
+    build, migrate, enroll, adopt, mapping, switch = map(normalized_upgrade.index, ordered_commands)
     stop = normalized_upgrade.index("stop oathkeeper fastapi-template")
-    mapping = normalized_upgrade.index(ordered_commands[4])
-    switch = normalized_upgrade.index(ordered_commands[5])
     reopen = normalized_upgrade.index("Reopen traffic")
-    assert stop < mapping < switch < reopen
+    # Enrollment and adoption are staged while the old release serves, so they precede the stop.
+    assert build < migrate < enroll < adopt < stop < mapping < switch < reopen
     assert normalized_upgrade.index("keep-out steps") < normalized_upgrade.index(
         "restore the previous application image"
     )
