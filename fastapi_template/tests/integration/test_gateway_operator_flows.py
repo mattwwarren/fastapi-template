@@ -1,4 +1,8 @@
-"""Operator command behaviour with in-memory database and Kratos doubles."""
+"""Operator command behaviour in the default test selection.
+
+The command runs as the CLI does, against the suite's Postgres with a real
+operator login. Only Kratos is replaced, at its HTTP boundary.
+"""
 
 from __future__ import annotations
 
@@ -12,10 +16,14 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from sqlalchemy import select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlmodel import SQLModel, col
 
 from fastapi_template import gateway_operator
 from fastapi_template.core.config import settings
 from fastapi_template.models.activity_log import ActivityLog
+from fastapi_template.models.base import TimestampedTable
 from fastapi_template.models.gateway_policy import (
     GatewayDeny,
     GatewayIntentStatus,
@@ -28,24 +36,25 @@ from fastapi_template.models.gateway_policy import (
 )
 from fastapi_template.models.user import User
 from fastapi_template.services import gateway_provisioning
-from fastapi_template.tests.conftest import KratosIdentityTransport
-from fastapi_template.tests.fixtures.gateway_memory_db import OPERATOR_HEX, MemoryDatabase, operator_principal
+from fastapi_template.tests.conftest import GatewayOperatorSessions, KratosIdentityTransport
 
 EMAIL = "invitee@example.com"
-REFERENCE_KEY = "audit-reference-key-for-unit-tests-0123456789"
+# The user the suite seeds into every test database.
+SEEDED_USER_EMAIL = "testuser@example.com"
+REFERENCE_KEY = "audit-reference-key-for-flow-tests-0123456789"
 PAST = datetime(2020, 1, 1, tzinfo=UTC)
 
 
-class _Engine:
-    async def dispose(self) -> None:
-        return None
+def _url(maker: async_sessionmaker[AsyncSession]) -> str:
+    return str(maker.kw["bind"].url.render_as_string(hide_password=False))
 
 
 @dataclass
 class Operator:
-    """The CLI wired to the doubles, plus the arrangements its tests repeat."""
+    """The CLI under one operator login, plus the arrangements its tests repeat."""
 
-    database: MemoryDatabase
+    database: async_sessionmaker[AsyncSession]
+    logins: GatewayOperatorSessions
     kratos: KratosIdentityTransport
     capsys: pytest.CaptureFixture[str]
     monkeypatch: pytest.MonkeyPatch
@@ -70,31 +79,54 @@ class Operator:
         assert out == ""
         return err
 
-    def subject(self) -> GatewaySubject:
-        return self.database.one(GatewaySubject)
+    async def rows[Model: TimestampedTable](self, model: type[Model], **where: object) -> list[Model]:
+        statement = select(model).filter_by(**where).order_by(col(model.created_at))
+        async with self.database() as session:
+            return list((await session.scalars(statement)).all())
 
-    def intent(self, step: GatewayIntentStep, status: GatewayIntentStatus) -> GatewayRemoteIntent:
-        return self.database.one(GatewayRemoteIntent, step=step, status=status)
+    async def one[Model: TimestampedTable](self, model: type[Model], **where: object) -> Model:
+        found = await self.rows(model, **where)
+        assert len(found) == 1, f"expected one {model.__name__} for {where}, found {len(found)}"
+        return found[0]
 
-    def identity(self) -> dict[str, object]:
-        return self.kratos.identities[str(self.subject().kratos_identity_id)]
+    async def change(self, model: type[TimestampedTable], record_id: UUID | None, **values: object) -> None:
+        """Arrange state directly, as time passing or another actor would."""
+        async with self.database() as session, session.begin():
+            await session.execute(update(model).where(col(model.id) == record_id).values(**values))
+
+    async def add(self, record: SQLModel) -> None:
+        async with self.database() as session, session.begin():
+            session.add(record)
+
+    async def sql(self, statement: str) -> None:
+        async with self.database() as session, session.begin():
+            await session.execute(text(statement))
+
+    async def subject(self) -> GatewaySubject:
+        return await self.one(GatewaySubject)
+
+    async def intent(self, step: GatewayIntentStep, status: GatewayIntentStatus) -> GatewayRemoteIntent:
+        return await self.one(GatewayRemoteIntent, step=step, status=status)
+
+    async def identity(self) -> dict[str, object]:
+        return self.kratos.identities[str((await self.subject()).kratos_identity_id)]
 
     async def invite(self) -> UUID:
         return UUID((await self.run("invite", EMAIL))["subject_id"])
 
     async def activated(self) -> UUID:
         subject_id = await self.invite()
-        identity_id = self.subject().kratos_identity_id
+        identity_id = (await self.subject()).kratos_identity_id
         assert identity_id is not None
         self.kratos.complete_enrollment(identity_id)
         await self.run("activate", subject_id)
         return subject_id
 
-    def expire_codes(self) -> None:
-        for intent in self.database.rows(GatewayRemoteIntent):
+    async def expire_codes(self) -> None:
+        for intent in await self.rows(GatewayRemoteIntent):
             if intent.reconciliation_metadata:
                 bound = {"code_redeemable_until": PAST.isoformat()}
-                self.database.change(GatewayRemoteIntent, intent.id, reconciliation_metadata=bound)
+                await self.change(GatewayRemoteIntent, intent.id, reconciliation_metadata=bound)
 
     def disrupt(
         self,
@@ -128,38 +160,37 @@ class Operator:
         self.monkeypatch.setattr(self.kratos, "handle", handle)
         return restore
 
-    def audit_text(self) -> str:
-        return json.dumps([row.details for row in self.database.rows(ActivityLog)])
+    async def audit_text(self) -> str:
+        return json.dumps([row.details for row in await self.rows(ActivityLog)])
 
 
 @pytest.fixture
 def operator(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    session_maker: async_sessionmaker[AsyncSession],
+    gateway_operator_sessions: GatewayOperatorSessions,
     kratos_identity_transport: KratosIdentityTransport,
 ) -> Operator:
-    database = MemoryDatabase()
-    monkeypatch.setenv("GATEWAY_OPERATOR_DATABASE_URL", "postgresql+psycopg://unused/unused")
+    monkeypatch.setenv("GATEWAY_OPERATOR_DATABASE_URL", _url(gateway_operator_sessions.operator_a))
     monkeypatch.setattr(settings, "kratos_admin_url", "http://kratos.test")
     monkeypatch.setattr(settings, "gateway_audit_reference_key", REFERENCE_KEY)
-    monkeypatch.setattr(gateway_operator, "create_async_engine", lambda *_args, **_kwargs: _Engine())
-    monkeypatch.setattr(gateway_operator, "async_sessionmaker", lambda *_args, **_kwargs: database.maker())
-    return Operator(database, kratos_identity_transport, capsys, monkeypatch)
+    return Operator(session_maker, gateway_operator_sessions, kratos_identity_transport, capsys, monkeypatch)
 
 
 async def test_invite_creates_identity_and_delivers_code_without_admitting(operator: Operator) -> None:
     result = await operator.run("invite", EMAIL, "--role", "editor")
 
-    subject = operator.subject()
+    subject = await operator.subject()
     assert result["status"] == "completed"
     assert result["recovery_code"] == "synthetic-recovery-code-canary"
     assert result["identity_id"] == str(subject.kratos_identity_id)
     assert (subject.state, subject.roles) == (GatewaySubjectState.PENDING, ["editor", "member"])
     assert subject.remote_sync_status == GatewaySyncStatus.RESOLVED
-    statuses = [intent.status for intent in operator.database.rows(GatewayRemoteIntent)]
+    statuses = [intent.status for intent in await operator.rows(GatewayRemoteIntent)]
     assert statuses == [GatewayIntentStatus.COMPLETED, GatewayIntentStatus.COMPLETED]
-    audit = operator.audit_text()
-    assert OPERATOR_HEX in audit
+    audit = await operator.audit_text()
+    assert operator.logins.logins[0].removeprefix("gateway_op_") in audit
     assert EMAIL not in audit
     assert "synthetic-recovery-code-canary" not in audit
 
@@ -170,14 +201,14 @@ async def test_invite_refuses_a_second_subject_for_the_same_address(operator: Op
     error = await operator.refused("invite", EMAIL.upper())
 
     assert f"subject {subject_id}" in error
-    assert len(operator.database.rows(GatewaySubject)) == 1
+    assert len(await operator.rows(GatewaySubject)) == 1
 
 
 async def test_invite_refuses_an_expiry_in_the_past(operator: Operator) -> None:
     error = await operator.refused("invite", EMAIL, "--expires-at", PAST.isoformat())
 
     assert "future UTC timestamp" in error
-    assert operator.database.rows(GatewaySubject) == []
+    assert await operator.rows(GatewaySubject) == []
     assert operator.kratos.requests == []
 
 
@@ -185,16 +216,16 @@ async def test_activation_requires_enrollment_and_a_live_invitation(operator: Op
     subject_id = await operator.invite()
 
     assert "active, verified and password-enabled" in await operator.refused("activate", subject_id)
-    identity_id = operator.subject().kratos_identity_id
+    identity_id = (await operator.subject()).kratos_identity_id
     assert identity_id is not None
     operator.kratos.complete_enrollment(identity_id)
-    operator.database.change(GatewaySubject, subject_id, invitation_expires_at=PAST)
+    await operator.change(GatewaySubject, subject_id, invitation_expires_at=PAST)
     assert "expired or no longer pending" in await operator.refused("activate", subject_id)
-    assert operator.subject().state == GatewaySubjectState.PENDING
+    assert (await operator.subject()).state == GatewaySubjectState.PENDING
 
-    operator.database.change(GatewaySubject, subject_id, invitation_expires_at=datetime.now(UTC) + timedelta(hours=1))
+    await operator.change(GatewaySubject, subject_id, invitation_expires_at=datetime.now(UTC) + timedelta(hours=1))
     assert await operator.run("activate", subject_id) == {"status": "active", "subject_id": str(subject_id)}
-    assert operator.subject().state == GatewaySubjectState.ACTIVE
+    assert (await operator.subject()).state == GatewaySubjectState.ACTIVE
 
 
 async def test_pending_invitation_cannot_be_deactivated_or_recovered(operator: Operator) -> None:
@@ -202,7 +233,7 @@ async def test_pending_invitation_cannot_be_deactivated_or_recovered(operator: O
 
     assert "already denied" in await operator.refused("deactivate", subject_id)
     assert "previously bound identity" in await operator.refused("recover", subject_id)
-    assert operator.subject().state == GatewaySubjectState.PENDING
+    assert (await operator.subject()).state == GatewaySubjectState.PENDING
 
 
 async def test_map_user_creates_one_mapping_and_refuses_another_target(operator: Operator) -> None:
@@ -212,9 +243,9 @@ async def test_map_user_creates_one_mapping_and_refuses_another_target(operator:
     again = await operator.run("map-user", subject_id)
     error = await operator.refused("map-user", subject_id, "--user-id", uuid4())
 
-    user = operator.database.one(User)
+    user = await operator.one(User, email=EMAIL)
     assert first["user_id"] == again["user_id"] == str(user.id)
-    assert user.kratos_identity_id == operator.subject().kratos_identity_id
+    assert user.kratos_identity_id == (await operator.subject()).kratos_identity_id
     assert "linked to another application user" in error
 
 
@@ -232,28 +263,29 @@ async def test_map_user_refuses_unsafe_application_users(
     subject_id = await operator.activated()
     user_id = uuid4()
     if user_email is not None:
-        user_id = operator.database.add(User(email=user_email, name="Existing", kratos_identity_id=linked))
+        await operator.add(User(id=user_id, email=user_email, name="Existing", kratos_identity_id=linked))
 
     error = await operator.refused("map-user", subject_id, *(["--user-id", user_id] if use_id else []))
 
     assert message in error
-    assert [user.kratos_identity_id for user in operator.database.rows(User)] == ([linked] if user_email else [])
+    added = [user for user in await operator.rows(User) if user.email != SEEDED_USER_EMAIL]
+    assert [user.kratos_identity_id for user in added] == ([linked] if user_email else [])
 
 
 async def test_deactivate_then_reactivate_revokes_sessions_before_restoring(operator: Operator) -> None:
     subject_id = await operator.activated()
 
     assert (await operator.run("deactivate", subject_id))["status"] == "completed"
-    assert operator.identity()["state"] == "inactive"
-    assert operator.subject().state == GatewaySubjectState.DISABLED
+    assert (await operator.identity())["state"] == "inactive"
+    assert (await operator.subject()).state == GatewaySubjectState.DISABLED
     assert (await operator.run("deactivate", subject_id)) == {"status": "already_converged"}
 
     operator.kratos.requests.clear()
     assert (await operator.run("reactivate", subject_id))["status"] == "completed"
     writes = [method for method, _path in operator.kratos.requests if method != "GET"]
     assert writes == ["DELETE", "PATCH"]
-    assert operator.identity()["state"] == "active"
-    assert operator.subject().remote_sync_status == GatewaySyncStatus.RESOLVED
+    assert (await operator.identity())["state"] == "active"
+    assert (await operator.subject()).remote_sync_status == GatewaySyncStatus.RESOLVED
     assert (await operator.run("reactivate", subject_id)) == {"status": "already_converged"}
 
 
@@ -263,9 +295,9 @@ async def test_lost_revocation_keeps_access_closed_until_reconciled(operator: Op
 
     error = await operator.refused("deactivate", subject_id)
 
-    failed = operator.intent(GatewayIntentStep.REVOKE_SESSIONS, GatewayIntentStatus.UNCERTAIN)
+    failed = await operator.intent(GatewayIntentStep.REVOKE_SESSIONS, GatewayIntentStatus.UNCERTAIN)
     assert f"reconcile the durable intent {failed.id}" in error
-    assert operator.subject().remote_sync_status == GatewaySyncStatus.UNCERTAIN
+    assert (await operator.subject()).remote_sync_status == GatewaySyncStatus.UNCERTAIN
     assert "requires reconciliation" in await operator.refused("retry", failed.id)
     assert "unresolved" in await operator.refused("deactivate", subject_id)
     listed = await operator.run("reconcile")
@@ -274,7 +306,7 @@ async def test_lost_revocation_keeps_access_closed_until_reconciled(operator: Op
 
     operator.kratos.fail_session_revocation = False
     assert (await operator.run("reconcile", failed.id))["status"] == "completed"
-    assert operator.subject().remote_sync_status == GatewaySyncStatus.RESOLVED
+    assert (await operator.subject()).remote_sync_status == GatewaySyncStatus.RESOLVED
     assert (await operator.run("retry", failed.id))["status"] == "completed"
     assert (await operator.run("reconcile", failed.id))["status"] == "completed"
     assert await operator.run("reconcile") == {"status": "listed"}
@@ -286,16 +318,16 @@ async def test_applied_change_with_lost_answer_is_confirmed_without_replay(opera
 
     error = await operator.refused("deactivate", subject_id)
 
-    pending = operator.intent(GatewayIntentStep.REVOKE_SESSIONS, GatewayIntentStatus.PENDING)
+    pending = await operator.intent(GatewayIntentStep.REVOKE_SESSIONS, GatewayIntentStatus.PENDING)
     assert f"retry in this order: {pending.id}" in error
     restore()
-    uncertain = operator.intent(GatewayIntentStep.SET_IDENTITY_STATE, GatewayIntentStatus.UNCERTAIN)
+    uncertain = await operator.intent(GatewayIntentStep.SET_IDENTITY_STATE, GatewayIntentStatus.UNCERTAIN)
     operator.kratos.requests.clear()
     assert (await operator.run("reconcile", uncertain.id))["status"] == "completed"
     assert [method for method, _path in operator.kratos.requests] == ["GET"]
-    assert operator.subject().remote_sync_status == GatewaySyncStatus.UNCERTAIN
+    assert (await operator.subject()).remote_sync_status == GatewaySyncStatus.UNCERTAIN
     assert (await operator.run("retry", pending.id))["status"] == "completed"
-    assert operator.subject().remote_sync_status == GatewaySyncStatus.RESOLVED
+    assert (await operator.subject()).remote_sync_status == GatewaySyncStatus.RESOLVED
 
 
 async def test_restoring_steps_wait_for_session_revocation(operator: Operator) -> None:
@@ -304,11 +336,11 @@ async def test_restoring_steps_wait_for_session_revocation(operator: Operator) -
     operator.kratos.fail_session_revocation = True
     await operator.refused("reactivate", subject_id)
 
-    activation = operator.intent(GatewayIntentStep.SET_IDENTITY_STATE, GatewayIntentStatus.PENDING)
+    activation = await operator.intent(GatewayIntentStep.SET_IDENTITY_STATE, GatewayIntentStatus.PENDING)
     error = await operator.refused("retry", activation.id)
 
     assert "session revocation must complete" in error
-    assert operator.identity()["state"] == "inactive"
+    assert (await operator.identity())["state"] == "inactive"
 
 
 async def test_revocation_waits_for_the_disable_it_belongs_to(operator: Operator) -> None:
@@ -316,7 +348,7 @@ async def test_revocation_waits_for_the_disable_it_belongs_to(operator: Operator
     operator.disrupt("PATCH")
     await operator.refused("deactivate", subject_id)
 
-    revocation = operator.intent(GatewayIntentStep.REVOKE_SESSIONS, GatewayIntentStatus.PENDING)
+    revocation = await operator.intent(GatewayIntentStep.REVOKE_SESSIONS, GatewayIntentStatus.PENDING)
 
     assert "identity state update must complete" in await operator.refused("retry", revocation.id)
 
@@ -325,22 +357,22 @@ async def test_role_change_carries_unfinished_work_to_the_new_revision(operator:
     subject_id = await operator.activated()
     operator.disrupt("PATCH")
     await operator.refused("deactivate", subject_id)
-    revision = operator.subject().revision
+    revision = (await operator.subject()).revision
 
     await operator.run("grant-role", subject_id, "editor")
 
-    current = operator.database.rows(GatewayRemoteIntent, expected_subject_revision=revision + 1)
+    current = await operator.rows(GatewayRemoteIntent, expected_subject_revision=revision + 1)
     assert sorted(intent.step for intent in current) == ["revoke_sessions", "set_identity_state"]
     assert {intent.status for intent in current} == {GatewayIntentStatus.PENDING}
-    superseded = operator.database.rows(GatewayRemoteIntent, status=GatewayIntentStatus.SUPERSEDED)
+    superseded = await operator.rows(GatewayRemoteIntent, status=GatewayIntentStatus.SUPERSEDED)
     assert [intent.step for intent in superseded] == ["revoke_sessions"]
     assert "not dispatchable" in await operator.refused("retry", superseded[0].id)
 
 
 async def test_role_change_waits_for_an_unreplayable_request(operator: Operator) -> None:
     subject_id = await operator.invite()
-    code = operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.COMPLETED)
-    operator.database.change(
+    code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.COMPLETED)
+    await operator.change(
         GatewayRemoteIntent,
         code.id,
         status=GatewayIntentStatus.IN_FLIGHT,
@@ -350,76 +382,76 @@ async def test_role_change_waits_for_an_unreplayable_request(operator: Operator)
     error = await operator.refused("grant-role", subject_id, "editor")
 
     assert "still in flight" in error
-    assert operator.subject().roles == ["member"]
+    assert (await operator.subject()).roles == ["member"]
     assert "already in flight" in await operator.refused("retry", code.id)
 
 
 async def test_expired_claim_becomes_uncertain_instead_of_being_replayed(operator: Operator) -> None:
     await operator.invite()
-    code = operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.COMPLETED)
-    operator.database.change(GatewayRemoteIntent, code.id, status=GatewayIntentStatus.IN_FLIGHT, claim_expires_at=PAST)
+    code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.COMPLETED)
+    await operator.change(GatewayRemoteIntent, code.id, status=GatewayIntentStatus.IN_FLIGHT, claim_expires_at=PAST)
     operator.kratos.requests.clear()
 
     result = await operator.run("retry", code.id)
 
     assert result == {"status": "uncertain", "intent_id": str(code.id)}
-    assert operator.subject().remote_sync_status == GatewaySyncStatus.UNCERTAIN
+    assert (await operator.subject()).remote_sync_status == GatewaySyncStatus.UNCERTAIN
     assert operator.kratos.requests == []
 
 
 async def test_work_for_a_lapsed_invitation_is_superseded(operator: Operator) -> None:
     operator.disrupt("POST", "/recovery/code")
     await operator.refused("invite", EMAIL)
-    subject = operator.subject()
-    code = operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.UNCERTAIN)
-    operator.database.change(GatewayRemoteIntent, code.id, status=GatewayIntentStatus.PENDING)
-    operator.database.change(GatewaySubject, subject.id, invitation_expires_at=PAST)
+    subject = await operator.subject()
+    code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.UNCERTAIN)
+    await operator.change(GatewayRemoteIntent, code.id, status=GatewayIntentStatus.PENDING)
+    await operator.change(GatewaySubject, subject.id, invitation_expires_at=PAST)
 
     result = await operator.run("retry", code.id)
 
     assert result["status"] == "superseded"
-    assert operator.database.one(GatewayRemoteIntent, id=code.id).safe_outcome == "current_policy_mismatch"
+    assert (await operator.one(GatewayRemoteIntent, id=code.id)).safe_outcome == "current_policy_mismatch"
 
 
 async def test_recovery_denies_revokes_and_refuses_an_early_second_code(operator: Operator) -> None:
     subject_id = await operator.activated()
-    identity_id = operator.subject().kratos_identity_id
+    identity_id = (await operator.subject()).kratos_identity_id
     operator.kratos.live_sessions.add(str(identity_id))
 
     # The invitation code must expire before a recovery code may be issued.
     assert "may still be redeemable" in await operator.refused("recover", subject_id)
-    operator.expire_codes()
+    await operator.expire_codes()
     result = await operator.run("recover", subject_id)
 
     assert result["recovery_code"] == "synthetic-recovery-code-canary"
-    assert operator.subject().state == GatewaySubjectState.DISABLED
+    assert (await operator.subject()).state == GatewaySubjectState.DISABLED
     assert operator.kratos.live_sessions == set()
     assert "may still be redeemable" in await operator.refused("recover", subject_id)
     assert (await operator.run("reactivate", subject_id))["status"] == "completed"
-    assert operator.subject().state == GatewaySubjectState.ACTIVE
+    assert (await operator.subject()).state == GatewaySubjectState.ACTIVE
 
 
 async def test_deactivate_after_recovery_still_reaches_kratos(operator: Operator) -> None:
     subject_id = await operator.activated()
-    operator.expire_codes()
+    await operator.expire_codes()
     await operator.run("recover", subject_id)
 
     result = await operator.run("deactivate", subject_id)
 
     assert result["status"] == "completed"
-    assert operator.identity()["state"] == "inactive"
+    assert (await operator.identity())["state"] == "inactive"
 
 
 async def test_reinvite_waits_for_the_earlier_code_then_renews(operator: Operator) -> None:
     subject_id = await operator.invite()
     assert "may still be redeemable" in await operator.refused("reinvite", subject_id)
-    operator.expire_codes()
+    await operator.expire_codes()
 
     result = await operator.run("reinvite", subject_id)
 
     assert result["recovery_code"] == "synthetic-recovery-code-canary"
-    assert operator.subject().invitation_generation == 2
-    assert operator.subject().state == GatewaySubjectState.PENDING
+    assert (await operator.subject()).invitation_generation == 2
+    assert (await operator.subject()).state == GatewaySubjectState.PENDING
 
 
 async def test_reinvite_is_only_for_pending_invitations(operator: Operator) -> None:
@@ -432,12 +464,12 @@ async def test_unanswered_code_request_is_retired_only_after_the_code_expires(op
     restore = operator.disrupt("POST", "/recovery/code")
     error = await operator.refused("invite", EMAIL)
     restore()
-    code = operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.UNCERTAIN)
+    code = await operator.intent(GatewayIntentStep.ISSUE_RECOVERY_CODE, GatewayIntentStatus.UNCERTAIN)
     assert f"run reinvite {code.subject_id}" in error
     operator.kratos.requests.clear()
 
     assert "cannot be replayed" in await operator.refused("reconcile", code.id)
-    operator.expire_codes()
+    await operator.expire_codes()
     result = await operator.run("reconcile", code.id)
 
     assert result["status"] == "superseded"
@@ -448,8 +480,8 @@ async def test_failed_creation_can_only_be_cancelled(operator: Operator) -> None
     restore = operator.disrupt("POST", "/admin/identities")
     error = await operator.refused("invite", EMAIL)
     restore()
-    subject = operator.subject()
-    creation = operator.intent(GatewayIntentStep.CREATE_IDENTITY, GatewayIntentStatus.UNCERTAIN)
+    subject = await operator.subject()
+    creation = await operator.intent(GatewayIntentStep.CREATE_IDENTITY, GatewayIntentStatus.UNCERTAIN)
     assert f"run cancel {subject.id}" in error
     assert "manual Kratos evidence" in await operator.refused("reconcile", creation.id)
     assert "not bound" in await operator.refused("activate", subject.id)
@@ -457,18 +489,18 @@ async def test_failed_creation_can_only_be_cancelled(operator: Operator) -> None
     result = await operator.run("cancel", subject.id)
 
     assert result == {"status": "cancelled", "subject_id": str(subject.id)}
-    assert operator.database.rows(GatewaySubject) == []
-    assert operator.database.rows(GatewayRemoteIntent) == []
-    assert "invitation_reference" in operator.audit_text()
-    assert EMAIL not in operator.audit_text()
+    assert await operator.rows(GatewaySubject) == []
+    assert await operator.rows(GatewayRemoteIntent) == []
+    assert "invitation_reference" in await operator.audit_text()
+    assert EMAIL not in await operator.audit_text()
 
 
 async def test_cancel_refuses_without_a_reference_key_or_while_claimed(operator: Operator) -> None:
     operator.disrupt("POST", "/admin/identities")
     await operator.refused("invite", EMAIL)
-    subject = operator.subject()
-    creation = operator.intent(GatewayIntentStep.CREATE_IDENTITY, GatewayIntentStatus.UNCERTAIN)
-    operator.database.change(
+    subject = await operator.subject()
+    creation = await operator.intent(GatewayIntentStep.CREATE_IDENTITY, GatewayIntentStatus.UNCERTAIN)
+    await operator.change(
         GatewayRemoteIntent,
         creation.id,
         status=GatewayIntentStatus.IN_FLIGHT,
@@ -478,7 +510,7 @@ async def test_cancel_refuses_without_a_reference_key_or_while_claimed(operator:
 
     operator.monkeypatch.setattr(settings, "gateway_audit_reference_key", "short")
     assert "GATEWAY_AUDIT_REFERENCE_KEY" in await operator.refused("cancel", subject.id)
-    assert operator.subject().id == subject.id
+    assert (await operator.subject()).id == subject.id
 
 
 async def _orphaned_invitation(operator: Operator) -> tuple[UUID, UUID]:
@@ -486,7 +518,7 @@ async def _orphaned_invitation(operator: Operator) -> tuple[UUID, UUID]:
     restore = operator.disrupt("POST", "/admin/identities", applied=True)
     await operator.refused("invite", EMAIL)
     restore()
-    subject_id = operator.subject().id
+    subject_id = (await operator.subject()).id
     assert subject_id is not None
     return subject_id, UUID(next(iter(operator.kratos.identities)))
 
@@ -498,20 +530,20 @@ async def test_cancel_deletes_the_never_enrolled_leftover_identity(operator: Ope
 
     assert result["deleted_identity_id"] == str(identity_id)
     assert operator.kratos.identities == {}
-    assert operator.database.rows(GatewaySubject) == []
-    assert str(identity_id) not in operator.audit_text()
+    assert await operator.rows(GatewaySubject) == []
+    assert str(identity_id) not in await operator.audit_text()
 
 
 async def test_cancel_finishes_after_an_interrupted_orphan_deletion(operator: Operator) -> None:
     subject_id, identity_id = await _orphaned_invitation(operator)
-    await gateway_operator._delete_orphan(operator.database.maker(), subject_id, identity_id)
+    await gateway_operator._delete_orphan(operator.logins.operator_a, subject_id, identity_id)
 
     other = await operator.refused("cancel", subject_id, "--delete-orphan", uuid4())
     result = await operator.run("cancel", subject_id, "--delete-orphan", identity_id)
 
     assert "no earlier deletion" in other
     assert result["status"] == "cancelled"
-    assert operator.database.rows(GatewaySubject) == []
+    assert await operator.rows(GatewaySubject) == []
 
 
 @pytest.mark.parametrize(
@@ -527,15 +559,15 @@ async def test_cancel_never_deletes_an_identity_in_use(operator: Operator, case:
     if case == "enrolled":
         operator.kratos.complete_enrollment(identity_id)
     elif case == "other-address":
-        operator.database.change(GatewaySubject, subject_id, invited_email="someone-else@example.com")
+        await operator.change(GatewaySubject, subject_id, invited_email="someone-else@example.com")
     else:
-        operator.database.add(User(email=EMAIL, name="Mapped", kratos_identity_id=identity_id))
+        await operator.add(User(email=EMAIL, name="Mapped", kratos_identity_id=identity_id))
 
     error = await operator.refused("cancel", subject_id, "--delete-orphan", identity_id)
 
     assert message in error
     assert str(identity_id) in operator.kratos.identities
-    assert operator.subject().id == subject_id
+    assert (await operator.subject()).id == subject_id
 
 
 async def test_adopt_enrolls_a_named_identity_once(operator: Operator) -> None:
@@ -545,7 +577,7 @@ async def test_adopt_enrolls_a_named_identity_once(operator: Operator) -> None:
     result = await operator.run("adopt", identity_id, "--role", "editor")
     error = await operator.refused("adopt", identity_id)
 
-    subject = operator.subject()
+    subject = await operator.subject()
     assert result["subject_id"] == str(subject.id)
     assert (subject.state, subject.roles) == (GatewaySubjectState.ACTIVE, ["editor", "member"])
     assert "already exists" in error
@@ -556,7 +588,7 @@ async def test_adopt_refuses_an_unverified_identity(operator: Operator) -> None:
     operator.kratos.add_identity(identity_id, EMAIL, "unverified")
 
     assert "active, verified and password-enabled" in await operator.refused("adopt", identity_id)
-    assert operator.database.rows(GatewaySubject) == []
+    assert await operator.rows(GatewaySubject) == []
 
 
 async def test_service_enrollment_never_changes_policy_silently(operator: Operator) -> None:
@@ -566,10 +598,10 @@ async def test_service_enrollment_never_changes_policy_silently(operator: Operat
     await operator.run("restrict", "api", "editor")
     await operator.run("restrict", "api", "editor")
 
-    service = operator.database.one(GatewayService)
+    service = await operator.one(GatewayService)
     assert (service.required_role, service.revision) == ("editor", 2)
-    assert len(operator.database.rows(ActivityLog)) == 2
-    operator.database.change(GatewayService, service.id, enabled=False)
+    assert len(await operator.rows(ActivityLog)) == 2
+    await operator.change(GatewayService, service.id, enabled=False)
     assert "does not re-enable" in await operator.refused("enroll", "api")
     assert "not enrolled" in await operator.refused("restrict", "reports", "editor")
 
@@ -578,11 +610,11 @@ async def test_role_grants_and_removals(operator: Operator) -> None:
     subject_id = await operator.invite()
 
     await operator.run("grant-role", subject_id, "editor")
-    revision = operator.subject().revision
+    revision = (await operator.subject()).revision
     await operator.run("grant-role", subject_id, "editor")
-    assert operator.subject().revision == revision
+    assert (await operator.subject()).revision == revision
     await operator.run("remove-role", subject_id, "editor")
-    assert operator.subject().roles == ["member"]
+    assert (await operator.subject()).roles == ["member"]
     assert "cannot be removed" in await operator.refused("remove-role", subject_id, "member")
     assert "subject not found" in await operator.refused("grant-role", uuid4(), "editor")
 
@@ -595,10 +627,10 @@ async def test_revoke_and_restore_touch_only_that_pair(operator: Operator) -> No
 
     await operator.run("revoke", "api", subject_id)
     await operator.run("revoke", "api", subject_id)
-    assert operator.database.one(GatewayDeny).revision == 1
+    assert (await operator.one(GatewayDeny)).revision == 1
     assert (await operator.run("restore", "api", subject_id))["status"] == "restore"
 
-    deny = operator.database.one(GatewayDeny)
+    deny = await operator.one(GatewayDeny)
     assert (deny.denied, deny.revision) == (False, 2)
 
 
@@ -607,7 +639,7 @@ async def test_late_reactivation_answer_queues_a_correction(operator: Operator) 
     await operator.run("deactivate", subject_id)
 
     async def deactivate_meanwhile() -> None:
-        async with operator.database.maker()() as session, session.begin():
+        async with operator.logins.operator_b() as session, session.begin():
             await gateway_provisioning.transition_subject(session, subject_id, target=GatewaySubjectState.DISABLED)
 
     restore = operator.disrupt("PATCH", before_answer=deactivate_meanwhile)
@@ -615,17 +647,17 @@ async def test_late_reactivation_answer_queues_a_correction(operator: Operator) 
     restore()
 
     assert result["status"] == "uncertain"
-    assert operator.subject().state == GatewaySubjectState.DISABLED
-    assert operator.subject().remote_sync_status == GatewaySyncStatus.PENDING
+    assert (await operator.subject()).state == GatewaySubjectState.DISABLED
+    assert (await operator.subject()).remote_sync_status == GatewaySyncStatus.PENDING
     for intent_id in result["corrective_intent_ids"].split(","):
         await operator.run("retry", intent_id)
-    assert operator.identity()["state"] == "inactive"
+    assert (await operator.identity())["state"] == "inactive"
 
 
 async def test_late_creation_answer_reports_the_unbound_identity(operator: Operator) -> None:
     async def lose_the_claim() -> None:
-        creation = operator.intent(GatewayIntentStep.CREATE_IDENTITY, GatewayIntentStatus.IN_FLIGHT)
-        operator.database.change(GatewayRemoteIntent, creation.id, attempt_id=uuid4())
+        creation = await operator.intent(GatewayIntentStep.CREATE_IDENTITY, GatewayIntentStatus.IN_FLIGHT)
+        await operator.change(GatewayRemoteIntent, creation.id, attempt_id=uuid4())
 
     operator.disrupt("POST", "/admin/identities", before_answer=lose_the_claim)
 
@@ -633,48 +665,45 @@ async def test_late_creation_answer_reports_the_unbound_identity(operator: Opera
 
     assert result["status"] == "uncertain"
     assert result["identity_id"] in operator.kratos.identities
-    assert operator.subject().kratos_identity_id is None
+    assert (await operator.subject()).kratos_identity_id is None
 
 
-@pytest.mark.parametrize(
-    "principal",
-    [
-        pytest.param(operator_principal("app_user"), id="shared-login"),
-        pytest.param(operator_principal("gateway_op_" + "0" * 32), id="zero-id"),
-        pytest.param((*operator_principal()[:4], True, *operator_principal()[5:]), id="superuser"),
-        pytest.param((*operator_principal()[:-1], False), id="not-a-member"),
-        pytest.param((*operator_principal()[:2], None, *operator_principal()[3:]), id="unauthenticated"),
-        pytest.param(None, id="unknown-role"),
-    ],
-)
+@pytest.mark.parametrize("case", ["shared-login", "not-a-member", "extra-privilege", "revoked"])
 async def test_unauthorized_database_principal_changes_nothing(
-    operator: Operator, principal: tuple[object, ...] | None
+    operator: Operator, database_url: str, case: str
 ) -> None:
-    operator.database.principal = principal
+    login = operator.logins.logins[0]
+    if case == "shared-login":
+        operator.monkeypatch.setenv("GATEWAY_OPERATOR_DATABASE_URL", database_url)
+    elif case == "not-a-member":
+        url = _url(operator.logins.unauthorized)
+        operator.monkeypatch.setenv("GATEWAY_OPERATOR_DATABASE_URL", url)
+    elif case == "extra-privilege":
+        await operator.sql(f'ALTER ROLE "{login}" CREATEDB')
+    else:
+        await operator.sql(f'REVOKE gateway_policy_operators FROM "{login}"')
 
     error = await operator.refused("invite", EMAIL)
 
-    assert "gateway_operator_identity_rejected" in error
-    assert operator.database.rows(GatewaySubject) == []
-    assert operator.database.rows(ActivityLog) == []
+    assert "identity_not_authorized" in error
+    assert await operator.rows(GatewaySubject) == []
+    assert await operator.rows(ActivityLog) == []
     assert operator.kratos.requests == []
 
 
 async def test_failed_identity_query_rejects_the_operator(operator: Operator) -> None:
-    operator.database.principal_error = RuntimeError("database-detail-canary")
+    url = operator.logins.operator_a.kw["bind"].url.set(password="wrong-password-canary")
+    operator.monkeypatch.setenv("GATEWAY_OPERATOR_DATABASE_URL", url.render_as_string(hide_password=False))
 
     error = await operator.refused("enroll", "api")
 
     assert "identity_query_failed" in error
-    assert "database-detail-canary" not in error
+    assert "wrong-password-canary" not in error
+    assert await operator.rows(GatewayService) == []
 
 
 async def test_unexpected_failures_do_not_leak_their_detail(operator: Operator) -> None:
-    def broken_maker(*_args: object, **_kwargs: object) -> object:
-        msg = "connection-detail-canary"
-        raise OSError(msg)
-
-    operator.monkeypatch.setattr(gateway_operator, "async_sessionmaker", broken_maker)
+    operator.monkeypatch.setenv("GATEWAY_OPERATOR_DATABASE_URL", "connection-detail-canary")
 
     error = await operator.refused("enroll", "api")
 
@@ -698,7 +727,7 @@ async def test_missing_configuration_refuses_before_any_change(
         operator.monkeypatch.setattr(settings, "kratos_admin_url", None)
 
     assert message in await operator.refused(*argv)
-    assert operator.database.rows(GatewaySubject) == []
+    assert await operator.rows(GatewaySubject) == []
 
 
 @pytest.mark.parametrize(

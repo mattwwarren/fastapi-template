@@ -319,7 +319,6 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         "services/kratos_admin.py",
         "realtime/revocation.py",
         "tests/fixtures/kratos_identity.json",
-        "tests/fixtures/gateway_memory_db.py",
         "tests/integration/test_gateway_invariant.py",
         "tests/integration/test_gateway_lifecycle.py",
         "tests/integration/test_gateway_operator.py",
@@ -327,7 +326,7 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         "tests/integration/test_gateway_tenant_isolation.py",
         "tests/integration/test_admin_webhook.py",
         "tests/unit/test_gateway_kratos_admin.py",
-        "tests/unit/test_gateway_operator_flows.py",
+        "tests/integration/test_gateway_operator_flows.py",
         "tests/unit/test_gateway_policy.py",
         "tests/unit/test_gateway_revocation.py",
     )
