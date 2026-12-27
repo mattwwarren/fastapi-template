@@ -723,12 +723,13 @@ Each upstream has its own service ID, written literally in its rule. To add
    it a new ID, its own upstream, the match
    ``http://<[^/]+>/reports<(/.*)?>`` and ``"service_id": "reports"`` in the
    payload. Never build the service ID from anything the client sends. Replace
-   the ``id_token`` and header mutators with one ``header`` mutator. Keep the
-   exact session-derived ``X-User-ID``, ``X-Email``, ``X-Name-First`` and
-   ``X-Name-Last`` templates, and set ``Authorization`` and ``Cookie`` to empty
-   strings. Cookie authentication and remote authorization happen before the
-   mutator, so the upstream receives verified identity headers without the app
-   JWT or Kratos session cookie.
+   the ``id_token`` and header mutators with one ``header`` mutator. Its
+   ``headers`` map holds exactly eight entries. Keep the exact session-derived
+   ``X-User-ID``, ``X-Email``, ``X-Name-First`` and ``X-Name-Last`` templates,
+   and set ``X-User-Role``, ``X-Service-ID``, ``Authorization`` and ``Cookie``
+   to empty strings. Cookie authentication and remote authorization happen
+   before the mutator, so the upstream receives verified identity headers
+   without the app JWT or Kratos session cookie.
 2. Add ``reports`` to the excluded paths of the ``authenticated:api`` match, so
    that it ends ``ws/socket\.io|reports)(?:/|$))).*>``.
 3. Run ``./scripts/prepare-kratos.sh``. It accepts the new rule only if the

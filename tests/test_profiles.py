@@ -2627,6 +2627,24 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     assert app_environment["OATHKEEPER_ISSUER"] == "http://oathkeeper:4456/"
     assert app_environment["OATHKEEPER_AUDIENCE"] == "api"
 
+    _assert_ory_upstream_recipe(destination)
+    _assert_ory_cutover_guide(destination)
+
+
+def _assert_ory_upstream_recipe(destination: Path) -> None:
+    guide = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    recipe = guide.split("#### Protecting another upstream", 1)[1]
+    recipe = recipe.split("**Migrating existing upstream rules.**", 1)[0]
+    normalized_recipe = " ".join(recipe.split())
+    templated = ("X-User-ID", "X-Email", "X-Name-First", "X-Name-Last")
+    assert all(f"``{header}``" in normalized_recipe.split("templates", 1)[0] for header in templated)
+    # The launcher rejects a rule that leaves any of these out.
+    assert (
+        "set ``X-User-Role``, ``X-Service-ID``, ``Authorization`` and ``Cookie`` to empty strings" in normalized_recipe
+    )
+
+
+def _assert_ory_cutover_guide(destination: Path) -> None:
     guide = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
     upgrade = guide.split("#### Compose cut-over", 1)[1].split("#### Protecting another upstream", 1)[0]
     normalized_upgrade = " ".join(upgrade.split())
