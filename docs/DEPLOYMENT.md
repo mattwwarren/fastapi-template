@@ -95,10 +95,12 @@ Edit these keys first:
   the public Kratos HTTPS origin and `data.kratos.yaml.serve.admin.base_url` to
   the private admin service. For example:
   `https://identity.example.org/` and `https://kratos-admin.auth.svc:9444`.
-- In `k8s/oathkeeper-config.yaml`, set
-  `data.config.yaml.authenticators.cookie_session.config.check_session_url`
-  to the private Kratos service, retaining `/sessions/whoami`, such as
-  `http://identity.auth.svc:8443/sessions/whoami`. Set
+- In `k8s/oathkeeper-config.yaml`, set both
+  `data.config.yaml.authenticators.cookie_session.config.check_session_url` and
+  `data.config.yaml.authenticators.bearer_token.config.check_session_url` to the
+  private Kratos service, retaining `/sessions/whoami`, such as
+  `http://identity.auth.svc:8443/sessions/whoami`. The two values must be equal.
+  Set
   `data.config.yaml.authorizers.remote_json.config.remote` to the private app
   service and retain `/_admin/internal/check-service`, such as
   `http://api.apps.svc:8080/_admin/internal/check-service`.
