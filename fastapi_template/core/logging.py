@@ -59,6 +59,22 @@ _user_id_var: ContextVar[str | None] = ContextVar("user_id", default=None)
 _org_id_var: ContextVar[str | None] = ContextVar("org_id", default=None)
 
 
+class QueryStringFilter(logging.Filter):
+    """Drop the query from request paths that uvicorn logs.
+
+    Queries can carry logout tokens and recovery codes. ``logging.yaml`` attaches
+    this to the uvicorn loggers, whose access and WebSocket records pass the path
+    as an argument.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                arg.partition("?")[0] if isinstance(arg, str) and arg.startswith("/") else arg for arg in record.args
+            )
+        return True
+
+
 def set_request_id(request_id: str) -> None:
     """Set request ID in context for current async task.
 

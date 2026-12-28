@@ -3,6 +3,9 @@ disable_existing_loggers: false
 formatters:
   ecs:
     class: ecs_logging.StdlibFormatter
+filters:
+  query_string:
+    (): fastapi_template.core.logging.QueryStringFilter
 handlers:
   default:
     class: logging.StreamHandler
@@ -14,10 +17,12 @@ loggers:
     level: &app_log_level ext://fastapi_template.core.config.settings.logging_level_name
     propagate: false
   uvicorn.error:
+    filters: [query_string]
     handlers: [default]
     level: *app_log_level
     propagate: false
   uvicorn.access:
+    filters: [query_string]
     handlers: [default]
     level: *app_log_level
     propagate: false

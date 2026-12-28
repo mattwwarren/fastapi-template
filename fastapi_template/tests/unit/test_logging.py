@@ -5,8 +5,10 @@ These are unit tests that do not require database access.
 
 import logging
 import os
+import socket
 import subprocess
 import sys
+import textwrap
 from collections.abc import Generator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,6 +19,7 @@ from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import Response
 
+from fastapi_template.core import logging as logging_module
 from fastapi_template.core.logging import (
     LoggingMiddleware,
     _org_id_var,
@@ -511,3 +514,71 @@ class TestGetLogger:
         logger = get_logger("test")
 
         assert isinstance(logger, logging.Logger)
+
+
+# Serves one request and one WebSocket under the packaged log configuration.
+ACCESS_LOG_SERVER = """\
+import logging
+import sys
+import threading
+import time
+
+import httpx
+import uvicorn
+from websockets.sync.client import connect
+
+SENTINEL = "query-sentinel-4b7e"
+# The client's own request line is not the server's log.
+logging.getLogger("httpx").setLevel(logging.CRITICAL)
+
+
+async def application(scope, receive, send):
+    if scope["type"] == "http":
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+    elif scope["type"] == "websocket":
+        await receive()
+        await send({"type": "websocket.accept" if scope["path"] == "/accepted" else "websocket.close"})
+
+
+config = uvicorn.Config(application, port=int(sys.argv[1]), log_config=sys.argv[2], lifespan="off")
+server = uvicorn.Server(config)
+thread = threading.Thread(target=server.run)
+thread.start()
+while not server.started:
+    time.sleep(0.05)
+address = f"127.0.0.1:{sys.argv[1]}"
+httpx.get(f"http://{address}/requested?logout_token={SENTINEL}")
+with connect(f"ws://{address}/accepted?code={SENTINEL}"):
+    pass
+try:
+    connect(f"ws://{address}/refused?code={SENTINEL}")
+except Exception as error:
+    print(type(error).__name__, file=sys.stderr)
+server.should_exit = True
+thread.join()
+"""
+
+
+def test_the_server_logs_request_paths_without_their_query(tmp_path: Path) -> None:
+    script = tmp_path / "server.py"
+    script.write_text(textwrap.dedent(ACCESS_LOG_SERVER), encoding="utf-8")
+    configuration = Path(logging_module.__file__).with_name("logging.yaml")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    root = str(Path(logging_module.__file__).resolve().parents[2])
+
+    completed = subprocess.run(
+        [sys.executable, str(script), str(port), str(configuration)],
+        env=os.environ | {"PYTHONPATH": root, "LOG_LEVEL": "info"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+
+    output = completed.stdout + completed.stderr
+    for path in ("/requested", "/accepted", "/refused"):
+        assert path in completed.stdout
+    assert "query-sentinel-4b7e" not in output
