@@ -602,6 +602,7 @@ class TestCacheSetPiiEnforcement:
                 name="Example organization",
                 created_at=datetime.now(UTC),
                 updated_at=datetime.now(UTC),
+                enabled=True,
             ),
         ],
         ids=[

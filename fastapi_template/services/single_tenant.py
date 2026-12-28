@@ -60,6 +60,7 @@ async def verify_single_tenant_identity(
     if (
         user.id is None
         or user.name != SHARED_ACTOR_NAME
+        or not user.enabled
         or user.kratos_identity_id is not None
         or has_provider_link
         or len(memberships) != 1
@@ -71,6 +72,7 @@ async def verify_single_tenant_identity(
         organization is None
         or organization.id is None
         or organization.name != SHARED_ORGANIZATION_NAME
+        or not organization.enabled
         or membership.role != MembershipRole.MEMBER
     ):
         raise SingleTenantInvariantError(SHARED_ORGANIZATION_INCOMPATIBLE)

@@ -13,15 +13,21 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from fastapi_template.core import auth as auth_core
 from fastapi_template.core.config import Settings, gateway_trust_configured, settings
-
-# COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.realtime.revocation import (
+    # COPIER:PROFILE-ORY-BEGIN
     POLICY_CHECK_TIMEOUT_SECONDS,
+    # COPIER:PROFILE-ORY-END
+    SocketAccessSnapshot,
+    # COPIER:PROFILE-ORY-BEGIN
     SocketPolicySnapshot,
+    # COPIER:PROFILE-ORY-END
     SocketRevocationWatcher,
+    SocketSnapshot,
     check_clock,
     revocation_watchers,
 )
+
+# COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.services.gateway_policy import API_SERVICE_ID, check_service_access
 
 # COPIER:PROFILE-ORY-END
@@ -46,9 +52,7 @@ class GatewayRejectionContext:
 class _ConnectionContext:
     session_maker: async_sessionmaker[AsyncSession] | None
     configuration: Settings | None
-    # COPIER:PROFILE-ORY-BEGIN
     revocation_watcher: SocketRevocationWatcher | None = None
-    # COPIER:PROFILE-ORY-END
 
 
 def _build_cors_origins(configuration: Settings | None = None) -> str | list[str]:
@@ -86,18 +90,12 @@ def init_sio(
         LOGGER.info("socketio_redis_manager_enabled", extra={"redis_url": selected.redis_url.split("@")[-1]})
 
     sio = socketio.AsyncServer(**kwargs)
-    handlers_registered = False
-    # COPIER:PROFILE-ORY-BEGIN
     if session_maker is not None:
         revocation_watcher = SocketRevocationWatcher(sio, session_maker, selected)
         revocation_watchers[sio] = revocation_watcher
         _register_handlers(sio, session_maker, configuration, revocation_watcher)
-        handlers_registered = True
-    # COPIER:PROFILE-ORY-END
-    # COPIER:PROFILE-INTEGRATION-BEGIN
-    if not handlers_registered:
+    else:
         _register_handlers(sio, session_maker, configuration)
-    # COPIER:PROFILE-INTEGRATION-END
 
     sio_app = socketio.ASGIApp(sio, socketio_path="/ws/socket.io")
     _sio = sio
@@ -121,13 +119,9 @@ def get_sio_app() -> socketio.ASGIApp:
     return _sio_app
 
 
-# COPIER:PROFILE-ORY-BEGIN
 def get_revocation_watcher(sio: socketio.AsyncServer) -> SocketRevocationWatcher | None:
-    """Return the watcher owned by one Ory-enabled Socket.IO server."""
+    """Return the watcher owned by one Socket.IO server."""
     return revocation_watchers.get(sio)
-
-
-# COPIER:PROFILE-ORY-END
 
 
 def _authorization_from_environ(environ: dict[str, Any]) -> tuple[bool, str | None, bool]:
@@ -295,20 +289,14 @@ async def _admit_service(
 # COPIER:PROFILE-ORY-END
 
 
-# COPIER:PROFILE-ORY-BEGIN
-class _GatewayConnectionInvalidatedError(RuntimeError):
-    """A disconnect arrived before gateway admission completed."""
+class _ConnectionInvalidatedError(RuntimeError):
+    """A disconnect arrived before socket admission completed."""
 
 
 def _require_still_connected(sid: str, sio: socketio.AsyncServer) -> None:
-    # The server marks a SID as leaving before it runs the disconnect handler.
-    # python-socketio 5.18+ reports a connecting SID as not connected, hence the
-    # <5.18 cap in pyproject.toml.
+    """Reject setup when a disconnect arrived before admission completed."""
     if not sio.manager.is_connected(sid, "/"):
-        raise _GatewayConnectionInvalidatedError
-
-
-# COPIER:PROFILE-ORY-END
+        raise _ConnectionInvalidatedError
 
 
 async def _connect_gateway(
@@ -325,10 +313,16 @@ async def _connect_gateway(
     user_id = await _resolve_gateway_user(sid, identity, org_id, context)
     if user_id is None:
         return False
+    snapshot: SocketSnapshot = SocketAccessSnapshot(
+        user_id=user_id,
+        org_id=org_id,
+        successful_check_started=check_clock(),
+    )
     # COPIER:PROFILE-ORY-BEGIN
-    snapshot = await _admit_service(sid, identity, user_id, org_id, context)
-    if snapshot is None:
+    policy_snapshot = await _admit_service(sid, identity, user_id, org_id, context)
+    if policy_snapshot is None:
         return False
+    snapshot = policy_snapshot
     # COPIER:PROFILE-ORY-END
     room = f"org:{org_id}"
     LOGGER.debug(
@@ -348,19 +342,15 @@ async def _connect_gateway(
                 "org_id": str(org_id),
             },
         )
-        # COPIER:PROFILE-ORY-BEGIN
         if context.revocation_watcher is not None:
             # The handler may already have run its unwatch, so check on both sides.
             _require_still_connected(sid, sio)
             await context.revocation_watcher.watch(sid, snapshot)
             _require_still_connected(sid, sio)
-        # COPIER:PROFILE-ORY-END
     except Exception:
         # A failed watcher registration must not leave a partially admitted socket.
-        # COPIER:PROFILE-ORY-BEGIN
         if context.revocation_watcher is not None:
             await context.revocation_watcher.unwatch(sid)
-        # COPIER:PROFILE-ORY-END
         if entered_room:
             try:
                 async with asyncio.timeout(5.0):
@@ -490,14 +480,60 @@ async def _connect_direct(
     if identity is None:
         return False
     # Only the verified token selects a direct room; a payload org_id is ignored.
-    token_org_id = identity.organization_id
-    user_id = await _resolve_direct_user(sid, identity, token_org_id, context)
+    # Staleness is measured from before the access check, not from after it.
+    check_started = check_clock()
+    user_id = await _resolve_direct_user(sid, identity, identity.organization_id, context)
     if user_id is None:
         return False
+    snapshot = SocketAccessSnapshot(
+        user_id=user_id,
+        org_id=identity.organization_id,
+        successful_check_started=check_started,
+    )
+    return await _finish_direct_connection(sid, sio, identity, snapshot, context)
 
+
+async def _finish_direct_connection(
+    sid: str,
+    sio: socketio.AsyncServer,
+    identity: auth_core._VerifiedIdentity,
+    snapshot: SocketAccessSnapshot,
+    context: _ConnectionContext,
+) -> bool:
+    """Register a verified direct user and unwind partial admission on failure."""
+    user_id = snapshot.user_id
+    token_org_id = snapshot.org_id
     room = f"org:{token_org_id}" if token_org_id is not None else None
+    entered_room = False
+    try:
+        if room is not None:
+            await sio.enter_room(sid, room)
+            entered_room = True
+        await sio.save_session(
+            sid,
+            {
+                "user_id": str(user_id),
+                "subject": identity.subject,
+                "issuer": identity.issuer,
+                "org_id": str(token_org_id) if token_org_id is not None else None,
+            },
+        )
+        if context.revocation_watcher is not None:
+            _require_still_connected(sid, sio)
+            await context.revocation_watcher.watch(sid, snapshot)
+            _require_still_connected(sid, sio)
+    except Exception:
+        if context.revocation_watcher is not None:
+            await context.revocation_watcher.unwatch(sid)
+        if entered_room and room is not None:
+            try:
+                async with asyncio.timeout(5.0):
+                    await sio.leave_room(sid, room)
+            except Exception:
+                LOGGER.warning("socketio_connect_cleanup_failed", extra={"reason": "room_cleanup_failed"})
+        LOGGER.warning("socketio_connect_rejected", extra={"sid": sid, "reason": "connection_setup_failed"})
+        return False
     if room is not None:
-        await sio.enter_room(sid, room)
         LOGGER.debug(
             "organization_selected",
             extra={
@@ -506,15 +542,6 @@ async def _connect_direct(
                 "source": "direct-token",
             },
         )
-    await sio.save_session(
-        sid,
-        {
-            "user_id": str(user_id),
-            "subject": identity.subject,
-            "issuer": identity.issuer,
-            "org_id": str(token_org_id) if token_org_id is not None else None,
-        },
-    )
     event: dict[str, Any] = {"sid": sid, "user_id": str(user_id), "auth_source": identity.auth_source}
     if token_org_id is not None:
         event["org_id"] = str(token_org_id)
@@ -528,17 +555,13 @@ def _register_handlers(
     sio: socketio.AsyncServer,
     session_maker: async_sessionmaker[AsyncSession] | None,
     configuration: Settings | None = None,
-    # COPIER:PROFILE-ORY-BEGIN
     revocation_watcher: SocketRevocationWatcher | None = None,
-    # COPIER:PROFILE-ORY-END
 ) -> None:
     """Register Socket.IO event handlers."""
     context = _ConnectionContext(
         session_maker=session_maker,
         configuration=configuration,
-        # COPIER:PROFILE-ORY-BEGIN
         revocation_watcher=revocation_watcher,
-        # COPIER:PROFILE-ORY-END
     )
 
     @sio.event  # type: ignore[untyped-decorator]  # python-socketio ships no py.typed marker; AsyncServer.event() has no upstream type annotations
@@ -561,8 +584,6 @@ def _register_handlers(
     @sio.event  # type: ignore[untyped-decorator]  # python-socketio ships no py.typed marker; AsyncServer.event() has no upstream type annotations
     async def disconnect(sid: str) -> None:
         """Handle client disconnection."""
-        # COPIER:PROFILE-ORY-BEGIN
         if context.revocation_watcher is not None:
             await context.revocation_watcher.unwatch(sid)
-        # COPIER:PROFILE-ORY-END
         LOGGER.info("socketio_disconnected", extra={"sid": sid})

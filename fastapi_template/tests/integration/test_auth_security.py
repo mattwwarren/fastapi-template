@@ -23,11 +23,12 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import FastAPI, HTTPException, Request
 from httpx import ASGITransport, AsyncClient, BasicAuth, RequestError, Response
 from pydantic import SecretStr
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
+from fastapi_template.api import organizations as organizations_api
 from fastapi_template.core import auth as auth_module
 from fastapi_template.core import config as config_module
 from fastapi_template.core import tenants as tenants_module
@@ -45,11 +46,16 @@ from fastapi_template.core.config import Settings
 from fastapi_template.core.config import settings as app_settings
 from fastapi_template.core.tenants import TenantIsolationMiddleware
 from fastapi_template.db.session import get_session
-from fastapi_template.models.membership import Membership
+from fastapi_template.models.activity_log import ActivityAction, ActivityLog
+from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.shared import CurrentUser
 from fastapi_template.models.user import ProviderIdentity, User
 from fastapi_template.services.identity_service import IdentityResolver
+from fastapi_template.services.organization_service import (
+    list_users_for_organization,
+    list_users_for_organizations,
+)
 from fastapi_template.tests.conftest import remove_auth_middleware
 
 if TYPE_CHECKING:
@@ -170,6 +176,32 @@ async def auth_client(
             headers={"X-User-ID": VALID_USER_ID, "X-Email": VALID_USER_EMAIL},
         ) as client:
             yield client
+
+
+@pytest.fixture
+async def direct_credential_client(
+    app: FastAPI,
+    auth_settings: Settings,
+    mock_http_client_factory: MockHTTPClientFactory,
+    provider_user: User,
+) -> AsyncGenerator[AsyncClient]:
+    """Use real auth and tenant middleware without default identity headers."""
+    del mock_http_client_factory, provider_user
+    auth_settings.trust_gateway_identity_headers = False
+    auth_settings.enforce_tenant_isolation = True
+    # COPIER:PUBLIC-BEGIN
+    auth_settings.public_single_tenant = False
+    # COPIER:PUBLIC-END
+    remove_auth_middleware(app)
+    tenant_middleware_cls: object = TenantIsolationMiddleware
+    app.user_middleware = [m for m in app.user_middleware if m.cls != tenant_middleware_cls]
+    app.state.settings = auth_settings
+    app.add_middleware(TenantIsolationMiddleware, configuration=auth_settings)
+    app.add_middleware(AuthMiddleware, configuration=auth_settings)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
 
 
 class TestAuthClientFixture:
@@ -2374,3 +2406,279 @@ class TestGatewayMiddlewareRejections:
         assert handled == [str(user.id)]
         mock_client.post.assert_awaited_once()
         mock_client.get.assert_not_awaited()
+
+
+@dataclass(frozen=True)
+class _DirectRecoveryDependencies:
+    auth_settings: Settings
+    provider_user: User
+    session: AsyncSession
+    session_maker: async_sessionmaker[AsyncSession]
+    monkeypatch: pytest.MonkeyPatch
+
+
+@pytest.fixture
+def direct_recovery_dependencies(
+    auth_settings: Settings,
+    provider_user: User,
+    session: AsyncSession,
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> _DirectRecoveryDependencies:
+    return _DirectRecoveryDependencies(auth_settings, provider_user, session, session_maker, monkeypatch)
+
+
+@dataclass(frozen=True)
+class _DirectRecoveryCase:
+    organization_a: Organization
+    organization_b: Organization
+    peer_a: User
+    peer_b: User
+    secondary_subject: str
+
+
+@dataclass(frozen=True)
+class _DirectRecoveryMocks:
+    plain_headers: dict[str, str]
+    many_expansions: AsyncMock
+    one_expansion: AsyncMock
+
+
+async def _seed_direct_recovery_case(
+    session: AsyncSession,
+    provider_user: User,
+    issuer: str,
+) -> _DirectRecoveryCase:
+    organization_a = Organization(name=f"Recovery A {uuid4()}")
+    organization_b = Organization(name=f"Recovery B {uuid4()}")
+    second_owner = User(name="Second enabled owner", email=f"recovery-owner-{uuid4()}@example.com")
+    peer_a = User(name="Recovery A peer", email=f"recovery-peer-a-{uuid4()}@example.com")
+    peer_b = User(name="Recovery B peer", email=f"recovery-peer-b-{uuid4()}@example.com")
+    session.add_all([organization_a, organization_b, second_owner, peer_a, peer_b])
+    await session.flush()
+    assert provider_user.id is not None
+    assert organization_a.id is not None
+    assert organization_b.id is not None
+    assert second_owner.id is not None
+    assert peer_a.id is not None
+    assert peer_b.id is not None
+    session.add_all(
+        [
+            Membership(user_id=provider_user.id, organization_id=organization_a.id, role=MembershipRole.OWNER),
+            Membership(user_id=second_owner.id, organization_id=organization_a.id, role=MembershipRole.OWNER),
+            Membership(user_id=peer_a.id, organization_id=organization_a.id),
+            Membership(user_id=provider_user.id, organization_id=organization_b.id, role=MembershipRole.MEMBER),
+            Membership(user_id=peer_b.id, organization_id=organization_b.id),
+        ]
+    )
+    secondary_subject = f"{PROVIDER_SUBJECT}-second"
+    session.add(ProviderIdentity(user_id=provider_user.id, issuer=issuer, subject=secondary_subject))
+    await session.commit()
+    return _DirectRecoveryCase(organization_a, organization_b, peer_a, peer_b, secondary_subject)
+
+
+def _configure_direct_recovery_mocks(
+    case: _DirectRecoveryCase,
+    provider_user: User,
+    issuer: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> _DirectRecoveryMocks:
+    claims = {
+        "plain": {"sub": PROVIDER_SUBJECT, "email": provider_user.email, "iss": issuer},
+        "selected_b": {
+            "sub": PROVIDER_SUBJECT,
+            "email": provider_user.email,
+            "iss": issuer,
+            "org_id": str(case.organization_b.id),
+        },
+        "second": {"sub": case.secondary_subject, "email": provider_user.email, "iss": issuer},
+    }
+
+    async def verify(token: str, *_args: object) -> dict[str, Any]:
+        return claims[token]
+
+    monkeypatch.setattr(auth_module, "verify_token", AsyncMock(side_effect=verify))
+    many_expansions = AsyncMock(wraps=list_users_for_organizations)
+    one_expansion = AsyncMock(wraps=list_users_for_organization)
+    monkeypatch.setattr(organizations_api, "list_users_for_organizations", many_expansions)
+    monkeypatch.setattr(organizations_api, "list_users_for_organization", one_expansion)
+    return _DirectRecoveryMocks({"Authorization": "Bearer plain"}, many_expansions, one_expansion)
+
+
+async def _assert_direct_discovery_and_rejections(
+    client: AsyncClient,
+    case: _DirectRecoveryCase,
+    mocks: _DirectRecoveryMocks,
+) -> None:
+    unselected = await client.get("/organizations", headers=mocks.plain_headers)
+    assert unselected.status_code == HTTPStatus.OK, unselected.text
+    assert all(item["users"] == [] for item in unselected.json()["items"])
+    assert case.peer_a.name not in unselected.text
+    assert case.peer_b.name not in unselected.text
+    mocks.many_expansions.assert_not_awaited()
+    mocks.one_expansion.assert_not_awaited()
+
+    claim_selected = await client.get("/organizations", headers={"Authorization": "Bearer selected_b"})
+    assert claim_selected.status_code == HTTPStatus.OK, claim_selected.text
+    selected_b = next(item for item in claim_selected.json()["items"] if item["id"] == str(case.organization_b.id))
+    assert any(user["name"] == case.peer_b.name for user in selected_b["users"])
+    assert mocks.many_expansions.await_count == 1
+
+    empty_selector = await client.get("/organizations?org_id=", headers=mocks.plain_headers)
+    duplicate_selector = await client.get(
+        f"/organizations?org_id={case.organization_b.id}&org_id={case.organization_b.id}",
+        headers=mocks.plain_headers,
+    )
+    conflicting_selector = await client.get(
+        f"/organizations?org_id={case.organization_a.id}", headers={"Authorization": "Bearer selected_b"}
+    )
+    assert empty_selector.status_code == HTTPStatus.BAD_REQUEST
+    assert duplicate_selector.status_code == HTTPStatus.BAD_REQUEST
+    assert conflicting_selector.status_code == HTTPStatus.FORBIDDEN
+
+    unauthenticated_action = await client.post(
+        f"/organizations/{case.organization_a.id}/disable?org_id={case.organization_a.id}"
+    )
+    wrong_method = await client.get(
+        f"/organizations/{case.organization_b.id}/disable", headers={"Authorization": "Bearer selected_b"}
+    )
+    lookalike_path = await client.post(
+        f"/organizations/{case.organization_b.id}/disable/extra", headers={"Authorization": "Bearer selected_b"}
+    )
+    assert unauthenticated_action.status_code == HTTPStatus.UNAUTHORIZED
+    assert wrong_method.status_code == HTTPStatus.METHOD_NOT_ALLOWED
+    assert lookalike_path.status_code == HTTPStatus.NOT_FOUND
+
+
+async def _assert_direct_organization_recovery(
+    client: AsyncClient,
+    case: _DirectRecoveryCase,
+    mocks: _DirectRecoveryMocks,
+) -> None:
+    organization_a = case.organization_a
+    plain_headers = mocks.plain_headers
+    disabled = await client.post(
+        f"/organizations/{organization_a.id}/disable?org_id={organization_a.id}", headers=plain_headers
+    )
+    assert disabled.status_code == HTTPStatus.NO_CONTENT, disabled.text
+    repeated_disable = await client.post(
+        f"/organizations/{organization_a.id}/disable?org_id={organization_a.id}", headers=plain_headers
+    )
+    assert repeated_disable.status_code == HTTPStatus.NO_CONTENT, repeated_disable.text
+
+    recovery_list = await client.get("/organizations", headers=plain_headers)
+    assert recovery_list.status_code == HTTPStatus.OK, recovery_list.text
+    recovered_metadata = next(item for item in recovery_list.json()["items"] if item["id"] == str(organization_a.id))
+    assert recovered_metadata["enabled"] is False
+    assert recovered_metadata["users"] == []
+
+    expansion_calls_before_disabled_selection = mocks.many_expansions.await_count
+    disabled_selected = await client.get(f"/organizations?org_id={organization_a.id}", headers=plain_headers)
+    assert disabled_selected.status_code == HTTPStatus.OK, disabled_selected.text
+    assert all(item["users"] == [] for item in disabled_selected.json()["items"])
+    assert case.peer_a.name not in disabled_selected.text
+    assert case.peer_b.name not in disabled_selected.text
+    assert mocks.many_expansions.await_count == expansion_calls_before_disabled_selection
+
+    disabled_get = await client.get(
+        f"/organizations/{organization_a.id}?org_id={organization_a.id}", headers=plain_headers
+    )
+    assert disabled_get.status_code == HTTPStatus.OK, disabled_get.text
+    assert disabled_get.json()["enabled"] is False
+    assert disabled_get.json()["users"] == []
+    mocks.one_expansion.assert_not_awaited()
+
+    restored = await client.post(
+        f"/organizations/{organization_a.id}/enable?org_id={organization_a.id}", headers=plain_headers
+    )
+    repeated_enable = await client.post(
+        f"/organizations/{organization_a.id}/enable?org_id={organization_a.id}", headers=plain_headers
+    )
+    assert restored.status_code == HTTPStatus.NO_CONTENT, restored.text
+    assert repeated_enable.status_code == HTTPStatus.NO_CONTENT, repeated_enable.text
+    enabled_get = await client.get(
+        f"/organizations/{organization_a.id}?org_id={organization_a.id}", headers=plain_headers
+    )
+    assert enabled_get.status_code == HTTPStatus.OK, enabled_get.text
+    assert enabled_get.json()["enabled"] is True
+    assert any(user["name"] == case.peer_a.name for user in enabled_get.json()["users"])
+    assert mocks.one_expansion.await_count == 1
+
+
+async def _assert_direct_self_disable(
+    client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    provider_user: User,
+    case: _DirectRecoveryCase,
+    mocks: _DirectRecoveryMocks,
+) -> None:
+    disabled_self = await client.post("/users/me/disable", headers=mocks.plain_headers)
+    assert disabled_self.status_code == HTTPStatus.NO_CONTENT, disabled_self.text
+    retry_same_identity = await client.get("/organizations", headers=mocks.plain_headers)
+    retry_linked_identity = await client.post("/users/me/disable", headers={"Authorization": "Bearer second"})
+    assert retry_same_identity.status_code == HTTPStatus.UNAUTHORIZED
+    assert retry_linked_identity.status_code == HTTPStatus.UNAUTHORIZED
+
+    assert provider_user.id is not None
+    assert case.organization_a.id is not None
+    async with session_maker() as verification_session:
+        activity_rows = list(
+            (
+                await verification_session.scalars(
+                    select(ActivityLog).where(
+                        col(ActivityLog.resource_id) == case.organization_a.id,
+                        col(ActivityLog.resource_type) == "organization",
+                        col(ActivityLog.action) == ActivityAction.UPDATE,
+                    )
+                )
+            ).all()
+        )
+        stored_user = await verification_session.get(User, provider_user.id)
+        linked_identities = list(
+            (
+                await verification_session.scalars(
+                    select(ProviderIdentity).where(col(ProviderIdentity.user_id) == provider_user.id)
+                )
+            ).all()
+        )
+    assert len(activity_rows) == 2
+    assert stored_user is not None
+    assert stored_user.enabled is False
+    assert {identity.subject for identity in linked_identities} >= {PROVIDER_SUBJECT, case.secondary_subject}
+
+
+@pytest.mark.parametrize(
+    ("provider", "issuer"),
+    [
+        (AuthProviderType.ORY, "https://test-ory.example.com/"),
+        (AuthProviderType.AUTH0, "https://test.auth0.com/"),
+        (AuthProviderType.KEYCLOAK, "https://keycloak.example.com/realms/test-realm"),
+        (AuthProviderType.COGNITO, "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_XXXXX"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_direct_credentials_discover_and_restore_disabled_organization_then_disable_self(
+    provider: AuthProviderType,
+    issuer: str,
+    direct_credential_client: AsyncClient,
+    direct_recovery_dependencies: _DirectRecoveryDependencies,
+) -> None:
+    """All direct providers share the same tenant recovery and account-disable path."""
+    provider_user = direct_recovery_dependencies.provider_user
+    assert provider_user.id is not None
+    assert provider_user.email is not None
+    direct_recovery_dependencies.auth_settings.auth_provider_type = provider
+    direct_recovery_dependencies.auth_settings.auth_provider_issuer = issuer
+    direct_recovery_dependencies.auth_settings.auth_provider_url = issuer
+    case = await _seed_direct_recovery_case(direct_recovery_dependencies.session, provider_user, issuer)
+    mocks = _configure_direct_recovery_mocks(case, provider_user, issuer, direct_recovery_dependencies.monkeypatch)
+
+    await _assert_direct_discovery_and_rejections(direct_credential_client, case, mocks)
+    await _assert_direct_organization_recovery(direct_credential_client, case, mocks)
+    await _assert_direct_self_disable(
+        direct_credential_client,
+        direct_recovery_dependencies.session_maker,
+        provider_user,
+        case,
+        mocks,
+    )

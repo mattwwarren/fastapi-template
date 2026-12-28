@@ -722,6 +722,59 @@ async def test_membership_mutation_after_startup_denies_requests_and_restart(
     assert getattr(restarted_app.state, "single_tenant_identity", None) is None
 
 
+async def test_shared_actor_cannot_disable_organization_or_self(
+    public_test_context: PublicTestContext,
+) -> None:
+    """The generated MEMBER identity cannot use either access-control action."""
+    configuration = _configure_context(public_test_context)
+    app = _build_public_app(configuration, public_test_context.storage_path)
+    async with app.router.lifespan_context(app):
+        identity = app.state.single_tenant_identity
+        assert isinstance(identity, SingleTenantIdentity)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            disable_organization = await client.post(f"/organizations/{identity.organization_id}/disable")
+            # COPIER:PROFILE-INTEGRATION-BEGIN
+            # Only profiles with user accounts have this route.
+            disable_self = await client.post("/users/me/disable")
+            assert disable_self.status_code == HTTPStatus.UNAUTHORIZED
+            # COPIER:PROFILE-INTEGRATION-END
+
+        assert disable_organization.status_code == HTTPStatus.FORBIDDEN
+
+
+@pytest.mark.parametrize("disabled_record", ["user", "organization"])
+async def test_disabled_shared_seed_fails_request_revalidation_and_restart(
+    disabled_record: str,
+    public_test_context: PublicTestContext,
+) -> None:
+    """A shared actor or organization disabled after startup cannot serve requests."""
+    configuration = _configure_context(public_test_context)
+    app = _build_public_app(configuration, public_test_context.storage_path)
+    async with app.router.lifespan_context(app):
+        identity = app.state.single_tenant_identity
+        assert isinstance(identity, SingleTenantIdentity)
+        async with public_test_context.session_maker.begin() as session:
+            if disabled_record == "user":
+                user = await session.get(User, identity.user_id)
+                assert user is not None
+                user.enabled = False
+            else:
+                organization = await session.get(Organization, identity.organization_id)
+                assert organization is not None
+                organization.enabled = False
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/organizations")
+        assert response.status_code == HTTPStatus.FORBIDDEN
+
+    restarted_app = _build_public_app(configuration, public_test_context.storage_path)
+    with pytest.raises(SingleTenantInvariantError):
+        async with restarted_app.router.lifespan_context(restarted_app):
+            pytest.fail("Startup accepted a disabled shared-tenant seed")
+
+
 @pytest.mark.parametrize("endpoint", ["organizations", "memberships", "detail", "download", "upload"])
 async def test_membership_change_before_route_recheck_fails_closed(
     endpoint: str,

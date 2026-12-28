@@ -1,5 +1,6 @@
 """Organization CRUD endpoints and membership expansion."""
 
+from typing import NoReturn
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -9,7 +10,7 @@ from sqlalchemy import select
 from sqlmodel import col
 
 from fastapi_template.core import tenants as tenant_core
-from fastapi_template.core.activity_logging import log_activity_decorator
+from fastapi_template.core.activity_logging import log_activity, log_activity_decorator
 from fastapi_template.core.pagination import ParamsDep
 from fastapi_template.core.permissions import RequireAdmin, RequireOwner
 from fastapi_template.db.session import SessionDep
@@ -22,13 +23,17 @@ from fastapi_template.models.organization import (
     OrganizationUpdate,
 )
 from fastapi_template.models.shared import UserInfo
-from fastapi_template.services.membership_service import user_org_ids_stmt
+from fastapi_template.models.user import User
 from fastapi_template.services.organization_service import (
+    OrganizationActionDeniedError,
     create_organization,
     delete_organization,
+    discoverable_organizations_stmt,
+    get_discoverable_organization,
     get_organization,
     list_users_for_organization,
     list_users_for_organizations,
+    set_organization_enabled,
     update_organization,
 )
 
@@ -42,6 +47,14 @@ async def create_org(
     session: SessionDep,
     tenant: tenant_core.TenantDep,
 ) -> OrganizationRead:
+    creator = await session.scalar(
+        select(User)
+        .where(col(User.id) == tenant.user_id, col(User.enabled).is_(True))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if creator is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
     organization = await create_organization(session, payload)
     if organization.id is None:
         organization_id_error_msg = "Organization ID not assigned after flush"
@@ -85,18 +98,26 @@ async def list_orgs(
     if shared_tenant is not None:
         await tenant_core.revalidate_shared_tenant(session, shared_tenant)
     # COPIER:PUBLIC-END
-    statement = (
-        select(Organization)
-        .where(col(Organization.id).in_(user_org_ids_stmt(viewer.user_id)))
-        .order_by(col(Organization.created_at))
-    )
+    statement = discoverable_organizations_stmt(viewer.user_id).order_by(col(Organization.created_at))
     # COPIER:PUBLIC-BEGIN
     if shared_tenant is not None:
         statement = statement.where(col(Organization.id) == shared_tenant.organization_id)
     # COPIER:PUBLIC-END
     page = await apaginate(session, statement, params)
     organizations = page.items
-    expanded_ids = [org.id for org in organizations]
+    selected_organization_enabled = False
+    if viewer.organization_id is not None:
+        selected_organization_enabled = (
+            await session.scalar(
+                select(col(Organization.enabled)).where(col(Organization.id) == viewer.organization_id)
+            )
+            is True
+        )
+    expanded_ids = (
+        [org.id for org in organizations if org.enabled]
+        if viewer.organization_id is not None and selected_organization_enabled
+        else []
+    )
     if viewer.gateway_mode:
         expanded_ids = [org_id for org_id in expanded_ids if org_id == viewer.organization_id]
     users_by_org = await list_users_for_organizations(session, expanded_ids) if expanded_ids else {}
@@ -127,15 +148,16 @@ async def get_org(
                 detail="Organization not found",
             )
     # COPIER:PUBLIC-END
-    organization = await get_organization(session, organization_id, user_id=tenant.user_id)
+    organization = await get_discoverable_organization(session, organization_id, tenant.user_id)
     if not organization:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Organization not found",
         )
-    users = await list_users_for_organization(session, organization_id)
     response = OrganizationRead.model_validate(organization)
-    response.users = [UserInfo.model_validate(user) for user in users]
+    if organization.enabled:
+        users = await list_users_for_organization(session, organization_id)
+        response.users = [UserInfo.model_validate(user) for user in users]
     return response
 
 
@@ -172,7 +194,7 @@ async def delete_org(
     organization_id: UUID,
     session: SessionDep,
     tenant: tenant_core.TenantDep,
-    role_check: RequireOwner,  # noqa: ARG001
+    _role_check: RequireOwner,
 ) -> None:
     """Delete organization and all associated data.
 
@@ -189,3 +211,74 @@ async def delete_org(
             detail="Organization not found",
         )
     await delete_organization(session, organization)
+
+
+def _raise_organization_action_error(error: OrganizationActionDeniedError) -> NoReturn:
+    status_code = {
+        OrganizationActionDeniedError.USER_DISABLED: status.HTTP_401_UNAUTHORIZED,
+        OrganizationActionDeniedError.ORGANIZATION_NOT_FOUND: status.HTTP_404_NOT_FOUND,
+    }.get(str(error), status.HTTP_403_FORBIDDEN)
+    raise HTTPException(status_code=status_code, detail=str(error)) from None
+
+
+@router.post(
+    "/{organization_id}/disable",
+    status_code=status.HTTP_204_NO_CONTENT,
+    description=(
+        "Disable the selected organization. Only an enabled owner can disable it. Members lose access to its "
+        "resources, while enabled owners can still find the organization and re-enable it. Data and memberships "
+        "are retained."
+    ),
+)
+async def disable_organization_endpoint(
+    organization_id: UUID,
+    session: SessionDep,
+    tenant: tenant_core.TenantDep,
+    _role_check: RequireOwner,
+) -> None:
+    if tenant.organization_id != organization_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found")
+    try:
+        changed = await set_organization_enabled(session, organization_id, tenant.user_id, enabled=False)
+    except OrganizationActionDeniedError as error:
+        _raise_organization_action_error(error)
+    if changed:
+        await log_activity(
+            ActivityAction.UPDATE,
+            "organization",
+            organization_id,
+            {"actor_user_id": str(tenant.user_id), "enabled": False},
+            session=session,
+        )
+        await session.commit()
+
+
+@router.post(
+    "/{organization_id}/enable",
+    status_code=status.HTTP_204_NO_CONTENT,
+    description=(
+        "Re-enable the selected organization using the ID returned by organization discovery. "
+        "Only an enabled owner can restore access. Existing memberships and roles are preserved."
+    ),
+)
+async def enable_organization_endpoint(
+    organization_id: UUID,
+    session: SessionDep,
+    tenant: tenant_core.TenantDep,
+    _role_check: RequireOwner,
+) -> None:
+    if tenant.organization_id != organization_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found")
+    try:
+        changed = await set_organization_enabled(session, organization_id, tenant.user_id, enabled=True)
+    except OrganizationActionDeniedError as error:
+        _raise_organization_action_error(error)
+    if changed:
+        await log_activity(
+            ActivityAction.UPDATE,
+            "organization",
+            organization_id,
+            {"actor_user_id": str(tenant.user_id), "enabled": True},
+            session=session,
+        )
+        await session.commit()

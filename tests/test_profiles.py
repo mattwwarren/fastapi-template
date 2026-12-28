@@ -307,6 +307,7 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         "api/realtime_schemas.py",
         "core/auth.py",
         "core/http_client.py",
+        "realtime/revocation.py",
         "realtime/server.py",
         "tests/integration/test_auth_security.py",
         "tests/integration/test_users.py",
@@ -322,7 +323,6 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         "services/gateway_policy.py",
         "services/gateway_provisioning.py",
         "services/kratos_admin.py",
-        "realtime/revocation.py",
         "tests/fixtures/kratos_identity.json",
         "tests/integration/test_gateway_invariant.py",
         "tests/integration/test_gateway_lifecycle.py",
@@ -342,7 +342,7 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
     """Check profile-specific migrations, docs and bundled infrastructure."""
     revisions = list((destination / "alembic/versions").glob("*.py"))
-    assert len(revisions) == (11 if profile in DEMO_PROFILES else 0)
+    assert len(revisions) == (12 if profile in DEMO_PROFILES else 0)
     assert (destination / "docs/TENANT_ISOLATION.md").is_file() is (profile in DEMO_PROFILES)
     assert (destination / "docs/copier_auth_configuration.md").is_file() is (profile in INTEGRATION_PROFILES)
     for guide in ("email_service", "log_archival", "reports"):
@@ -357,6 +357,30 @@ def _assert_profile_support_files(destination: Path, profile: str) -> None:
         "scripts/test-kratos.sh",
     ):
         assert (destination / relative_path).is_file() is (profile == "ory"), relative_path
+
+    if profile in INTEGRATION_PROFILES:
+        revocation = (destination / "test_project/realtime/revocation.py").read_text(encoding="utf-8")
+        server = (destination / "test_project/realtime/server.py").read_text(encoding="utf-8")
+        application = (destination / "test_project/main.py").read_text(encoding="utf-8")
+        stack_tests = (destination / "test_project/tests/integration/test_realtime_e2e.py").read_text(encoding="utf-8")
+        assert "SocketAccessSnapshot" in revocation
+        assert "SocketRevocationWatcher" in server
+        assert "watcher.close()" in application
+        assert "watcher.close()" in stack_tests
+        assert ("GatewayField" in revocation) is (profile == "ory")
+        assert ("check_service_access" in server) is (profile == "ory")
+        unit_realtime = (destination / "test_project/tests/unit/test_realtime.py").read_text(encoding="utf-8")
+        assert "_stub_revocation_watcher" in unit_realtime
+        assert "test_direct_token_without_org_keeps_session_without_room" in unit_realtime
+
+    if profile in DEMO_PROFILES:
+        organization_model = (destination / "test_project/models/organization.py").read_text(encoding="utf-8")
+        organization_api = (destination / "test_project/api/organizations.py").read_text(encoding="utf-8")
+        assert "enabled: bool" in organization_model
+        assert '"/{organization_id}/disable"' in organization_api
+        assert '"/{organization_id}/enable"' in organization_api
+        assert "Only an enabled owner can disable it." in organization_api
+        assert "Only an enabled owner can restore access." in organization_api
 
     manifests = (
         "k8s/kratos-config.yaml",

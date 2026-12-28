@@ -170,6 +170,76 @@ private service policy and forwards its own signed JWT. The application never
 receives the session token.
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
+## Organization and account access controls
+
+Organizations and application users have an `enabled` flag. Both flags default
+to true. Organization create and update payloads cannot change the flag, and
+the user flag is private. Disabling either identity keeps its row, memberships,
+roles, documents, storage objects, and linked provider identities. Requests
+from a disabled user return 401. A disabled organization denies ordinary
+resource reads and writes to every member; it does not delete or rewrite data.
+
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+An enabled owner can disable the selected organization with
+`POST /organizations/{organization_id}/disable`. The caller must have OWNER in
+that exact selected organization. Repeating the current state is harmless. The
+owner can find a disabled organization in `GET /organizations`, then select
+the listed ID and call `GET /organizations/{organization_id}` to read its
+metadata and `enabled` state. Disabled organization responses always have an
+empty `users` list. A disabled organization selection makes the full discovery
+response metadata-only, including enabled organizations the caller also
+belongs to. Without a validated selection, organization discovery is
+metadata-only in every authentication mode. Member expansion runs only after
+validation of an enabled selection.
+
+Disabled organizations appear only to enabled users who retain an OWNER
+membership. They do not appear to ADMIN or MEMBER users. This discovery
+exception does not grant resource access: membership lists, member expansions,
+documents, and ordinary organization operations continue to require enabled
+organizations. An owner can restore access with
+`POST /organizations/{organization_id}/enable` using the ID returned by
+discovery and selecting that same organization. Existing roles and memberships
+remain in place.
+
+An enabled user can disable their own application account with
+`POST /users/me/disable`; no organization selection is required. The request
+returns 409 if that user is the only enabled owner of any enabled organization.
+The user must assign another enabled owner or disable that organization first.
+Retained OWNER rows on disabled organizations do not count as enabled owners.
+The existing destructive-change rule still protects the last OWNER row even
+when its organization is disabled. If the last owner disables their own
+account after disabling the organization, only a future platform administrator
+can restore it.
+
+HTTP access is checked for every request. Socket connections check the enabled
+user and selected organization at admission, then use fresh database sessions
+for renewal every 20 seconds. A socket is evicted when access is revoked or a
+successful check is more than 45 seconds stale; eviction is bounded to 60
+seconds. Direct connections without an organization room still watch the user
+flag. Ory gateway sockets retain their additional service-policy, revision, and
+identity checks.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+The shared standalone profile has no sign-in or self-disable route, and its
+organization disable and enable routes refuse the shared actor. Its reserved actor and organization must stay enabled; startup and request
+revalidation fail closed if either record is disabled.
+<!-- COPIER:PROFILE-STANDALONE-END -->
+
+### Deployment and recovery
+
+Apply the migration adding both flags before rollout. Drain old readers before
+permitting disable operations, because older code does not enforce either
+flag. Do not deploy an older reader after access has been disabled.
+
+The generated downgrade drops both flags and restores access. Therefore
+recovery is forward-only once disable has been used: do not downgrade the
+access-flag revision. Restore service with a forward migration or code fix that
+preserves the stored access state.
+
+Direct-provider examples and Ory gateway examples apply only to the external
+and Ory integration profiles. Minimal omits organization and user APIs.
+
 ### 3. TenantDep (Dependency)
 
 ```python

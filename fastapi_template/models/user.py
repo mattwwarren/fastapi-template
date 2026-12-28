@@ -24,6 +24,10 @@ class UserBase(SQLModel):
 
 
 class User(TimestampedTable, UserBase, table=True):
+    enabled: bool = Field(
+        default=True,
+        sa_column=sa.Column(sa.Boolean(), nullable=False, server_default=sa.true()),
+    )
     kratos_identity_id: UUID | None = Field(
         default=None,
         unique=True,

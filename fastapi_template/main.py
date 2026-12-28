@@ -103,12 +103,9 @@ from fastapi_template.db.session import PoolConfig, create_db_engine, create_ses
 
 # COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.realtime import server as realtime_server
-
-# COPIER:PROFILE-INTEGRATION-END
-# COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.realtime.revocation import SocketRevocationWatcher
 
-# COPIER:PROFILE-ORY-END
+# COPIER:PROFILE-INTEGRATION-END
 # COPIER:PUBLIC-IMPORT-BEGIN
 from fastapi_template.services.single_tenant import provision_single_tenant_identity
 
@@ -234,9 +231,7 @@ async def _initialize_optional_services(app: FastAPI) -> None:
     # COPIER:PROFILE-INTEGRATION-BEGIN
     sockets = realtime_server.init_sio(app.state.async_session_maker, configuration)
     sio_app = sockets[1]
-    # COPIER:PROFILE-ORY-BEGIN
     app.state.socket_revocation_watcher = realtime_server.get_revocation_watcher(sockets[0])
-    # COPIER:PROFILE-ORY-END
     app.mount("/ws", _restore_socket_slash(_lowercase_header_names(sio_app)))
     logger.info("socketio_mounted", extra={"path": SOCKET_PATH})
 
@@ -265,12 +260,12 @@ async def _shutdown_resources(app: FastAPI) -> None:
 
         shutdown_tracing(app, app.state.tracer_provider)
         logger.info("OpenTelemetry tracing shut down")
-    # COPIER:PROFILE-ORY-BEGIN
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     watcher = getattr(app.state, "socket_revocation_watcher", None)
     if isinstance(watcher, SocketRevocationWatcher):
         await watcher.close()
         app.state.socket_revocation_watcher = None
-    # COPIER:PROFILE-ORY-END
+    # COPIER:PROFILE-INTEGRATION-END
     if getattr(app.state, "engine", None) is not None:
         logger.info("Shutting down: draining database connection pool")
         await app.state.engine.dispose()

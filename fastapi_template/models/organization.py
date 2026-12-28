@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import ClassVar
 from uuid import UUID
 
+import sqlalchemy as sa
 from pydantic import ConfigDict, ValidationInfo, field_validator
 from sqlmodel import Field, SQLModel
 
@@ -21,7 +22,10 @@ class OrganizationBase(SQLModel):
 
 
 class Organization(TimestampedTable, OrganizationBase, table=True):
-    pass
+    enabled: bool = Field(
+        default=True,
+        sa_column=sa.Column(sa.Boolean(), nullable=False, server_default=sa.true()),
+    )
 
 
 class OrganizationCreate(OrganizationBase):
@@ -60,6 +64,10 @@ class OrganizationRead(OrganizationBase):
     id: UUID
     created_at: datetime
     updated_at: datetime
+    enabled: bool = Field(
+        description="Whether organization access is enabled",
+        schema_extra={"json_schema_extra": {"readOnly": True}},
+    )
     users: list[UserInfo] = Field(default_factory=list)
 
     # SQLModel expects SQLModelConfig but accepts ConfigDict at runtime

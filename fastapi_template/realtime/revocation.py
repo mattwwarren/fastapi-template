@@ -8,14 +8,26 @@ import time
 import weakref
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Protocol
 from uuid import UUID
 
 import socketio
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlmodel import col
 
 from fastapi_template.core.config import Settings
+
+# COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.models.gateway_policy import GatewayField
+
+# COPIER:PROFILE-ORY-END
+from fastapi_template.models.user import User
+
+# COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.services.gateway_policy import API_SERVICE_ID, GatewayDecisionReason, check_service_access
+
+# COPIER:PROFILE-ORY-END
 from fastapi_template.services.identity_service import IdentityResolver
 
 LOGGER = logging.getLogger(__name__)
@@ -30,15 +42,41 @@ MAX_CONCURRENT_RENEWALS = 128
 check_clock = time.monotonic
 
 
+class SocketSnapshot(Protocol):
+    """What the watcher needs from any snapshot, whatever its kind."""
+
+    @property
+    def user_id(self) -> UUID: ...
+
+    @property
+    def org_id(self) -> UUID | None: ...
+
+    @property
+    def successful_check_started(self) -> float: ...
+
+
+@dataclass(frozen=True)
+class SocketAccessSnapshot:
+    """Local application access state retained for one direct connection."""
+
+    user_id: UUID
+    org_id: UUID | None
+    successful_check_started: float
+
+
+# COPIER:PROFILE-ORY-BEGIN
 @dataclass(frozen=True)
 class SocketPolicySnapshot:
-    """Only internal IDs and scoped policy revisions retained for one SID."""
+    """Internal IDs and scoped Ory policy revisions retained for one SID."""
 
     subject_id: UUID
     user_id: UUID
     org_id: UUID
     revisions: tuple[int, int, int]
     successful_check_started: float
+
+
+# COPIER:PROFILE-ORY-END
 
 
 class SocketEvictionReason(StrEnum):
@@ -75,7 +113,7 @@ class SocketRevocationWatcher:
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_RENEWALS)
         self._closed = False
 
-    async def watch(self, sid: str, snapshot: SocketPolicySnapshot) -> None:
+    async def watch(self, sid: str, snapshot: SocketSnapshot) -> None:
         """Start a fresh checker, replacing any old registration for this SID."""
         await self.unwatch(sid)
         if self._closed:
@@ -127,8 +165,20 @@ class SocketRevocationWatcher:
         self._expiries.add(eviction)
         eviction.add_done_callback(self._expiries.discard)
 
-    async def _revocation_reason(self, snapshot: SocketPolicySnapshot) -> SocketEvictionReason | None:
-        """Why this socket must be evicted, or None while it is still authorized."""
+    async def _local_revocation_reason(self, snapshot: SocketSnapshot) -> SocketEvictionReason | None:
+        """Recheck local account and selected tenant access using a fresh session."""
+        async with self.session_maker() as session:
+            enabled = await session.scalar(select(col(User.enabled)).where(col(User.id) == snapshot.user_id))
+            if enabled is not True:
+                return SocketEvictionReason.POLICY_CHANGED
+            if snapshot.org_id is None:
+                return None
+            role = await IdentityResolver().membership_role(session, snapshot.user_id, snapshot.org_id)
+            return None if role is not None else SocketEvictionReason.POLICY_CHANGED
+
+    # COPIER:PROFILE-ORY-BEGIN
+    async def _gateway_revocation_reason(self, snapshot: SocketPolicySnapshot) -> SocketEvictionReason | None:
+        """Recheck Ory service policy, mapped identity, and selected tenant access."""
         async with self.session_maker() as session:
             decision = await check_service_access(
                 session,
@@ -157,6 +207,16 @@ class SocketRevocationWatcher:
             role = await resolver.membership_role(session, snapshot.user_id, snapshot.org_id)
             return None if role is not None else SocketEvictionReason.POLICY_CHANGED
 
+    # COPIER:PROFILE-ORY-END
+
+    async def _revocation_reason(self, snapshot: SocketSnapshot) -> SocketEvictionReason | None:
+        """Why this socket must be evicted, or None while it is still authorized."""
+        # COPIER:PROFILE-ORY-BEGIN
+        if isinstance(snapshot, SocketPolicySnapshot):
+            return await self._gateway_revocation_reason(snapshot)
+        # COPIER:PROFILE-ORY-END
+        return await self._local_revocation_reason(snapshot)
+
     async def _acquire_slot(self, expires_at: float) -> bool:
         """Wait for a renewal slot no longer than the last success stays fresh."""
         try:
@@ -166,7 +226,7 @@ class SocketRevocationWatcher:
             return False
         return True
 
-    async def _run(self, sid: str, snapshot: SocketPolicySnapshot) -> None:
+    async def _run(self, sid: str, snapshot: SocketSnapshot) -> None:
         last_success_started = snapshot.successful_check_started
         next_start = last_success_started + RENEWAL_INTERVAL_SECONDS
         while not self._closed:
@@ -200,13 +260,13 @@ class SocketRevocationWatcher:
 
     async def _evict(self, sid: str, reason: SocketEvictionReason, elapsed: float) -> None:
         self._disarm(sid)
+        details: dict[str, object] = {"reason": reason, "elapsed_ms": round(elapsed * 1000)}
+        # COPIER:PROFILE-ORY-BEGIN
+        details[GatewayField.SERVICE_ID] = API_SERVICE_ID
+        # COPIER:PROFILE-ORY-END
         LOGGER.warning(
             "socketio_policy_revoked",
-            extra={
-                GatewayField.REASON: reason,
-                GatewayField.SERVICE_ID: API_SERVICE_ID,
-                GatewayField.ELAPSED_MS: round(elapsed * 1000),
-            },
+            extra=details,
         )
         deadline = asyncio.get_running_loop().time() + CLEANUP_TIMEOUT_SECONDS
         try:
@@ -223,13 +283,11 @@ class SocketRevocationWatcher:
                     async with asyncio.timeout(remaining):
                         await self.sio.eio.disconnect(engineio_sid)
                 except Exception:
-                    LOGGER.warning(
-                        "socketio_policy_disconnect_failed",
-                        extra={
-                            GatewayField.REASON: SocketEvictionReason.TRANSPORT_CLOSE_FAILED,
-                            GatewayField.SERVICE_ID: API_SERVICE_ID,
-                        },
-                    )
+                    failure: dict[str, object] = {"reason": SocketEvictionReason.TRANSPORT_CLOSE_FAILED}
+                    # COPIER:PROFILE-ORY-BEGIN
+                    failure[GatewayField.SERVICE_ID] = API_SERVICE_ID
+                    # COPIER:PROFILE-ORY-END
+                    LOGGER.warning("socketio_policy_disconnect_failed", extra=failure)
         finally:
             await self.unwatch(sid)
 

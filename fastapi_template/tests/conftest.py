@@ -113,6 +113,7 @@ from sqlalchemy import (
     # COPIER:PROFILE-DEMO-BEGIN
     event,
     select,
+    text,
     # COPIER:PROFILE-DEMO-END
 )
 from sqlalchemy.engine import (
@@ -978,6 +979,25 @@ def remove_auth_middleware(application: FastAPI) -> None:
 
 # COPIER:PROFILE-INTEGRATION-END
 # COPIER:PROFILE-DEMO-BEGIN
+async def wait_for_session_blocker(
+    session_maker: async_sessionmaker[AsyncSession],
+    waiter_pid: int,
+    blocker_pid: int,
+) -> None:
+    """Wait a bounded time for one test connection to block on another."""
+    deadline = asyncio.get_running_loop().time() + 5
+    while asyncio.get_running_loop().time() < deadline:
+        async with session_maker() as observer:
+            blocked = await observer.scalar(
+                text("SELECT :blocker_pid = ANY(pg_blocking_pids(:waiter_pid))"),
+                {"waiter_pid": waiter_pid, "blocker_pid": blocker_pid},
+            )
+        if blocked:
+            return
+        await asyncio.sleep(0.01)
+    pytest.fail(f"PostgreSQL backend {waiter_pid} did not block on {blocker_pid}")
+
+
 def _install_test_auth(application: FastAPI) -> None:
     """Install test identity injection on one factory-created application."""
     # COPIER:PROFILE-INTEGRATION-BEGIN

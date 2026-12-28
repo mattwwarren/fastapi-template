@@ -13,9 +13,11 @@ import logging
 import time
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
+from sqlmodel import select as sqlmodel_select
+from sqlmodel.sql.expression import SelectOfScalar
 
 from fastapi_template.core.config import settings
 from fastapi_template.core.logging import get_logging_context
@@ -24,13 +26,14 @@ from fastapi_template.core.metrics import (
     database_query_duration_seconds,
     organizations_created_total,
 )
-from fastapi_template.models.membership import Membership
+from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import (
     Organization,
     OrganizationCreate,
     OrganizationUpdate,
 )
 from fastapi_template.models.user import User
+from fastapi_template.services.membership_service import lock_organization_ids
 
 LOGGER = logging.getLogger(__name__)
 
@@ -58,7 +61,10 @@ async def get_organization(
         don't belong to.
     """
     start = time.perf_counter()
-    stmt = select(Organization).where(col(Organization.id) == organization_id)
+    stmt = select(Organization).where(
+        col(Organization.id) == organization_id,
+        col(Organization.enabled).is_(True),
+    )
 
     # If user_id provided, verify membership for tenant isolation
     if user_id:
@@ -98,7 +104,7 @@ async def list_organizations(
         see their own orgs.
     """
     start = time.perf_counter()
-    stmt = select(Organization)
+    stmt = select(Organization).where(col(Organization.enabled).is_(True))
 
     # Filter by user membership for tenant isolation
     if user_id:
@@ -110,6 +116,38 @@ async def list_organizations(
     duration = time.perf_counter() - start
     database_query_duration_seconds.labels(query_type="select").observe(duration)
     return list(result.scalars().all())
+
+
+def discoverable_organizations_stmt(user_id: UUID) -> SelectOfScalar[Organization]:
+    """Build owner-aware organization discovery without exposing disabled resources."""
+    return (
+        sqlmodel_select(Organization)
+        .join(Membership, col(Membership.organization_id) == col(Organization.id))
+        .join(User, col(User.id) == col(Membership.user_id))
+        .where(
+            col(Membership.user_id) == user_id,
+            col(User.enabled).is_(True),
+            or_(
+                col(Organization.enabled).is_(True),
+                and_(
+                    col(Organization.enabled).is_(False),
+                    col(Membership.role) == MembershipRole.OWNER,
+                ),
+            ),
+        )
+    )
+
+
+async def get_discoverable_organization(
+    session: AsyncSession,
+    organization_id: UUID,
+    user_id: UUID,
+) -> Organization | None:
+    """Fetch enabled member organizations or disabled organizations owned by viewer."""
+    result = await session.execute(
+        discoverable_organizations_stmt(user_id).where(col(Organization.id) == organization_id)
+    )
+    return result.scalar_one_or_none()
 
 
 async def create_organization(session: AsyncSession, payload: OrganizationCreate) -> Organization:
@@ -172,6 +210,58 @@ async def update_organization(
     return organization
 
 
+class OrganizationActionDeniedError(RuntimeError):
+    """Raised when organization action authority changed before mutation."""
+
+    ORGANIZATION_NOT_FOUND = "Organization not found"
+    USER_DISABLED = "User is disabled"
+    NOT_OWNER = "Only an owner can change organization access"
+
+
+async def set_organization_enabled(
+    session: AsyncSession,
+    organization_id: UUID,
+    actor_id: UUID,
+    *,
+    enabled: bool,
+) -> bool:
+    """Set organization access state after locking and rechecking owner authority."""
+    locked_ids = await lock_organization_ids(session, [organization_id])
+    if not locked_ids:
+        raise OrganizationActionDeniedError(OrganizationActionDeniedError.ORGANIZATION_NOT_FOUND)
+
+    result = await session.execute(
+        select(Organization).where(col(Organization.id) == organization_id).execution_options(populate_existing=True)
+    )
+    organization = result.scalar_one_or_none()
+    if organization is None:
+        raise OrganizationActionDeniedError(OrganizationActionDeniedError.ORGANIZATION_NOT_FOUND)
+
+    actor_enabled = await session.scalar(
+        select(col(User.enabled)).where(col(User.id) == actor_id).execution_options(populate_existing=True)
+    )
+    if actor_enabled is not True:
+        raise OrganizationActionDeniedError(OrganizationActionDeniedError.USER_DISABLED)
+
+    role = await session.scalar(
+        select(col(Membership.role))
+        .where(
+            col(Membership.organization_id) == organization_id,
+            col(Membership.user_id) == actor_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if role != MembershipRole.OWNER:
+        raise OrganizationActionDeniedError(OrganizationActionDeniedError.NOT_OWNER)
+
+    if organization.enabled is enabled:
+        return False
+    organization.enabled = enabled
+    session.add(organization)
+    await session.flush()
+    return True
+
+
 async def delete_organization(session: AsyncSession, organization: Organization) -> None:
     """Delete an organization.
 
@@ -205,7 +295,8 @@ async def list_users_for_organization(session: AsyncSession, organization_id: UU
     result = await session.execute(
         select(User)
         .join(Membership, col(Membership.user_id) == col(User.id))
-        .where(col(Membership.organization_id) == organization_id)
+        .join(Organization, col(Organization.id) == col(Membership.organization_id))
+        .where(col(Membership.organization_id) == organization_id, col(Organization.enabled).is_(True))
     )
     return list(result.scalars().all())
 
@@ -216,7 +307,11 @@ async def list_users_for_organizations(session: AsyncSession, organization_ids: 
     result = await session.execute(
         select(col(Membership.organization_id), User)
         .join(User, col(Membership.user_id) == col(User.id))
-        .where(col(Membership.organization_id).in_(organization_ids))
+        .join(Organization, col(Organization.id) == col(Membership.organization_id))
+        .where(
+            col(Membership.organization_id).in_(organization_ids),
+            col(Organization.enabled).is_(True),
+        )
     )
     mapping: dict[UUID, list[User]] = {org_id: [] for org_id in organization_ids}
     for organization_id, user in result.all():

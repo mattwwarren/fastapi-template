@@ -52,9 +52,10 @@ from fastapi_template.core.config import Settings
 from fastapi_template.models.gateway_policy import GatewaySubject, GatewaySubjectState
 
 # COPIER:PROFILE-ORY-END
-from fastapi_template.models.membership import Membership
+from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import ProviderIdentity, User
+from fastapi_template.realtime import revocation as realtime_revocation
 from fastapi_template.realtime import server as realtime_server
 from fastapi_template.realtime.contracts import (
     TASK_COMPLETED,
@@ -317,12 +318,11 @@ async def _gateway_stack(
         yield port, sio_instance
     finally:
         try:
-            if sio is not None and server is not None and task is not None:
-                # COPIER:PROFILE-ORY-BEGIN
+            if sio is not None:
                 watcher = realtime_server.get_revocation_watcher(sio)
                 if watcher is not None:
                     await watcher.close()
-                # COPIER:PROFILE-ORY-END
+            if sio is not None and server is not None and task is not None:
                 await _stop_server(sio, server, task)
             elif sio is not None:
                 await _shutdown_socketio(sio)
@@ -722,6 +722,24 @@ class _EventCollector:
         """Wait briefly and assert NO events arrived."""
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(self._got_event.wait(), timeout=duration)
+
+
+@dataclass(frozen=True)
+class _DirectSocketServer:
+    port: int
+    sio: socketio.AsyncServer
+
+
+@dataclass(frozen=True)
+class _DirectSocketClients:
+    client_a1: socketio.AsyncClient
+    client_a2: socketio.AsyncClient
+    client_b: socketio.AsyncClient
+    collector_a1: _EventCollector
+    collector_a2: _EventCollector
+    collector_b: _EventCollector
+    disconnected_a1: asyncio.Event
+    disconnected_a2: asyncio.Event
 
 
 # ---------------------------------------------------------------------------
@@ -1327,6 +1345,49 @@ class TestGatewayRealtime:
         )
         return client
 
+    async def _connect_direct_clients(
+        self,
+        server_a: _DirectSocketServer,
+        server_b: _DirectSocketServer,
+        organization_a: Organization,
+        organization_b: Organization,
+    ) -> _DirectSocketClients:
+        client_a1 = await self._connect(server_a.port, auth={"token": "user-a"})
+        client_a2 = await self._connect(server_b.port, auth={"token": "user-a"})
+        client_b = await self._connect(server_b.port, auth={"token": "user-b"})
+        collector_a1 = _EventCollector()
+        collector_a2 = _EventCollector()
+        collector_b = _EventCollector()
+        client_a1.on("policy-probe", collector_a1.handler("policy-probe"))
+        client_a2.on("policy-probe", collector_a2.handler("policy-probe"))
+        client_b.on("policy-probe", collector_b.handler("policy-probe"))
+        disconnected_a1 = asyncio.Event()
+        disconnected_a2 = asyncio.Event()
+        client_a1.on("disconnect", lambda *_args: disconnected_a1.set())
+        client_a2.on("disconnect", lambda *_args: disconnected_a2.set())
+
+        await server_a.sio.emit("policy-probe", {"phase": "before"}, room=f"org:{organization_a.id}")
+        await server_b.sio.emit("policy-probe", {"phase": "before"}, room=f"org:{organization_a.id}")
+        await server_b.sio.emit("policy-probe", {"phase": "before"}, room=f"org:{organization_b.id}")
+        await asyncio.wait_for(
+            asyncio.gather(
+                collector_a1._got_event.wait(),
+                collector_a2._got_event.wait(),
+                collector_b._got_event.wait(),
+            ),
+            timeout=EVENT_TIMEOUT,
+        )
+        return _DirectSocketClients(
+            client_a1,
+            client_a2,
+            client_b,
+            collector_a1,
+            collector_a2,
+            collector_b,
+            disconnected_a1,
+            disconnected_a2,
+        )
+
     async def _assert_namespace_rejected(
         self,
         port: int,
@@ -1683,6 +1744,142 @@ class TestGatewayRealtime:
         with gateway_counting.count_identity_queries() as unmapped_counts:
             await self._assert_namespace_rejected(port, sio, auth=auth, headers=unmapped)
         assert unmapped_counts == {"kratos": 1, "provider": 0, "membership": 0}
+
+    @pytest.mark.asyncio
+    async def test_direct_handshake_rejects_disabled_identity_and_disabled_owner_tenant(
+        self,
+        direct_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        port, sio = direct_server_stack
+        org_a, user_a, _org_b, _user_b = gateway_tenants
+        assert user_a.id is not None
+        assert org_a.id is not None
+        claims = {"sub": DIRECT_SUBJECT_A, "iss": DIRECT_ISSUER, "email": user_a.email}
+        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
+            async with session_maker.begin() as session:
+                stored_user = await session.get(User, user_a.id)
+                assert stored_user is not None
+                stored_user.enabled = False
+            await self._assert_namespace_rejected(port, sio, auth={"token": "provider-token"})
+
+        claims["org_id"] = str(org_a.id)
+        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
+            async with session_maker.begin() as session:
+                stored_user = await session.get(User, user_a.id)
+                stored_org = await session.get(Organization, org_a.id)
+                assert stored_user is not None
+                assert stored_org is not None
+                stored_user.enabled = True
+                stored_org.enabled = False
+                membership = await session.scalar(
+                    select(Membership).where(
+                        col(Membership.user_id) == user_a.id,
+                        col(Membership.organization_id) == org_a.id,
+                    )
+                )
+                assert membership is not None
+                membership.role = MembershipRole.OWNER
+            await self._assert_namespace_rejected(
+                port,
+                sio,
+                auth={"token": "provider-token", "org_id": str(org_a.id)},
+            )
+
+    @pytest.mark.asyncio
+    async def test_direct_idle_sockets_revoke_across_replicas_after_account_disable(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        test_settings_factory: Callable[..., Settings],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The shared local watcher evicts disabled direct users on every replica."""
+        org_a, user_a, org_b, user_b = gateway_tenants
+        assert org_a.id is not None
+        assert org_b.id is not None
+        assert user_a.id is not None
+        assert user_b.id is not None
+        configuration = test_settings_factory(
+            auth_provider_type="ory",
+            auth_provider_issuer=DIRECT_ISSUER,
+            oathkeeper_jwks_url=None,
+            oathkeeper_issuer=None,
+            oathkeeper_audience=None,
+        )
+        monkeypatch.setattr(realtime_revocation, "RENEWAL_INTERVAL_SECONDS", 0.02)
+        claims_by_token = {
+            "user-a": {
+                "sub": DIRECT_SUBJECT_A,
+                "iss": DIRECT_ISSUER,
+                "email": user_a.email,
+                "org_id": str(org_a.id),
+            },
+            "user-b": {
+                "sub": DIRECT_SUBJECT_B,
+                "iss": DIRECT_ISSUER,
+                "email": user_b.email,
+                "org_id": str(org_b.id),
+            },
+        }
+
+        async def verify(token: str, *_args: object) -> dict[str, Any]:
+            return claims_by_token[token]
+
+        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, side_effect=verify):
+            async with (
+                _gateway_stack(session_maker, configuration) as (port_a, sio_a),
+                _gateway_stack(session_maker, configuration) as (port_b, sio_b),
+            ):
+                clients = await self._connect_direct_clients(
+                    _DirectSocketServer(port_a, sio_a),
+                    _DirectSocketServer(port_b, sio_b),
+                    org_a,
+                    org_b,
+                )
+
+                async with session_maker.begin() as session:
+                    stored_user = await session.get(User, user_a.id)
+                    assert stored_user is not None
+                    stored_user.enabled = False
+
+                await asyncio.wait_for(
+                    asyncio.gather(clients.disconnected_a1.wait(), clients.disconnected_a2.wait()),
+                    timeout=5,
+                )
+                assert not clients.client_a1.connected
+                assert not clients.client_a2.connected
+                assert clients.client_b.connected
+                watcher_a = realtime_server.get_revocation_watcher(sio_a)
+                watcher_b = realtime_server.get_revocation_watcher(sio_b)
+                assert watcher_a is not None
+                assert watcher_b is not None
+                assert not watcher_a._tasks
+                assert not watcher_a._deadlines
+                assert not [sid for sid in watcher_b._tasks if sid != clients.client_b.get_sid()]
+
+                await sio_b.emit("policy-probe", {"phase": "after"}, room=f"org:{org_b.id}")
+                async with asyncio.timeout(EVENT_TIMEOUT):
+                    while ("policy-probe", {"phase": "after"}) not in clients.collector_b.events:
+                        await asyncio.sleep(0.01)
+                await asyncio.sleep(NO_EVENT_WAIT)
+                assert ("policy-probe", {"phase": "after"}) in clients.collector_b.events
+                assert ("policy-probe", {"phase": "after"}) not in clients.collector_a1.events
+                assert ("policy-probe", {"phase": "after"}) not in clients.collector_a2.events
+
+                async with session_maker.begin() as session:
+                    stored_user = await session.get(User, user_a.id)
+                    assert stored_user is not None
+                    stored_user.enabled = True
+                fresh = await self._connect(port_a, auth={"token": "user-a"})
+                assert fresh.connected
+                await fresh.disconnect()
+                await clients.client_b.disconnect()
+                assert not watcher_a._tasks
+                assert not watcher_a._deadlines
+                assert not watcher_b._tasks
+                assert not watcher_b._deadlines
 
     # COPIER:PROFILE-ORY-BEGIN
     @pytest.mark.parametrize(
