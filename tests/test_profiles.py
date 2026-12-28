@@ -365,6 +365,11 @@ def _assert_profile_support_files(destination: Path, profile: str) -> None:
         stack_tests = (destination / "test_project/tests/integration/test_realtime_e2e.py").read_text(encoding="utf-8")
         assert "SocketAccessSnapshot" in revocation
         assert "SocketRevocationWatcher" in server
+        assert "revocation_watcher.watch(" in server
+        assert "revocation_watcher.unwatch(" in server
+        users_api = (destination / "test_project/api/users.py").read_text(encoding="utf-8")
+        assert '"/me/disable"' in users_api
+        assert "app.state.socket_revocation_watcher = realtime_server.get_revocation_watcher(" in application
         assert "watcher.close()" in application
         assert "watcher.close()" in stack_tests
         assert ("GatewayField" in revocation) is (profile == "ory")
