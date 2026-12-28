@@ -12,13 +12,15 @@ Every record carries ``CLOCK_MONOTONIC``, which all containers of one host share
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import json
 import os
 import secrets
 import sys
 import time
-from collections.abc import Awaitable, Callable, MutableMapping
+from collections.abc import Awaitable, Callable, Iterator, MutableMapping
+from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -514,7 +516,9 @@ def _connect_outcome(packets: list[str]) -> str | None:
     return None
 
 
-def _websocket_connect(headers: dict[str, str], connect_packet: str) -> str:
+@contextlib.contextmanager
+def _namespace_socket(headers: dict[str, str], connect_packet: str) -> Iterator[tuple[Any, str]]:
+    """One websocket through the edge, open with its namespace verdict until the block ends."""
     client = import_module("websockets.sync.client")
     context = import_module("ssl").create_default_context(cafile="/etc/ory-config/ory-edge-ca.pem")
     url = f"wss://ory-gateway.test:{os.environ['ORY_EDGE_PORT']}/ws/socket.io/?EIO=4&transport=websocket"
@@ -523,7 +527,34 @@ def _websocket_connect(headers: dict[str, str], connect_packet: str) -> str:
         connection.send(connect_packet)
         while (outcome := _connect_outcome([str(connection.recv(timeout=10))])) is None:
             pass
-    return outcome
+        yield connection, outcome
+
+
+def _websocket_connect(headers: dict[str, str], connect_packet: str) -> str:
+    with _namespace_socket(headers, connect_packet) as (_, outcome):
+        return outcome
+
+
+def _hold_until_disconnected(headers: dict[str, str], connect_packet: str, seconds: float) -> str:
+    """Keep one admitted socket answering heartbeats until the server disconnects it.
+
+    The server ends the namespace with a ``41`` packet and leaves closing the
+    transport to the client, as every Socket.IO client does.
+    """
+    exceptions = import_module("websockets.exceptions")
+    deadline = time.monotonic() + seconds
+    with _namespace_socket(headers, connect_packet) as (connection, outcome):
+        if outcome != "admitted":
+            return outcome
+        try:
+            while (packet := str(connection.recv(timeout=max(0.0, deadline - time.monotonic())))) != "41":
+                if packet == "2":
+                    connection.send("3")
+        except exceptions.ConnectionClosed:
+            return "closed"
+        except TimeoutError:
+            return "held"
+    return "disconnected"
 
 
 def _polling_connect(headers: dict[str, str], connect_packet: str) -> str:
@@ -545,13 +576,18 @@ def _polling_connect(headers: dict[str, str], connect_packet: str) -> str:
     return outcome
 
 
-def _command_socket_connect(request: dict[str, Any]) -> dict[str, object]:
-    """CONNECT through the proxy with each auth payload, over each requested transport."""
+def _socket_headers(request: dict[str, Any]) -> dict[str, str]:
+    """Log one user in and return the headers a browser would connect with."""
     flows, _ = _flows()
     with flows.api_client(flows.KRATOS_PUBLIC) as browser:
         flows.login(browser, request["email"], request["password"])
         cookie = f"ory_kratos_session={flows._session_cookie(browser)}"
-    headers = {"Origin": f"https://ory-gateway.test:{os.environ['ORY_EDGE_PORT']}", "Cookie": cookie}
+    return {"Origin": f"https://ory-gateway.test:{os.environ['ORY_EDGE_PORT']}", "Cookie": cookie}
+
+
+def _command_socket_connect(request: dict[str, Any]) -> dict[str, object]:
+    """CONNECT through the proxy with each auth payload, over each requested transport."""
+    headers = _socket_headers(request)
     connectors = {"websocket": _websocket_connect, "polling": _polling_connect}
     outcomes: dict[str, object] = {}
     for name, auth in request["attempts"].items():
@@ -559,6 +595,20 @@ def _command_socket_connect(request: dict[str, Any]) -> dict[str, object]:
         for transport in request["transports"]:
             outcomes[f"{transport}_{name}"] = connectors[transport](headers, packet)
     return outcomes
+
+
+def _command_socket_hold(request: dict[str, Any]) -> dict[str, object]:
+    """Hold several admitted websockets at once and report how each one ended."""
+    headers = _socket_headers(request)
+    packet = f"40{json.dumps(request['auth'])}"
+    count = int(request["sockets"])
+    held = []
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        for _ in range(count):
+            held.append(pool.submit(_hold_until_disconnected, headers, packet, request["hold_seconds"]))
+            # Upgrades opened together share one upstream DNS answer and so one replica.
+            time.sleep(1)
+    return {"outcomes": [item.result() for item in held]}
 
 
 def _command_publish(request: dict[str, Any]) -> dict[str, object]:
@@ -590,6 +640,7 @@ COMMANDS: dict[str, Callable[[dict[str, Any]], dict[str, object]]] = {
     "reports_control": _command_reports_control,
     "publish": _command_publish,
     "socket_connect": _command_socket_connect,
+    "socket_hold": _command_socket_hold,
     "rejected_sessions": _command_rejected_sessions,
 }
 

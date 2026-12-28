@@ -22,6 +22,7 @@ import sys
 import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 
@@ -33,6 +34,7 @@ from ory_evidence import (
     observations,
     require_signed,
     transition,
+    wait_disconnect,
     write_scenario,
 )
 from ory_stack import APP_SERVICE, EDGE_HOST, REPLICA_SERVICE, TEMPLATE_ROOT, Stack, clean_environment, executable
@@ -40,6 +42,10 @@ from ory_stack import APP_SERVICE, EDGE_HOST, REPLICA_SERVICE, TEMPLATE_ROOT, St
 STACK_ROOT = Path(__file__).resolve().parent
 SHORT_SESSION_SECONDS = 20
 LIVE_SESSIONS = 2
+# Which replica takes an upgrade is the proxy's choice, so hold enough sockets to reach both.
+HELD_SOCKETS = 8
+HOLD_SECONDS = 180
+ADMISSION_SECONDS = 60
 PLAYWRIGHT_CONFIG = """\
 import { defineConfig, devices } from '@playwright/test'
 import base from './playwright.integration.config'
@@ -166,6 +172,50 @@ def test_an_intervening_operator_transition_voids_the_observed_denial(stack: Sta
 
     with pytest.raises(RuntimeError, match="committed denial changed"):
         active_denial(stack, str(commit["revision"]))
+
+
+def _await_admissions(stack: Stack, since: float, subject: str, held: Future[dict[str, object]]) -> dict[str, str]:
+    """The replica behind each admitted socket, once every held socket is in."""
+    deadline = time.monotonic() + ADMISSION_SECONDS
+    while True:
+        admitted = {
+            record["sid"]: str(record["replica"])
+            for record in observations(stack, since)
+            if record["kind"] == "connect" and record["accepted"] and record["subject"] == subject
+        }
+        if len(admitted) == HELD_SOCKETS:
+            return admitted
+        assert not held.done(), f"The held sockets ended early: {held.result()}"
+        assert time.monotonic() < deadline, f"Only {len(admitted)} of {HELD_SOCKETS} sockets were admitted"
+        time.sleep(1)
+
+
+def test_a_revocation_evicts_the_subjects_sockets_on_both_replicas(stack: Stack) -> None:
+    """One committed denial closes the subject's admitted sockets on each replica in time."""
+    name = f"Replicas {secrets.token_hex(4)}"
+    user = {"email": f"replicas-{secrets.token_hex(6)}@example.com", "password": secrets.token_urlsafe(24)}
+    created = stack.control("user", user | {"organizations": {name: "member"}})
+    organization = cast(dict[str, str], created["organizations"])[name]
+    subject = user | {key: str(created[key]) for key in ("subject_id", "identity_id")}
+    since = time.monotonic()
+    write_scenario(stack, {"run": uuid.uuid4().hex, "since": since, "subjects": {"held": subject}})
+    target = {"subjectAlias": "held", "serviceAlias": "api"}
+    request = user | {"auth": {"org_id": organization}, "sockets": HELD_SOCKETS, "hold_seconds": HOLD_SECONDS}
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        held = pool.submit(stack.control, "socket_hold", request)
+        replicas = _await_admissions(stack, since, subject["identity_id"], held)
+        assert set(replicas.values()) == {"replica-a", "replica-b"}
+
+        revision = str(transition(stack, target, denied=True)["revision"])
+        try:
+            evidence = wait_disconnect(stack, {"revision": revision, "timeoutMilliseconds": 60_000})
+            sids = active_denial(stack, revision)["sids"]
+            assert {replicas[sid] for sid in sids} == {"replica-a", "replica-b"}
+        finally:
+            transition(stack, target, denied=False)
+        assert held.result() == {"outcomes": ["disconnected"] * HELD_SOCKETS}
+    print(f"ORY_GATE_EVICTION sockets={len(sids)} elapsed_ms={evidence['elapsedMilliseconds']}")
 
 
 def test_socket_admission_refusals_through_the_proxy(stack: Stack) -> None:
