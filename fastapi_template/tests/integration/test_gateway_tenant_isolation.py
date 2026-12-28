@@ -806,12 +806,9 @@ async def test_flag_bearing_crud_payloads_cannot_change_access_state(
     assert updated_org.json()["enabled"] is True
     assert updated_user.status_code == HTTPStatus.OK, updated_user.text
     assert "enabled" not in updated_user.json()
-    stored_user = await session.get(User, user.id)
-    stored_organization = await session.get(Organization, created_id)
-    assert stored_user is not None
-    assert stored_user.enabled is True
-    assert stored_organization is not None
-    assert stored_organization.enabled is True
+    # Column selects read the database; session.get would return the seeded identity-map object.
+    assert await session.scalar(select(col(User.enabled)).where(col(User.id) == user.id)) is True
+    assert await session.scalar(select(col(Organization.enabled)).where(col(Organization.id) == created_id)) is True
 
 
 @pytest.mark.parametrize("operation", ["organization", "self"])
