@@ -47,6 +47,7 @@ from fastapi_template.core.config import settings as app_settings
 from fastapi_template.core.tenants import TenantIsolationMiddleware
 from fastapi_template.db.session import get_session
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
+from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.shared import CurrentUser
@@ -2436,6 +2437,7 @@ class _DirectRecoveryCase:
     peer_b: User
     secondary_subject: str
     owner_visible_organization_ids: set[str]
+    document_a_id: UUID
 
 
 @dataclass(frozen=True)
@@ -2475,7 +2477,17 @@ async def _seed_direct_recovery_case(
     )
     secondary_subject = f"{PROVIDER_SUBJECT}-second"
     session.add(ProviderIdentity(user_id=provider_user.id, issuer=issuer, subject=secondary_subject))
+    document_a = Document(
+        filename="recovery.txt",
+        content_type="text/plain",
+        file_size=1,
+        organization_id=organization_a.id,
+        storage_path=f"{organization_a.id}/recovery.txt",
+        storage_url="file:///recovery.txt",
+    )
+    session.add(document_a)
     await session.commit()
+    assert document_a.id is not None
     visible_ids = await session.scalars(
         select(col(Membership.organization_id)).where(col(Membership.user_id) == provider_user.id)
     )
@@ -2486,6 +2498,7 @@ async def _seed_direct_recovery_case(
         peer_b,
         secondary_subject,
         {str(organization_id) for organization_id in visible_ids},
+        document_a.id,
     )
 
 
@@ -2504,6 +2517,12 @@ def _configure_direct_recovery_mocks(
             "email": provider_user.email,
             "iss": issuer,
             "org_id": str(case.organization_b.id),
+        },
+        "selected_a": {
+            "sub": PROVIDER_SUBJECT,
+            "email": provider_user.email,
+            "iss": issuer,
+            "org_id": str(case.organization_a.id),
         },
         "second": {"sub": case.secondary_subject, "email": provider_user.email, "iss": issuer},
     }
@@ -2571,6 +2590,32 @@ async def _assert_direct_discovery_and_rejections(
     assert lookalike_path.status_code == HTTPStatus.NOT_FOUND
 
 
+async def _assert_direct_disabled_organization_denials(
+    client: AsyncClient,
+    case: _DirectRecoveryCase,
+    mocks: _DirectRecoveryMocks,
+) -> None:
+    """A disabled selection opens nothing but the recovery routes, even for its owner."""
+    organization_id = case.organization_a.id
+    claim_headers = {"Authorization": "Bearer selected_a"}
+    for headers, selector in ((mocks.plain_headers, f"?org_id={organization_id}"), (claim_headers, "")):
+        memberships = await client.get(f"/memberships{selector}", headers=headers)
+        document = await client.get(f"/documents/{case.document_a_id}{selector}", headers=headers)
+        assert memberships.status_code == HTTPStatus.FORBIDDEN, memberships.text
+        assert document.status_code == HTTPStatus.FORBIDDEN, document.text
+
+    renamed = await client.patch(
+        f"/organizations/{organization_id}", headers=claim_headers, json={"name": "Renamed while disabled"}
+    )
+    metadata = await client.get(f"/organizations/{organization_id}", headers=claim_headers)
+    assert renamed.status_code == HTTPStatus.FORBIDDEN, renamed.text
+    assert metadata.status_code == HTTPStatus.OK, metadata.text
+    assert metadata.json()["enabled"] is False
+    assert metadata.json()["users"] == []
+    assert case.peer_a.name not in metadata.text
+    mocks.one_expansion.assert_not_awaited()
+
+
 async def _assert_direct_organization_recovery(
     client: AsyncClient,
     case: _DirectRecoveryCase,
@@ -2620,6 +2665,8 @@ async def _assert_direct_organization_recovery(
     assert disabled_get.json()["users"] == []
     mocks.one_expansion.assert_not_awaited()
 
+    await _assert_direct_disabled_organization_denials(client, case, mocks)
+
     restored = await client.post(
         f"/organizations/{organization_a.id}/enable?org_id={organization_a.id}", headers=plain_headers
     )
@@ -2635,6 +2682,8 @@ async def _assert_direct_organization_recovery(
     assert enabled_get.json()["enabled"] is True
     assert any(user["name"] == case.peer_a.name for user in enabled_get.json()["users"])
     assert mocks.one_expansion.await_count == 1
+    restored_memberships = await client.get(f"/memberships?org_id={organization_a.id}", headers=plain_headers)
+    assert restored_memberships.status_code == HTTPStatus.OK, restored_memberships.text
 
 
 async def _assert_direct_self_disable(
