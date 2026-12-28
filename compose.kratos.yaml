@@ -48,6 +48,9 @@ services:
       OATHKEEPER_JWKS_URL: http://oathkeeper:4456/.well-known/jwks.json
       OATHKEEPER_ISSUER: http://oathkeeper:4456/
       OATHKEEPER_AUDIENCE: api
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-https://ory-gateway.test:${ORY_EDGE_PORT:-8443}}
+      ORY_EDGE_PORT: ${ORY_EDGE_PORT:-8443}
+      KRATOS_PORT: ${KRATOS_PORT:-8444}
     volumes:
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.json:/etc/ory-config/kratos.json:ro"
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.yaml:/etc/ory-config/kratos.yaml:ro"
@@ -55,6 +58,7 @@ services:
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/access-rules.json:/etc/ory-config/access-rules.json:ro"
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/oathkeeper.yaml:/etc/ory-config/oathkeeper.yaml:ro"
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/access-rules.yaml:/etc/ory-config/access-rules.yaml:ro"
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/ory-edge-ca.pem:/etc/ory-config/ory-edge-ca.pem:ro"
     depends_on:
       postgres:
         condition: service_healthy
@@ -102,9 +106,7 @@ services:
     volumes:
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.yaml:/etc/config/kratos.yaml:ro"
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/identity.schema.json:/etc/config/identity.schema.json:ro"
-    command: ["serve", "-c", "/etc/config/kratos.yaml", "--dev", "--watch-courier"]
-    ports:
-      - "127.0.0.1:${KRATOS_PORT:-4433}:4433"
+    command: ["serve", "-c", "/etc/config/kratos.yaml", "--watch-courier"]
     depends_on:
       kratos-migrate:
         condition: service_completed_successfully
@@ -116,7 +118,8 @@ services:
   oathkeeper:
     image: oryd/oathkeeper:v26.2.0
     environment:
-      LOG_LEVEL: info
+      # Overrides the config file. Below this, http_url is logged with its query.
+      LOG_LEVEL: error
     volumes:
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/access-rules.yaml:/etc/config/access-rules.yaml:ro"
     secrets:
@@ -131,11 +134,62 @@ services:
       kratos:
         condition: service_started
 
+  ory-ui:
+    image: nginx:1.27-alpine
+    volumes:
+      - "${ORY_UI_ROOT:-./build/ory-ui}:/usr/share/nginx/html:ro"
+    configs:
+      - source: ory-ui-nginx
+        target: /etc/nginx/conf.d/default.conf
+
+  ory-edge:
+    image: haproxy:3.2.29-alpine
+    # Root reads the 0600 listener key, then the configuration drops to haproxy.
+    user: root
+    command: ["haproxy", "-W", "-db", "-f", "/usr/local/etc/haproxy/ory-edge.cfg"]
+    ports:
+      - "127.0.0.1:${ORY_EDGE_PORT:-8443}:${ORY_EDGE_PORT:-8443}"
+      - "127.0.0.1:${KRATOS_PORT:-8444}:${KRATOS_PORT:-8444}"
+    volumes:
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/ory-edge.cfg:/usr/local/etc/haproxy/ory-edge.cfg:ro"
+      - "${KRATOS_CONFIG_DIR:-./build/kratos}/ory-edge.pem:/usr/local/etc/haproxy/certs/ory-edge.pem:ro"
+    networks:
+      default:
+        aliases:
+          - ory-gateway.test
+    depends_on:
+      kratos:
+        condition: service_started
+      oathkeeper:
+        condition: service_started
+      ory-ui:
+        condition: service_started
+
   mailpit:
     image: axllent/mailpit:v1.35.0
     expose:
       - "1025"
       - "8025"
+
+configs:
+  # Client-side routes such as /recovery and /settings must serve the application shell.
+  ory-ui-nginx:
+    content: |
+      # Queries here carry recovery and verification codes: log the path alone, and no Referer.
+      map $$request_uri $$ory_log_path {
+        ~^(?<path>[^?]*) $$path;
+      }
+      log_format ory_path '$$remote_addr [$$time_local] "$$request_method $$ory_log_path $$server_protocol" $$status $$body_bytes_sent';
+      server {
+        listen 80;
+        root /usr/share/nginx/html;
+        access_log /var/log/nginx/access.log ory_path;
+        # Request errors quote the whole request line and nginx cannot reformat them.
+        error_log /var/log/nginx/error.log emerg;
+        location / {
+          try_files $$uri /index.html;
+        }
+      }
 
 volumes:
   kratos-postgres-data:

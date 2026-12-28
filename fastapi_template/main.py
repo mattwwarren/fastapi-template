@@ -135,6 +135,24 @@ class _SlowAPILimiter(Protocol):
 
 
 # COPIER:PROFILE-INTEGRATION-BEGIN
+SOCKET_PATH = "/ws/socket.io/"
+
+
+def _restore_socket_slash(app: ASGIApp) -> ASGIApp:
+    """Serve the Socket.IO endpoint when a proxy drops its trailing slash.
+
+    Oathkeeper forwards ``/ws/socket.io/`` upstream as ``/ws/socket.io``, which
+    Engine.IO does not match.
+    """
+
+    async def wrapped(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in {"http", "websocket"} and scope["path"] == SOCKET_PATH.rstrip("/"):
+            scope = {**scope, "path": SOCKET_PATH}
+        await app(scope, receive, send)
+
+    return wrapped
+
+
 def _lowercase_header_names(app: ASGIApp) -> ASGIApp:
     """Lowercase response header names, as ASGI requires.
 
@@ -219,8 +237,8 @@ async def _initialize_optional_services(app: FastAPI) -> None:
     # COPIER:PROFILE-ORY-BEGIN
     app.state.socket_revocation_watcher = realtime_server.get_revocation_watcher(sockets[0])
     # COPIER:PROFILE-ORY-END
-    app.mount("/ws", _lowercase_header_names(sio_app))
-    logger.info("socketio_mounted", extra={"path": "/ws/socket.io/"})
+    app.mount("/ws", _restore_socket_slash(_lowercase_header_names(sio_app)))
+    logger.info("socketio_mounted", extra={"path": SOCKET_PATH})
 
     # COPIER:PROFILE-INTEGRATION-END
     # COPIER:PROFILE-DEMO-BEGIN

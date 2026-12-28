@@ -83,7 +83,8 @@ The script stops unless these five variables are set in its environment:
 - `SECRETS_COOKIE`: at least 32 characters.
 - `SECRETS_CIPHER`: exactly 32 characters.
 - `OATHKEEPER_JWKS`: a JSON object whose `keys` list holds at least one private
-  signing key (a key with a `d` member).
+  signing key with `kty` `RSA`, `alg` `RS256`, `use` `sig`, a `kid` and a `d`
+  member. Signing key `kid` values must be unique.
 
 It checks these values and does not write them into the prepared files. Output
 goes to `build/kratos/`, or to `KRATOS_CONFIG_DIR` when set (an absolute path,
@@ -95,10 +96,12 @@ Edit these keys first:
   the public Kratos HTTPS origin and `data.kratos.yaml.serve.admin.base_url` to
   the private admin service. For example:
   `https://identity.example.org/` and `https://kratos-admin.auth.svc:9444`.
-- In `k8s/oathkeeper-config.yaml`, set
-  `data.config.yaml.authenticators.cookie_session.config.check_session_url`
-  to the private Kratos service, retaining `/sessions/whoami`, such as
-  `http://identity.auth.svc:8443/sessions/whoami`. Set
+- In `k8s/oathkeeper-config.yaml`, set both
+  `data.config.yaml.authenticators.cookie_session.config.check_session_url` and
+  `data.config.yaml.authenticators.bearer_token.config.check_session_url` to the
+  private Kratos service, retaining `/sessions/whoami`, such as
+  `http://identity.auth.svc:8443/sessions/whoami`. The two values must be equal.
+  Set
   `data.config.yaml.authorizers.remote_json.config.remote` to the private app
   service and retain `/_admin/internal/check-service`, such as
   `http://api.apps.svc:8080/_admin/internal/check-service`.
@@ -178,6 +181,94 @@ Restore verification checklist:
 - [ ] Representative existing identities authenticate and keep their application mappings.
 - [ ] Public registration remains disabled and courier traffic targets the intended environment.
 - [ ] Verification evidence is redacted; it contains no credentials, tokens, cookies, private keys, or identity data.
+
+### Gateway edge
+
+The reference Compose stack publishes two loopback TLS listeners on
+``ory-gateway.test`` and nothing else:
+
+- ``ORY_EDGE_PORT`` serves the built frontend from ``ORY_UI_ROOT`` (unknown
+  paths return ``index.html``), sends ``/api`` to Oathkeeper with that prefix
+  removed once, and sends ``/ws/socket.io/`` unchanged, including upgrades.
+- ``KRATOS_PORT`` serves the Kratos public flows.
+
+The edge refuses a wrong ``Host`` or SNI, untrusted origins, mixed or duplicate
+session inputs, a caller-supplied ``X-Session-Token`` and token query
+parameters. It removes caller-supplied identity and forwarding headers.
+``prepare-kratos.sh`` writes a throwaway certificate authority to
+``ory-edge-ca.pem`` in ``KRATOS_CONFIG_DIR``. Trust it in test clients only.
+Production needs its own certificate and private ingress with the same route
+and header rules.
+
+The generated ``.env`` sets ``CORS_ALLOWED_ORIGINS`` for port 8443. When you
+change ``ORY_EDGE_PORT``, set ``CORS_ALLOWED_ORIGINS`` to the matching origin,
+or the application refuses every browser socket.
+
+Oathkeeper forwards ``/ws/socket.io/`` without its trailing slash. The
+application restores it; another Socket.IO upstream behind the same rules must
+do the same.
+
+Queries carry logout tokens and recovery codes, so the reference stack keeps
+them out of logs. The edge, the static UI server and the application log paths
+without a query, and the edge removes the query from ``Referer`` because Kratos
+and Oathkeeper log that header whole. Oathkeeper logs at ``error``: its info and
+warning lines carry the full request URL, so it records no access decisions
+there. Keep these settings in production, and apply the same rule to any
+ingress, proxy or upstream you add.
+
+To roll back, set ``TRUST_GATEWAY_IDENTITY_HEADERS=false`` before you restore
+the previous ingress.
+
+### Live gateway gates
+
+``tests/stack/test_ory_gateway.py`` runs in the template source repository only;
+generated projects do not contain ``tests/stack``. Each run generates a
+disposable Ory project, starts it with two application replicas and removes it
+afterwards. A missing prerequisite fails the gate; nothing is skipped.
+
+```bash
+REACT_TEMPLATE_PATH=/path/to/react-template \
+MOBILE_TEMPLATE_PATH=/path/to/mobile-template \
+uv run --with pyyaml pytest tests/stack/test_ory_gateway.py -o addopts= -v -s --timeout=3600
+```
+
+Add ``-k "not device"`` for the server and browser gates alone, or ``-k device``
+for the Android gate. CI runs the two as ``ory-browser-gate`` and
+``ory-device-gate``. Set ``ORY_GATE_WORKDIR`` to choose where run directories go.
+
+Prerequisites:
+
+- Every gate: Docker with Compose, ``uv``, ``copier``, ``git``, ``openssl`` and
+  ``curl``.
+- Browser gates: ``REACT_TEMPLATE_PATH``, Node 24 with ``npm`` and ``npx``. The
+  gate installs the Playwright Chromium.
+- Device gate: ``MOBILE_TEMPLATE_PATH``, Node 24, ``adb``, ``ANDROID_HOME``,
+  ``JAVA_HOME`` (Java 17) and access to ``/dev/kvm``. The SDK needs
+  ``cmdline-tools/latest``, ``platform-tools``, ``emulator``,
+  ``platforms;android-35``, ``platforms;android-36``, ``build-tools;36.0.0`` and
+  ``system-images;android-35;google_apis;x86_64``. The gate creates its own
+  virtual device and deletes only that one.
+
+The gates print these evidence lines:
+
+- ``ORY_GATE_SOCKETIO``: the installed ``python-socketio`` version.
+- ``ORY_GATE_SIGNING``: algorithm, key ID, issuer, audience and verification
+  outcome of the gateway JWT.
+- ``ORY_GATE_EVICTION``: how many sockets on both replicas one denial
+  disconnected, and the milliseconds it took.
+- ``ORY_GATE_BROWSER_PASS`` and ``ORY_GATE_BROWSER_SUMMARY``: each browser
+  transport check and their count.
+- ``ORY_GATE_DRIVER_PASS``, ``ORY_GATE_PASS`` and ``ORY_GATE_SUMMARY``: each
+  device driver step, each companion phase and the overall result.
+- ``ORY_GATE_RECEIPTS``: requests the second service received from the denied
+  subject and from the allowed control.
+
+Keep run directories private and do not upload them as artifacts. While a run is
+live they hold generated secrets, the signing key and the throwaway certificate
+authority; teardown removes those, but disposable email addresses and identity
+IDs can remain. Raw observation records, which name subjects and sessions, stay
+in container memory and go away with the containers. Treat Playwright traces
+and screenshots as private too.
 
 ### Private gateway policy and operator access
 
@@ -755,9 +846,46 @@ stored password hash. The policy host reads the latter with
 ``include_credential=password`` on the private admin API and keeps only the
 fact that a hash exists. Restrict that API accordingly.
 
-Oathkeeper refuses a request that matches two access rules. The
-``authenticated:api`` rule therefore excludes each public and denied path by
-name. A new public or internal-deny rule must be added to that exclusion.
+Oathkeeper refuses a request that matches two access rules, so each rule
+names its own paths. The public rules cover ``/health``, ``/ping``, ``/docs``
+and ``/openapi.json``; the deny rules cover ``/_admin`` and ``/metrics``;
+``authenticated:api-socket`` covers Socket.IO; and ``authenticated:api`` lists
+the protected application prefixes. A path no rule names is closed.
+
+#### Adding an API router
+
+``./scripts/prepare-kratos.sh`` reads the routers included by ``api/routes.py``
+and refuses to prepare the gateway until the rules name exactly those prefixes.
+
+It reads source without importing it, so only one form is supported:
+
+- ``api/routes.py`` includes each router as
+  ``router.include_router(<module>.router)``, with no ``prefix`` or other
+  argument, and sets no prefix on its own ``APIRouter``.
+- ``<module>`` is a file ``api/<module>.py``, not a package.
+- That file assigns ``router = APIRouter(...)`` once, writes any ``prefix`` as a
+  literal string, and does not call ``include_router`` itself.
+- Routes are registered only with ``@router.<method>`` decorators (``get``,
+  ``post``, ``put``, ``patch``, ``delete``, ``options``, ``head``) in those
+  files, with the path as a literal string, given first or as ``path=``.
+- Nothing else names ``router``. In ``<module>`` only the assignment and those
+  decorators may; in ``api/routes.py`` only the assignment and the
+  ``include_router`` calls. ``websocket``, ``trace``, ``api_route``,
+  ``add_api_route``, ``mount``, an alias, an import of a ``router`` or passing
+  it to a helper are all refused.
+
+Any other form stops preparation with a message that names it.
+
+To add a router, for example ``/invoices``:
+
+1. In ``k8s/oathkeeper-rules.yaml`` add ``invoices`` to the prefix group of the
+   ``authenticated:api`` match.
+2. If it uses a method the rule does not list, such as ``PUT``, add the method
+   to ``authenticated:api`` and to every other upstream rule, and to both the
+   ``requested_method`` pattern and the ``Access-Control-Allow-Methods`` header
+   in ``scripts/ory-edge.cfg``.
+3. Run ``./scripts/prepare-kratos.sh``. Its refusal names the prefixes that are
+   missing from the rules or served by no router.
 
 #### Protecting another upstream
 
@@ -769,20 +897,19 @@ Each upstream has its own service ID, written literally in its rule. To add
    ``http://<[^/]+>/reports<(/.*)?>`` and ``"service_id": "reports"`` in the
    payload. Never build the service ID from anything the client sends. Replace
    the ``id_token`` and header mutators with one ``header`` mutator. Its
-   ``headers`` map holds exactly eight entries. Keep the exact session-derived
+   ``headers`` map holds exactly nine entries. Keep the exact session-derived
    ``X-User-ID``, ``X-Email``, ``X-Name-First`` and ``X-Name-Last`` templates,
-   and set ``X-User-Role``, ``X-Service-ID``, ``Authorization`` and ``Cookie``
-   to empty strings. Cookie authentication and remote authorization happen
-   before the mutator, so the upstream receives verified identity headers
-   without the app JWT or Kratos session cookie.
-2. Add ``reports`` to the excluded paths of the ``authenticated:api`` match, so
-   that it ends ``ws/socket\.io|reports)(?:/|$))).*>``.
-3. Run ``./scripts/prepare-kratos.sh``. It accepts the new rule only if the
-   match is exactly one literal path, the payload binds the service of that
-   name, and the catch-all excludes it. The name cannot be ``api``, ``ws`` or a
-   public, administrative or metrics path. ``--reference`` and ``--run`` accept
-   only the reference upstream, so prepare a second upstream without them.
-4. Run ``enroll reports`` as a one-off operator job, with
+   and set ``X-User-Role``, ``X-Service-ID``, ``Authorization``, ``Cookie`` and
+   ``X-Session-Token`` to empty strings. Authentication and remote authorization
+   happen before the mutator, so the upstream receives verified identity headers
+   without the app JWT, the Kratos session cookie or a native session token.
+2. Run ``./scripts/prepare-kratos.sh``. It accepts the new rule only if the
+   match is exactly one literal path and the payload binds the service of that
+   name. Leave ``authenticated:api`` as it is. The name cannot be ``api``,
+   ``ws``, a public, administrative or metrics path, or an application prefix.
+   ``--reference`` and ``--run`` accept only the reference upstream, so prepare
+   a second upstream without them.
+3. Run ``enroll reports`` as a one-off operator job, with
    ``--required-role`` to restrict it.
 
 **Migrating existing upstream rules.** A rule copied from ``authenticated:api``

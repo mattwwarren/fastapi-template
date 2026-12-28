@@ -8,15 +8,18 @@ import contextlib
 import io
 import json
 import os
+import secrets
 import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from http import HTTPMethod
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from importlib import import_module
 from typing import NoReturn, cast
 from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
+from urllib.request import Request as UrlRequest
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -99,7 +102,8 @@ class GatewayIdentity:
     record: JsonObject
 
 
-KRATOS_PUBLIC = "http://kratos:4433"
+MAX_PORT = 65535
+KRATOS_PUBLIC = f"https://ory-gateway.test:{os.environ.get('KRATOS_PORT', '8444')}"
 KRATOS_ADMIN = "http://kratos:4434"
 OATHKEEPER_API = "http://oathkeeper:4456"
 OATHKEEPER_PROXY = "http://oathkeeper:4455"
@@ -128,7 +132,8 @@ def observed_app() -> FastAPI:
         raw_headers = request.scope.get("headers", [])
         user_ids = [value for name, value in raw_headers if name.lower() == b"x-user-id"]
         emails = [value for name, value in raw_headers if name.lower() == b"x-email"]
-        authorization = any(name.lower() == b"authorization" for name, _value in raw_headers)
+        # Public rules blank the header, so only a value counts as a credential.
+        authorization = any(name.lower() == b"authorization" and value for name, value in raw_headers)
         response = await call_next(request)
         response.headers["X-Test-Observer-User-ID-Count"] = str(len(user_ids))
         response.headers["X-Test-Observer-User-ID-Blank"] = str(
@@ -158,7 +163,20 @@ def json_response(response: httpx.Response, label: str) -> object:
 
 
 def api_client(base_url: str) -> httpx.Client:
-    return httpx.Client(base_url=base_url, timeout=httpx.Timeout(8.0), follow_redirects=False)
+    verify: bool | str = "/etc/ory-config/ory-edge-ca.pem" if base_url == KRATOS_PUBLIC else True
+    return httpx.Client(base_url=base_url, verify=verify, timeout=httpx.Timeout(8.0), follow_redirects=False)
+
+
+def edge_client() -> httpx.Client:
+    edge_port = os.environ.get("ORY_EDGE_PORT", "8443")
+    if not edge_port.isdecimal() or not 1 <= int(edge_port) <= MAX_PORT:
+        fail("The HTTPS edge port is invalid")
+    return httpx.Client(
+        base_url=f"https://ory-gateway.test:{edge_port}",
+        verify="/etc/ory-config/ory-edge-ca.pem",
+        timeout=httpx.Timeout(8.0),
+        follow_redirects=False,
+    )
 
 
 def version(response: httpx.Response, service: str) -> str:
@@ -693,6 +711,40 @@ def _session_cookie(client: httpx.Client) -> str:
     return value
 
 
+def assert_host_only_session_cookie(set_cookie_headers: list[str], jar: CookieJar) -> None:
+    """The session cookie is Secure, HttpOnly, Lax and host-only, so a sibling never receives it."""
+    issued = [header for header in set_cookie_headers if header.startswith("ory_kratos_session=")]
+    if not issued:
+        fail("Kratos login did not set the session cookie")
+    for header in issued:
+        attributes: dict[str, str] = {}
+        for part in header.split(";")[1:]:
+            name, _, value = part.strip().partition("=")
+            attributes[name.lower()] = value.lower()
+        if not {"secure", "httponly"} <= attributes.keys() or attributes.get("samesite") != "lax":
+            fail("The session cookie is not Secure, HttpOnly and SameSite=Lax")
+        if "domain" in attributes:
+            fail("The session cookie is shared with a parent domain")
+    # A browser keeps a cookie without Domain to its host; the jar's default policy does not.
+    browser = CookieJar(DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain))
+    for cookie in jar:
+        browser.set_cookie(cookie)
+    for host, expected in (("ory-gateway.test", True), ("sibling.ory-gateway.test", False)):
+        request = UrlRequest(f"https://{host}/")
+        browser.add_cookie_header(request)
+        if ("ory_kratos_session=" in (request.get_header("Cookie") or "")) is not expected:
+            fail(f"A browser would {'not ' if expected else ''}send the session cookie to {host}")
+
+
+def verify_session_cookie_scope(email: str, run_password: str) -> None:
+    """Check the cookie a real browser login is given."""
+    issued: list[str] = []
+    with api_client(KRATOS_PUBLIC) as browser:
+        browser.event_hooks = {"response": [lambda response: issued.extend(response.headers.get_list("set-cookie"))]}
+        login(browser, email, run_password)
+        assert_host_only_session_cookie(issued, browser.cookies.jar)
+
+
 def _gateway_headers(
     cookie: str | None,
     *,
@@ -1142,9 +1194,72 @@ def _assert_public_gateway_routes(gateway: httpx.Client) -> None:
         response = gateway.get("/users", headers=headers)
         _assert_gateway_status(response, {HTTP_UNAUTHORIZED, HTTP_FORBIDDEN}, f"protected {label}")
     # Every path that no public rule names is denied, listed by a router or not.
-    for path, expected in (("/metrics", HTTP_FORBIDDEN), ("/unconfigured", HTTP_UNAUTHORIZED)):
+    for path, expected in (("/metrics", HTTP_FORBIDDEN), ("/unconfigured", HTTP_NOT_FOUND)):
         response = gateway.get(path)
         _assert_gateway_status(response, {expected}, f"closed {path}")
+
+
+def _assert_https_edge_routes() -> None:
+    """Exercise the loopback TLS edge, CORS boundary and credential rejection."""
+    edge_port = os.environ.get("ORY_EDGE_PORT", "8443")
+    origin = f"https://ory-gateway.test:{edge_port}"
+    with edge_client() as gateway:
+        public = gateway.get(
+            "/api/health",
+            headers=[
+                ("Origin", origin),
+                ("X-User-ID", "untrusted-user"),
+                ("X-Email", "untrusted@example.invalid"),
+            ],
+        )
+        _assert_gateway_status(public, {HTTP_OK}, "HTTPS public route")
+        _assert_observer(public, expected_subject=None, expected_email=None, bearer_present=False)
+
+        for path, expected in (
+            ("/api/metrics", HTTP_FORBIDDEN),
+            ("/api/_admin/internal/check-service", HTTP_FORBIDDEN),
+            ("/api/unconfigured", HTTP_NOT_FOUND),
+            ("/api/users", HTTP_UNAUTHORIZED),
+        ):
+            response = gateway.get(path, headers={"Origin": origin})
+            _assert_gateway_status(response, {expected}, f"HTTPS protected route {path}")
+
+        approved = gateway.options(
+            "/api/users",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization,content-type,x-selected-org",
+            },
+        )
+        _assert_gateway_status(approved, {HTTP_NO_CONTENT}, "approved preflight")
+        if approved.headers.get("access-control-allow-origin") != origin:
+            fail("HTTPS edge preflight did not preserve its exact trusted origin")
+
+        rejected_origin = gateway.get("/api/health", headers={"Origin": "https://sibling.ory-gateway.test"})
+        _assert_gateway_status(rejected_origin, {HTTP_FORBIDDEN}, "untrusted origin")
+        rejected_preflight = gateway.options(
+            "/api/users",
+            headers={
+                "Origin": "https://sibling.ory-gateway.test",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        _assert_gateway_status(rejected_preflight, {HTTP_FORBIDDEN}, "untrusted preflight")
+
+        for label, headers in (
+            (
+                "mixed credentials",
+                [("Origin", origin), ("Cookie", "ory_kratos_session=opaque"), ("Authorization", "Bearer opaque")],
+            ),
+            (
+                "duplicate authorization",
+                [("Origin", origin), ("Authorization", "Bearer a"), ("Authorization", "Bearer b")],
+            ),
+            ("unsupported session header", [("Origin", origin), ("X-Session-Token", "opaque")]),
+        ):
+            refused = gateway.get("/api/users", headers=headers)
+            _assert_gateway_status(refused, {HTTP_FORBIDDEN}, f"HTTPS {label}")
 
 
 def _named_gateway_identity(identities_expected: list[JsonObject]) -> JsonObject:
@@ -1170,6 +1285,84 @@ def _gateway_session_cookie(identity_id: str, email: str, run_password: str) -> 
         if whoami_identity.get("id") != identity_id or traits.get("email") != email:
             fail("Pinned gateway login did not match the verified Kratos session identity")
         return _session_cookie(browser)
+
+
+def native_login(kratos: httpx.Client, email: str, password: str) -> tuple[str, str, str]:
+    """Sign in as a native client; return the opaque session token, session ID and identity ID."""
+    started = kratos.get("/self-service/login/api", headers={"accept": "application/json"})
+    flow = object_value(json_response(started, "Kratos native login flow"), "Kratos native login flow")
+    login_response = kratos.post(
+        "/self-service/login",
+        params={"flow": str(flow.get("id"))},
+        headers={"accept": "application/json"},
+        json={"method": "password", "identifier": email, "password": password},
+    )
+    if login_response.status_code != HTTP_OK:
+        fail("Kratos native login did not return a successful session")
+    login_payload = object_value(json_response(login_response, "Kratos native login"), "Kratos native login")
+    session_token = login_payload.get("session_token")
+    session = object_value(login_payload.get("session"), "Kratos native session")
+    session_id = session.get("id")
+    identity_id = object_value(session.get("identity"), "Kratos native identity").get("id")
+    if (
+        not isinstance(session_token, str)
+        or not session_token
+        or not isinstance(session_id, str)
+        or not isinstance(identity_id, str)
+    ):
+        fail("Kratos native login omitted its opaque session token or identity")
+    return session_token, session_id, identity_id
+
+
+def _exercise_native_bearer_session(identity: GatewayIdentity, run_password: str) -> None:
+    """Validate an opaque native session at whoami, then revoke that exact session."""
+    with api_client(KRATOS_PUBLIC) as kratos, api_client(KRATOS_ADMIN) as admin, edge_client() as gateway:
+        session_token, session_id, identity_id = native_login(kratos, identity.email, run_password)
+        if identity_id != identity.identity_id:
+            fail("Kratos native login returned an unexpected identity")
+
+        whoami = kratos.get("/sessions/whoami", headers={"X-Session-Token": session_token})
+        whoami_payload = object_value(json_response(whoami, "Kratos native whoami"), "Kratos native whoami")
+        whoami_identity = object_value(whoami_payload.get("identity"), "Kratos native whoami identity")
+        if whoami.status_code != HTTP_OK or whoami_identity.get("id") != identity.identity_id:
+            fail("Kratos whoami did not validate the native session token")
+
+        origin = f"https://ory-gateway.test:{os.environ.get('ORY_EDGE_PORT', '8443')}"
+        accepted = gateway.get(
+            "/api/users",
+            headers={
+                "Origin": origin,
+                "Authorization": f"Bearer {session_token}",
+                "X-Selected-Org": identity.organization_id,
+            },
+        )
+        _assert_gateway_status(accepted, {HTTP_OK}, "native bearer session")
+        _assert_observer(
+            accepted,
+            expected_subject=identity.identity_id,
+            expected_email=identity.email,
+            bearer_present=True,
+        )
+
+        unknown = gateway.get(
+            "/api/users", headers={"Origin": origin, "Authorization": f"Bearer {secrets.token_urlsafe(32)}"}
+        )
+        _assert_gateway_status(unknown, {HTTP_UNAUTHORIZED}, "unknown native bearer session")
+
+        revoked = admin.delete(f"/admin/sessions/{session_id}")
+        _assert_gateway_status(revoked, {HTTP_NO_CONTENT}, "native session revocation")
+        rejected_whoami = kratos.get("/sessions/whoami", headers={"X-Session-Token": session_token})
+        if rejected_whoami.status_code != HTTP_UNAUTHORIZED:
+            fail("Kratos whoami accepted a revoked native session")
+        rejected_gateway = gateway.get(
+            "/api/users",
+            headers={
+                "Origin": origin,
+                "Authorization": f"Bearer {session_token}",
+                "X-Selected-Org": identity.organization_id,
+            },
+        )
+        _assert_gateway_status(rejected_gateway, {HTTP_UNAUTHORIZED}, "revoked native bearer session")
 
 
 def _gateway_identity_mapping(
@@ -1432,8 +1625,10 @@ def gateway_run(prefix: str) -> None:
 
     with api_client(OATHKEEPER_PROXY) as gateway:
         _assert_public_gateway_routes(gateway)
+    _assert_https_edge_routes()
 
     named_identity = _named_gateway_identity(identities_expected)
+    verify_session_cookie_scope(str(named_identity["email"]), run_password)
     with api_client(KRATOS_PUBLIC) as admin_browser:
         login(admin_browser, str(named_identity["email"]), run_password)
         admin_cookie = _session_cookie(admin_browser)
@@ -1447,6 +1642,7 @@ def gateway_run(prefix: str) -> None:
             cookie = _gateway_session_cookie(identity.identity_id, identity.email, run_password)
             _assert_gateway_identity_headers(gateway, cookie, identity)
             _assert_gateway_user_collection(gateway, cookie, identity)
+            _exercise_native_bearer_session(identity, run_password)
             other_organization_id = _assert_gateway_profile_updates(gateway, cookie, identity, records)
             _assert_gateway_nonmember_selectors(gateway, cookie, identity, other_organization_id)
 

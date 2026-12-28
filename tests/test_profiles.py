@@ -126,8 +126,8 @@ EXPECTED_SOURCE_GETTING_STARTED_WARNINGS = 2
 EXPECTED_ORY_RULE_COUNT = 8
 PROTECTED_ORY_RULE_COUNT = 2
 GATEWAY_IDENTITY_HEADERS = ("X-User-ID", "X-Email", "X-Name-First", "X-Name-Last", "X-User-Role", "X-Service-ID")
-# Two prefix rules in place of the catch-all and its socket rule.
-EXPECTED_CUSTOM_ORY_RULE_COUNT = 8
+# Splitting the explicit API route group adds one rule; the socket route stays separate.
+EXPECTED_CUSTOM_ORY_RULE_COUNT = 9
 ORY_CONFIG_DIR_MODE = 0o755
 GRAFANA_SERVICE_STATUS_PANEL_ID = 2
 GRAFANA_DATABASE_QUERY_PANEL_ID = 13
@@ -2568,7 +2568,7 @@ def _assert_ory_browser_contract(destination: Path, origins: list[str]) -> None:
     public = cast(dict[str, object], serve["public"])
     cors = cast(dict[str, object], public["cors"])
     assert kratos["version"] == "v26.2.0"
-    assert public["base_url"] == "http://localhost:4433/"
+    assert public["base_url"] == "https://ory-gateway.test:8444/"
     assert cors["allowed_origins"] == origins
     assert cors["allow_credentials"] is True
 
@@ -2600,7 +2600,13 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     secrets = cast(dict[str, object], compose["secrets"])
     assert secrets["oathkeeper-jwks"] == {"environment": "OATHKEEPER_JWKS"}
     assert secrets["oathkeeper-runtime-config"] == {"environment": "OATHKEEPER_RUNTIME_CONFIG"}
-    assert cast(dict[str, object], services["kratos"])["ports"] == ["127.0.0.1:${KRATOS_PORT:-4433}:4433"]
+    edge_service = cast(dict[str, object], services["ory-edge"])
+    assert edge_service["image"] == "haproxy:3.2.29-alpine"
+    assert edge_service["ports"] == [
+        "127.0.0.1:${ORY_EDGE_PORT:-8443}:${ORY_EDGE_PORT:-8443}",
+        "127.0.0.1:${KRATOS_PORT:-8444}:${KRATOS_PORT:-8444}",
+    ]
+    assert all("ports" not in cast(dict[str, object], services[name]) for name in ("kratos", "kratos-migrate"))
     app_service = cast(dict[str, object], services["fastapi-template"])
     app_environment = cast(dict[str, object], app_service["environment"])
     operator_service = cast(dict[str, object], services["gateway-operator"])
@@ -2639,9 +2645,8 @@ def _assert_ory_upstream_recipe(destination: Path) -> None:
     templated = ("X-User-ID", "X-Email", "X-Name-First", "X-Name-Last")
     assert all(f"``{header}``" in normalized_recipe.split("templates", 1)[0] for header in templated)
     # The launcher rejects a rule that leaves any of these out.
-    assert (
-        "set ``X-User-Role``, ``X-Service-ID``, ``Authorization`` and ``Cookie`` to empty strings" in normalized_recipe
-    )
+    blanked = "``X-User-Role``, ``X-Service-ID``, ``Authorization``, ``Cookie`` and ``X-Session-Token``"
+    assert f"set {blanked} to empty strings" in normalized_recipe
 
 
 def _assert_ory_cutover_guide(destination: Path) -> None:
@@ -2739,6 +2744,7 @@ def _assert_ory_oathkeeper_contract(destination: Path) -> None:
     id_token_config = cast(dict[str, object], id_token["config"])
     claims = str(id_token_config["claims"])
     assert '"sub": {{ print .Subject | toJson }}' in claims
+    assert '"iss": "http://oathkeeper:4456/"' in claims
     assert '"email": {{ print .Extra.identity.traits.email | toJson }}' in claims
     assert '"aud": ["api"]' in claims
     assert "org_id" not in claims
@@ -2770,7 +2776,7 @@ def _assert_ory_oathkeeper_rules_contract(rules_text: str) -> None:
     protected_ids = {"authenticated:api", "authenticated:api-socket"}
     deny_ids = {"admin:block-external", "internal:block-metrics"}
     assert set(rules_by_id) == public_ids | protected_ids | deny_ids
-    blank = dict.fromkeys(GATEWAY_IDENTITY_HEADERS, "")
+    blank = dict.fromkeys((*GATEWAY_IDENTITY_HEADERS, "Authorization", "Cookie", "X-Session-Token"), "")
     for rule_id in public_ids:
         rule = rules_by_id[rule_id]
         assert rule["match"]["methods"] == ["GET"]
@@ -2784,7 +2790,10 @@ def _assert_ory_oathkeeper_rules_contract(rules_text: str) -> None:
     assert len(protected_ids) == PROTECTED_ORY_RULE_COUNT
     for rule_id in protected_ids:
         protected = rules_by_id[rule_id]
-        assert protected["authenticators"] == [{"handler": "cookie_session"}]
+        assert protected["authenticators"] == [
+            {"handler": "cookie_session"},
+            {"handler": "bearer_token"},
+        ]
         assert protected["authorizer"]["handler"] == "remote_json"
         payload = str(protected["authorizer"]["config"]["payload"])
         assert '"subject": {{ print .Subject | toJson }}' in payload
@@ -2792,10 +2801,11 @@ def _assert_ory_oathkeeper_rules_contract(rules_text: str) -> None:
         assert "X-Selected-Org" not in payload
         assert [item["handler"] for item in protected["mutators"]] == ["id_token", "header"]
         headers = cast(dict[str, str], protected["mutators"][1]["config"]["headers"])
-        assert set(headers) == set(GATEWAY_IDENTITY_HEADERS)
+        assert set(headers) == set(GATEWAY_IDENTITY_HEADERS) | {"Cookie", "X-Session-Token"}
         assert headers["X-User-ID"] == "{{ print .Subject }}"
         assert headers["X-Email"] == "{{ print .Extra.identity.traits.email }}"
         assert headers["X-User-Role"] == headers["X-Service-ID"] == ""
+        assert headers["Cookie"] == headers["X-Session-Token"] == ""
 
 
 def _assert_ory_webhook_contract(destination: Path) -> None:
@@ -2818,7 +2828,7 @@ def test_ory_rendered_origins_images_schema_and_gateway_contract(
     tmp_path: Path,
 ) -> None:
     """Render Ory origins and preserve pinned, extracted service contracts."""
-    origins = " http://localhost:5173 , https://login.example.org:8443 "
+    origins = " https://ory-gateway.test:8443 , https://login.example.org:8443 "
     destination = tmp_path / "ory-origins"
     result = copy_project(
         template_path,
@@ -2829,7 +2839,7 @@ def test_ory_rendered_origins_images_schema_and_gateway_contract(
     )
     assert_copy_succeeded(result, "ory")
     assert (destination / "ory_validation/main.py").is_file()
-    trusted_origins = ["http://localhost:5173", "https://login.example.org:8443"]
+    trusted_origins = ["https://ory-gateway.test:8443", "https://login.example.org:8443"]
     assert "registration" in (destination / "scripts/ory_flows.py").read_text(encoding="utf-8")
     _assert_ory_browser_contract(destination, trusted_origins)
     _assert_ory_compose_contract(destination)
@@ -2846,7 +2856,7 @@ def test_ory_rendered_origins_images_schema_and_gateway_contract(
     assert isinstance(default_kratos, dict)
     default_public = cast(dict[str, object], cast(dict[str, object], default_kratos["serve"])["public"])
     default_cors = cast(dict[str, object], default_public["cors"])
-    assert default_cors["allowed_origins"] == ["http://localhost:5173"]
+    assert default_cors["allowed_origins"] == ["https://ory-gateway.test:8443"]
 
 
 def _ory_runtime_env(config_dir: Path) -> dict[str, str]:
@@ -2857,7 +2867,9 @@ def _ory_runtime_env(config_dir: Path) -> dict[str, str]:
         "POSTGRES_PASSWORD": "synthetic-postgres-canary-1234567890",
         "SECRETS_CIPHER": "0123456789abcdef0123456789abcdef",
         "SECRETS_COOKIE": "synthetic-cookie-canary-0000000000000000",
-        "OATHKEEPER_JWKS": '{"keys":[{"kty":"RSA","d":"synthetic-private-jwk-canary"}]}',
+        "OATHKEEPER_JWKS": (
+            '{"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"test-key","d":"synthetic-private-jwk-canary"}]}'
+        ),
     }
     runtime_env["GATEWAY" + "_POLICY_TOKEN"] = "synthetic-gateway-token-canary-1234567890"
     return runtime_env
@@ -2870,7 +2882,8 @@ def test_ory_source_tree_prepares_with_runnable_defaults(tmp_path: Path) -> None
     prepared = _run_ory_prepare(source_root, _ory_runtime_env(config_dir))
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     kratos = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
-    assert kratos["serve"]["public"]["cors"]["allowed_origins"] == ["http://localhost:5173"]
+    assert kratos["serve"]["public"]["base_url"] == "https://ory-gateway.test:14433/"
+    assert kratos["serve"]["public"]["cors"]["allowed_origins"] == ["https://ory-gateway.test:8443"]
 
 
 def test_ory_runtime_launcher_injects_token_only_into_compose_environment(tmp_path: Path) -> None:
@@ -2915,29 +2928,64 @@ def test_ory_runtime_launcher_injects_token_only_into_compose_environment(tmp_pa
     assert policy_token not in runtime_file.read_text(encoding="utf-8")
 
 
-# Captured from GET /rules on oryd/oathkeeper:v26.2.0: unset lists are null, unset upstream URL is "".
+# Captured from GET /rules on oryd/oathkeeper:v26.2.0 serving k8s/oathkeeper-rules.yaml: unset lists are
+# null, unset upstream URL is "". The gate's own reports overlay rule is left out.
 OATHKEEPER_LOADED_RULES = r"""[
-{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":"http://\u003c[^/]+\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow","config":null},
-"mutators":[{"handler":"header","config":{"headers":{"X-Email":"","X-Name-First":"","X-Name-Last":"","X-Service-ID":"","X-User-ID":"","X-User-Role":""}}}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
-{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH","DELETE","OPTIONS","HEAD"],"url":"http://\u003c[^/]+\u003e/_admin\u003c(/.*)?\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}},
-{"id":"authenticated:api","version":"v26.2.0","description":"",
-"match":{"methods":["GET","POST","PUT","PATCH","DELETE","OPTIONS","HEAD"],"url":"http://\u003c[^/]+\u003e/\u003c(?!(?:health$|ping$|openapi\\.json$|(?:docs|metrics|_admin|ws/socket\\.io)(?:/|$))).*\u003e"},
-"authenticators":[{"handler":"cookie_session","config":null}],
-"authorizer":{"handler":"remote_json","config":{"payload":
-"{\n  \"subject\": {{ print .Subject | toJson }},\n  \"service_id\": \"api\"\n}\n"}},
-"mutators":[{"handler":"id_token","config":null},
-{"handler":"header","config":{"headers":{"X-Email":"{{ print .Extra.identity.traits.email }}",
-"X-User-ID":"{{ print .Subject }}",
-"X-Name-First":"{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}",
-"X-Name-Last":"{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}",
-"X-User-Role":"","X-Service-ID":""}}}],
-"errors":[{"handler":"json","config":null}],
-"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}}
+{"id":"public:health","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":
+"http://\u003c[^/]+\u003e/health"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":
+"allow","config":null},"mutators":[{"handler":"header","config":{"headers":{"Authorization":"","Cookie":"","X-Email":
+"","X-Name-First":"","X-Name-Last":"","X-Service-ID":"","X-Session-Token":"","X-User-ID":"","X-User-Role":""}}}],
+"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"public:ping","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":
+"http://\u003c[^/]+\u003e/ping"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":"allow",
+"config":null},"mutators":[{"handler":"header","config":{"headers":{"Authorization":"","Cookie":"","X-Email":"",
+"X-Name-First":"","X-Name-Last":"","X-Service-ID":"","X-Session-Token":"","X-User-ID":"","X-User-Role":""}}}],
+"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"public:docs","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":
+"http://\u003c[^/]+\u003e/docs\u003c(/.*)?\u003e"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{
+"handler":"allow","config":null},"mutators":[{"handler":"header","config":{"headers":{"Authorization":"","Cookie":"",
+"X-Email":"","X-Name-First":"","X-Name-Last":"","X-Service-ID":"","X-Session-Token":"","X-User-ID":"","X-User-Role":
+""}}}],"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"public:openapi","version":"v26.2.0","description":"","match":{"methods":["GET"],"url":
+"http://\u003c[^/]+\u003e/openapi.json"},"authenticators":[{"handler":"noop","config":null}],"authorizer":{"handler":
+"allow","config":null},"mutators":[{"handler":"header","config":{"headers":{"Authorization":"","Cookie":"","X-Email":
+"","X-Name-First":"","X-Name-Last":"","X-Service-ID":"","X-Session-Token":"","X-User-ID":"","X-User-Role":""}}}],
+"errors":null,"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"admin:block-external","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PUT","PATCH",
+"DELETE","OPTIONS","HEAD"],"url":"http://\u003c[^/]+\u003e/_admin\u003c(/.*)?\u003e"},"authenticators":[{"handler":
+"noop","config":null}],"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],
+"errors":[{"handler":"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}},
+{"id":"internal:block-metrics","version":"v26.2.0","description":"","match":{"methods":["GET","HEAD","OPTIONS"],
+"url":"http://\u003c[^/]+\u003e/metrics\u003c(/.*)?\u003e"},"authenticators":[{"handler":"noop","config":null}],
+"authorizer":{"handler":"deny","config":null},"mutators":[{"handler":"noop","config":null}],"errors":[{"handler":
+"json","config":null}],"upstream":{"preserve_host":false,"strip_path":"","url":""}},
+{"id":"authenticated:api-socket","version":"v26.2.0","description":"","match":{"methods":["GET","POST"],"url":
+"http://\u003c[^/]+\u003e/ws/socket.io\u003c(/.*)?\u003e"},"authenticators":[{"handler":"cookie_session","config":
+null},{"handler":"bearer_token","config":null}],"authorizer":{"handler":"remote_json","config":{"payload":
+"{\n  \"subject\": {{ print .Subject | toJson }},\n  \"service_id\": \"api\"\n}\n"}},"mutators":[{"handler":
+"id_token","config":null},{"handler":"header","config":{"headers":{"Cookie":"","X-Email":
+"{{ print .Extra.identity.traits.email }}","X-Name-First":
+"{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}","X-Name-Last":
+"{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}","X-Service-ID":"",
+"X-Session-Token":"","X-User-ID":"{{ print .Subject }}","X-User-Role":""}}}],"errors":[{"handler":"json","config":
+null}],"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}},
+{"id":"authenticated:api","version":"v26.2.0","description":"","match":{"methods":["GET","POST","PATCH","DELETE"],
+"url":
+"http://\u003c[^/]+\u003e/\u003c((?:healthz|redoc|realtime|users|organizations|memberships|documents)(?:/.*)?)\u003e"},
+"authenticators":[{"handler":"cookie_session","config":null},{"handler":"bearer_token","config":null}],"authorizer":{
+"handler":"remote_json","config":{"payload":
+"{\n  \"subject\": {{ print .Subject | toJson }},\n  \"service_id\": \"api\"\n}\n"}},"mutators":[{"handler":
+"id_token","config":null},{"handler":"header","config":{"headers":{"Cookie":"","X-Email":
+"{{ print .Extra.identity.traits.email }}","X-Name-First":
+"{{ with .Extra.identity.traits.name }}{{ with .first }}{{ print . }}{{ end }}{{ end }}","X-Name-Last":
+"{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}","X-Service-ID":"",
+"X-Session-Token":"","X-User-ID":"{{ print .Subject }}","X-User-Role":""}}}],"errors":[{"handler":"json","config":
+null}],"upstream":{"preserve_host":false,"strip_path":"","url":"http://fastapi-template:8000"}}
 ]"""
 
 
 def test_ory_rule_comparison_matches_the_served_rule_shape() -> None:
-    """The loaded-rule signature equals the signature of the shipped YAML rules."""
+    """The shipped rules and what the pinned Oathkeeper serves for them have one signature."""
     source_root = Path(__file__).parents[1]
     spec = importlib.util.spec_from_file_location("ory_flows", source_root / "scripts/ory_flows.py")
     assert spec is not None
@@ -2947,10 +2995,10 @@ def test_ory_rule_comparison_matches_the_served_rule_shape() -> None:
     spec.loader.exec_module(ory_flows)
     manifest = read_yaml(source_root / "k8s/oathkeeper-rules.yaml")
     shipped = yaml.safe_load(str(cast(dict[str, object], manifest["data"])["access-rules.yaml"]))
-    loaded = json.loads(OATHKEEPER_LOADED_RULES)
-    wanted = {rule["id"] for rule in loaded}
-    extracted = [rule for rule in shipped if rule["id"] in wanted]
-    assert ory_flows.rule_signature(loaded, "loaded") == ory_flows.rule_signature(extracted, "extracted")
+
+    signature = ory_flows.rule_signature(json.loads(OATHKEEPER_LOADED_RULES), "observed")
+
+    assert signature == ory_flows.rule_signature(shipped, "shipped")
 
 
 def _ory_prepare_project(template_path: Path, tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
@@ -3050,6 +3098,7 @@ ORY_ARTIFACT_NAMES = (
     "access-rules.yaml",
     "access-rules.json",
     "init.sql",
+    "ory-edge.cfg",
 )
 
 
@@ -3071,7 +3120,7 @@ def test_ory_preparation_is_deterministic_and_rejects_unsafe_paths(
     assert isinstance(kratos_config, dict)
     serve = cast(dict[str, object], kratos_config["serve"])
     public = cast(dict[str, object], serve["public"])
-    assert public["base_url"] == "http://localhost:14433/"
+    assert public["base_url"] == "https://ory-gateway.test:14433/"
     assert (
         _nested_value(kratos_config, ("selfservice", "methods", "password", "config", "haveibeenpwned_enabled"))
         is False
@@ -3228,15 +3277,17 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
     field, value = edits[case]
     (manifest, data_key), path = paths[field]
     _set_ory_embedded_value(destination, manifest, data_key, path, value)
+    if field == "session-url":
+        # Both session authenticators must ask the same whoami.
+        bearer = ("authenticators", "bearer_token", "config", "check_session_url")
+        _set_ory_embedded_value(destination, manifest, data_key, bearer, value)
 
 
-ORY_CATCH_ALL_URL = (
-    r"http://<[^/]+>/<(?!(?:health$|ping$|openapi\.json$|(?:docs|metrics|_admin|ws/socket\.io)(?:/|$))).*>"
-)
-ORY_REQUIRED_PREFIXES = "users|organizations|memberships|documents|realtime|ws|redoc|healthz"
+ORY_PROTECTED_URL = r"http://<[^/]+>/<((?:healthz|redoc|realtime|users|organizations|memberships|documents)(?:/.*)?)>"
+ORY_REQUIRED_PREFIXES = "healthz|redoc|realtime|users|organizations|memberships|documents"
 # Unsafe prefix lists for a deployment that splits the protected routes.
 ORY_PREFIX_CASES = {
-    "missing-coverage": "users|organizations|memberships|documents|realtime|ws|redoc",
+    "missing-coverage": "healthz|redoc|realtime|users|organizations|memberships",
     "wildcard-prefix": f"{ORY_REQUIRED_PREFIXES}|metric.",
     "metrics-prefix": f"{ORY_REQUIRED_PREFIXES}|metrics",
     "repeated-prefix": f"users|{ORY_REQUIRED_PREFIXES}",
@@ -3257,9 +3308,9 @@ def _edit_ory_rule_upstream(rule: dict[str, object], url: str, case: str) -> Non
 def _edit_ory_rule_match(match: dict[str, object], url: str, case: str) -> None:
     if case == "broad-public-match" and url.endswith("/health"):
         match["url"] = "http://<[^/]+>/.*"
-    elif case == "broad-protected-match" and url == ORY_CATCH_ALL_URL:
+    elif case == "broad-protected-match" and url == ORY_PROTECTED_URL:
         match["url"] = "http://<[^/]+>/<.*>"
-    elif case in ORY_PREFIX_CASES and "users|organizations" in url:
+    elif case in ORY_PREFIX_CASES and "healthz|redoc|realtime" in url:
         match["url"] = f"http://<[^/]+>/<((?:{ORY_PREFIX_CASES[case]})(?:/.*)?)>"
 
 
@@ -3294,9 +3345,9 @@ def _edit_ory_rule_policy(rule: dict[str, object], url: str, case: str) -> None:
 
 
 def _add_ory_upstream(rules: list[dict[str, object]], service: str, *, excluded: bool, bound: str) -> None:
-    """Protect another upstream the way docs/DEPLOYMENT.md describes."""
-    catch_all = next(rule for rule in rules if rule["id"] == "authenticated:api")
-    added = copy.deepcopy(catch_all)
+    """Protect one independent literal path using the sanitized identity contract."""
+    api_rule = next(rule for rule in rules if rule["id"] == "authenticated:api")
+    added = copy.deepcopy(api_rule)
     added["id"] = f"authenticated:upstream:{service}"
     added["upstream"] = {"url": f"http://{service}:9000"}
     cast(dict[str, object], added["match"])["url"] = f"http://<[^/]+>/{service}<(/.*)?>"
@@ -3306,11 +3357,9 @@ def _add_ory_upstream(rules: list[dict[str, object]], service: str, *, excluded:
     header_mutator = copy.deepcopy(token_and_headers[1])
     header_config = cast(dict[str, object], cast(dict[str, object], header_mutator)["config"])
     headers = cast(dict[str, object], header_config["headers"])
-    headers.update({"Authorization": "", "Cookie": ""})
+    headers.update({"Authorization": "", "Cookie": "", "X-Session-Token": ""})
     added["mutators"] = [header_mutator]
-    if excluded:
-        match = cast(dict[str, str], catch_all["match"])
-        match["url"] = match["url"].replace(r"ws/socket\.io)", rf"ws/socket\.io|{service})")
+    _ = excluded
     rules.append(added)
 
 
@@ -3320,7 +3369,7 @@ def _add_ory_upstream(rules: list[dict[str, object]], service: str, *, excluded:
         (("reports", True, "reports"), None),
         (
             ("reports", False, "reports"),
-            "Oathkeeper catch-all must exclude exactly the paths of the other upstream rules",
+            None,
         ),
         (
             ("reports", True, "api"),
@@ -3332,8 +3381,19 @@ def _add_ory_upstream(rules: list[dict[str, object]], service: str, *, excluded:
         ),
         (("api", True, "api"), "Oathkeeper upstream rules must each own one unreserved literal path"),
         (("health", True, "health"), "Oathkeeper upstream rules must each own one unreserved literal path"),
+        (("users", True, "users"), "Oathkeeper upstream rules must not overlap an application prefix: users"),
+        (("documents", True, "documents"), "Oathkeeper upstream rules must not overlap an application prefix"),
     ],
-    ids=["documented", "not-excluded", "bound-to-api", "bound-elsewhere", "claims-api", "reserved-path"],
+    ids=[
+        "documented",
+        "not-excluded",
+        "bound-to-api",
+        "bound-elsewhere",
+        "claims-api",
+        "reserved-path",
+        "users",
+        "documents",
+    ],
 )
 def test_ory_preparation_accepts_only_a_disjoint_literal_upstream(
     upstream: tuple[str, bool, str], expected_diagnostic: str | None, template_path: Path, tmp_path: Path
@@ -3355,7 +3415,7 @@ def test_ory_preparation_accepts_only_a_disjoint_literal_upstream(
         added = next(rule for rule in rules if rule["id"] == "authenticated:upstream:reports")
         assert len(added["mutators"]) == 1
         headers = added["mutators"][0]["config"]["headers"]
-        assert headers["Authorization"] == headers["Cookie"] == ""
+        assert headers["Authorization"] == headers["Cookie"] == headers["X-Session-Token"] == ""
         assert headers["X-User-ID"] == "{{ print .Subject }}"
         assert headers["X-Email"] == "{{ print .Extra.identity.traits.email }}"
     else:
@@ -3414,15 +3474,226 @@ def test_ory_preparation_rejects_upstream_credential_forwarding(
     assert {path.name for path in config_dir.iterdir()} == existing_names
 
 
+def _add_ory_router(destination: Path, name: str) -> None:
+    """Include one more API router, as a generated project would."""
+    api = destination / "test_project/api"
+    (api / f"{name}.py").write_text(
+        "from fastapi import APIRouter\n\n"
+        f'router = APIRouter(prefix="/{name}")\n\n\n'
+        '@router.get("")\n'
+        "async def listing() -> list[str]:\n"
+        "    return []\n",
+        encoding="utf-8",
+    )
+    routes = api / "routes.py"
+    routes.write_text(routes.read_text(encoding="utf-8") + f"router.include_router({name}.router)\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("router", "listed", "expected_diagnostic"),
+    [
+        ("invoices", True, None),
+        ("invoices", False, "missing from the rules: invoices; not served by a router: none"),
+        (None, True, "missing from the rules: none; not served by a router: invoices"),
+    ],
+    ids=["router-and-rule", "router-without-rule", "rule-without-router"],
+)
+def test_ory_preparation_binds_protected_prefixes_to_the_routers(
+    router: str | None, listed: bool, expected_diagnostic: str | None, template_path: Path, tmp_path: Path
+) -> None:
+    destination, _, env = _ory_prepare_project(template_path, tmp_path)
+    if router is not None:
+        _add_ory_router(destination, router)
+    if listed:
+
+        def add_prefix(rules: list[object]) -> None:
+            typed = cast(list[dict[str, object]], rules)
+            match = cast(dict[str, object], next(rule for rule in typed if rule["id"] == "authenticated:api")["match"])
+            match["url"] = str(match["url"]).replace("|documents", "|documents|invoices")
+
+        _edit_ory_access_rules(destination, add_prefix)
+
+    prepared = _run_ory_prepare(destination, env)
+
+    if expected_diagnostic is None:
+        assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    else:
+        assert prepared.returncode != 0, prepared.stdout
+        assert expected_diagnostic in prepared.stderr, prepared.stdout + prepared.stderr
+
+
+def test_ory_preparation_reads_a_keyword_route_path(template_path: Path, tmp_path: Path) -> None:
+    destination, _, env = _ory_prepare_project(template_path, tmp_path)
+    _add_ory_router(destination, "invoices")
+    (destination / "test_project/api/invoices.py").write_text(
+        "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n"
+        '@router.get(path="/invoices")\nasync def listing() -> list[str]:\n    return []\n',
+        encoding="utf-8",
+    )
+
+    prepared = _run_ory_prepare(destination, env)
+
+    assert prepared.returncode != 0, prepared.stdout
+    assert "missing from the rules: invoices; not served by a router: none" in prepared.stderr, prepared.stderr
+
+
+ORY_SUPPORTED_INCLUDE = "supports only `router.include_router(<module>.router)`"
+ORY_PLAIN_ROUTER = 'router = APIRouter(prefix="/invoices")'
+ORY_PLAIN_INCLUDE = "router.include_router(invoices.router)\n"
+ORY_DECORATORS_ONLY = "registers routes only with `@router.<method>` decorators in api/invoices.py"
+ORY_NO_ROOT_ROUTES = "does not support a route registered on the APIRouter in api/routes.py"
+ORY_EXTRA_HANDLER = "\n\nasync def replace() -> None:\n    return None\n"
+
+
+class OryRouterForm(NamedTuple):
+    """One registration style the route inventory cannot read, and its refusal."""
+
+    module_file: str
+    router_source: str
+    routes_source: str
+    expected_diagnostic: str
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            "from test_project.api.invoices import router as invoices_router\n"
+            "router.include_router(invoices_router)\n",
+            ORY_SUPPORTED_INCLUDE,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            'router.include_router(invoices.router, prefix="/v1")\n',
+            ORY_SUPPORTED_INCLUDE,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            'PREFIX = "/invoices"\nrouter = APIRouter(prefix=PREFIX)',
+            ORY_PLAIN_INCLUDE,
+            "literal string APIRouter prefix in api/invoices.py",
+        ),
+        OryRouterForm(
+            "invoices.py",
+            'router = build_router(prefix="/invoices")',
+            ORY_PLAIN_INCLUDE,
+            "one `router = APIRouter(...)` in api/invoices.py",
+        ),
+        OryRouterForm(
+            "invoices.py",
+            f"{ORY_PLAIN_ROUTER}\nrouter.include_router(APIRouter())",
+            ORY_PLAIN_INCLUDE,
+            "nested include_router in api/invoices.py",
+        ),
+        OryRouterForm("invoices/__init__.py", ORY_PLAIN_ROUTER, ORY_PLAIN_INCLUDE, "no module file api/invoices.py"),
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            f'router = APIRouter(prefix="/v1")\n{ORY_PLAIN_INCLUDE}',
+            "one `router = APIRouter(...)` in api/routes.py",
+        ),
+        OryRouterForm(
+            "invoices.py",
+            f'{ORY_PLAIN_ROUTER}\n\n\n@router.api_route("/all", methods=["PUT"]){ORY_EXTRA_HANDLER}',
+            ORY_PLAIN_INCLUDE,
+            ORY_DECORATORS_ONLY,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            f'{ORY_PLAIN_ROUTER}{ORY_EXTRA_HANDLER}\n\nrouter.add_api_route("/all", replace, methods=["PUT"])',
+            ORY_PLAIN_INCLUDE,
+            ORY_DECORATORS_ONLY,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            f'{ORY_PLAIN_ROUTER}{ORY_EXTRA_HANDLER}\n\nrouter.put("/all")(replace)',
+            ORY_PLAIN_INCLUDE,
+            ORY_DECORATORS_ONLY,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            f'{ORY_PLAIN_ROUTER}\n\n\n@router.websocket("/stream"){ORY_EXTRA_HANDLER}',
+            ORY_PLAIN_INCLUDE,
+            ORY_DECORATORS_ONLY,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            f'{ORY_PLAIN_ROUTER}\n\n\n@router.trace("/all"){ORY_EXTRA_HANDLER}',
+            ORY_PLAIN_INCLUDE,
+            ORY_DECORATORS_ONLY,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            f'{ORY_PLAIN_INCLUDE}\n\n@router.put("/all"){ORY_EXTRA_HANDLER}',
+            ORY_NO_ROOT_ROUTES,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            f'{ORY_PLAIN_INCLUDE}\n\n@router.api_route("/all", methods=["PUT"]){ORY_EXTRA_HANDLER}',
+            ORY_NO_ROOT_ROUTES,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            f'{ORY_PLAIN_INCLUDE}{ORY_EXTRA_HANDLER}\n\nrouter.add_api_route("/all", replace, methods=["PUT"])\n',
+            ORY_NO_ROOT_ROUTES,
+        ),
+    ],
+    ids=[
+        "aliased-router",
+        "include-prefix",
+        "computed-prefix",
+        "router-factory",
+        "nested-include",
+        "router-package",
+        "reassigned-root-router",
+        "api-route-decorator",
+        "add-api-route",
+        "verb-called-directly",
+        "websocket-decorator",
+        "trace-decorator",
+        "root-verb-decorator",
+        "root-api-route",
+        "root-add-api-route",
+    ],
+)
+def test_ory_preparation_refuses_router_forms_it_cannot_read(
+    form: OryRouterForm,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    destination, _, env = _ory_prepare_project(template_path, tmp_path)
+    api = destination / "test_project/api"
+    module = api / form.module_file
+    module.parent.mkdir(exist_ok=True)
+    module.write_text(
+        f'from fastapi import APIRouter\n\n{form.router_source}\n\n\n@router.get("")\n'
+        "async def listing() -> list[str]:\n    return []\n",
+        encoding="utf-8",
+    )
+    routes = api / "routes.py"
+    routes.write_text(routes.read_text(encoding="utf-8") + form.routes_source, encoding="utf-8")
+
+    prepared = _run_ory_prepare(destination, env)
+
+    assert prepared.returncode != 0, prepared.stdout
+    assert form.expected_diagnostic in prepared.stderr, prepared.stdout + prepared.stderr
+
+
 def _split_ory_protected_rules(rules: list[dict[str, object]], groups: tuple[tuple[str, str], ...]) -> None:
-    """Replace the catch-all and socket rules with prefix rules, one per group."""
-    catch_all = next(rule for rule in rules if rule["id"] == "authenticated:api")
-    match = cast(dict[str, object], catch_all["match"])
+    """Split the explicit API route group and preserve the separate socket rule."""
+    api_rule = next(rule for rule in rules if rule["id"] == "authenticated:api")
+    match = cast(dict[str, object], api_rule["match"])
     split = [
-        {**catch_all, "id": name, "match": {**match, "url": f"http://<[^/]+>/<((?:{prefixes})(?:/.*)?)>"}}
+        {**api_rule, "id": name, "match": {**match, "url": f"http://<[^/]+>/<((?:{prefixes})(?:/.*)?)>"}}
         for prefixes, name in groups
     ]
-    rules[:] = [rule for rule in rules if not str(rule["id"]).startswith("authenticated:")] + copy.deepcopy(split)
+    rules[:] = [rule for rule in rules if rule["id"] != "authenticated:api"] + copy.deepcopy(split)
 
 
 def _append_ory_overlapping_rule(rules: list[dict[str, object]]) -> None:
@@ -3463,11 +3734,15 @@ def _mutate_origin_preparation_input(destination: Path, case: str) -> None:
     edits = {
         "wildcard-secondary-origin": (
             ("serve", "public", "cors", "allowed_origins"),
-            ["http://localhost:5173", "https://*.example.org"],
+            ["https://ory-gateway.test:8443", "https://*.example.org"],
         ),
         "malformed-secondary-origin": (
             ("serve", "public", "cors", "allowed_origins"),
-            ["http://localhost:5173", "https://bad_host.example.org"],
+            ["https://ory-gateway.test:8443", "https://bad_host.example.org"],
+        ),
+        "insecure-browser-origin": (
+            ("serve", "public", "cors", "allowed_origins"),
+            ["http://ory-gateway.test:8443"],
         ),
         "divergent-returns": (("selfservice", "allowed_return_urls"), ["https://other.example.org"]),
         "stale-ui": (("selfservice", "flows", "login", "ui_url"), "http://old.example.org/login"),
@@ -3569,6 +3844,7 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
     elif case in {
         "wildcard-secondary-origin",
         "malformed-secondary-origin",
+        "insecure-browser-origin",
         "divergent-returns",
         "stale-ui",
         "stale-logout",
@@ -3610,7 +3886,7 @@ ORY_RULE_EDITS = {
         _go_action('print (.MatchContext.Header.Get "X-User-ID") | toJson'),
     ),
     "caller-service-header": ('X-Service-ID: ""', 'X-Service-ID: "api"'),
-    "narrowed-catch-all": ("|ws/socket\\.io)(?:/|$))).*>", "|ws/socket\\.io|users)(?:/|$))).*>"),
+    "narrowed-explicit-routes": ("|documents)(?:/.*)?)>", "|metrics)(?:/.*)?)>"),
 }
 
 
@@ -3695,6 +3971,11 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         )
         _set_nested_value(
             config,
+            ("authenticators", "bearer_token", "config", "check_session_url"),
+            "http://identity.auth.svc:8443/sessions/whoami",
+        )
+        _set_nested_value(
+            config,
             ("authorizers", "remote_json", "config", "remote"),
             "http://api.apps.svc:8080/_admin/internal/check-service",
         )
@@ -3706,8 +3987,8 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         _split_ory_protected_rules(
             typed,
             (
-                ("users|organizations|memberships|documents", "custom-primary-routes"),
-                ("realtime|ws|redoc|healthz|reports", "custom-realtime-routes"),
+                ("users|organizations|memberships", "custom-primary-routes"),
+                ("documents|realtime|redoc|healthz", "custom-realtime-routes"),
             ),
         )
         for index, rule in enumerate(typed):
@@ -3774,7 +4055,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         ("disabled-handler", "handler cookie_session is disabled"),
         ("duplicate-id", "rule IDs must be unique nonblank strings"),
         ("blank-id", "rule IDs must be unique nonblank strings"),
-        ("missing-coverage", "must cover every required application prefix"),
+        ("missing-coverage", "must cover every registered protected route prefix"),
         ("broad-public-match", "unrecognized or overly broad route match"),
         ("broad-protected-match", "unrecognized or overly broad route match"),
         ("public-post", "public routes must be unique GET matches"),
@@ -3789,7 +4070,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         ("bypassed-membership", "protected authorizer must use the remote_json handler"),
         ("reordered-mutators", "protected token mutator must use the id_token handler"),
         ("unsafe-protected-headers", "must replace identity headers from the Kratos session"),
-        ("per-rule-override", "protected authenticator must use the cookie_session handler"),
+        ("per-rule-override", "Oathkeeper cookie authenticator must use the cookie_session handler"),
         ("invalid-jwks-mount", "signing key must use the runtime secret mount"),
         ("insecure-remote-smtp", "SMTP relay must not contain a query or fragment"),
         ("credentialed-smtp", "SMTP relay must not contain credentials"),
@@ -3797,6 +4078,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         ("cookie-secure", "must be host-only with no secure override"),
         ("wildcard-secondary-origin", "browser origin must be a safe absolute URL"),
         ("malformed-secondary-origin", "browser origin must contain a valid host"),
+        ("insecure-browser-origin", "Kratos browser origin must use an allowed URL scheme"),
         ("divergent-returns", "return allowlist must match its trusted origins"),
         ("stale-ui", "login UI URL does not match its primary origin"),
         ("stale-logout", "logout must return to the primary login page"),
@@ -3820,6 +4102,71 @@ def test_ory_preparation_rejects_unsafe_service_and_gateway_edits(
     assert {path.name for path in config_dir.iterdir()} == existing_names, case
 
 
+# Each edit is one literal replacement in a shipped file, and the diagnostic it must earn.
+ORY_EDGE_EDITS = {
+    "bearer-not-whoami": (
+        "k8s/oathkeeper-config.yaml",
+        "bearer_token:\n        enabled: true",
+        "bearer_token:\n        enabled: false",
+        "must validate opaque Kratos sessions through whoami",
+    ),
+    "exposed-port": (
+        "compose.kratos.yaml",
+        '    command: ["serve", "-c", "/etc/config/kratos.yaml", "--watch-courier"]\n',
+        '    command: ["serve", "-c", "/etc/config/kratos.yaml", "--watch-courier"]\n'
+        '    ports: ["127.0.0.1:4433:4433"]\n',
+        "Only the HTTPS edge may publish loopback ports",
+    ),
+    "public-bind": (
+        "compose.kratos.yaml",
+        '"127.0.0.1:${ORY_EDGE_PORT',
+        '"0.0.0.0:${ORY_EDGE_PORT',
+        "Only the HTTPS edge may publish loopback ports",
+    ),
+    "kratos-dev": (
+        "compose.kratos.yaml",
+        '"--watch-courier"]',
+        '"--watch-courier", "--dev"]',
+        "without development mode",
+    ),
+    "unpinned-edge": (
+        "compose.kratos.yaml",
+        "image: haproxy:3.2.29-alpine",
+        "image: haproxy:latest",
+        "must pin the HAProxy edge image",
+    ),
+    "edge-listener": (
+        "scripts/ory-edge.cfg",
+        "bind :__KRATOS_PORT__ ssl",
+        "bind :8444 ssl",
+        "listeners must use the two runtime TLS ports",
+    ),
+    "edge-origin": (
+        "scripts/ory-edge.cfg",
+        "bind :__KRATOS_PORT__ ssl",
+        "acl extra_origin req.hdr(Origin) -i __TRUSTED_ORIGINS__\n    bind :__KRATOS_PORT__ ssl",
+        "check exact origins on both TLS listeners",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ORY_EDGE_EDITS))
+def test_ory_preparation_rejects_an_unsafe_edge_or_bearer_edit(case: str, template_path: Path, tmp_path: Path) -> None:
+    """Reject each launcher boundary edit before anything is written."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    relative_path, old, new, diagnostic = ORY_EDGE_EDITS[case]
+    path = destination / relative_path
+    source = path.read_text(encoding="utf-8")
+    assert source.count(old) == 1
+    path.write_text(source.replace(old, new), encoding="utf-8")
+
+    failed = _run_ory_prepare(destination, env)
+
+    assert failed.returncode != 0
+    assert diagnostic in failed.stderr, failed.stdout + failed.stderr
+    assert not (config_dir / "kratos.json").exists()
+
+
 def test_ory_reference_preparation_keeps_only_the_local_stack(
     template_path: Path,
     tmp_path: Path,
@@ -3831,7 +4178,7 @@ def test_ory_reference_preparation_keeps_only_the_local_stack(
     kratos_yaml = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
     kratos_json = json.loads((config_dir / "kratos.json").read_text(encoding="utf-8"))
     assert kratos_yaml == kratos_json
-    assert kratos_yaml["serve"]["public"]["base_url"] == "http://localhost:14433/"
+    assert kratos_yaml["serve"]["public"]["base_url"] == "https://ory-gateway.test:14433/"
     assert kratos_yaml["serve"]["admin"]["base_url"] == "http://kratos:4434"
     assert kratos_yaml["selfservice"]["methods"]["password"]["config"]["haveibeenpwned_enabled"] is False
 
@@ -3913,10 +4260,10 @@ def test_ory_app_cors_edits_do_not_change_prepared_kratos_allowlists(
     # Rendering skips setup tasks, so seed .env the way _tasks.py does.
     shutil.copyfile(destination / "dotenv.example", dotenv)
     dotenv_text = dotenv.read_text(encoding="utf-8")
-    assert "CORS_ALLOWED_ORIGINS=http://localhost:5173" in dotenv_text
+    assert "CORS_ALLOWED_ORIGINS=https://ory-gateway.test:8443" in dotenv_text
     dotenv.write_text(
         dotenv_text.replace(
-            "CORS_ALLOWED_ORIGINS=http://localhost:5173",
+            "CORS_ALLOWED_ORIGINS=https://ory-gateway.test:8443",
             "CORS_ALLOWED_ORIGINS=https://app.example.org",
         ),
         encoding="utf-8",
@@ -3981,6 +4328,16 @@ def test_ory_preparation_requires_runtime_inputs(name: str, template_path: Path,
         ("POSTGRES_PASSWORD", "synthetic@password"),
         ("OATHKEEPER_JWKS", "not json"),
         ("OATHKEEPER_JWKS", '{"keys":[{"kty":"RSA","n":"public-only","e":"AQAB"}]}'),
+        ("OATHKEEPER_JWKS", '{"keys":[{"kty":"RSA","alg":"RS512","use":"sig","kid":"a","d":"x"}]}'),
+        ("OATHKEEPER_JWKS", '{"keys":[{"kty":"RSA","alg":"RS256","use":"sig","d":"x"}]}'),
+        (
+            "OATHKEEPER_JWKS",
+            '{"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"a","d":"x"},'
+            '{"kty":"RSA","alg":"RS256","use":"sig","kid":"a","d":"y"}]}',
+        ),
+        ("ORY_EDGE_PORT", "0"),
+        ("ORY_EDGE_PORT", "65536"),
+        ("ORY_EDGE_PORT", "edge"),
     ],
 )
 def test_ory_preparation_rejects_invalid_runtime_inputs(

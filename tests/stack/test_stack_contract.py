@@ -81,10 +81,20 @@ EXPECTED_CONTRACT: dict[str, object] = {
         "discriminators": {name: name for name in EVENT_NAMES},
     },
     "authentication": {
-        "browser_session": "Ory Kratos session cookie",
-        "gateway_rule": "Oathkeeper authenticated:api with cookie_session",
+        "browser_session": (
+            "host-only Secure HttpOnly Lax Kratos cookie; native bearer is an opaque Kratos session token"
+        ),
+        "gateway_rule": (
+            "Oathkeeper authenticated:api and authenticated:api-socket with cookie_session or bearer_token"
+        ),
+        "gateway_edge": (
+            "loopback HTTPS HAProxy; /api strips once, /ws/socket.io stays unchanged, "
+            "Kratos uses a second TLS listener"
+        ),
         "upstream_credential": "id_token mutator forwards Authorization: Bearer JWT",
-        "http_identity": "trusted X-User-ID and X-Email; X-Selected-Org is checked for membership",
+        "http_identity": (
+            "trusted X-User-ID and X-Email; tenant routes require a selected organization with mapped-user membership"
+        ),
         "socket_identity": "gateway JWT plus auth.org_id checked for membership",
         "http_middleware": "AuthMiddleware remains opt-in",
         "react_provider": "SocketProvider remains cookie-based; React does not handle gateway JWTs",

@@ -5,6 +5,11 @@ metadata:
   # namespace managed by DevSpace
 data:
   config.yaml: |
+    # Info and warning lines carry each request's full URL in http_url, which
+    # redaction does not cover. The edge and application logs record requests.
+    log:
+      level: error
+
     serve:
       proxy:
         port: 4455
@@ -28,6 +33,18 @@ data:
           subject_from: "identity.id"
           only:
             - ory_kratos_session
+
+      bearer_token:
+        enabled: true
+        config:
+          check_session_url: http://kratos:4433/sessions/whoami
+          token_from:
+            header: Authorization
+          preserve_path: true
+          preserve_query: true
+          force_method: GET
+          extra_from: "@this"
+          subject_from: "identity.id"
 
       noop:
         enabled: true
@@ -65,6 +82,7 @@ data:
           claims: |
             {
               "sub": {{ print .Subject | toJson }},
+              "iss": "http://oathkeeper:4456/",
               "aud": ["api"],
               "email": {{ print .Extra.identity.traits.email | toJson }},
               "name": {{ with .Extra.identity.traits.name }}{{ if and .first .last }}{{ printf "%s %s" .first .last | toJson }}{{ else if .first }}{{ .first | toJson }}{{ else }}""{{ end }}{{ else }}""{{ end }}

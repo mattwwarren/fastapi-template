@@ -97,6 +97,20 @@ class Invitation:
     recovery_code: str
 
 
+EVICTION_BOUND_MS = 60_000
+
+
+@dataclass(frozen=True)
+class PolicyPairSnapshot:
+    """Committed policy state read by subject and literal service in a new connection."""
+
+    identity_id: str
+    subject_revision: int
+    service_revision: int
+    denied: bool
+    pair_revision: int
+
+
 def invitee_email(prefix: str) -> str:
     # Outside the run prefix, so the registration identity inventory stays unchanged.
     return f"invitee-{prefix}@example.com"
@@ -126,6 +140,62 @@ def _database(query: str, parameters: tuple[str, ...]) -> list[tuple[object, ...
     with psycopg.connect(database_url) as connection:
         cursor = connection.execute(query, parameters)
         return cast(list[tuple[object, ...]], cursor.fetchall() if cursor.description else [])
+
+
+def _policy_pair_snapshot(invitation: Invitation, service_slug: str) -> PolicyPairSnapshot:
+    rows = _database(
+        "SELECT subject.kratos_identity_id, subject.revision, service.revision, deny.denied, deny.revision "
+        "FROM gateway_subject AS subject "
+        "JOIN gateway_service AS service ON service.service_id = %s "
+        "LEFT JOIN gateway_deny AS deny ON deny.subject_id = subject.id AND deny.service_id = service.id "
+        "WHERE subject.id = %s",
+        (service_slug, invitation.subject_id),
+    )
+    if len(rows) != 1:
+        fail("Committed gateway policy pair was missing or ambiguous")
+    identity_id, subject_revision, service_revision, denied, pair_revision = rows[0]
+    if (
+        str(identity_id) != invitation.identity_id
+        or not isinstance(subject_revision, int)
+        or not isinstance(service_revision, int)
+        or (denied is not None and not isinstance(denied, bool))
+        or (pair_revision is not None and not isinstance(pair_revision, int))
+    ):
+        fail("Committed gateway policy pair did not match its invited identity and service")
+    return PolicyPairSnapshot(
+        identity_id=str(identity_id),
+        subject_revision=subject_revision,
+        service_revision=service_revision,
+        denied=denied is True,
+        pair_revision=pair_revision if isinstance(pair_revision, int) else 0,
+    )
+
+
+def _require_pair_transition(
+    before: PolicyPairSnapshot,
+    after: PolicyPairSnapshot,
+    *,
+    denied: bool,
+    label: str,
+) -> None:
+    if (
+        after.identity_id != before.identity_id
+        or after.subject_revision != before.subject_revision
+        or after.service_revision != before.service_revision
+        or after.denied is not denied
+        or after.pair_revision != before.pair_revision + 1
+    ):
+        fail(f"{label} did not commit exactly one revision on the same subject-service pair")
+
+
+def _require_pair_unchanged(
+    expected: PolicyPairSnapshot,
+    actual: PolicyPairSnapshot,
+    *,
+    label: str,
+) -> None:
+    if actual != expected:
+        fail(f"{label} changed while its service decision was being observed")
 
 
 def _require_configured_page(location: str, flow_name: str) -> None:
@@ -316,15 +386,84 @@ def _invite_and_activate(prefix: str, run_password: str) -> tuple[Invitation, st
 def _exercise_service_denies(invitation: Invitation, cookie: str) -> None:
     _expect_reports(cookie, HTTP_OK, SECOND_SERVICE_LABEL)
     _expect_reports(cookie, HTTP_OK, "second service with caller Authorization", caller_authorization=True)
+    api_allowed = _policy_pair_snapshot(invitation, API_SERVICE)
+    if api_allowed.denied:
+        fail("API service did not have an allowed baseline")
     _operator(OperatorCommand.REVOKE, API_SERVICE, invitation.subject_id)
+    api_denied = _policy_pair_snapshot(invitation, API_SERVICE)
+    _require_pair_transition(api_allowed, api_denied, denied=True, label="API revoke")
+    commit_observed = time.monotonic()
     _expect_api_denied(cookie, "revoked api")
+    _require_pair_unchanged(
+        api_denied,
+        _policy_pair_snapshot(invitation, API_SERVICE),
+        label="API denial interval",
+    )
+    uncertainty_ms = time.get_clock_info("monotonic").resolution * 1000
+    if (time.monotonic() - commit_observed) * 1000 + uncertainty_ms > EVICTION_BOUND_MS:
+        fail("API deny decision exceeded the measured 60-second observation bound")
     _expect_reports(cookie, HTTP_OK, "second service despite the api deny")
+    _require_pair_unchanged(
+        api_denied,
+        _policy_pair_snapshot(invitation, API_SERVICE),
+        label="API denial interval with reports control",
+    )
+    _require_pair_unchanged(
+        api_allowed,
+        _policy_pair_snapshot(invitation, REPORTS_SERVICE),
+        label="reports control during API denial",
+    )
+    _require_pair_unchanged(
+        api_denied,
+        _policy_pair_snapshot(invitation, API_SERVICE),
+        label="API pre-restore ownership check",
+    )
     _operator(OperatorCommand.RESTORE, API_SERVICE, invitation.subject_id)
+    api_restored = _policy_pair_snapshot(invitation, API_SERVICE)
+    _require_pair_transition(api_denied, api_restored, denied=False, label="API restore")
     _expect(cookie, USERS_PATH, HTTP_OK, "restored api")
     _expect(cookie, SOCKET_HANDSHAKE, HTTP_OK, "restored api handshake")
+    reports_allowed = _policy_pair_snapshot(invitation, REPORTS_SERVICE)
+    if reports_allowed.denied:
+        fail("Reports service did not have an allowed baseline")
     _operator(OperatorCommand.REVOKE, REPORTS_SERVICE, invitation.subject_id)
+    reports_denied = _policy_pair_snapshot(invitation, REPORTS_SERVICE)
+    _require_pair_transition(reports_allowed, reports_denied, denied=True, label="reports revoke")
     _expect_reports(cookie, HTTP_FORBIDDEN, "revoked second service")
+    _require_pair_unchanged(
+        reports_denied,
+        _policy_pair_snapshot(invitation, REPORTS_SERVICE),
+        label="reports denial interval",
+    )
     _expect(cookie, USERS_PATH, HTTP_OK, "api despite the second-service deny")
+    _require_pair_unchanged(
+        api_restored,
+        _policy_pair_snapshot(invitation, API_SERVICE),
+        label="API control during reports denial",
+    )
+    _require_pair_unchanged(
+        reports_denied,
+        _policy_pair_snapshot(invitation, REPORTS_SERVICE),
+        label="reports pre-restore ownership check",
+    )
+    _operator(OperatorCommand.RESTORE, REPORTS_SERVICE, invitation.subject_id)
+    reports_restored = _policy_pair_snapshot(invitation, REPORTS_SERVICE)
+    _require_pair_transition(reports_denied, reports_restored, denied=False, label="reports restore")
+    _expect_reports(cookie, HTTP_OK, "restored reports")
+    _require_pair_unchanged(
+        reports_restored,
+        _policy_pair_snapshot(invitation, REPORTS_SERVICE),
+        label="reports restored control",
+    )
+    # Leave reports denied: the restart step proves the committed deny persists.
+    _operator(OperatorCommand.REVOKE, REPORTS_SERVICE, invitation.subject_id)
+    _require_pair_transition(
+        reports_restored,
+        _policy_pair_snapshot(invitation, REPORTS_SERVICE),
+        denied=True,
+        label="reports final revoke",
+    )
+    _expect_reports(cookie, HTTP_FORBIDDEN, "re-revoked second service")
 
 
 def _exercise_recovery(invitation: Invitation, cookie: str, run_password: str) -> None:

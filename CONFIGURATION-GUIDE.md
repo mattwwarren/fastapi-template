@@ -626,8 +626,23 @@ ENFORCE_TENANT_ISOLATION=true
 <!-- COPIER:PROFILE-ORY-BEGIN -->
 ### Ory gateway trust
 
-Set all Oathkeeper JWT trust values together, trust headers only behind the
-private gateway, and keep `/_admin` private:
+The Ory profile requires HTTPS browser origins. Its local edge publishes only
+loopback TLS listeners: `ORY_EDGE_PORT` serves the UI, `/api` and the unchanged
+`/ws/socket.io/` path; `KRATOS_PORT` serves Kratos browser flows. Set
+`CORS_ALLOWED_ORIGINS` to the exact HTTPS frontend origin and keep the Kratos
+browser CORS and return allowlists aligned. The local reference host is
+`ory-gateway.test`; trust the generated local CA for browser tests. Production
+deployments need a certificate and private ingress with the same route and
+header rules.
+
+Oathkeeper protected routes accept either the host-only Secure HttpOnly Lax
+Kratos cookie or a native opaque session bearer validated through Kratos
+`whoami`. Do not decode or forward native session tokens. The gateway rejects
+mixed/duplicate credentials, strips inbound identity and forwarding headers,
+and creates an RS256 `api` JWT only after the private service policy allows the
+Kratos identity. Keep FastAPI, Oathkeeper, Kratos admin, JWKS and databases
+private. Set all Oathkeeper JWT trust values together and enable trusted headers
+only behind this boundary:
 
 ```bash
 OATHKEEPER_JWKS_URL=https://oathkeeper.example.com/.well-known/jwks.json
@@ -635,6 +650,13 @@ OATHKEEPER_ISSUER=https://oathkeeper.example.com/
 OATHKEEPER_AUDIENCE=api
 TRUST_GATEWAY_IDENTITY_HEADERS=true
 ```
+
+The application still validates organization membership on each tenant path.
+Before a selection, `GET /organizations` returns membership-visible metadata
+with no expanded member names. A selected organization is checked before any
+tenant read or mutation; membership rows and totals are scoped to that same
+organization. Disable `TRUST_GATEWAY_IDENTITY_HEADERS` before rolling back the
+sanitizing ingress.
 <!-- COPIER:PROFILE-ORY-END -->
 <!-- COPIER:PROFILE-DEMO-BEGIN -->
 ### Demo storage

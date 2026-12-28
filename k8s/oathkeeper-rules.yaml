@@ -27,6 +27,9 @@ data:
               X-Name-Last: ""
               X-User-Role: ""
               X-Service-ID: ""
+              Authorization: ""
+              Cookie: ""
+              X-Session-Token: ""
 
     - id: "public:ping"
       upstream:
@@ -49,6 +52,9 @@ data:
               X-Name-Last: ""
               X-User-Role: ""
               X-Service-ID: ""
+              Authorization: ""
+              Cookie: ""
+              X-Session-Token: ""
 
     - id: "public:docs"
       upstream:
@@ -71,6 +77,9 @@ data:
               X-Name-Last: ""
               X-User-Role: ""
               X-Service-ID: ""
+              Authorization: ""
+              Cookie: ""
+              X-Session-Token: ""
 
     - id: "public:openapi"
       upstream:
@@ -93,6 +102,9 @@ data:
               X-Name-Last: ""
               X-User-Role: ""
               X-Service-ID: ""
+              Authorization: ""
+              Cookie: ""
+              X-Session-Token: ""
 
     # Internal endpoints have no upstream and are always denied at the gateway.
     - id: "admin:block-external"
@@ -142,6 +154,7 @@ data:
           - POST
       authenticators:
         - handler: cookie_session
+        - handler: bearer_token
       authorizer:
         handler: remote_json
         config:
@@ -161,27 +174,25 @@ data:
               X-Name-Last: "{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}"
               X-User-Role: ""
               X-Service-ID: ""
+              Cookie: ""
+              X-Session-Token: ""
       errors:
         - handler: json
 
-    # Every other protected HTTP request checks the explicitly bound api service.
-    # Oathkeeper refuses a request that matches two rules, so this catch-all
-    # excludes every path that a rule above owns.
+    # Protected API route groups are explicit. Unlisted paths remain closed.
     - id: "authenticated:api"
       upstream:
         url: "http://fastapi-template:8000"
       match:
-        url: 'http://<[^/]+>/<(?!(?:health$|ping$|openapi\.json$|(?:docs|metrics|_admin|ws/socket\.io)(?:/|$))).*>'
+        url: 'http://<[^/]+>/<((?:healthz|redoc|realtime|users|organizations|memberships|documents)(?:/.*)?)>'
         methods:
           - GET
           - POST
-          - PUT
           - PATCH
           - DELETE
-          - OPTIONS
-          - HEAD
       authenticators:
         - handler: cookie_session
+        - handler: bearer_token
       authorizer:
         handler: remote_json
         config:
@@ -201,5 +212,7 @@ data:
               X-Name-Last: "{{ with .Extra.identity.traits.name }}{{ with .last }}{{ print . }}{{ end }}{{ end }}"
               X-User-Role: ""
               X-Service-ID: ""
+              Cookie: ""
+              X-Session-Token: ""
       errors:
         - handler: json

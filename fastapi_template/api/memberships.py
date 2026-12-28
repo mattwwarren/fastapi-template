@@ -2,10 +2,10 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi_pagination import Page
 from fastapi_pagination.ext.sqlalchemy import apaginate
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col
 
@@ -19,6 +19,7 @@ from fastapi_template.models.membership import (
     Membership,
     MembershipCreate,
     MembershipRead,
+    MembershipRole,
     MembershipUpdate,
 )
 from fastapi_template.services.membership_service import (
@@ -39,12 +40,22 @@ router = APIRouter(prefix="/memberships", tags=["memberships"])
 async def create_membership_endpoint(
     payload: MembershipCreate,
     session: SessionDep,
+    tenant: tenant_core.TenantDep,
     role_check: RequireAdmin,  # noqa: ARG001
 ) -> MembershipRead:
     """Add a member to the organization.
 
     Requires ADMIN role or higher (OWNER).
     """
+    tenant_core.require_tenant_target(tenant, payload.organization_id)
+    # Ownership is granted only from inside the organization being changed.
+    if payload.role == MembershipRole.OWNER and (
+        tenant.role != MembershipRole.OWNER or payload.organization_id != tenant.organization_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only an owner can grant the owner role",
+        )
     user = await get_user(session, payload.user_id)
     if not user:
         raise HTTPException(
@@ -69,13 +80,16 @@ async def create_membership_endpoint(
     return MembershipRead.model_validate(membership)
 
 
-@router.get("", response_model=Page[MembershipRead])
+@router.get(
+    "",
+    response_model=Page[MembershipRead],
+    dependencies=[Depends(tenant_core.set_repeatable_read)],
+)
 async def list_memberships_endpoint(
     session: SessionDep,
     params: ParamsDep,
     tenant: tenant_core.TenantDep,
 ) -> Page[MembershipRead]:
-    await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
     # COPIER:PUBLIC-BEGIN
     is_shared_tenant = isinstance(tenant, tenant_core.SharedTenantContext)
     if is_shared_tenant:
@@ -90,6 +104,8 @@ async def list_memberships_endpoint(
     if is_shared_tenant:
         statement = statement.where(col(Membership.organization_id) == tenant.organization_id)
     # COPIER:PUBLIC-END
+    if tenant.gateway_mode:
+        statement = statement.where(col(Membership.organization_id) == tenant.organization_id)
     page: Page[MembershipRead] = await apaginate(session, statement, params)
     return page
 
@@ -114,6 +130,7 @@ async def update_membership_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Membership not found",
         )
+    tenant_core.require_tenant_target(tenant, membership.organization_id)
 
     # Prevent self-role changes
     if membership.user_id == tenant.user_id:
@@ -131,6 +148,7 @@ async def update_membership_endpoint(
 async def delete_membership_endpoint(
     membership_id: UUID,
     session: SessionDep,
+    tenant: tenant_core.TenantDep,
     role_check: RequireAdmin,  # noqa: ARG001
 ) -> None:
     """Remove a member from the organization.
@@ -143,6 +161,7 @@ async def delete_membership_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Membership not found",
         )
+    tenant_core.require_tenant_target(tenant, membership.organization_id)
     rows_deleted = await delete_membership(session, membership)
 
     # Handle race condition: if another request deleted the membership first

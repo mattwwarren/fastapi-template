@@ -227,6 +227,7 @@ def _conditionalize_paths(root: Path) -> None:
         "scripts/ory_flows.py",
         "scripts/ory_policy_flows.py",
         "scripts/ory_gateway_flows.py",
+        "scripts/ory-edge.cfg",
         "scripts/prepare-kratos.sh",
         "scripts/test-kratos.sh",
         "k8s/kratos-config.yaml",
@@ -452,12 +453,21 @@ def _render_ory_defaults(root: Path) -> None:
     elif raw_open in source or raw_close in source:
         msg = f"Expected balanced Kubernetes raw wrapper in staged Kratos ConfigMap: {path}"
         raise ValueError(msg)
+    # An unchanged default origin means the bundled HTTPS edge serves the UI.
+    edge_default = "cors_origins == 'http://localhost:5173'"
+    edge_origin = "'https://ory-gateway.test:8443'"
+    origin_list = "cors_origins.split(',') | map('trim') | list"
+    first_origin = "cors_origins.split(',')[0] | trim"
     replacements = {
+        "http://localhost:4433/": (1, "https://ory-gateway.test:8444/"),
         '["http://localhost:5173"]': (
             2,
-            "{{ cors_origins.split(',') | map('trim') | list | tojson }}",
+            f"{{{{ ([{edge_origin}] if {edge_default} else ({origin_list})) | tojson }}}}",
         ),
-        "http://localhost:5173/": (8, "{{ cors_origins.split(',')[0] | trim }}/"),
+        "http://localhost:5173/": (
+            8,
+            f"{{{{ ({edge_origin} if {edge_default} else {first_origin}) }}}}/",
+        ),
     }
     for anchor, (expected_count, replacement) in replacements.items():
         count = source.count(anchor)
@@ -465,7 +475,11 @@ def _render_ory_defaults(root: Path) -> None:
             msg = f"Expected {expected_count} {anchor} defaults in {path}, found {count}"
             raise ValueError(msg)
         source = source.replace(anchor, replacement)
-    if "localhost:5173" in source:
+    if (
+        '["http://localhost:5173"]' in source
+        or "http://localhost:5173/" in source
+        or "base_url: http://localhost:4433/" in source
+    ):
         msg = f"Unrendered Ory origin default remains in {path}"
         raise ValueError(msg)
     path.write_text(source, encoding="utf-8")
@@ -489,8 +503,9 @@ def _render_ory_defaults(root: Path) -> None:
     content = dotenv.read_text(encoding="utf-8")
     old = "CORS_ALLOWED_ORIGINS={{ cors_origins }}"
     new = (
-        "CORS_ALLOWED_ORIGINS={{ (cors_origins.split(',') | map('trim') | join(',')) "
-        "if profile == 'ory' else cors_origins }}"
+        "CORS_ALLOWED_ORIGINS={{ ((['https://ory-gateway.test:8443'] | join(',')) "
+        "if cors_origins == 'http://localhost:5173' else "
+        "(cors_origins.split(',') | map('trim') | join(','))) if profile == 'ory' else cors_origins }}"
     )
     if content.count(old) != 1:
         msg = f"Expected one CORS origin substitution in {dotenv}, found {content.count(old)}"

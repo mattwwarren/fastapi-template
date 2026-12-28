@@ -103,6 +103,10 @@ ENFORCE_TENANT_ISOLATION=true
 # Secret Oathkeeper sends as X-Gateway-Policy: at least 32 random characters,
 # for example from `openssl rand -hex 32`. Use the same value in Oathkeeper.
 # GATEWAY_POLICY_TOKEN=<inject from secret manager>
+# Loopback TLS ports of the reference gateway edge. When ORY_EDGE_PORT changes,
+# CORS_ALLOWED_ORIGINS must name the matching origin.
+# ORY_EDGE_PORT=8443
+# KRATOS_PORT=8444
 # COPIER:PROFILE-ORY-END
 # COPIER:PROFILE-DEMO-END
 

@@ -30,6 +30,11 @@ For existing Ory projects, changing ``CORS_ALLOWED_ORIGINS`` updates FastAPI
 and the Socket.IO fallback, not the Kratos browser allowlist. Update Kratos
 origins and return URLs in ``k8s/kratos-config.yaml`` separately.
 
+The local gateway edge listens on ``ORY_EDGE_PORT`` (default 8443) for the
+frontend and API and on ``KRATOS_PORT`` (default 8444) for Kratos. It serves the
+frontend build in ``ORY_UI_ROOT``. When you change ``ORY_EDGE_PORT``, set
+``CORS_ALLOWED_ORIGINS`` to the matching origin.
+
 .. COPIER:PROFILE-ORY-END
 
 Uvicorn Proxy Trust
@@ -169,13 +174,15 @@ for local development.
    The Ory reference Compose app enables it because the application is private
    to the Compose network. Oathkeeper replaces client identity, role and
    service headers, denies ``/_admin`` and ``/metrics``, and requires a Kratos
-   session, a service policy decision and a signed bearer token on every path
-   that no public or deny rule names. ``X-Selected-Org`` is a caller-selected
-   selector; the application checks membership against the mapped user.
+   session, a service policy decision and a signed bearer token on the
+   protected route groups and the Socket.IO path that the rules list.
+   ``X-Selected-Org`` is a caller-selected selector; the application checks
+   membership against the mapped user.
 
-   A new router is protected without a rule change. A new public or deny rule
-   must also be excluded from the ``authenticated:api`` rule in
-   ``k8s/oathkeeper-rules.yaml``. ``./scripts/test-kratos.sh`` exercises these
+   Unlisted paths are closed. A new router must be added to the
+   ``authenticated:api`` match in ``k8s/oathkeeper-rules.yaml``; see
+   "Adding an API router" in ``docs/DEPLOYMENT.md``.
+   ``./scripts/test-kratos.sh`` exercises these
    boundaries against pinned Oathkeeper v26.2.0 using real Kratos sessions and
    upstream header observation.
 

@@ -48,17 +48,28 @@ Usage:
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Annotated, Protocol, Self
 from uuid import UUID
 
 from fastapi import Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
+from fastapi_template.core.auth import (
+    TRUSTED_HEADER_SOURCE,
+    RefusalReason,
+    _log_access_refusal,
+    get_user_from_headers_optional,
+)
+
+# COPIER:PROFILE-INTEGRATION-END
 from fastapi_template.core.config import (
     # COPIER:PUBLIC-BEGIN
     AUTH_PROVIDER_NONE,
@@ -71,6 +82,7 @@ from fastapi_template.core.config import (
     settings,
 )
 from fastapi_template.core.exemptions import is_exempt_path
+from fastapi_template.db.session import SessionDep
 from fastapi_template.models.membership import MembershipRole
 from fastapi_template.models.shared import CurrentUser
 from fastapi_template.services.identity_service import IdentityResolver
@@ -107,6 +119,7 @@ class TenantContext(BaseModel):
     organization_id: UUID = Field(..., description="Current tenant/organization identifier")
     user_id: UUID = Field(..., description="Authenticated user making the request")
     role: MembershipRole = Field(..., description="User's role in the organization")
+    gateway_mode: bool = Field(default=False, exclude=True)
 
     @property
     def is_isolated(self) -> bool:
@@ -302,6 +315,7 @@ async def _validate_tenant_context(
         organization_id=organization_id,
         user_id=current_user.id,
         role=user_role,
+        gateway_mode=_trusts_gateway(request),
     )
     LOGGER.debug(
         "Tenant isolation validated",
@@ -440,6 +454,94 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+def _trusts_gateway(request: Request) -> bool:
+    """Whether this application trusts gateway identity headers.
+
+    Profiles without provider authentication have no such setting.
+    """
+    configuration = injected_settings(request, None) or settings
+    return bool(getattr(configuration, "trust_gateway_identity_headers", False))
+
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
+async def _gateway_caller(request: Request, session: AsyncSession) -> CurrentUser:
+    """Resolve the caller from trusted gateway headers, refusing their absence."""
+    current_user = await get_user_from_headers_optional(request, session)
+    if current_user is None:
+        _log_access_refusal(RefusalReason.INVALID_IDENTITY, auth_source=TRUSTED_HEADER_SOURCE)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Gateway identity is required",
+        )
+    return current_user
+
+
+async def _gateway_tenant_context(request: Request, session: AsyncSession) -> TenantContext:
+    """Build tenant state for a gateway request without requiring optional middleware.
+
+    Middleware that already established a tenant keeps its authority, and any
+    gateway headers on the same request must agree with it.
+    """
+    existing: TenantContext | None = getattr(request.state, "tenant", None)
+    if existing is not None:
+        current_user = await get_user_from_headers_optional(request, session)
+        if current_user is not None and (
+            current_user.id != existing.user_id or current_user.organization_id not in (None, existing.organization_id)
+        ):
+            _log_access_refusal(
+                RefusalReason.CONFLICTING_ORG,
+                auth_source=TRUSTED_HEADER_SOURCE,
+                user_id=existing.user_id,
+                organization_id=existing.organization_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Conflicting tenant contexts",
+            )
+        return existing
+
+    current_user = await _gateway_caller(request, session)
+    organization_id = current_user.organization_id
+    if organization_id is None:
+        _log_access_refusal(
+            RefusalReason.MISSING_ORG_SELECTOR,
+            auth_source=TRUSTED_HEADER_SOURCE,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Organization selector required",
+        )
+
+    resolver = getattr(request.state, "identity_resolver", None)
+    if not isinstance(resolver, IdentityResolver):
+        resolver = IdentityResolver()
+    role = await resolver.membership_role(session, current_user.id, organization_id)
+    if role is None:
+        _log_access_refusal(
+            RefusalReason.NOT_MEMBER,
+            auth_source=TRUSTED_HEADER_SOURCE,
+            user_id=current_user.id,
+            organization_id=organization_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User is not a member of the selected organization",
+        )
+    tenant = TenantContext(
+        organization_id=organization_id,
+        user_id=current_user.id,
+        role=role,
+        gateway_mode=True,
+    )
+    request.state.user = current_user
+    request.state.tenant = tenant
+    return tenant
+
+
+# COPIER:PROFILE-INTEGRATION-END
+
+
 def get_tenant_context(request: Request) -> TenantContext:
     """Dependency for endpoints that require tenant isolation.
 
@@ -491,7 +593,80 @@ def get_tenant_context(request: Request) -> TenantContext:
 
 
 # Type alias for dependency injection
-TenantDep = Annotated[TenantContext, Depends(get_tenant_context)]
+async def require_tenant_context(request: Request, session: SessionDep) -> TenantContext:
+    """Resolve the tenant for a route, authorizing gateway callers on the spot.
+
+    A gateway request is authorized here against its selected organization, so
+    it does not depend on the optional tenant middleware. Every other request
+    keeps the middleware's verdict.
+    """
+    _ = session  # Only the gateway path below resolves membership here.
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    if _trusts_gateway(request):
+        return await _gateway_tenant_context(request, session)
+    # COPIER:PROFILE-INTEGRATION-END
+    return get_tenant_context(request)
+
+
+TenantDep = Annotated[TenantContext, Depends(require_tenant_context)]
+
+
+@dataclass(frozen=True)
+class DiscoveryContext:
+    """Who is listing organizations, and which one they have validly selected.
+
+    A gateway caller may list their organizations before selecting one, so
+    ``organization_id`` and ``tenant`` can both be absent.
+    """
+
+    user_id: UUID
+    organization_id: UUID | None
+    gateway_mode: bool
+    tenant: TenantContext | None
+
+
+async def get_discovery_context(request: Request, session: SessionDep) -> DiscoveryContext:
+    """Dependency for organization discovery, the one tenant-less tenant read."""
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    if _trusts_gateway(request) and getattr(request.state, "tenant", None) is None:
+        current_user = await _gateway_caller(request, session)
+        return DiscoveryContext(
+            user_id=current_user.id,
+            organization_id=current_user.organization_id,
+            gateway_mode=True,
+            tenant=None,
+        )
+    # COPIER:PROFILE-INTEGRATION-END
+    tenant = await require_tenant_context(request, session)
+    return DiscoveryContext(
+        user_id=tenant.user_id,
+        organization_id=tenant.organization_id,
+        gateway_mode=tenant.gateway_mode,
+        tenant=tenant,
+    )
+
+
+DiscoveryDep = Annotated[DiscoveryContext, Depends(get_discovery_context)]
+
+
+async def set_repeatable_read(session: SessionDep) -> None:
+    """Start list reads from one snapshot before identity and pagination queries."""
+    await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+
+
+def require_tenant_target(tenant: TenantContext, organization_id: UUID) -> None:
+    """Keep a gateway caller's selected role bound to the organization it targets."""
+    if not tenant.gateway_mode or organization_id == tenant.organization_id:
+        return
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    _log_access_refusal(
+        RefusalReason.TARGET_MISMATCH,
+        auth_source=TRUSTED_HEADER_SOURCE,
+        user_id=tenant.user_id,
+        organization_id=tenant.organization_id,
+    )
+    # COPIER:PROFILE-INTEGRATION-END
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found")
 
 
 class _TenantFilterStatement(Protocol):
