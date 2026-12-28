@@ -159,6 +159,25 @@ def test_bearer_signing_and_rejected_sessions(stack: Stack) -> None:
         print(f"ORY_GATE_SIGNING {json.dumps(evidence, sort_keys=True)}")
 
 
+def test_no_service_log_carries_a_credential_from_a_query(stack: Stack) -> None:
+    """Queries and Referers carry logout tokens and recovery codes; no container may log them."""
+    user = {"email": f"logs-{secrets.token_hex(6)}@example.com", "password": secrets.token_urlsafe(24)}
+    created = stack.control("user", user)
+    link = stack.control("recovery_link", {"identity_id": created["identity_id"]})
+
+    values = cast(list[str], stack.control("credential_queries", user | link)["values"])
+
+    logs = {
+        service: stack.compose("logs", "--no-color", "--no-log-prefix", service, label="logs")
+        for service in stack.compose("ps", "--all", "--services", label="services").split()
+    }
+    # The requests did reach the logs that are being searched.
+    assert '"GET /api/users HTTP/' in logs["ory-edge"]
+    assert "GET /users" in logs[APP_SERVICE] + logs[REPLICA_SERVICE]
+    # Named, not quoted: a failure must not copy a live credential into the test report.
+    assert [service for service, log in logs.items() if any(value in log for value in values)] == []
+
+
 def test_an_intervening_operator_transition_voids_the_observed_denial(stack: Stack) -> None:
     """A real restore between a committed denial and its observation is noticed."""
     user = {"email": f"moved-{secrets.token_hex(6)}@example.com", "password": secrets.token_urlsafe(24)}

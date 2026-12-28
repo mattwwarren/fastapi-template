@@ -25,6 +25,7 @@ from importlib import import_module
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol, cast
+from urllib.parse import parse_qsl, urlsplit
 
 if TYPE_CHECKING:
     import httpx
@@ -519,6 +520,43 @@ def _command_rejected_sessions(request: dict[str, Any]) -> dict[str, object]:
     return statuses
 
 
+def _command_credential_queries(request: dict[str, Any]) -> dict[str, object]:
+    """Put real and sentinel credentials in queries and Referers through the edge.
+
+    Returns every value no service log may carry.
+    """
+    flows, _ = _flows()
+    origin = f"https://ory-gateway.test:{os.environ['ORY_EDGE_PORT']}"
+    sentinel = f"sentinel{secrets.token_hex(8)}"
+    referer = {"Origin": origin, "Referer": f"{origin}/recovery?code={sentinel}"}
+    accept = referer | {"Accept": "application/json"}
+    with flows.api_client(flows.KRATOS_PUBLIC) as browser, flows.api_client(flows.KRATOS_PUBLIC) as native:
+        flows.login(browser, request["email"], request["password"])
+        cookie = flows._session_cookie(browser)
+        bearer = flows.native_login(native, request["email"], request["password"])[0]
+        with flows.edge_client() as gateway:
+            signed_in = referer | {"Cookie": f"ory_kratos_session={cookie}"}
+            for path, headers in (
+                ("/api/users", signed_in),
+                ("/api/users", referer | {"Authorization": f"Bearer {bearer}"}),
+                ("/api/users", referer),
+                ("/api/health", referer),
+                ("/api/reports", signed_in),
+                ("/api/unmatched", signed_in),
+                ("/ws/socket.io/", signed_in),
+                ("/recovery", referer),
+            ):
+                gateway.get(
+                    path, params={"logout_token": sentinel, "EIO": "4", "transport": "polling"}, headers=headers
+                )
+        native.get(request["recovery_link"], headers=accept)
+        native.get("/self-service/recovery", params={"flow": sentinel, "code": sentinel}, headers=accept)
+        logout = browser.get("/self-service/logout/browser", headers=accept).raise_for_status().json()
+        browser.get("/self-service/logout", params={"token": logout["logout_token"]}, headers=accept)
+    link = dict(parse_qsl(urlsplit(request["recovery_link"]).query))
+    return {"values": [sentinel, cookie, bearer, logout["logout_token"], link["token"]]}
+
+
 def _connect_outcome(packets: list[str]) -> str | None:
     """Read the namespace verdict from Socket.IO packets, ignoring heartbeats."""
     for packet in packets:
@@ -655,6 +693,7 @@ COMMANDS: dict[str, Callable[[dict[str, Any]], dict[str, object]]] = {
     "socket_connect": _command_socket_connect,
     "socket_hold": _command_socket_hold,
     "rejected_sessions": _command_rejected_sessions,
+    "credential_queries": _command_credential_queries,
 }
 
 
