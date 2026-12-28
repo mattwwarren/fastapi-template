@@ -405,6 +405,22 @@ def test_an_event_delivered_outside_its_organization_is_refused() -> None:
         _require_isolated(outside, scenario)
 
 
+# Captured from the pinned edge in a running stack; each request carried a query the line must not show.
+CAPTURED = {
+    "http1": "172.24.0.1:42640 [28/Dec/2026:04:36:41.986] browser_https~ oathkeeper/oathkeeper "
+    '0/0/1/2/3 401 223 - - ---- 1/1/0/0/0 0/0 "GET /api/users HTTP/1.1"',
+    "http2": "172.24.0.1:42644 [28/Dec/2026:04:36:42.008] browser_https~ oathkeeper/oathkeeper "
+    '1/0/0/1/2 401 223 - - ---- 1/1/0/0/0 0/0 "GET /api/users HTTP/2.0"',
+}
+
+
+@pytest.mark.parametrize("line", CAPTURED.values(), ids=CAPTURED)
+def test_a_refusal_the_edge_logged_is_signed_out_evidence(tmp_path: Path, line: str) -> None:
+    events = _collect(_stack(StubStack(tmp_path, [], edge=[line]), _scenario()))
+
+    assert [(event["policyDecisionClass"], event["httpStatus"]) for event in events] == [("signed_out", 401)]
+
+
 def test_earlier_tests_on_the_same_stack_are_not_this_runs_evidence(tmp_path: Path) -> None:
     refused = '0/0/0/1/1 401 120 - - ---- 1/1/0/0/0 0/0 "GET /api/organizations HTTP/1.1"'
     earlier = _record("policy", 1.0, subject="subject", service="api", status=403)
