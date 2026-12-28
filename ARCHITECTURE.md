@@ -526,9 +526,10 @@ sanitizing gateway before enabling app trust. For rollback, disable
 The Ory reference Compose app opts in because its Oathkeeper proxy and app share
 a private network. The Oathkeeper rules replace client identity, role and
 service headers on every route with an upstream, deny `/_admin` and `/metrics`,
-and require a Kratos session and a service policy decision on every path that no
-public or deny rule names. The gateway reads no organization selector: the
-application checks `X-Selected-Org` against membership. The generated-stack live
+and require a Kratos session and a service policy decision on the protected route
+groups and the Socket.IO path that the rules list. Unlisted paths are closed. The
+gateway reads no organization selector: the application checks `X-Selected-Org`
+against membership. The generated-stack live
 check uses real Kratos sessions against pinned Oathkeeper v26.2.0 and checks
 the values that arrive at the upstream app.
 
