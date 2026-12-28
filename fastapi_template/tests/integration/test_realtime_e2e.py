@@ -1774,6 +1774,54 @@ class TestGatewayRealtime:
                 auth={"token": "provider-token", "org_id": str(org_a.id)},
             )
 
+    @pytest.mark.usefixtures("gateway_jwks_http")
+    @pytest.mark.asyncio
+    async def test_gateway_handshake_rejects_disabled_identity_and_disabled_owner_tenant(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        gateway_signer: GatewayTokenSigner,
+        session_maker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        port, sio = gateway_server_stack
+        org_a, user_a, _org_b, _user_b = gateway_tenants
+        assert org_a.id is not None
+        assert user_a.id is not None
+        assert user_a.kratos_identity_id is not None
+        auth = {"org_id": str(org_a.id)}
+        headers = _bearer(gateway_signer.sign(subject=user_a.kratos_identity_id))
+        # Positive control: this handshake is admitted while both flags are set.
+        admitted = await self._connect(port, auth=auth, headers=headers)
+        await admitted.disconnect()
+
+        async with session_maker.begin() as session:
+            stored_user = await session.get(User, user_a.id)
+            assert stored_user is not None
+            stored_user.enabled = False
+        caplog.clear()
+        await self._assert_namespace_rejected(port, sio, auth=auth, headers=headers)
+        assert _logged_reasons(caplog, "socketio_connect_rejected") == ["unknown_identity"]
+
+        async with session_maker.begin() as session:
+            stored_user = await session.get(User, user_a.id)
+            stored_org = await session.get(Organization, org_a.id)
+            membership = await session.scalar(
+                select(Membership).where(
+                    col(Membership.user_id) == user_a.id,
+                    col(Membership.organization_id) == org_a.id,
+                )
+            )
+            assert stored_user is not None
+            assert stored_org is not None
+            assert membership is not None
+            stored_user.enabled = True
+            stored_org.enabled = False
+            membership.role = MembershipRole.OWNER
+        caplog.clear()
+        await self._assert_namespace_rejected(port, sio, auth=auth, headers=headers)
+        assert _logged_reasons(caplog, "socketio_connect_rejected") == ["not_member"]
+
     @pytest.mark.asyncio
     async def test_direct_idle_sockets_revoke_across_replicas_after_account_disable(
         self,
