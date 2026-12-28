@@ -118,7 +118,8 @@ services:
   oathkeeper:
     image: oryd/oathkeeper:v26.2.0
     environment:
-      LOG_LEVEL: info
+      # Overrides the config file. Below this, http_url is logged with its query.
+      LOG_LEVEL: error
     volumes:
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/access-rules.yaml:/etc/config/access-rules.yaml:ro"
     secrets:

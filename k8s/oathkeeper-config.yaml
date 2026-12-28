@@ -5,6 +5,11 @@ metadata:
   # namespace managed by DevSpace
 data:
   config.yaml: |
+    # Info and warning lines carry each request's full URL in http_url, which
+    # redaction does not cover. The edge and application logs record requests.
+    log:
+      level: error
+
     serve:
       proxy:
         port: 4455
