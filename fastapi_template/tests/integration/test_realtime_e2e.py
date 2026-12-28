@@ -1216,6 +1216,40 @@ def gateway_counting(
         yield _GatewayCounting(gateway_signer, count_identity_queries)
 
 
+async def _assert_user_a_evicted(
+    active: _RevocationClients,
+    servers: tuple[socketio.AsyncServer, socketio.AsyncServer],
+    organization_ids: tuple[UUID, UUID],
+) -> None:
+    """Both user A sockets drop and get nothing more, while the control keeps working."""
+    sio_a, sio_b = servers
+    org_a_id, org_b_id = organization_ids
+    await asyncio.wait_for(
+        asyncio.gather(active.disconnect_events[0].wait(), active.disconnect_events[1].wait()),
+        timeout=5,
+    )
+    assert not active.clients[0].connected
+    assert not active.clients[1].connected
+    assert active.clients[2].connected
+    watcher_a = realtime_server.get_revocation_watcher(sio_a)
+    watcher_b = realtime_server.get_revocation_watcher(sio_b)
+    assert watcher_a is not None
+    assert watcher_b is not None
+    assert not watcher_a._tasks
+    assert not watcher_a._deadlines
+    assert not [sid for sid in watcher_b._tasks if sid != active.clients[2].get_sid()]
+
+    await sio_a.emit("policy-probe", {"phase": "after"}, room=f"org:{org_a_id}")
+    await sio_b.emit("policy-probe", {"phase": "after"}, room=f"org:{org_a_id}")
+    await sio_b.emit("policy-probe", {"phase": "after"}, room=f"org:{org_b_id}")
+    async with asyncio.timeout(EVENT_TIMEOUT):
+        while ("policy-probe", {"phase": "after"}) not in active.collectors[2].events:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(NO_EVENT_WAIT)
+    assert ("policy-probe", {"phase": "after"}) not in active.collectors[0].events
+    assert ("policy-probe", {"phase": "after"}) not in active.collectors[1].events
+
+
 @pytest.mark.integration
 class TestGatewayRealtime:
     """Exercise the production connect handler through the mounted FastAPI path."""
@@ -1230,13 +1264,12 @@ class TestGatewayRealtime:
             yield
 
     @pytest.fixture
-    async def gateway_server_stack(
+    def gateway_configuration(
         self,
-        session_maker: async_sessionmaker[AsyncSession],
         test_settings_factory: Callable[..., Settings],
         gateway_signer: GatewayTokenSigner,
-    ) -> AsyncGenerator[tuple[int, socketio.AsyncServer]]:
-        configuration = test_settings_factory(
+    ) -> Settings:
+        return test_settings_factory(
             auth_provider_type="ory",
             oathkeeper_jwks_url=gateway_signer.jwks_url,
             oathkeeper_issuer=gateway_signer.issuer,
@@ -1246,7 +1279,14 @@ class TestGatewayRealtime:
             gateway_policy_token="realtime-policy-test-token-157-long-enough",
             # COPIER:PROFILE-ORY-END
         )
-        async with _gateway_stack(session_maker, configuration) as stack:
+
+    @pytest.fixture
+    async def gateway_server_stack(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        gateway_configuration: Settings,
+    ) -> AsyncGenerator[tuple[int, socketio.AsyncServer]]:
+        async with _gateway_stack(session_maker, gateway_configuration) as stack:
             yield stack
 
     # COPIER:PROFILE-ORY-BEGIN
@@ -1260,6 +1300,11 @@ class TestGatewayRealtime:
         return _GatewayDisconnectContext(gateway_server_stack, gateway_tenants, gateway_signer)
 
     # COPIER:PROFILE-ORY-END
+    @pytest.fixture
+    def fast_renewal(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Let idle sockets be rechecked within a test's timeout."""
+        monkeypatch.setattr(realtime_revocation, "RENEWAL_INTERVAL_SECONDS", 0.02)
+
     @pytest.fixture
     async def direct_server_stack(
         self,
@@ -1888,31 +1933,11 @@ class TestGatewayRealtime:
 
                 await _set_enabled(session_maker, disabled, disabled_id, enabled=False)
 
-                await asyncio.wait_for(
-                    asyncio.gather(active.disconnect_events[0].wait(), active.disconnect_events[1].wait()),
-                    timeout=5,
-                )
-                assert not active.clients[0].connected
-                assert not active.clients[1].connected
-                assert active.clients[2].connected
+                await _assert_user_a_evicted(active, (sio_a, sio_b), (org_a.id, org_b.id))
                 watcher_a = realtime_server.get_revocation_watcher(sio_a)
                 watcher_b = realtime_server.get_revocation_watcher(sio_b)
                 assert watcher_a is not None
                 assert watcher_b is not None
-                assert not watcher_a._tasks
-                assert not watcher_a._deadlines
-                assert not [sid for sid in watcher_b._tasks if sid != active.clients[2].get_sid()]
-
-                await sio_a.emit("policy-probe", {"phase": "after"}, room=f"org:{org_a.id}")
-                await sio_b.emit("policy-probe", {"phase": "after"}, room=f"org:{org_a.id}")
-                await sio_b.emit("policy-probe", {"phase": "after"}, room=f"org:{org_b.id}")
-                async with asyncio.timeout(EVENT_TIMEOUT):
-                    while ("policy-probe", {"phase": "after"}) not in active.collectors[2].events:
-                        await asyncio.sleep(0.01)
-                await asyncio.sleep(NO_EVENT_WAIT)
-                assert ("policy-probe", {"phase": "after"}) in active.collectors[2].events
-                assert ("policy-probe", {"phase": "after"}) not in active.collectors[0].events
-                assert ("policy-probe", {"phase": "after"}) not in active.collectors[1].events
 
                 await _set_enabled(session_maker, disabled, disabled_id, enabled=True)
                 fresh = await self._connect(port_a, auth={"token": "user-a"})
@@ -1924,6 +1949,45 @@ class TestGatewayRealtime:
                 assert not watcher_a._deadlines
                 assert not watcher_b._tasks
                 assert not watcher_b._deadlines
+
+    @pytest.mark.parametrize("disabled", [User, Organization], ids=["account", "organization"])
+    @pytest.mark.usefixtures("gateway_jwks_http", "fast_renewal")
+    @pytest.mark.asyncio
+    async def test_gateway_idle_sockets_revoke_across_replicas_after_disable(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        gateway_configuration: Settings,
+        gateway_signer: GatewayTokenSigner,
+        disabled: type[User | Organization],
+    ) -> None:
+        """Signed-bearer sockets are evicted on every replica after a disable."""
+        org_a, user_a, org_b, user_b = gateway_tenants
+        assert org_a.id is not None
+        assert org_b.id is not None
+        assert user_a.id is not None
+        assert user_a.kratos_identity_id is not None
+        assert user_b.kratos_identity_id is not None
+        disabled_id = user_a.id if disabled is User else org_a.id
+        token_a = gateway_signer.sign(subject=user_a.kratos_identity_id)
+        token_b = gateway_signer.sign(subject=user_b.kratos_identity_id)
+
+        async with (
+            _gateway_stack(session_maker, gateway_configuration) as (port_a, sio_a),
+            _gateway_stack(session_maker, gateway_configuration) as (port_b, sio_b),
+        ):
+            active = await _connect_revocation_clients(
+                (
+                    lambda: self._connect_gateway(port_a, token_a, str(org_a.id)),
+                    lambda: self._connect_gateway(port_b, token_a, str(org_a.id)),
+                    lambda: self._connect_gateway(port_b, token_b, str(org_b.id)),
+                )
+            )
+            await _deliver_before_probes(active, (sio_a, sio_b), (org_a.id, org_b.id))
+
+            await _set_enabled(session_maker, disabled, disabled_id, enabled=False)
+
+            await _assert_user_a_evicted(active, (sio_a, sio_b), (org_a.id, org_b.id))
 
     # COPIER:PROFILE-ORY-BEGIN
     @pytest.mark.parametrize(
