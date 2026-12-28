@@ -174,9 +174,17 @@ configs:
   # Client-side routes such as /recovery and /settings must serve the application shell.
   ory-ui-nginx:
     content: |
+      # Queries here carry recovery and verification codes: log the path alone, and no Referer.
+      map $$request_uri $$ory_log_path {
+        ~^(?<path>[^?]*) $$path;
+      }
+      log_format ory_path '$$remote_addr [$$time_local] "$$request_method $$ory_log_path $$server_protocol" $$status $$body_bytes_sent';
       server {
         listen 80;
         root /usr/share/nginx/html;
+        access_log /var/log/nginx/access.log ory_path;
+        # Request errors quote the whole request line and nginx cannot reformat them.
+        error_log /var/log/nginx/error.log emerg;
         location / {
           try_files $$uri /index.html;
         }
