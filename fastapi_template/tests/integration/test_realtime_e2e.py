@@ -1111,18 +1111,27 @@ class TestRealtimeTeardown:
         session_maker: async_sessionmaker[AsyncSession],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """An error inside the stack still stops the server and restores the globals."""
+        """An error inside the stack still drains the watcher, stops the server and restores the globals."""
         previous_server, previous_app = object(), object()
         monkeypatch.setattr(realtime_server, "_sio", previous_server)
         monkeypatch.setattr(realtime_server, "_sio_app", previous_app)
         message = "early exit"
         entered: list[socketio.AsyncServer] = []
+        registrations: list[tuple[realtime_revocation.SocketRevocationWatcher, asyncio.Task[None]]] = []
+        snapshot = realtime_revocation.SocketAccessSnapshot(
+            user_id=uuid4(), org_id=None, successful_check_started=realtime_revocation.check_clock()
+        )
 
         async def _fail_inside_stack() -> None:
             async with _gateway_stack(session_maker) as (_port, sio):
                 entered.append(sio)
                 assert realtime_server._sio is sio
                 assert realtime_server._sio_app is not previous_app
+                watcher = realtime_server.get_revocation_watcher(sio)
+                assert watcher is not None
+                await watcher.watch("registered-sid", snapshot)
+                registrations.append((watcher, watcher._tasks["registered-sid"]))
+                assert set(watcher._deadlines) == {"registered-sid"}
                 raise RuntimeError(message)
 
         with (
@@ -1136,6 +1145,13 @@ class TestRealtimeTeardown:
         stopped_sio, _server, task = stop_server.await_args.args
         assert entered == [stopped_sio]
         assert task.done()
+        [(watcher, renewal)] = registrations
+        assert renewal.cancelled()
+        assert not watcher._tasks
+        assert not watcher._deadlines
+        assert not watcher._expiries
+        with pytest.raises(realtime_revocation.SocketRevocationWatcherClosedError):
+            await watcher.watch("late-sid", snapshot)
         assert realtime_server._sio is previous_server
         assert realtime_server._sio_app is previous_app
 
