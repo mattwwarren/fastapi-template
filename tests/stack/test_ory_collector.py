@@ -22,6 +22,7 @@ from ory_evidence import (
     _Timeline,
     require_signed,
     require_socketio_version,
+    transition,
     wait_disconnect,
 )
 from ory_stack import APP_SERVICE, Stack
@@ -49,6 +50,8 @@ class StubStack:
         self.records = records
         self.snapshots = snapshots or [{"denied": True, "revision": PAIR}]
         self.edge = edge or []
+        self.commands: list[str] = []
+        self.committed: dict[str, object] = {}
 
     def compose(self, *arguments: str, label: str) -> str:
         if label == "edge-log":
@@ -58,6 +61,9 @@ class StubStack:
         return "\n".join(json.dumps(item) for item in self.records) if arguments[2] == APP_SERVICE else ""
 
     def control(self, command: str, _payload: Mapping[str, object]) -> dict[str, object]:
+        self.commands.append(command)
+        if command == "transition":
+            return self.committed
         assert command == "snapshot"
         return self.snapshots.pop(0) if len(self.snapshots) > 1 else self.snapshots[0]
 
@@ -189,6 +195,60 @@ def test_a_pair_that_no_longer_matches_the_commit_is_refused(
 def test_a_revision_from_another_run_is_refused(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="Only the active committed denial"):
         _wait(tmp_path, [_left(), _closed()], _denial(revision="api-pair-r1-another-run"))
+
+
+def _restore(stub: StubStack, subject: str = "invitee") -> dict[str, Any]:
+    denial = _denial(subject_revision=1, service_revision=1)
+    denial["run"] = "run"
+    denial["subjects"]["other"] = {}
+    return transition(_stack(stub, denial), {"subjectAlias": subject, "serviceAlias": "api"}, denied=False)
+
+
+def _committed(**extra: object) -> dict[str, object]:
+    commit: dict[str, object] = {"started": 101.0, "finished": 101.1, "revision": PAIR + 1}
+    return commit | {"subject_revision": 1, "service_revision": 1} | extra
+
+
+def test_the_owned_denial_is_restored(tmp_path: Path) -> None:
+    stub = StubStack(tmp_path, [])
+    stub.committed = _committed()
+
+    assert _restore(stub)["revision"].startswith(f"api-pair-r{PAIR + 1}-")
+    assert stub.commands == ["snapshot", "transition"]
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [{"denied": False, "revision": PAIR + 1}, {"denied": True, "revision": PAIR + 2}],
+    ids=["already-restored", "revoked-again"],
+)
+def test_a_moved_pair_is_never_restored_over(tmp_path: Path, snapshot: dict[str, object]) -> None:
+    stub = StubStack(tmp_path, [], snapshots=[snapshot])
+
+    with pytest.raises(RuntimeError, match="committed denial changed"):
+        _restore(stub)
+    assert "transition" not in stub.commands
+
+
+def test_a_restore_of_another_pair_is_refused_before_it_commits(tmp_path: Path) -> None:
+    stub = StubStack(tmp_path, [])
+
+    with pytest.raises(RuntimeError, match="Only the denied pair"):
+        _restore(stub, subject="other")
+    assert "transition" not in stub.commands
+
+
+@pytest.mark.parametrize(
+    "moved",
+    [{"revision": PAIR + 3}, {"subject_revision": 2}, {"service_revision": 2}],
+    ids=["pair", "subject", "service"],
+)
+def test_a_restore_that_lands_on_moved_revisions_is_refused(tmp_path: Path, moved: dict[str, object]) -> None:
+    stub = StubStack(tmp_path, [])
+    stub.committed = _committed(**moved)
+
+    with pytest.raises(RuntimeError, match="did not commit the next revision"):
+        _restore(stub)
 
 
 def _connect(**extra: object) -> dict[str, Any]:

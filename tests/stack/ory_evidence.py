@@ -352,7 +352,21 @@ def transition(stack: Stack, request: dict[str, Any], *, denied: bool) -> dict[s
     scenario = _scenario(stack)
     subject = scenario["subjects"][request["subjectAlias"]]
     service = request["serviceAlias"]
+    held = None
+    if not denied and "denial" in scenario:
+        # Why: a restore must never overwrite a pair the committed denial no longer owns.
+        held = active_denial(stack, scenario["denial"]["revision"])
+        if (request["subjectAlias"], service) != (held["alias"], held["service"]):
+            msg = "Only the denied pair can be restored"
+            raise RuntimeError(msg)
     result = stack.control("transition", subject | {"service": service, "denied": denied})
+    if held is not None and (
+        result["revision"] != held["pair"] + 1
+        or result["subject_revision"] != held["subject_revision"]
+        or result["service_revision"] != held["service_revision"]
+    ):
+        msg = "The restore did not commit the next revision of the denied pair"
+        raise RuntimeError(msg)
     revision = f"{service}-pair-r{result['revision']}-{scenario['run']}"
     # The commit lies inside the bracket; its start bounds elapsed time from above.
     started = round(float(str(result["started"])) * 1000)
@@ -371,6 +385,8 @@ def transition(stack: Stack, request: dict[str, Any], *, denied: bool) -> dict[s
         scenario["denial"] = {
             "revision": revision,
             "pair": result["revision"],
+            "subject_revision": result["subject_revision"],
+            "service_revision": result["service_revision"],
             "start": started,
             "uncertainty": uncertainty,
             "sids": admitted,
