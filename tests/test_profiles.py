@@ -3522,6 +3522,21 @@ def test_ory_preparation_binds_protected_prefixes_to_the_routers(
         assert expected_diagnostic in prepared.stderr, prepared.stdout + prepared.stderr
 
 
+def test_ory_preparation_reads_a_keyword_route_path(template_path: Path, tmp_path: Path) -> None:
+    destination, _, env = _ory_prepare_project(template_path, tmp_path)
+    _add_ory_router(destination, "invoices")
+    (destination / "test_project/api/invoices.py").write_text(
+        "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n"
+        '@router.get(path="/invoices")\nasync def listing() -> list[str]:\n    return []\n',
+        encoding="utf-8",
+    )
+
+    prepared = _run_ory_prepare(destination, env)
+
+    assert prepared.returncode != 0, prepared.stdout
+    assert "missing from the rules: invoices; not served by a router: none" in prepared.stderr, prepared.stderr
+
+
 ORY_SUPPORTED_INCLUDE = "supports only `router.include_router(<module>.router)`"
 ORY_PLAIN_ROUTER = 'router = APIRouter(prefix="/invoices")'
 ORY_PLAIN_INCLUDE = "router.include_router(invoices.router)\n"
@@ -3600,6 +3615,18 @@ class OryRouterForm(NamedTuple):
         ),
         OryRouterForm(
             "invoices.py",
+            f'{ORY_PLAIN_ROUTER}\n\n\n@router.websocket("/stream"){ORY_EXTRA_HANDLER}',
+            ORY_PLAIN_INCLUDE,
+            ORY_DECORATORS_ONLY,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            f'{ORY_PLAIN_ROUTER}\n\n\n@router.trace("/all"){ORY_EXTRA_HANDLER}',
+            ORY_PLAIN_INCLUDE,
+            ORY_DECORATORS_ONLY,
+        ),
+        OryRouterForm(
+            "invoices.py",
             ORY_PLAIN_ROUTER,
             f'{ORY_PLAIN_INCLUDE}\n\n@router.put("/all"){ORY_EXTRA_HANDLER}',
             ORY_NO_ROOT_ROUTES,
@@ -3628,6 +3655,8 @@ class OryRouterForm(NamedTuple):
         "api-route-decorator",
         "add-api-route",
         "verb-called-directly",
+        "websocket-decorator",
+        "trace-decorator",
         "root-verb-decorator",
         "root-api-route",
         "root-add-api-route",

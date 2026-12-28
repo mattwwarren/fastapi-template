@@ -808,9 +808,12 @@ It reads source without importing it, so only one form is supported:
   literal string, and does not call ``include_router`` itself.
 - Routes are registered only with ``@router.<method>`` decorators (``get``,
   ``post``, ``put``, ``patch``, ``delete``, ``options``, ``head``) in those
-  files. ``api_route``, ``add_api_route``, ``route``, ``add_route`` and a
-  method called outside a decorator are refused, and ``api/routes.py``
-  registers no route of its own.
+  files, with the path as a literal string, given first or as ``path=``.
+- Nothing else names ``router``. In ``<module>`` only the assignment and those
+  decorators may; in ``api/routes.py`` only the assignment and the
+  ``include_router`` calls. ``websocket``, ``trace``, ``api_route``,
+  ``add_api_route``, ``mount``, an alias, an import of a ``router`` or passing
+  it to a helper are all refused.
 
 Any other form stops preparation with a message that names it.
 

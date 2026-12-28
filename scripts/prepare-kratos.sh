@@ -561,7 +561,6 @@ def protected_prefixes(url: str) -> list[str] | None:
 
 
 ROUTE_METHOD_NAMES = frozenset({"get", "post", "put", "patch", "delete", "options", "head"})
-ROUTE_REGISTRATION_NAMES = ROUTE_METHOD_NAMES | {"api_route", "add_api_route", "route", "add_route"}
 
 
 def refuse_inventory(reason: str) -> SystemExit:
@@ -576,17 +575,24 @@ def include_router_calls(tree: ast.Module) -> list[ast.Call]:
     ]
 
 
+def is_router_name(node: ast.AST) -> bool:
+    return isinstance(node, ast.Name) and node.id == "router"
+
+
+def router_assignments(tree: ast.Module) -> list[tuple[ast.expr, ast.expr | None]]:
+    """Return the target and value of each module-level `router = ...` with that single target."""
+    assigned: list[tuple[ast.expr, ast.expr | None]] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            assigned.append((node.targets[0], node.value))
+        elif isinstance(node, ast.AnnAssign):
+            assigned.append((node.target, node.value))
+    return [(target, value) for target, value in assigned if is_router_name(target)]
+
+
 def router_prefix(tree: ast.Module, module_name: str) -> str:
     """Return the literal prefix of a module's `router = APIRouter(...)`, refusing every other form."""
-    assigned = [
-        node.value
-        for node in tree.body
-        if isinstance(node, (ast.Assign, ast.AnnAssign))
-        and any(
-            isinstance(target, ast.Name) and target.id == "router"
-            for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
-        )
-    ]
+    assigned = [value for _, value in router_assignments(tree)]
     call = assigned[0] if len(assigned) == 1 else None
     if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "APIRouter":
         raise refuse_inventory(f"requires one `router = APIRouter(...)` in api/{module_name}.py")
@@ -601,29 +607,30 @@ def router_prefix(tree: ast.Module, module_name: str) -> str:
     return prefix
 
 
-def is_router_registration(node: ast.AST, names: frozenset[str]) -> bool:
-    return (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "router"
-        and node.func.attr in names
-    )
-
-
-def method_decorators(tree: ast.Module) -> list[ast.Call]:
-    """Return the `@router.<method>` decorators, the only registrations the inventory reads."""
+def verb_decorators(tree: ast.Module) -> list[tuple[str, ast.Call]]:
+    """Return each `@router.<verb>` decorator, the only registrations the inventory reads."""
     return [
-        decorator
+        (decorator.func.attr, decorator)
         for node in ast.walk(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         for decorator in node.decorator_list
-        if isinstance(decorator, ast.Call) and is_router_registration(decorator, ROUTE_METHOD_NAMES)
+        if isinstance(decorator, ast.Call)
+        and isinstance(decorator.func, ast.Attribute)
+        and is_router_name(decorator.func.value)
+        and decorator.func.attr in ROUTE_METHOD_NAMES
     ]
 
 
-def route_registrations(tree: ast.Module) -> list[ast.AST]:
-    return [node for node in ast.walk(tree) if is_router_registration(node, ROUTE_REGISTRATION_NAMES)]
+def uses_router_elsewhere(tree: ast.Module, permitted: list[ast.expr]) -> bool:
+    """Report any reference to a `router` beyond the permitted nodes, whatever it does with it."""
+    allowed = {id(node) for node in permitted} | {id(target) for target, _ in router_assignments(tree)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.alias) and "router" in (node.name, node.asname):
+            return True
+        named = is_router_name(node) or (isinstance(node, ast.Attribute) and node.attr == "router")
+        if named and id(node) not in allowed:
+            return True
+    return False
 
 
 def registered_api_routes() -> dict[str, set[str]]:
@@ -632,9 +639,8 @@ def registered_api_routes() -> dict[str, set[str]]:
     routes_tree = ast.parse((api_root / "routes.py").read_text(encoding="utf-8"))
     if router_prefix(routes_tree, "routes"):
         raise refuse_inventory("does not support a prefix on the APIRouter in api/routes.py")
-    if route_registrations(routes_tree):
-        raise refuse_inventory("does not support a route registered on the APIRouter in api/routes.py")
     included: set[str] = set()
+    permitted: list[ast.expr] = []
     for call in include_router_calls(routes_tree):
         argument = call.args[0] if len(call.args) == 1 and not call.keywords else None
         if not (
@@ -644,6 +650,12 @@ def registered_api_routes() -> dict[str, set[str]]:
                 "supports only `router.include_router(<module>.router)` without other arguments in api/routes.py"
             )
         included.add(argument.value.id)
+        if isinstance(call.func, ast.Attribute) and is_router_name(call.func.value):
+            permitted += [call.func.value, argument]
+    if uses_router_elsewhere(routes_tree, permitted):
+        raise refuse_inventory(
+            "does not support a route registered on the APIRouter in api/routes.py, or any other use of `router` there"
+        )
 
     inventory: dict[str, set[str]] = {}
     for module_name in included:
@@ -654,15 +666,18 @@ def registered_api_routes() -> dict[str, set[str]]:
         if include_router_calls(tree):
             raise refuse_inventory(f"does not support a nested include_router in api/{module_name}.py")
         prefix = router_prefix(tree, module_name)
-        decorators = method_decorators(tree)
-        if set(route_registrations(tree)) - set(decorators):
+        decorators = verb_decorators(tree)
+        references = [decorator.func.value for _, decorator in decorators if isinstance(decorator.func, ast.Attribute)]
+        if uses_router_elsewhere(tree, references):
             raise refuse_inventory(
-                f"registers routes only with `@router.<method>` decorators in api/{module_name}.py"
+                f"registers routes only with `@router.<method>` decorators in api/{module_name}.py "
+                "and supports no other use of `router` there"
             )
 
-        for decorator in decorators:
-            method = decorator.func.attr.upper()
-            path_arg = decorator.args[0] if decorator.args else ast.Constant(value="")
+        for verb, decorator in decorators:
+            method = verb.upper()
+            keyword_paths = [keyword.value for keyword in decorator.keywords if keyword.arg == "path"]
+            path_arg = next(iter([*decorator.args[:1], *keyword_paths]), None)
             if not isinstance(path_arg, ast.Constant) or not isinstance(path_arg.value, str):
                 raise SystemExit("Oathkeeper route inventory requires literal router paths")
             path = f"{prefix}{path_arg.value}" or "/"
