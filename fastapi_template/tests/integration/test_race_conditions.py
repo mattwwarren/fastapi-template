@@ -662,6 +662,7 @@ async def test_membership_removal_serializes_with_self_delete(
             await _wait_for_session_blocker(session_maker, second_pid, first_pid)
         finally:
             await first_session.commit()
+            await asyncio.wait_for(asyncio.gather(second_delete, return_exceptions=True), timeout=10)
         with pytest.raises(LastOwnerError, match="Cannot remove the last owner"):
             await asyncio.wait_for(second_delete, timeout=10)
         await second_session.rollback()
@@ -743,6 +744,7 @@ async def test_member_promotion_and_owner_removal_serializes_with_user_delete(
             await _wait_for_session_blocker(session_maker, second_pid, first_pid)
         finally:
             await first_session.commit()
+            await asyncio.wait_for(asyncio.gather(user_delete, return_exceptions=True), timeout=10)
         with pytest.raises(LastOwnerError, match="Cannot remove the last owner"):
             await asyncio.wait_for(user_delete, timeout=10)
         await second_session.rollback()
@@ -772,6 +774,7 @@ async def test_user_deletions_lock_shared_organizations_in_order(
             await _wait_for_session_blocker(session_maker, second_pid, first_pid)
         finally:
             await first_session.commit()
+            await asyncio.wait_for(asyncio.gather(second_delete, return_exceptions=True), timeout=10)
         with pytest.raises(LastOwnerError, match="Cannot remove the last owner"):
             await asyncio.wait_for(second_delete, timeout=10)
         await second_session.rollback()
