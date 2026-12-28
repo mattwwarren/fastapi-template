@@ -806,6 +806,11 @@ It reads source without importing it, so only one form is supported:
 - ``<module>`` is a file ``api/<module>.py``, not a package.
 - That file assigns ``router = APIRouter(...)`` once, writes any ``prefix`` as a
   literal string, and does not call ``include_router`` itself.
+- Routes are registered only with ``@router.<method>`` decorators (``get``,
+  ``post``, ``put``, ``patch``, ``delete``, ``options``, ``head``) in those
+  files. ``api_route``, ``add_api_route``, ``route``, ``add_route`` and a
+  method called outside a decorator are refused, and ``api/routes.py``
+  registers no route of its own.
 
 Any other form stops preparation with a message that names it.
 

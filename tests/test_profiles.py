@@ -3525,6 +3525,9 @@ def test_ory_preparation_binds_protected_prefixes_to_the_routers(
 ORY_SUPPORTED_INCLUDE = "supports only `router.include_router(<module>.router)`"
 ORY_PLAIN_ROUTER = 'router = APIRouter(prefix="/invoices")'
 ORY_PLAIN_INCLUDE = "router.include_router(invoices.router)\n"
+ORY_DECORATORS_ONLY = "registers routes only with `@router.<method>` decorators in api/invoices.py"
+ORY_NO_ROOT_ROUTES = "does not support a route registered on the APIRouter in api/routes.py"
+ORY_EXTRA_HANDLER = "\n\nasync def replace() -> None:\n    return None\n"
 
 
 class OryRouterForm(NamedTuple):
@@ -3577,6 +3580,42 @@ class OryRouterForm(NamedTuple):
             f'router = APIRouter(prefix="/v1")\n{ORY_PLAIN_INCLUDE}',
             "one `router = APIRouter(...)` in api/routes.py",
         ),
+        OryRouterForm(
+            "invoices.py",
+            f'{ORY_PLAIN_ROUTER}\n\n\n@router.api_route("/all", methods=["PUT"]){ORY_EXTRA_HANDLER}',
+            ORY_PLAIN_INCLUDE,
+            ORY_DECORATORS_ONLY,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            f'{ORY_PLAIN_ROUTER}{ORY_EXTRA_HANDLER}\n\nrouter.add_api_route("/all", replace, methods=["PUT"])',
+            ORY_PLAIN_INCLUDE,
+            ORY_DECORATORS_ONLY,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            f'{ORY_PLAIN_ROUTER}{ORY_EXTRA_HANDLER}\n\nrouter.put("/all")(replace)',
+            ORY_PLAIN_INCLUDE,
+            ORY_DECORATORS_ONLY,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            f'{ORY_PLAIN_INCLUDE}\n\n@router.put("/all"){ORY_EXTRA_HANDLER}',
+            ORY_NO_ROOT_ROUTES,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            f'{ORY_PLAIN_INCLUDE}\n\n@router.api_route("/all", methods=["PUT"]){ORY_EXTRA_HANDLER}',
+            ORY_NO_ROOT_ROUTES,
+        ),
+        OryRouterForm(
+            "invoices.py",
+            ORY_PLAIN_ROUTER,
+            f'{ORY_PLAIN_INCLUDE}{ORY_EXTRA_HANDLER}\n\nrouter.add_api_route("/all", replace, methods=["PUT"])\n',
+            ORY_NO_ROOT_ROUTES,
+        ),
     ],
     ids=[
         "aliased-router",
@@ -3586,6 +3625,12 @@ class OryRouterForm(NamedTuple):
         "nested-include",
         "router-package",
         "reassigned-root-router",
+        "api-route-decorator",
+        "add-api-route",
+        "verb-called-directly",
+        "root-verb-decorator",
+        "root-api-route",
+        "root-add-api-route",
     ],
 )
 def test_ory_preparation_refuses_router_forms_it_cannot_read(

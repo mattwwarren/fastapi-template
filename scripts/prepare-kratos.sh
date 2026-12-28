@@ -560,6 +560,10 @@ def protected_prefixes(url: str) -> list[str] | None:
     return prefixes
 
 
+ROUTE_METHOD_NAMES = frozenset({"get", "post", "put", "patch", "delete", "options", "head"})
+ROUTE_REGISTRATION_NAMES = ROUTE_METHOD_NAMES | {"api_route", "add_api_route", "route", "add_route"}
+
+
 def refuse_inventory(reason: str) -> SystemExit:
     return SystemExit(f"Oathkeeper route inventory {reason}; see 'Adding an API router' in docs/DEPLOYMENT.md")
 
@@ -597,12 +601,39 @@ def router_prefix(tree: ast.Module, module_name: str) -> str:
     return prefix
 
 
+def is_router_registration(node: ast.AST, names: frozenset[str]) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "router"
+        and node.func.attr in names
+    )
+
+
+def method_decorators(tree: ast.Module) -> list[ast.Call]:
+    """Return the `@router.<method>` decorators, the only registrations the inventory reads."""
+    return [
+        decorator
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for decorator in node.decorator_list
+        if isinstance(decorator, ast.Call) and is_router_registration(decorator, ROUTE_METHOD_NAMES)
+    ]
+
+
+def route_registrations(tree: ast.Module) -> list[ast.AST]:
+    return [node for node in ast.walk(tree) if is_router_registration(node, ROUTE_REGISTRATION_NAMES)]
+
+
 def registered_api_routes() -> dict[str, set[str]]:
     """Read included API router decorators to bind Oathkeeper coverage to FastAPI."""
     api_root = root / "fastapi_template" / "api"
     routes_tree = ast.parse((api_root / "routes.py").read_text(encoding="utf-8"))
     if router_prefix(routes_tree, "routes"):
         raise refuse_inventory("does not support a prefix on the APIRouter in api/routes.py")
+    if route_registrations(routes_tree):
+        raise refuse_inventory("does not support a route registered on the APIRouter in api/routes.py")
     included: set[str] = set()
     for call in include_router_calls(routes_tree):
         argument = call.args[0] if len(call.args) == 1 and not call.keywords else None
@@ -623,26 +654,22 @@ def registered_api_routes() -> dict[str, set[str]]:
         if include_router_calls(tree):
             raise refuse_inventory(f"does not support a nested include_router in api/{module_name}.py")
         prefix = router_prefix(tree, module_name)
+        decorators = method_decorators(tree)
+        if set(route_registrations(tree)) - set(decorators):
+            raise refuse_inventory(
+                f"registers routes only with `@router.<method>` decorators in api/{module_name}.py"
+            )
 
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for decorator in decorators:
+            method = decorator.func.attr.upper()
+            path_arg = decorator.args[0] if decorator.args else ast.Constant(value="")
+            if not isinstance(path_arg, ast.Constant) or not isinstance(path_arg.value, str):
+                raise SystemExit("Oathkeeper route inventory requires literal router paths")
+            path = f"{prefix}{path_arg.value}" or "/"
+            first_segment = path.strip("/").split("/", maxsplit=1)[0]
+            if first_segment in {"health", "ping"}:
                 continue
-            for decorator in node.decorator_list:
-                if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Attribute):
-                    continue
-                if not isinstance(decorator.func.value, ast.Name) or decorator.func.value.id != "router":
-                    continue
-                method = decorator.func.attr.upper()
-                if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"}:
-                    continue
-                path_arg = decorator.args[0] if decorator.args else ast.Constant(value="")
-                if not isinstance(path_arg, ast.Constant) or not isinstance(path_arg.value, str):
-                    raise SystemExit("Oathkeeper route inventory requires literal router paths")
-                path = f"{prefix}{path_arg.value}" or "/"
-                first_segment = path.strip("/").split("/", maxsplit=1)[0]
-                if first_segment in {"health", "ping"}:
-                    continue
-                inventory.setdefault(first_segment, set()).add(method)
+            inventory.setdefault(first_segment, set()).add(method)
 
     if not inventory:
         raise SystemExit("FastAPI router inventory is empty")
