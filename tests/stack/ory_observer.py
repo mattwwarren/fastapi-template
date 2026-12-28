@@ -19,8 +19,7 @@ import os
 import secrets
 import sys
 import time
-from collections.abc import Awaitable, Callable, Iterator, MutableMapping
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from importlib import import_module
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -43,6 +42,7 @@ GATEWAY_JWKS_URL = "http://oathkeeper:4456/.well-known/jwks.json"
 GATEWAY_ISSUER = "http://oathkeeper:4456/"
 GATEWAY_AUDIENCE = "api"
 SIGNING_ALGORITHM = "RS256"
+SOCKET_REPLY_SECONDS = 10
 VERIFIED = "verified"
 
 Scope = MutableMapping[str, Any]
@@ -567,40 +567,49 @@ def _connect_outcome(packets: list[str]) -> str | None:
     return None
 
 
-@contextlib.contextmanager
-def _namespace_socket(headers: dict[str, str], connect_packet: str) -> Iterator[tuple[Any, str]]:
-    """One websocket through the edge, open with its namespace verdict until the block ends."""
-    client = import_module("websockets.sync.client")
+@contextlib.asynccontextmanager
+async def _namespace_socket(headers: dict[str, str], connect_packet: str) -> AsyncIterator[tuple[Any, str]]:
+    """One websocket through the edge, open with its namespace verdict until the block ends.
+
+    The asyncio client on purpose: websockets' threaded client reads and writes one
+    TLS socket from two threads, which now and then loses the upgrade request under
+    TLS 1.3, so the edge never sees it and the handshake times out.
+    """
+    client = import_module("websockets.asyncio.client")
     context = import_module("ssl").create_default_context(cafile="/etc/ory-config/ory-edge-ca.pem")
     url = f"wss://ory-gateway.test:{os.environ['ORY_EDGE_PORT']}/ws/socket.io/?EIO=4&transport=websocket"
-    with client.connect(url, ssl=context, additional_headers=headers) as connection:
-        connection.recv(timeout=10)
-        connection.send(connect_packet)
-        while (outcome := _connect_outcome([str(connection.recv(timeout=10))])) is None:
-            pass
+    async with client.connect(url, ssl=context, additional_headers=headers) as connection:
+        async with asyncio.timeout(SOCKET_REPLY_SECONDS):
+            await connection.recv()
+        await connection.send(connect_packet)
+        outcome = None
+        while outcome is None:
+            async with asyncio.timeout(SOCKET_REPLY_SECONDS):
+                outcome = _connect_outcome([str(await connection.recv())])
         yield connection, outcome
 
 
-def _websocket_connect(headers: dict[str, str], connect_packet: str) -> str:
-    with _namespace_socket(headers, connect_packet) as (_, outcome):
+async def _websocket_connect(headers: dict[str, str], connect_packet: str) -> str:
+    async with _namespace_socket(headers, connect_packet) as (_, outcome):
         return outcome
 
 
-def _hold_until_disconnected(headers: dict[str, str], connect_packet: str, seconds: float) -> str:
+async def _hold_until_disconnected(headers: dict[str, str], connect_packet: str, seconds: float) -> str:
     """Keep one admitted socket answering heartbeats until the server disconnects it.
 
     The server ends the namespace with a ``41`` packet and leaves closing the
     transport to the client, as every Socket.IO client does.
     """
     exceptions = import_module("websockets.exceptions")
-    deadline = time.monotonic() + seconds
-    with _namespace_socket(headers, connect_packet) as (connection, outcome):
+    deadline = asyncio.get_running_loop().time() + seconds
+    async with _namespace_socket(headers, connect_packet) as (connection, outcome):
         if outcome != "admitted":
             return outcome
         try:
-            while (packet := str(connection.recv(timeout=max(0.0, deadline - time.monotonic())))) != "41":
-                if packet == "2":
-                    connection.send("3")
+            async with asyncio.timeout_at(deadline):
+                while (packet := str(await connection.recv())) != "41":
+                    if packet == "2":
+                        await connection.send("3")
         except exceptions.ConnectionClosed:
             return "closed"
         except TimeoutError:
@@ -639,7 +648,10 @@ def _socket_headers(request: dict[str, Any]) -> dict[str, str]:
 def _command_socket_connect(request: dict[str, Any]) -> dict[str, object]:
     """CONNECT through the proxy with each auth payload, over each requested transport."""
     headers = _socket_headers(request)
-    connectors = {"websocket": _websocket_connect, "polling": _polling_connect}
+    connectors: dict[str, Callable[[dict[str, str], str], str]] = {
+        "websocket": lambda *arguments: asyncio.run(_websocket_connect(*arguments)),
+        "polling": _polling_connect,
+    }
     outcomes: dict[str, object] = {}
     for name, auth in request["attempts"].items():
         packet = "40" if auth is None else f"40{json.dumps(auth)}"
@@ -652,14 +664,18 @@ def _command_socket_hold(request: dict[str, Any]) -> dict[str, object]:
     """Hold several admitted websockets at once and report how each one ended."""
     headers = _socket_headers(request)
     packet = f"40{json.dumps(request['auth'])}"
-    count = int(request["sockets"])
-    held = []
-    with ThreadPoolExecutor(max_workers=count) as pool:
-        for _ in range(count):
-            held.append(pool.submit(_hold_until_disconnected, headers, packet, request["hold_seconds"]))
-            # Upgrades opened together share one upstream DNS answer and so one replica.
-            time.sleep(1)
-    return {"outcomes": [item.result() for item in held]}
+
+    async def hold() -> list[str]:
+        # A socket that fails ends the command at once, so the caller does not wait out the hold.
+        async with asyncio.TaskGroup() as group:
+            held = []
+            for _ in range(int(request["sockets"])):
+                held.append(group.create_task(_hold_until_disconnected(headers, packet, request["hold_seconds"])))
+                # Upgrades opened together share one upstream DNS answer and so one replica.
+                await asyncio.sleep(1)
+        return [item.result() for item in held]
+
+    return {"outcomes": asyncio.run(hold())}
 
 
 def _command_publish(request: dict[str, Any]) -> dict[str, object]:
