@@ -6,7 +6,11 @@ boots an emulator this run owns, trusts the run's certificate authority on it an
 starts the companion's ``scripts/test-ory-session.mjs``. That script calls this
 file again as its driver (``--device --action --stage``).
 
-Needs ANDROID_HOME (with platform-tools, which need not be on PATH), JAVA_HOME, KVM
+``ory_device.py warm <new directory> <mobile template>`` generates the same app and
+builds it once, ahead of a run on a small machine: the companion limits its release
+build to ten minutes, so the run must reuse dependencies and task outputs.
+
+Needs ANDROID_HOME, JAVA_HOME, KVM, adb (from PATH, else the SDK's platform-tools)
 and the ``SYSTEM_IMAGE`` below.
 Credentials reach the device only on standard input; UI dumps are read in memory
 and never written on the host.
@@ -19,8 +23,10 @@ import contextlib
 import html
 import json
 import os
+import pwd
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -49,6 +55,38 @@ SHORT_SESSION_SECONDS = 40
 NORMAL_SESSION = "24h"
 DISABLED_MESSAGE = "Your account is disabled. Contact your administrator."
 EXPECTED_PHASES = 14
+# A cold build on four cores, which the companion's own limit does not allow for.
+WARM_BUILD_SECONDS = 2400
+# The Gradle arguments of the companion's release build, so the warmed outputs match its.
+RELEASE_BUILD = (
+    "--no-daemon",
+    "-Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g",
+    f"-PreactNativeArchitectures={SYSTEM_IMAGE.rsplit(';', 1)[-1]}",
+    "assembleRelease",
+)
+# Both live in the Gradle user home, the one place the companion's build shares with ours:
+# its script passes no Gradle settings through.
+BUILD_CACHE_SCRIPT = "init.d/ory-gate-build-cache.gradle"
+BUILD_REPORT = "ory-gate-build-report.txt"
+# The report of the build that first warmed the home. A cold build already counts some
+# hits, between its own identical tasks, so only more than these proves reuse.
+COLD_REPORT = "ory-gate-build-report.cold.txt"
+# Turns the build cache on for every build and counts what the outer build reused.
+BUILD_CACHE_INIT = f"""\
+gradle.startParameter.buildCacheEnabled = true
+if (gradle.parent == null) {{
+    def started = System.currentTimeMillis()
+    def outcomes = [:].withDefault {{ 0 }}
+    gradle.taskGraph.afterTask {{ task ->
+        synchronized (outcomes) {{ outcomes[task.state.skipMessage ?: "EXECUTED"] += 1 }}
+    }}
+    gradle.buildFinished {{
+        def seconds = (System.currentTimeMillis() - started).intdiv(1000)
+        new File(gradle.gradleUserHomeDir, "{BUILD_REPORT}").text =
+            "from_cache=${{outcomes['FROM-CACHE']}} executed=${{outcomes['EXECUTED']}} seconds=${{seconds}}\\n"
+    }}
+}}
+"""
 
 # Android 14+ reads roots from the conscrypt APEX, inside each zygote's mount namespace.
 TRUST_SCRIPT = """
@@ -86,14 +124,44 @@ def android_environment(extra: Mapping[str, str] | None = None) -> dict[str, str
     environment = clean_environment(extra)
     environment["ANDROID_SDK_ROOT"] = environment["ANDROID_HOME"]
     # The companion's scripts call adb by name, and hosted runners leave it off PATH.
+    # Appended, so an adb the host already provides stays the one everything uses.
     tools = Path(environment["ANDROID_HOME"]) / "platform-tools"
-    environment["PATH"] = f"{tools}{os.pathsep}{environment['PATH']}"
+    environment["PATH"] = f"{environment['PATH']}{os.pathsep}{tools}"
     return environment
 
 
 def adb_executable() -> str:
-    """The SDK's own adb, named by ANDROID_HOME like every other Android tool here."""
-    return executable(str(Path(os.environ["ANDROID_HOME"]) / "platform-tools" / "adb"))
+    """The adb on PATH, else the SDK's own: the same one the companion's scripts find."""
+    return shutil.which("adb") or executable(str(Path(os.environ["ANDROID_HOME"]) / "platform-tools" / "adb"))
+
+
+def gradle_home() -> Path:
+    """Where the companion's build looks: it receives no GRADLE_USER_HOME, and Java takes
+    the home directory from the account, not from HOME.
+    """
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".gradle"
+
+
+def _from_cache(report: Path) -> tuple[int, str]:
+    summary = report.read_text(encoding="utf-8").strip() if report.is_file() else ""
+    counted = re.match(r"from_cache=(\d+) ", summary)
+    return (int(counted.group(1)) if counted else 0), summary or "no report"
+
+
+def build_reuse(home: Path) -> str | None:
+    """What the release build took from a warmed cache; ``None`` when nothing warmed this home.
+
+    A warmed home whose build reused no more than the cold one fails: the next slow
+    run would time out.
+    """
+    if not (home / BUILD_CACHE_SCRIPT).is_file():
+        return None
+    cold, _ = _from_cache(home / COLD_REPORT)
+    reused, summary = _from_cache(home / BUILD_REPORT)
+    if reused <= cold:
+        msg = f"The release build reused nothing from the warmed Gradle home ({summary}; cold {cold})"
+        raise DeviceError(msg)
+    return f"{summary} cold_from_cache={cold}"
 
 
 class Device:
@@ -330,7 +398,7 @@ def start_emulator(workdir: Path) -> tuple[subprocess.Popen[bytes], str, str]:
         stderr=subprocess.STDOUT,
     )
     log.close()
-    print(f"Started emulator avd={name} pid={process.pid} serial=emulator-{port}")
+    print(f"Started emulator avd={name} pid={process.pid} serial=emulator-{port} adb={adb_executable()}")
     return process, f"emulator-{port}", name
 
 
@@ -417,6 +485,8 @@ def scenario(stack: Stack, project: Path, device: Device) -> None:
         encoding="utf-8",
     )
     before = _receipts(stack)
+    # Only the report of the build this run makes may vouch for the cache.
+    (gradle_home() / BUILD_REPORT).unlink(missing_ok=True)
     environment = android_environment(
         {
             STATE_VARIABLE: str(state_path),
@@ -454,12 +524,44 @@ def scenario(stack: Stack, project: Path, device: Device) -> None:
     ):
         msg = f"The companion device scenario failed after {passes} of {EXPECTED_PHASES} phases"
         raise DeviceError(msg)
+    reuse = build_reuse(gradle_home())
+    if reuse is not None:
+        print(f"ORY_GATE_BUILD {reuse}")
     denied_receipts = _receipts(stack) - before
     control = stack.control("reports_control", users["control"])["receipts_added"]
     print(f"ORY_GATE_RECEIPTS denied_subject={denied_receipts} allowed_control={control}")
     if denied_receipts != 0 or control != 1:
         msg = "Reports receipts do not show a denied subject and an allowed control"
         raise DeviceError(msg)
+
+
+def warm(workdir: Path, mobile_source: Path) -> None:
+    """Build the app the gate will generate, filling the Gradle home it will build with."""
+    script = gradle_home() / BUILD_CACHE_SCRIPT
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(BUILD_CACHE_INIT, encoding="utf-8")
+    workdir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    project = generate_mobile(workdir, mobile_source)
+    environment = android_environment(
+        {"CI": "1", "EXPO_NO_TELEMETRY": "1", "EXPO_PUBLIC_AUTH_PROVIDER": "ory", "EXPO_PUBLIC_USE_MOCKS": "false"}
+    )
+    expo = str(project / "node_modules/.bin/expo")
+    run([expo, "prebuild", "--platform", "android", "--no-install"], cwd=project, env=environment, label="prebuild")
+    # No credential exists yet, so the build's own output can stay in the log.
+    subprocess.run(
+        [executable("bash"), "./gradlew", *RELEASE_BUILD],
+        cwd=project / "android",
+        env=environment,
+        check=True,
+        timeout=WARM_BUILD_SECONDS,
+    )
+    report = gradle_home() / BUILD_REPORT
+    print(f"ORY_GATE_WARMED {report.read_text(encoding='utf-8').strip()}")
+    # Written once: warming again starts warm, and would hide what a cold build counts.
+    if not (gradle_home() / COLD_REPORT).exists():
+        shutil.copyfile(report, gradle_home() / COLD_REPORT)
+    # The outputs live on in the Gradle home; the project only takes disk the emulator needs.
+    shutil.rmtree(workdir)
 
 
 def interrupted(signum: int, _frame: FrameType | None) -> None:
@@ -510,6 +612,13 @@ def run_gate(stack_directory: Path, mobile_source: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    if sys.argv[1:2] == ["warm"]:
+        parser.add_argument("command")
+        parser.add_argument("directory", type=Path)
+        parser.add_argument("mobile", type=Path)
+        arguments = parser.parse_args()
+        warm(arguments.directory.resolve(), arguments.mobile.resolve())
+        return
     if sys.argv[1:2] == ["run"]:
         parser.add_argument("command")
         parser.add_argument("stack", type=Path)

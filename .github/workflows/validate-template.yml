@@ -1703,6 +1703,18 @@ jobs:
           "$sdkmanager" "platform-tools" "emulator" "platforms;android-35" "platforms;android-36" \
             "build-tools;36.0.0" "system-images;android-35;google_apis;x86_64"
 
+      # The companion stops its release build after ten minutes, too little for a
+      # cold one on this runner. Build the same app first; the gate's build takes
+      # its dependencies and task outputs from the Gradle home this fills.
+      - name: Warm the Android build
+        env:
+          MOBILE_TEMPLATE_PATH: ${{ github.workspace }}/.stack-sources/mobile-template
+        run: |
+          set -euo pipefail
+          df -h /
+          uv run --with pyyaml python tests/stack/ory_device.py warm "$RUNNER_TEMP/ory-warm" "$MOBILE_TEMPLATE_PATH"
+          df -h /
+
       - name: Run the live gate
         env:
           MOBILE_TEMPLATE_PATH: ${{ github.workspace }}/.stack-sources/mobile-template

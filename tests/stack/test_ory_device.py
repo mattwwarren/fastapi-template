@@ -93,20 +93,54 @@ def test_a_hung_emulator_kill_still_stops_the_process_and_deletes_the_avd(
     assert not (tmp_path / "device.json").exists()
 
 
-def test_adb_comes_from_the_sdk_when_path_omits_platform_tools(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    adb = tmp_path / "platform-tools" / "adb"
-    adb.parent.mkdir()
+def _adb_in(directory: Path) -> Path:
+    adb = directory / "adb"
+    adb.parent.mkdir(parents=True)
     adb.write_text("#!/bin/sh\n", encoding="utf-8")
     adb.chmod(0o755)
-    monkeypatch.setenv("ANDROID_HOME", str(tmp_path))
-    monkeypatch.setenv("JAVA_HOME", str(tmp_path))
-    monkeypatch.setenv("PATH", "/usr/bin")
+    return adb
 
-    assert Device("emulator-5554").adb_path == str(adb)
-    # The companion's scripts, run with this environment, find the same adb by name.
-    assert ory_device.android_environment()["PATH"].split(":") == [str(adb.parent), "/usr/bin"]
+
+@pytest.mark.parametrize("on_path", [True, False], ids=["adb-on-path", "sdk-only"])
+def test_adb_comes_from_path_and_else_from_the_sdk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, on_path: bool
+) -> None:
+    sdk_adb = _adb_in(tmp_path / "sdk" / "platform-tools")
+    host = tmp_path / "bin"
+    host_adb = _adb_in(host) if on_path else None
+    monkeypatch.setenv("ANDROID_HOME", str(tmp_path / "sdk"))
+    monkeypatch.setenv("JAVA_HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(host))
+
+    assert Device("emulator-5554").adb_path == str(host_adb or sdk_adb)
+    # The companion's scripts look adb up by name: the host's entries stay ahead of the SDK's.
+    assert ory_device.android_environment()["PATH"].split(":") == [str(host), str(sdk_adb.parent)]
+
+
+def test_a_home_nothing_warmed_reports_no_reuse(tmp_path: Path) -> None:
+    assert ory_device.build_reuse(tmp_path) is None
+
+
+def _warmed(home: Path, report: str | None) -> Path:
+    script = home / ory_device.BUILD_CACHE_SCRIPT
+    script.parent.mkdir(parents=True)
+    script.write_text(ory_device.BUILD_CACHE_INIT, encoding="utf-8")
+    (home / ory_device.COLD_REPORT).write_text("from_cache=5 executed=45 seconds=400\n", encoding="utf-8")
+    if report is not None:
+        (home / ory_device.BUILD_REPORT).write_text(report, encoding="utf-8")
+    return home
+
+
+def test_a_build_that_reused_the_warmed_cache_is_reported(tmp_path: Path) -> None:
+    home = _warmed(tmp_path, "from_cache=12 executed=38 seconds=200\n")
+
+    assert ory_device.build_reuse(home) == "from_cache=12 executed=38 seconds=200 cold_from_cache=5"
+
+
+@pytest.mark.parametrize("report", [None, "from_cache=5 executed=45 seconds=400\n"], ids=["no-report", "as-cold"])
+def test_a_warmed_home_the_build_did_not_reuse_fails(tmp_path: Path, report: str | None) -> None:
+    with pytest.raises(DeviceError, match="reused nothing"):
+        ory_device.build_reuse(_warmed(tmp_path, report))
 
 
 def test_a_termination_signal_unwinds_through_the_teardown() -> None:
