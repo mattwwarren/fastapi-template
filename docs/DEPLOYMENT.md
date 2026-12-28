@@ -208,6 +208,14 @@ Oathkeeper forwards ``/ws/socket.io/`` without its trailing slash. The
 application restores it; another Socket.IO upstream behind the same rules must
 do the same.
 
+Queries carry logout tokens and recovery codes, so the reference stack keeps
+them out of logs. The edge, the static UI server and the application log paths
+without a query, and the edge removes the query from ``Referer`` because Kratos
+and Oathkeeper log that header whole. Oathkeeper logs at ``error``: its info and
+warning lines carry the full request URL, so it records no access decisions
+there. Keep these settings in production, and apply the same rule to any
+ingress, proxy or upstream you add.
+
 To roll back, set ``TRUST_GATEWAY_IDENTITY_HEADERS=false`` before you restore
 the previous ingress.
 
