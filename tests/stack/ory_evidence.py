@@ -56,6 +56,8 @@ GENERATE_REACT = (
     "--data=ory_hosted_ui=false",
     "--data=use_mocks=false",
 )
+# Written beside the built UI, so the served copy says which tree it was built from.
+REVISION_STAMP = "gate-revision.txt"
 SERVER_DISCONNECT = "server disconnect"
 # The watcher disconnects the same way for an outage or a stale renewal; only this reason read the deny.
 REVOKED_REASON = "policy_changed"
@@ -494,8 +496,8 @@ def build_ui(stack: Stack, react_source: Path) -> Path:
     template = stack.workdir / "react-template"
     project = stack.workdir / "react"
     environment = clean_environment()
+    candidate = run(["git", "rev-parse", "HEAD"], cwd=react_source, label="react-candidate").strip()
     run(["git", "clone", "--quiet", str(react_source), str(clone)], cwd=stack.workdir, label="clone-react")
-    revision = run(["git", "rev-parse", "HEAD"], cwd=clone, label="react-revision").strip()
     run(["bash", "scripts/templatize.sh", str(template)], cwd=clone, env=environment, label="templatize-react")
     run(
         [*GENERATE_REACT, str(template), str(project)],
@@ -514,6 +516,8 @@ def build_ui(stack: Stack, react_source: Path) -> Path:
         "VITE_USE_MOCKS": "false",
     }
     run(["npm", "run", "build"], cwd=project, env=clean_environment(settings), label="build-react")
+    built = run(["git", "rev-parse", "HEAD"], cwd=clone, label="react-revision")
+    (project / "dist" / REVISION_STAMP).write_text(built, encoding="utf-8")
     served = Path(stack.env["ORY_UI_ROOT"])
     shutil.copytree(project / "dist", served, dirs_exist_ok=True)
     files = sorted(str(item.relative_to(project / "dist")) for item in (project / "dist").rglob("*") if item.is_file())
@@ -524,14 +528,13 @@ def build_ui(stack: Stack, react_source: Path) -> Path:
     record: dict[str, Any] = {
         "files": files,
         "pinned": {
-            "frontendSourceRevision": revision,
+            "frontendSourceRevision": candidate,
             "frontendArtifactIdentity": f"sha256:{digest.hexdigest()}",
             "sdkVersion": SDK_VERSION,
             "lockIntegrity": _lock_integrity(clone / "package-lock.json"),
             "backendSourceRevision": run(["git", "rev-parse", "HEAD"], cwd=TEMPLATE_ROOT, label="revision").strip(),
         },
         "installed": {
-            "frontendSourceRevision": revision,
             "sdkVersion": str(installed_sdk["version"]).removeprefix("v"),
             "lockIntegrity": _lock_integrity(project / "package-lock.json"),
         },
@@ -556,33 +559,42 @@ def installed_socketio_version(stack: Stack) -> str:
     return require_socketio_version(output.strip())
 
 
+def _served(stack: Stack, name: str) -> bytes:
+    """One frontend file as the edge serves it."""
+    return subprocess.run(
+        [
+            executable("curl"),
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--cacert",
+            str(stack.ca_file),
+            "--resolve",
+            f"ory-gateway.test:{stack.edge_port}:127.0.0.1",
+            f"{stack.origin}/{name}",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=60,
+    ).stdout
+
+
 def provenance(stack: Stack) -> dict[str, Any]:
     """Pair what preparation recorded with what the running stack serves."""
     build = json.loads((stack.workdir / "ui-build.json").read_text(encoding="utf-8"))
+    frontend_revision = _served(stack, REVISION_STAMP).decode(errors="replace").strip()
+    if frontend_revision != build["pinned"]["frontendSourceRevision"]:
+        msg = "The served frontend was not built from the candidate revision"
+        raise RuntimeError(msg)
     digest = hashlib.sha256()
     for name in build["files"]:
-        served = subprocess.run(
-            [
-                executable("curl"),
-                "--silent",
-                "--show-error",
-                "--fail",
-                "--cacert",
-                str(stack.ca_file),
-                "--resolve",
-                f"ory-gateway.test:{stack.edge_port}:127.0.0.1",
-                f"{stack.origin}/{name}",
-            ],
-            capture_output=True,
-            check=True,
-            timeout=60,
-        ).stdout
-        digest.update(name.encode() + b"\0" + served)
+        digest.update(name.encode() + b"\0" + _served(stack, name))
     compose = stack.compose("config", "--format", "json", label="config")
     services = json.loads(compose)["services"]
     backend_revision = _container(stack, APP_SERVICE, '{{index .Config.Labels "gate.revision"}}')
     pinned = dict(build["pinned"])
     observed = dict(build["installed"])
+    observed["frontendSourceRevision"] = frontend_revision
     observed["frontendArtifactIdentity"] = f"sha256:{digest.hexdigest()}"
     observed["backendSourceRevision"] = observed["policySourceRevision"] = backend_revision
     pinned["backendImageDigest"] = pinned["policyImageDigest"] = _image_id(stack.env["FASTAPI_IMAGE"], stack.api)

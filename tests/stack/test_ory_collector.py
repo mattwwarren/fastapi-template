@@ -11,15 +11,18 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
+import ory_evidence
 import pytest
 from ory_evidence import (
     EVENT_NAME,
     MARKER_FIELD,
+    REVISION_STAMP,
     SCENARIO_FILE,
     SERVER_DISCONNECT,
     _collect,
     _require_isolated,
     _Timeline,
+    provenance,
     require_signed,
     require_socketio_version,
     transition,
@@ -386,3 +389,19 @@ def test_an_unverified_or_raw_upstream_credential_is_refused(bad: dict[str, obje
 def test_a_socketio_version_outside_the_cap_is_refused(version: str) -> None:
     with pytest.raises(RuntimeError, match="outside the retained cap"):
         require_socketio_version(version)
+
+
+@pytest.mark.parametrize(
+    "served",
+    [b"b" * 40, b"<!doctype html><title>gate</title>"],
+    ids=["another-revision", "unstamped-build"],
+)
+def test_a_frontend_served_from_another_revision_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, served: bytes
+) -> None:
+    build = {"files": [REVISION_STAMP], "pinned": {"frontendSourceRevision": "a" * 40}, "installed": {}}
+    (tmp_path / "ui-build.json").write_text(json.dumps(build), encoding="utf-8")
+    monkeypatch.setattr(ory_evidence, "_served", lambda _stack, _name: served)
+
+    with pytest.raises(RuntimeError, match="not built from the candidate revision"):
+        provenance(_stack(StubStack(tmp_path, []), _scenario()))
