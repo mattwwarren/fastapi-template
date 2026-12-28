@@ -14,6 +14,7 @@ Metrics Usage Examples:
 import time
 from uuid import UUID
 
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, select
 from sqlmodel.sql.expression import SelectOfScalar
@@ -27,7 +28,7 @@ from fastapi_template.models.membership import Membership
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.shared import CurrentUser
 from fastapi_template.models.user import User, UserCreate, UserUpdate
-from fastapi_template.services.membership_service import user_org_ids_stmt
+from fastapi_template.services.membership_service import ensure_owner_remains, lock_organization_ids, user_org_ids_stmt
 
 
 def visible_users_stmt(viewer: CurrentUser) -> SelectOfScalar[User]:
@@ -121,7 +122,16 @@ async def update_user(session: AsyncSession, user: User, payload: UserUpdate) ->
 
 
 async def delete_user(session: AsyncSession, user: User) -> None:
-    await session.delete(user)
+    if user.id is None:
+        raise NoResultFound
+
+    persisted_user = await session.scalar(select(User).where(col(User.id) == user.id).with_for_update())
+    if persisted_user is None or persisted_user.id is None:
+        raise NoResultFound
+
+    organization_ids = await lock_organization_ids(session, user_org_ids_stmt(persisted_user.id))
+    await ensure_owner_remains(session, organization_ids, persisted_user.id)
+    await session.delete(persisted_user)
     await session.flush()
 
 

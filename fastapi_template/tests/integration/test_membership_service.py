@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import SQLModel, col, select
 
@@ -22,6 +23,7 @@ from fastapi_template.models.membership import Membership, MembershipCreate, Mem
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 from fastapi_template.services.membership_service import (
+    LastOwnerError,
     create_membership,
     delete_membership,
     get_membership,
@@ -472,3 +474,225 @@ class TestDeleteMembership:
         # This pins the result.rowcount guard behavior before the cast(CursorResult, ...) change.
         gauge_after = active_memberships_gauge.labels(environment=settings.environment)._value.get()
         assert gauge_after == gauge_before - 1
+
+
+class TestLastOwnerProtection:
+    """Exercise last-owner checks at the service boundary."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replacement_role", [MembershipRole.ADMIN, MembershipRole.MEMBER])
+    async def test_last_owner_cannot_be_demoted(
+        self,
+        replacement_role: MembershipRole,
+        session: AsyncSession,
+    ) -> None:
+        user = User(name="Sole Owner", email=f"sole-owner-{uuid4()}@example.com")
+        organization = Organization(name=f"Sole Owner Org {uuid4()}")
+        session.add_all([user, organization])
+        await session.flush()
+        assert user.id is not None
+        assert organization.id is not None
+        user_id = user.id
+        organization_id = organization.id
+        owner = Membership(user_id=user.id, organization_id=organization.id, role=MembershipRole.OWNER)
+        session.add(owner)
+        await session.commit()
+
+        with pytest.raises(LastOwnerError, match="Cannot remove the last owner"):
+            await update_membership(session, owner, MembershipUpdate(role=replacement_role))
+        await session.rollback()
+
+        stored_owner = await session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == user_id,
+                col(Membership.organization_id) == organization_id,
+            )
+        )
+        assert stored_owner is not None
+        assert stored_owner.role is MembershipRole.OWNER
+
+    @pytest.mark.asyncio
+    async def test_last_owner_delete_refusal_does_not_change_gauge(self, session: AsyncSession) -> None:
+        user = User(name="Gauge Owner", email=f"gauge-owner-{uuid4()}@example.com")
+        organization = Organization(name=f"Gauge Owner Org {uuid4()}")
+        session.add_all([user, organization])
+        await session.flush()
+        assert user.id is not None
+        assert organization.id is not None
+        user_id = user.id
+        organization_id = organization.id
+        owner = Membership(user_id=user.id, organization_id=organization.id, role=MembershipRole.OWNER)
+        session.add(owner)
+        await session.commit()
+
+        gauge = active_memberships_gauge.labels(environment=settings.environment)
+        before = gauge._value.get()
+        with pytest.raises(LastOwnerError, match="Cannot remove the last owner"):
+            await delete_membership(session, owner)
+        await session.rollback()
+        assert gauge._value.get() == before
+
+        stored_owner = await session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == user_id,
+                col(Membership.organization_id) == organization_id,
+            )
+        )
+        assert stored_owner is not None
+        assert stored_owner.role is MembershipRole.OWNER
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload",
+        [MembershipUpdate(), MembershipUpdate(role=MembershipRole.OWNER)],
+        ids=["omitted-role", "owner-to-owner"],
+    )
+    async def test_owner_preserving_updates_succeed(
+        self,
+        payload: MembershipUpdate,
+        session: AsyncSession,
+    ) -> None:
+        user = User(name="Preserved Owner", email=f"preserved-owner-{uuid4()}@example.com")
+        organization = Organization(name=f"Preserved Owner Org {uuid4()}")
+        session.add_all([user, organization])
+        await session.flush()
+        assert user.id is not None
+        assert organization.id is not None
+        owner = Membership(user_id=user.id, organization_id=organization.id, role=MembershipRole.OWNER)
+        session.add(owner)
+        await session.commit()
+
+        updated = await update_membership(session, owner, payload)
+        await session.commit()
+        assert updated.role is MembershipRole.OWNER
+
+    @pytest.mark.asyncio
+    async def test_non_owner_changes_in_ownerless_organization_succeed(self, session: AsyncSession) -> None:
+        user = User(name="Ownerless Member", email=f"ownerless-member-{uuid4()}@example.com")
+        organization = Organization(name=f"Ownerless Org {uuid4()}")
+        session.add_all([user, organization])
+        await session.flush()
+        assert user.id is not None
+        assert organization.id is not None
+        membership = Membership(user_id=user.id, organization_id=organization.id, role=MembershipRole.MEMBER)
+        session.add(membership)
+        await session.commit()
+
+        updated = await update_membership(session, membership, MembershipUpdate(role=MembershipRole.ADMIN))
+        await session.commit()
+        assert updated.role is MembershipRole.ADMIN
+        assert await delete_membership(session, updated) == 1
+        await session.commit()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["delete", "update"], ids=["delete", "patch"])
+    async def test_missing_target_after_concurrent_delete_is_not_found(
+        self,
+        operation: str,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        user = User(name="Concurrent Member", email=f"concurrent-member-{uuid4()}@example.com")
+        organization = Organization(name=f"Concurrent Delete Org {uuid4()}")
+        async with session_maker() as seed_session:
+            seed_session.add_all([user, organization])
+            await seed_session.flush()
+            assert user.id is not None
+            assert organization.id is not None
+            membership = Membership(
+                user_id=user.id,
+                organization_id=organization.id,
+                role=MembershipRole.MEMBER,
+            )
+            seed_session.add(membership)
+            await seed_session.commit()
+            assert membership.id is not None
+            membership_id = membership.id
+
+        async with session_maker() as stale_session, session_maker() as deleting_session:
+            stale = await stale_session.get(Membership, membership_id)
+            concurrent = await deleting_session.get(Membership, membership_id)
+            assert stale is not None
+            assert concurrent is not None
+            assert await delete_membership(deleting_session, concurrent) == 1
+            await deleting_session.commit()
+            if operation == "delete":
+                assert await delete_membership(stale_session, stale) == 0
+            else:
+                with pytest.raises(NoResultFound):
+                    await update_membership(
+                        stale_session,
+                        stale,
+                        MembershipUpdate(role=MembershipRole.ADMIN),
+                    )
+            await stale_session.rollback()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["delete", "demote"], ids=["delete", "demote"])
+    async def test_stale_member_reloads_after_becoming_sole_owner(
+        self,
+        operation: str,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        original_owner = User(name="Original Owner", email=f"original-owner-{uuid4()}@example.com")
+        promoted_member = User(name="Promoted Member", email=f"promoted-member-{uuid4()}@example.com")
+        organization = Organization(name=f"Stale Owner Org {uuid4()}")
+        async with session_maker() as seed_session:
+            seed_session.add_all([original_owner, promoted_member, organization])
+            await seed_session.flush()
+            assert original_owner.id is not None
+            assert promoted_member.id is not None
+            assert organization.id is not None
+            owner_membership = Membership(
+                user_id=original_owner.id,
+                organization_id=organization.id,
+                role=MembershipRole.OWNER,
+            )
+            member_membership = Membership(
+                user_id=promoted_member.id,
+                organization_id=organization.id,
+                role=MembershipRole.MEMBER,
+            )
+            seed_session.add_all([owner_membership, member_membership])
+            await seed_session.commit()
+            assert owner_membership.id is not None
+            member_membership_id = member_membership.id
+
+        async with session_maker() as stale_session:
+            stale_member = await stale_session.get(Membership, member_membership_id)
+            assert stale_member is not None
+            async with session_maker() as promotion_session:
+                current_member = await promotion_session.get(Membership, member_membership_id)
+                current_owner = await promotion_session.get(Membership, owner_membership.id)
+                assert current_member is not None
+                assert current_owner is not None
+                await update_membership(
+                    promotion_session,
+                    current_member,
+                    MembershipUpdate(role=MembershipRole.OWNER),
+                )
+                await update_membership(
+                    promotion_session,
+                    current_owner,
+                    MembershipUpdate(role=MembershipRole.MEMBER),
+                )
+                await promotion_session.commit()
+
+            if operation == "delete":
+                with pytest.raises(LastOwnerError, match="Cannot remove the last owner"):
+                    await delete_membership(stale_session, stale_member)
+            else:
+                with pytest.raises(LastOwnerError, match="Cannot remove the last owner"):
+                    await update_membership(
+                        stale_session,
+                        stale_member,
+                        MembershipUpdate(role=MembershipRole.ADMIN),
+                    )
+            await stale_session.rollback()
+
+        async with session_maker() as verification_session:
+            stored_member = await verification_session.get(Membership, member_membership_id)
+            stored_original_owner = await verification_session.get(Membership, owner_membership.id)
+        assert stored_member is not None
+        assert stored_member.role is MembershipRole.OWNER
+        assert stored_original_owner is not None
+        assert stored_original_owner.role is MembershipRole.MEMBER

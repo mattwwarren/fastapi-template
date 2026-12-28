@@ -290,7 +290,18 @@ async def _exercise_primary_requests(
     membership_page = await client.get("/memberships")
     assert membership_page.status_code == HTTPStatus.OK
     assert membership_page.json()["total"] == 1
-    assert UUID(membership_page.json()["items"][0]["organization_id"]) == identity.organization_id
+    shared_membership = membership_page.json()["items"][0]
+    assert UUID(shared_membership["organization_id"]) == identity.organization_id
+    assert shared_membership["role"] == MembershipRole.MEMBER.value
+    membership_id = UUID(shared_membership["id"])
+    assert (await client.delete(f"/memberships/{membership_id}")).status_code == HTTPStatus.FORBIDDEN
+    assert (
+        await client.patch(f"/memberships/{membership_id}", json={"role": MembershipRole.OWNER.value})
+    ).status_code == HTTPStatus.FORBIDDEN
+    membership_after = await client.get("/memberships")
+    assert membership_after.status_code == HTTPStatus.OK
+    assert membership_after.json()["total"] == 1
+    assert membership_after.json()["items"][0]["role"] == MembershipRole.MEMBER.value
     assert (await client.get(f"/organizations/{other_organization.id}")).status_code == HTTPStatus.NOT_FOUND
     assert (await client.post("/organizations", json={"name": "Forbidden org"})).status_code == HTTPStatus.FORBIDDEN
     assert (

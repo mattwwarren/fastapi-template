@@ -276,6 +276,7 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
 
     demo_files = (
         "api/documents.py",
+        "api/memberships.py",
         "core/activity_logging.py",
         "core/permissions.py",
         "core/storage.py",
@@ -287,8 +288,12 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         "models/user.py",
         "services/user_service.py",
         "services/identity_service.py",
+        "services/membership_service.py",
         "tests/integration/test_memberships.py",
         "tests/integration/test_migrations.py",
+        "tests/integration/test_membership_service.py",
+        "tests/integration/test_race_conditions.py",
+        "tests/integration/test_rbac_permissions.py",
     )
     for relative_path in demo_files:
         assert (package / relative_path).is_file() is (profile in DEMO_PROFILES), relative_path
