@@ -5,7 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi_pagination import Page, create_page
 from fastapi_pagination.ext.sqlalchemy import apaginate
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlmodel import col
 
 from fastapi_template.core import tenants as tenant_core
@@ -119,7 +119,7 @@ async def get_org(
     # COPIER:PUBLIC-BEGIN
     is_shared_tenant = isinstance(tenant, tenant_core.SharedTenantContext)
     if is_shared_tenant:
-        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        await tenant_core.set_repeatable_read(session)
         await tenant_core.revalidate_shared_tenant(session, tenant)
         if organization_id != tenant.organization_id:
             raise HTTPException(
