@@ -27,6 +27,8 @@ from starlette.responses import Response
 from starlette.types import Message, Receive, Scope, Send
 
 from fastapi_template.api import organizations as organizations_api
+from fastapi_template.api import users as users_api
+from fastapi_template.core.activity_logging import log_activity
 from fastapi_template.core.auth import AuthMiddleware
 from fastapi_template.core.storage import get_storage_service
 from fastapi_template.core.storage_providers import LocalStorageService
@@ -810,6 +812,77 @@ async def test_flag_bearing_crud_payloads_cannot_change_access_state(
     assert stored_user.enabled is True
     assert stored_organization is not None
     assert stored_organization.enabled is True
+
+
+@pytest.mark.parametrize("operation", ["organization", "self"])
+async def test_disable_rolls_back_when_the_activity_write_fails(
+    gateway_client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: TenantFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    organization, owner = await tenant_factory(
+        "Rollback Organization", "Rollback Owner", "rollback-owner@example.com", kratos_identity_id=uuid4()
+    )
+    assert organization.id is not None
+    assert owner.id is not None
+    assert owner.kratos_identity_id is not None
+    async with session_maker() as session:
+        second_owner = User(name="Rollback Co-owner", email="rollback-co-owner@example.com")
+        session.add(second_owner)
+        await session.flush()
+        assert second_owner.id is not None
+        membership = await session.scalar(select(Membership).where(col(Membership.user_id) == owner.id))
+        assert membership is not None
+        membership.role = MembershipRole.OWNER
+        session.add(Membership(user_id=second_owner.id, organization_id=organization.id, role=MembershipRole.OWNER))
+        await session.commit()
+
+    async def stage_then_fail(
+        action: ActivityAction,
+        resource_type: str,
+        resource_id: UUID,
+        details: dict[str, object],
+        *,
+        session: AsyncSession,
+    ) -> None:
+        # The flag change and the activity row are both in the transaction when it fails.
+        await log_activity(action, resource_type, resource_id, details, session=session)
+        await session.flush()
+        message = "activity write failed"
+        raise RuntimeError(message)
+
+    failing = AsyncMock(side_effect=stage_then_fail)
+    monkeypatch.setattr(organizations_api, "log_activity", failing)
+    monkeypatch.setattr(users_api, "log_activity", failing)
+    path = f"/organizations/{organization.id}/disable" if operation == "organization" else "/users/me/disable"
+    headers = {
+        "X-User-ID": str(owner.kratos_identity_id),
+        "X-Email": owner.email,
+        "X-Selected-Org": str(organization.id),
+    }
+
+    response = await gateway_client.post(path, headers=headers)
+
+    assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR, response.text
+    failing.assert_awaited_once()
+    async with session_maker() as verification_session:
+        organization_enabled = await verification_session.scalar(
+            select(col(Organization.enabled)).where(col(Organization.id) == organization.id)
+        )
+        owner_enabled = await verification_session.scalar(select(col(User.enabled)).where(col(User.id) == owner.id))
+        activity_count = await verification_session.scalar(
+            select(func.count())
+            .select_from(ActivityLog)
+            .where(
+                col(ActivityLog.action) == ActivityAction.UPDATE,
+                col(ActivityLog.resource_id).in_([organization.id, owner.id]),
+            )
+        )
+    assert organization_enabled is True
+    assert owner_enabled is True
+    assert activity_count == 0
 
 
 @pytest.mark.parametrize("organization_field", ["organization_a", "organization_b"])
