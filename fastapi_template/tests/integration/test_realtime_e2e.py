@@ -1177,6 +1177,19 @@ async def _deliver_before_probes(
     )
 
 
+async def _set_enabled(
+    session_maker: async_sessionmaker[AsyncSession],
+    model: type[User | Organization],
+    record_id: UUID,
+    *,
+    enabled: bool,
+) -> None:
+    async with session_maker.begin() as session:
+        record = await session.get(model, record_id)
+        assert record is not None
+        record.enabled = enabled
+
+
 @dataclass(frozen=True)
 class _GatewayCounting:
     signer: GatewayTokenSigner
@@ -1822,20 +1835,23 @@ class TestGatewayRealtime:
         await self._assert_namespace_rejected(port, sio, auth=auth, headers=headers)
         assert _logged_reasons(caplog, "socketio_connect_rejected") == ["not_member"]
 
+    @pytest.mark.parametrize("disabled", [User, Organization], ids=["account", "organization"])
     @pytest.mark.asyncio
-    async def test_direct_idle_sockets_revoke_across_replicas_after_account_disable(
+    async def test_direct_idle_sockets_revoke_across_replicas_after_disable(
         self,
         session_maker: async_sessionmaker[AsyncSession],
         gateway_tenants: tuple[Organization, User, Organization, User],
         test_settings_factory: Callable[..., Settings],
         monkeypatch: pytest.MonkeyPatch,
+        disabled: type[User | Organization],
     ) -> None:
-        """The shared local watcher evicts disabled direct users on every replica."""
+        """The shared local watcher evicts revoked direct sockets on every replica."""
         org_a, user_a, org_b, user_b = gateway_tenants
         assert org_a.id is not None
         assert org_b.id is not None
         assert user_a.id is not None
         assert user_b.id is not None
+        disabled_id = user_a.id if disabled is User else org_a.id
         configuration = test_settings_factory(
             auth_provider_type="ory",
             auth_provider_issuer=DIRECT_ISSUER,
@@ -1870,10 +1886,7 @@ class TestGatewayRealtime:
                 active = await self._connect_direct_revocation_clients(port_a, port_b)
                 await _deliver_before_probes(active, (sio_a, sio_b), (org_a.id, org_b.id))
 
-                async with session_maker.begin() as session:
-                    stored_user = await session.get(User, user_a.id)
-                    assert stored_user is not None
-                    stored_user.enabled = False
+                await _set_enabled(session_maker, disabled, disabled_id, enabled=False)
 
                 await asyncio.wait_for(
                     asyncio.gather(active.disconnect_events[0].wait(), active.disconnect_events[1].wait()),
@@ -1890,6 +1903,8 @@ class TestGatewayRealtime:
                 assert not watcher_a._deadlines
                 assert not [sid for sid in watcher_b._tasks if sid != active.clients[2].get_sid()]
 
+                await sio_a.emit("policy-probe", {"phase": "after"}, room=f"org:{org_a.id}")
+                await sio_b.emit("policy-probe", {"phase": "after"}, room=f"org:{org_a.id}")
                 await sio_b.emit("policy-probe", {"phase": "after"}, room=f"org:{org_b.id}")
                 async with asyncio.timeout(EVENT_TIMEOUT):
                     while ("policy-probe", {"phase": "after"}) not in active.collectors[2].events:
@@ -1899,12 +1914,10 @@ class TestGatewayRealtime:
                 assert ("policy-probe", {"phase": "after"}) not in active.collectors[0].events
                 assert ("policy-probe", {"phase": "after"}) not in active.collectors[1].events
 
-                async with session_maker.begin() as session:
-                    stored_user = await session.get(User, user_a.id)
-                    assert stored_user is not None
-                    stored_user.enabled = True
+                await _set_enabled(session_maker, disabled, disabled_id, enabled=True)
                 fresh = await self._connect(port_a, auth={"token": "user-a"})
                 assert fresh.connected
+                assert _tenant_rooms(sio_a, str(fresh.get_sid())) == [f"org:{org_a.id}"]
                 await fresh.disconnect()
                 await active.clients[2].disconnect()
                 assert not watcher_a._tasks
