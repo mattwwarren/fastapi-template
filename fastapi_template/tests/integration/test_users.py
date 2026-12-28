@@ -14,6 +14,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select, update
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
@@ -21,13 +22,14 @@ from fastapi_template.api.users import router as users_router
 from fastapi_template.core.config import settings
 from fastapi_template.db.session import get_session
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
-from fastapi_template.models.membership import Membership
+from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User, UserCreate, UserRead
 from fastapi_template.services.user_service import list_organizations_for_users
 
 # Test constants
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+LAST_OWNER_DETAIL = "Cannot remove the last owner of an organization. Assign another owner first."
 
 
 def _real_identity_app(session_maker: async_sessionmaker[AsyncSession]) -> FastAPI:
@@ -42,6 +44,54 @@ def _real_identity_app(session_maker: async_sessionmaker[AsyncSession]) -> FastA
 
     application.dependency_overrides[get_session] = get_test_session
     return application
+
+
+async def _seed_last_owner_case(
+    session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+) -> tuple[Organization, Organization, User, User]:
+    """Create one sole-owned organization and one organization with two owners."""
+    sole_org, user = await tenant_factory(
+        "Sole Owner Organization",
+        "Mapped Last Owner",
+        f"last-owner-{uuid4()}@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    shared_org, co_owner = await tenant_factory(
+        "Shared Owner Organization",
+        "Mapped Co-owner",
+        f"co-owner-{uuid4()}@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    assert sole_org.id is not None
+    assert shared_org.id is not None
+    assert user.id is not None
+    assert co_owner.id is not None
+    async with session_maker.begin() as seed_session:
+        sole_membership = await seed_session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == user.id,
+                col(Membership.organization_id) == sole_org.id,
+            )
+        )
+        shared_co_owner = await seed_session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == co_owner.id,
+                col(Membership.organization_id) == shared_org.id,
+            )
+        )
+        assert sole_membership is not None
+        assert shared_co_owner is not None
+        sole_membership.role = MembershipRole.OWNER
+        shared_co_owner.role = MembershipRole.OWNER
+        seed_session.add(
+            Membership(
+                user_id=user.id,
+                organization_id=shared_org.id,
+                role=MembershipRole.OWNER,
+            )
+        )
+    return sole_org, shared_org, user, co_owner
 
 
 async def _seed_user_read_scope(
@@ -267,6 +317,139 @@ class TestUserCRUD:
         assert response.status_code == HTTPStatus.NO_CONTENT
         async with session_maker() as verification_session:
             assert await verification_session.get(User, user.id) is None
+
+    @pytest.mark.asyncio
+    async def test_self_delete_maps_disappeared_user_to_404(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        _organization, user = await tenant_factory(
+            "Disappeared Delete Organization",
+            "Disappeared Delete User",
+            f"disappeared-delete-{uuid4()}@example.com",
+            kratos_identity_id=uuid4(),
+        )
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+
+        async def missing_user(_session: AsyncSession, _user: User) -> None:
+            raise NoResultFound
+
+        monkeypatch.setattr("fastapi_template.api.users.delete_user", missing_user)
+        app = _real_identity_app(session_maker)
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            response = await http.delete(f"/users/{user.id}", headers=headers)
+
+        assert response.status_code == HTTPStatus.NOT_FOUND
+
+    @pytest.mark.parametrize("provider", ["ory", "auth0", "keycloak", "cognito"])
+    @pytest.mark.parametrize("selected", [False, True], ids=["without-org", "safe-org-selected"])
+    @pytest.mark.asyncio
+    async def test_self_delete_refuses_last_owner_in_any_organization(
+        self,
+        provider: str,
+        selected: bool,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        sole_org, shared_org, user, _co_owner = await _seed_last_owner_case(session_maker, tenant_factory)
+        assert sole_org.id is not None
+        assert shared_org.id is not None
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+        app = _real_identity_app(session_maker)
+        app.state.settings = settings.model_copy(
+            update={"trust_gateway_identity_headers": True, "auth_provider_type": provider}
+        )
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+        if selected:
+            headers["X-Selected-Org"] = str(shared_org.id)
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            response = await http.delete(f"/users/{user.id}", headers=headers)
+
+        assert response.status_code == HTTPStatus.CONFLICT
+        assert response.json() == {"detail": LAST_OWNER_DETAIL}
+        async with session_maker() as verification_session:
+            stored_user = await verification_session.get(User, user.id)
+            memberships = list(
+                (
+                    await verification_session.scalars(select(Membership).where(col(Membership.user_id) == user.id))
+                ).all()
+            )
+            delete_activities = list(
+                (
+                    await verification_session.scalars(
+                        select(ActivityLog).where(
+                            col(ActivityLog.resource_type) == "user",
+                            col(ActivityLog.resource_id) == user.id,
+                            col(ActivityLog.action) == ActivityAction.DELETE,
+                        )
+                    )
+                ).all()
+            )
+        assert stored_user is not None
+        assert {(membership.organization_id, membership.role) for membership in memberships} == {
+            (sole_org.id, MembershipRole.OWNER),
+            (shared_org.id, MembershipRole.OWNER),
+        }
+        assert delete_activities == []
+
+    @pytest.mark.asyncio
+    async def test_self_delete_succeeds_after_all_organizations_have_another_owner(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        sole_org, shared_org, user, co_owner = await _seed_last_owner_case(session_maker, tenant_factory)
+        assert sole_org.id is not None
+        assert shared_org.id is not None
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+        assert co_owner.id is not None
+        async with session_maker.begin() as seed_session:
+            seed_session.add(
+                Membership(
+                    user_id=co_owner.id,
+                    organization_id=sole_org.id,
+                    role=MembershipRole.OWNER,
+                )
+            )
+
+        app = _real_identity_app(session_maker)
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            response = await http.delete(f"/users/{user.id}", headers=headers)
+
+        assert response.status_code == HTTPStatus.NO_CONTENT
+        async with session_maker() as verification_session:
+            assert await verification_session.get(User, user.id) is None
+            remaining = list(
+                (
+                    await verification_session.scalars(
+                        select(Membership).where(col(Membership.organization_id).in_([sole_org.id, shared_org.id]))
+                    )
+                ).all()
+            )
+            delete_activities = list(
+                (
+                    await verification_session.scalars(
+                        select(ActivityLog).where(
+                            col(ActivityLog.resource_type) == "user",
+                            col(ActivityLog.resource_id) == user.id,
+                            col(ActivityLog.action) == ActivityAction.DELETE,
+                        )
+                    )
+                ).all()
+            )
+        assert {(membership.organization_id, membership.user_id, membership.role) for membership in remaining} == {
+            (sole_org.id, co_owner.id, MembershipRole.OWNER),
+            (shared_org.id, co_owner.id, MembershipRole.OWNER),
+        }
+        assert len(delete_activities) == 1
 
     @pytest.mark.asyncio
     async def test_update_user(

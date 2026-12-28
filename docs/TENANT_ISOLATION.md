@@ -512,7 +512,7 @@ async def delete_org(
 ### Role Change Rules
 
 1. **Only OWNER can change roles** - Prevents privilege escalation
-2. **Users cannot promote themselves** - Should be enforced at application level
+2. **Users cannot change their own role** - Enforced at the application level
 3. **Hierarchy enforced** - OWNER has all ADMIN permissions, ADMIN has all MEMBER permissions
 4. **First member is OWNER** - Migration automatically sets earliest member to OWNER
 
@@ -521,13 +521,20 @@ async def delete_org(
 **Self-Role Changes**: Users cannot change their own role, regardless of their current role. This prevents:
 - Accidental self-demotion
 - Privilege escalation attempts
-- Organizational deadlock (e.g., sole OWNER demoting themselves)
+- Sole owners demoting themselves; this is also covered by last-owner protection below
 
-**Last Owner Protection**: Currently not enforced at the application level. Organizations CAN have zero owners if:
-- The only owner changes another user's role to owner, then leaves
-- An admin is promoted to owner, then demotes the original owner
+**Last Owner Protection**: The API refuses a membership deletion or role change that would leave a surviving organization with no OWNER. An authorized request receives HTTP 409 with `Cannot remove the last owner of an organization. Assign another owner first.` Existing role and tenant authorization checks still run first, so unauthorized requests keep their existing HTTP 403 response.
 
-**Future Enhancement**: Consider adding validation to prevent demoting the last owner of an organization. This would ensure every organization always has at least one owner for administrative purposes.
+Transfer ownership before removing or demoting an OWNER. The service locks affected organization rows in ascending ID order and checks the current owner set after taking those locks. Concurrent membership changes and user deletions therefore serialize, and a losing request cannot remove the remaining owner.
+
+There is no platform-admin exception yet. Until platform-admin access exists, nobody can remove an organization's last OWNER through the API. Deleting the organization itself remains unchanged: an OWNER can delete the organization and its data.
+
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+`DELETE /users/{id}` checks every organization where the user has a membership, regardless of the selected organization. If the user is the sole OWNER anywhere, the whole user deletion returns the same HTTP 409 and leaves the user and memberships intact. After another OWNER is assigned in every affected organization, self-deletion succeeds and removes only that user's memberships.
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-STANDALONE-BEGIN -->
+In standalone's shared workspace, the reserved actor remains a MEMBER. Its membership DELETE and PATCH requests return HTTP 403 under the existing role checks.
+<!-- COPIER:PROFILE-STANDALONE-END -->
 
 ### Usage Example
 

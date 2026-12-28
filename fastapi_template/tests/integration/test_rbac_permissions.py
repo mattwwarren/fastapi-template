@@ -15,16 +15,19 @@ from http import HTTPStatus
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import NoResultFound
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
-from fastapi_template.models.membership import Membership, MembershipRole
+from fastapi_template.models.activity_log import ActivityAction, ActivityLog
+from fastapi_template.models.membership import Membership, MembershipRole, MembershipUpdate
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 from fastapi_template.tests.conftest import SeedUser
 
 # Test constants
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+LAST_OWNER_DETAIL = "Cannot remove the last owner of an organization. Assign another owner first."
 
 
 @pytest.fixture
@@ -387,6 +390,169 @@ class TestMembershipRemovePermissions:
         assert response.status_code == HTTPStatus.FORBIDDEN
         assert "Insufficient permissions" in response.json()["detail"]
 
+    @pytest.mark.parametrize("requester", ["owner", "admin"])
+    @pytest.mark.asyncio
+    async def test_cannot_remove_last_owner(
+        self,
+        requester: str,
+        client: AsyncClient,
+        session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
+        org_with_owner_admin_member: tuple[Organization, User, User, User],
+    ) -> None:
+        """Owner removal conflicts for both self-removal and an admin request."""
+        org, owner_user, admin_user, _member_user = org_with_owner_admin_member
+        assert org.id is not None
+        assert owner_user.id is not None
+        assert admin_user.id is not None
+
+        unrelated_owner = User(name="Unrelated Owner", email="unrelated-owner@example.com")
+        unrelated_org = Organization(name="Unrelated Owner Organization")
+        session.add_all([unrelated_owner, unrelated_org])
+        await session.flush()
+        assert unrelated_owner.id is not None
+        assert unrelated_org.id is not None
+        session.add(
+            Membership(
+                user_id=unrelated_owner.id,
+                organization_id=unrelated_org.id,
+                role=MembershipRole.OWNER,
+            )
+        )
+        target_membership = await session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == owner_user.id,
+                col(Membership.organization_id) == org.id,
+            )
+        )
+        assert target_membership is not None
+        assert target_membership.id is not None
+        await session.commit()
+
+        actor = owner_user if requester == "owner" else admin_user
+        response = await client.delete(
+            f"/memberships/{target_membership.id}",
+            headers={
+                "X-Test-User-ID": str(actor.id),
+                "X-Test-Org-ID": str(org.id),
+            },
+        )
+
+        assert response.status_code == HTTPStatus.CONFLICT
+        assert response.json() == {"detail": LAST_OWNER_DETAIL}
+        async with session_maker() as verification_session:
+            stored = await verification_session.get(Membership, target_membership.id)
+            delete_activities = list(
+                (
+                    await verification_session.scalars(
+                        select(ActivityLog).where(
+                            col(ActivityLog.resource_type) == "membership",
+                            col(ActivityLog.resource_id) == target_membership.id,
+                            col(ActivityLog.action) == ActivityAction.DELETE,
+                        )
+                    )
+                ).all()
+            )
+        assert stored is not None
+        assert stored.role is MembershipRole.OWNER
+        assert delete_activities == []
+
+    @pytest.mark.asyncio
+    async def test_owner_can_leave_after_another_owner_is_added(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        org_with_owner_admin_member: tuple[Organization, User, User, User],
+    ) -> None:
+        """A voluntary owner departure succeeds after another owner is assigned."""
+        org, owner_user, _admin_user, member_user = org_with_owner_admin_member
+        assert org.id is not None
+        assert owner_user.id is not None
+        assert member_user.id is not None
+        member_membership = await session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == member_user.id,
+                col(Membership.organization_id) == org.id,
+            )
+        )
+        owner_membership = await session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == owner_user.id,
+                col(Membership.organization_id) == org.id,
+            )
+        )
+        assert member_membership is not None
+        assert member_membership.id is not None
+        assert owner_membership is not None
+        assert owner_membership.id is not None
+
+        promoted = await client.patch(
+            f"/memberships/{member_membership.id}",
+            json={"role": MembershipRole.OWNER.value},
+            headers={
+                "X-Test-User-ID": str(owner_user.id),
+                "X-Test-Org-ID": str(org.id),
+            },
+        )
+        assert promoted.status_code == HTTPStatus.OK
+        departure = await client.delete(
+            f"/memberships/{owner_membership.id}",
+            headers={
+                "X-Test-User-ID": str(owner_user.id),
+                "X-Test-Org-ID": str(org.id),
+            },
+        )
+        assert departure.status_code == HTTPStatus.NO_CONTENT
+
+    @pytest.mark.asyncio
+    async def test_owner_can_demote_another_owner_when_one_remains(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        org_with_owner_admin_member: tuple[Organization, User, User, User],
+    ) -> None:
+        """An owner can demote a peer while another owner remains."""
+        org, owner_user, _admin_user, member_user = org_with_owner_admin_member
+        assert org.id is not None
+        assert owner_user.id is not None
+        assert member_user.id is not None
+        member_membership = await session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == member_user.id,
+                col(Membership.organization_id) == org.id,
+            )
+        )
+        owner_membership = await session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == owner_user.id,
+                col(Membership.organization_id) == org.id,
+            )
+        )
+        assert member_membership is not None
+        assert member_membership.id is not None
+        assert owner_membership is not None
+        assert owner_membership.id is not None
+
+        promoted = await client.patch(
+            f"/memberships/{member_membership.id}",
+            json={"role": MembershipRole.OWNER.value},
+            headers={
+                "X-Test-User-ID": str(owner_user.id),
+                "X-Test-Org-ID": str(org.id),
+            },
+        )
+        assert promoted.status_code == HTTPStatus.OK
+        demoted = await client.patch(
+            f"/memberships/{owner_membership.id}",
+            json={"role": MembershipRole.ADMIN.value},
+            headers={
+                "X-Test-User-ID": str(member_user.id),
+                "X-Test-Org-ID": str(org.id),
+            },
+        )
+        assert demoted.status_code == HTTPStatus.OK
+        assert demoted.json()["role"] == MembershipRole.ADMIN.value
+
 
 class TestRoleChangePermissions:
     """Test that only OWNER can change roles."""
@@ -510,6 +676,43 @@ class TestRoleChangePermissions:
         )
         assert response.status_code == HTTPStatus.FORBIDDEN
         assert "Insufficient permissions" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_missing_target_after_lock_returns_404(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        org_with_owner_admin_member: tuple[Organization, User, User, User],
+    ) -> None:
+        org, owner_user, _admin_user, member_user = org_with_owner_admin_member
+        assert org.id is not None
+        assert owner_user.id is not None
+        assert member_user.id is not None
+        membership = await session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == member_user.id,
+                col(Membership.organization_id) == org.id,
+            )
+        )
+        assert membership is not None
+        assert membership.id is not None
+
+        async def missing_target(
+            _session: AsyncSession,
+            _membership: Membership,
+            _payload: MembershipUpdate,
+        ) -> Membership:
+            raise NoResultFound
+
+        monkeypatch.setattr("fastapi_template.api.memberships.update_membership", missing_target)
+        response = await client.patch(
+            f"/memberships/{membership.id}",
+            json={"role": MembershipRole.ADMIN.value},
+            headers={"X-Test-User-ID": str(owner_user.id), "X-Test-Org-ID": str(org.id)},
+        )
+
+        assert response.status_code == HTTPStatus.NOT_FOUND
 
 
 class TestRoleHierarchy:

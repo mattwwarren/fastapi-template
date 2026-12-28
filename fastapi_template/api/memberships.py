@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi_pagination import Page
 from fastapi_pagination.ext.sqlalchemy import apaginate
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, NoResultFound
 from sqlmodel import col
 
 from fastapi_template.core import tenants as tenant_core
@@ -23,6 +23,8 @@ from fastapi_template.models.membership import (
     MembershipUpdate,
 )
 from fastapi_template.services.membership_service import (
+    LAST_OWNER_DETAIL,
+    LastOwnerError,
     create_membership,
     delete_membership,
     get_membership,
@@ -139,7 +141,18 @@ async def update_membership_endpoint(
             detail="Cannot change your own role",
         )
 
-    updated = await update_membership(session, membership, payload)
+    try:
+        updated = await update_membership(session, membership, payload)
+    except LastOwnerError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=LAST_OWNER_DETAIL,
+        ) from None
+    except NoResultFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Membership not found",
+        ) from None
     return MembershipRead.model_validate(updated)
 
 
@@ -162,7 +175,13 @@ async def delete_membership_endpoint(
             detail="Membership not found",
         )
     tenant_core.require_tenant_target(tenant, membership.organization_id)
-    rows_deleted = await delete_membership(session, membership)
+    try:
+        rows_deleted = await delete_membership(session, membership)
+    except LastOwnerError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=LAST_OWNER_DETAIL,
+        ) from None
 
     # Handle race condition: if another request deleted the membership first
     if rows_deleted == 0:

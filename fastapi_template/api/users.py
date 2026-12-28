@@ -7,7 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from fastapi_pagination import Page, create_page
 from fastapi_pagination.ext.sqlalchemy import apaginate
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, NoResultFound
 from sqlmodel import col
 
 from fastapi_template.core.activity_logging import log_activity_decorator
@@ -18,6 +18,7 @@ from fastapi_template.db.session import SessionDep
 from fastapi_template.models.activity_log import ActivityAction
 from fastapi_template.models.shared import OrganizationInfo
 from fastapi_template.models.user import User, UserCreate, UserRead, UserUpdate
+from fastapi_template.services.membership_service import LAST_OWNER_DETAIL, LastOwnerError
 from fastapi_template.services.user_service import (
     create_user,
     delete_user,
@@ -203,7 +204,18 @@ async def delete_user_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
-    await delete_user(session, user)
+    try:
+        await delete_user(session, user)
+    except LastOwnerError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=LAST_OWNER_DETAIL,
+        ) from None
+    except NoResultFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        ) from None
 
 
 @router.get("/debug/headers")

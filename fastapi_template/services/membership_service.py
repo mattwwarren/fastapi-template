@@ -1,9 +1,11 @@
 """Membership data access helpers for services and endpoints."""
 
+from collections.abc import Sequence
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import CursorResult, ScalarSelect, delete, select
+from sqlalchemy import CursorResult, ScalarSelect, delete, func, select
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
@@ -18,11 +20,68 @@ from fastapi_template.models.membership import (
     MembershipRole,
     MembershipUpdate,
 )
+from fastapi_template.models.organization import Organization
+
+LAST_OWNER_DETAIL = "Cannot remove the last owner of an organization. Assign another owner first."
+
+
+class LastOwnerError(RuntimeError):
+    """Raised when a membership mutation would remove an organization's last owner."""
+
+    def __init__(self) -> None:
+        super().__init__(LAST_OWNER_DETAIL)
 
 
 def user_org_ids_stmt(user_id: UUID) -> ScalarSelect[UUID]:
     """Build a query for organization IDs visible through the user's memberships."""
     return select(col(Membership.organization_id)).where(col(Membership.user_id) == user_id).scalar_subquery()
+
+
+async def lock_organization_ids(
+    session: AsyncSession,
+    organization_ids: Sequence[UUID] | ScalarSelect[UUID],
+) -> list[UUID]:
+    """Lock existing organization rows in UUID order and return their IDs."""
+    result = await session.execute(
+        select(col(Organization.id))
+        .where(col(Organization.id).in_(organization_ids))
+        .order_by(col(Organization.id))
+        # Why: FOR NO KEY UPDATE, so foreign-key inserts (e.g. a document held open
+        # during its storage upload) neither block this lock nor wait behind it.
+        .with_for_update(key_share=True)
+    )
+    locked_ids: list[UUID] = []
+    for organization_id in result.scalars().all():
+        if organization_id is None:
+            error_msg = "Persisted organization is missing its application ID"
+            raise RuntimeError(error_msg)
+        locked_ids.append(organization_id)
+    return locked_ids
+
+
+async def ensure_owner_remains(
+    session: AsyncSession,
+    organization_ids: Sequence[UUID],
+    user_id: UUID,
+) -> None:
+    """Reject if the user is the sole owner in any affected organization."""
+    if not organization_ids:
+        return
+
+    owner_count = func.count(col(Membership.id))
+    affected_user_owner_count = func.count(col(Membership.id)).filter(col(Membership.user_id) == user_id)
+    sole_owner_organization_id = await session.scalar(
+        select(col(Membership.organization_id))
+        .where(
+            col(Membership.organization_id).in_(organization_ids),
+            col(Membership.role) == MembershipRole.OWNER,
+        )
+        .group_by(col(Membership.organization_id))
+        .having(owner_count == 1, affected_user_owner_count == 1)
+        .limit(1)
+    )
+    if sole_owner_organization_id is not None:
+        raise LastOwnerError
 
 
 async def get_membership(session: AsyncSession, membership_id: UUID) -> Membership | None:
@@ -62,13 +121,29 @@ async def update_membership(session: AsyncSession, membership: Membership, paylo
         - User has OWNER role in the organization
         - User cannot escalate their own role (should be enforced at endpoint)
     """
+    if membership.id is None:
+        raise NoResultFound
+
+    locked_organization_ids = await lock_organization_ids(session, [membership.organization_id])
+    result = await session.execute(
+        select(Membership)
+        .where(
+            col(Membership.id) == membership.id,
+            col(Membership.organization_id) == membership.organization_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    current_membership = result.scalar_one()
     updates = payload.model_dump(exclude_unset=True)
+    if "role" in updates and updates["role"] != MembershipRole.OWNER:
+        await ensure_owner_remains(session, locked_organization_ids, current_membership.user_id)
+
     for field, value in updates.items():
-        setattr(membership, field, value)
-    session.add(membership)
+        setattr(current_membership, field, value)
+    session.add(current_membership)
     await session.flush()
-    await session.refresh(membership)
-    return membership
+    await session.refresh(current_membership)
+    return current_membership
 
 
 async def get_membership_role(
@@ -106,12 +181,33 @@ async def delete_membership(session: AsyncSession, membership: Membership) -> in
         Typically this means:
         - User has ADMIN or OWNER role in the organization
     """
+    if membership.id is None:
+        return 0
+
+    locked_organization_ids = await lock_organization_ids(session, [membership.organization_id])
+    current_membership = await session.scalar(
+        select(Membership)
+        .where(
+            col(Membership.id) == membership.id,
+            col(Membership.organization_id) == membership.organization_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if current_membership is None:
+        return 0
+    await ensure_owner_remains(session, locked_organization_ids, current_membership.user_id)
+
     # Use explicit DELETE statement to get rowcount for race condition handling.
     # AsyncSession.execute() is typed as returning Result, but a DML statement yields a
     # CursorResult at runtime — cast to read .rowcount without an attr-defined ignore.
     result = cast(
         CursorResult[tuple[object, ...]],
-        await session.execute(delete(Membership).where(col(Membership.id) == membership.id)),
+        await session.execute(
+            delete(Membership).where(
+                col(Membership.id) == current_membership.id,
+                col(Membership.organization_id) == current_membership.organization_id,
+            )
+        ),
     )
     await session.flush()
 
