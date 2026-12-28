@@ -6,7 +6,8 @@ boots an emulator this run owns, trusts the run's certificate authority on it an
 starts the companion's ``scripts/test-ory-session.mjs``. That script calls this
 file again as its driver (``--device --action --stage``).
 
-Needs ANDROID_HOME, JAVA_HOME, KVM, adb and the ``SYSTEM_IMAGE`` below.
+Needs ANDROID_HOME (with platform-tools, which need not be on PATH), JAVA_HOME, KVM
+and the ``SYSTEM_IMAGE`` below.
 Credentials reach the device only on standard input; UI dumps are read in memory
 and never written on the host.
 """
@@ -84,7 +85,15 @@ def android_environment(extra: Mapping[str, str] | None = None) -> dict[str, str
             raise DeviceError(msg)
     environment = clean_environment(extra)
     environment["ANDROID_SDK_ROOT"] = environment["ANDROID_HOME"]
+    # The companion's scripts call adb by name, and hosted runners leave it off PATH.
+    tools = Path(environment["ANDROID_HOME"]) / "platform-tools"
+    environment["PATH"] = f"{tools}{os.pathsep}{environment['PATH']}"
     return environment
+
+
+def adb_executable() -> str:
+    """The SDK's own adb, named by ANDROID_HOME like every other Android tool here."""
+    return executable(str(Path(os.environ["ANDROID_HOME"]) / "platform-tools" / "adb"))
 
 
 class Device:
@@ -92,7 +101,7 @@ class Device:
 
     def __init__(self, serial: str) -> None:
         self.serial = serial
-        self.adb_path = executable("adb")
+        self.adb_path = adb_executable()
 
     def adb(self, *arguments: str, stdin: str | None = None, check: bool = True, timeout: float = 120) -> str:
         completed = subprocess.run(
@@ -295,7 +304,7 @@ def start_emulator(workdir: Path) -> tuple[subprocess.Popen[bytes], str, str]:
         stdin="no\n",
         label="create-avd",
     )
-    attached = run([executable("adb"), "devices"], cwd=workdir, env=environment, label="adb-devices")
+    attached = run([adb_executable(), "devices"], cwd=workdir, env=environment, label="adb-devices")
     port = secrets.choice([item for item in EMULATOR_PORTS if f"emulator-{item}" not in attached])
     log = (workdir / "emulator.log").open("wb")
     process = subprocess.Popen(

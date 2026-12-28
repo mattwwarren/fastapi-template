@@ -93,6 +93,22 @@ def test_a_hung_emulator_kill_still_stops_the_process_and_deletes_the_avd(
     assert not (tmp_path / "device.json").exists()
 
 
+def test_adb_comes_from_the_sdk_when_path_omits_platform_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    adb = tmp_path / "platform-tools" / "adb"
+    adb.parent.mkdir()
+    adb.write_text("#!/bin/sh\n", encoding="utf-8")
+    adb.chmod(0o755)
+    monkeypatch.setenv("ANDROID_HOME", str(tmp_path))
+    monkeypatch.setenv("JAVA_HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "/usr/bin")
+
+    assert Device("emulator-5554").adb_path == str(adb)
+    # The companion's scripts, run with this environment, find the same adb by name.
+    assert ory_device.android_environment()["PATH"].split(":") == [str(adb.parent), "/usr/bin"]
+
+
 def test_a_termination_signal_unwinds_through_the_teardown() -> None:
     with pytest.raises(DeviceError, match="SIGTERM"):
         interrupted(signal.SIGTERM, None)
