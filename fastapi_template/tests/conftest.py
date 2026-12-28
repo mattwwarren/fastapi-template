@@ -376,6 +376,14 @@ def provider_identity_factory(
     return create_provider_identity
 
 
+def _statement_table_names(from_clause: FromClause) -> set[str]:
+    """Name every table a FROM clause reads, joins included."""
+    if isinstance(from_clause, Join):
+        return _statement_table_names(from_clause.left) | _statement_table_names(from_clause.right)
+    name: object = getattr(from_clause, "name", None)
+    return {name} if isinstance(name, str) else set()
+
+
 @pytest.fixture
 def count_identity_queries(engine: AsyncEngine) -> Callable[[], contextlib.AbstractContextManager[dict[str, int]]]:
     """Count identity and membership SELECTs inside isolated measurement scopes."""
@@ -383,12 +391,6 @@ def count_identity_queries(engine: AsyncEngine) -> Callable[[], contextlib.Abstr
     @contextlib.contextmanager
     def measure() -> Iterator[dict[str, int]]:
         counts = {"kratos": 0, "provider": 0, "membership": 0}
-
-        def table_names(from_clause: FromClause) -> set[str]:
-            if isinstance(from_clause, Join):
-                return table_names(from_clause.left) | table_names(from_clause.right)
-            name: object = getattr(from_clause, "name", None)
-            return {name} if isinstance(name, str) else set()
 
         def before_cursor_execute(*event_args: object) -> None:
             execution_context = event_args[4]
@@ -398,7 +400,7 @@ def count_identity_queries(engine: AsyncEngine) -> Callable[[], contextlib.Abstr
                 return
             tables: set[str] = set()
             for from_clause in compiled_statement.get_final_froms():
-                tables.update(table_names(from_clause))
+                tables.update(_statement_table_names(from_clause))
             predicate = str(compiled_statement.whereclause)
             if "app_user" in tables and "kratos_identity_id" in predicate:
                 counts["kratos"] += 1
@@ -406,6 +408,42 @@ def count_identity_queries(engine: AsyncEngine) -> Callable[[], contextlib.Abstr
                 counts["provider"] += 1
             elif "membership" in tables and "user_id" in predicate and "organization_id" in predicate:
                 counts["membership"] += 1
+
+        event.listen(engine.sync_engine, "before_cursor_execute", before_cursor_execute)
+        try:
+            yield counts
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", before_cursor_execute)
+
+    return measure
+
+
+@pytest.fixture
+def count_member_queries(engine: AsyncEngine) -> Callable[[], contextlib.AbstractContextManager[dict[str, int]]]:
+    """Count SELECTs that load member user records inside isolated measurement scopes.
+
+    Identity resolution reads users without memberships, and authorization and
+    organization visibility join memberships without selecting user columns.
+    """
+
+    @contextlib.contextmanager
+    def measure() -> Iterator[dict[str, int]]:
+        counts = {"members": 0}
+
+        def before_cursor_execute(*event_args: object) -> None:
+            execution_context = event_args[4]
+            compiled = getattr(execution_context, "compiled", None)
+            compiled_statement = getattr(compiled, "statement", None)
+            if compiled_statement is None or not getattr(compiled_statement, "is_select", False):
+                return
+            tables: set[str] = set()
+            for from_clause in compiled_statement.get_final_froms():
+                tables.update(_statement_table_names(from_clause))
+            selected_tables = {
+                getattr(getattr(column, "table", None), "name", None) for column in compiled_statement.selected_columns
+            }
+            if "membership" in tables and "app_user" in selected_tables:
+                counts["members"] += 1
 
         event.listen(engine.sync_engine, "before_cursor_execute", before_cursor_execute)
         try:

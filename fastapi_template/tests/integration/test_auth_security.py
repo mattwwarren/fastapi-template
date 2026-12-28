@@ -2435,6 +2435,7 @@ class _DirectRecoveryCase:
     peer_a: User
     peer_b: User
     secondary_subject: str
+    owner_visible_organization_ids: set[str]
 
 
 @dataclass(frozen=True)
@@ -2442,6 +2443,7 @@ class _DirectRecoveryMocks:
     plain_headers: dict[str, str]
     many_expansions: AsyncMock
     one_expansion: AsyncMock
+    count_member_queries: Callable[[], AbstractContextManager[dict[str, int]]]
 
 
 async def _seed_direct_recovery_case(
@@ -2474,15 +2476,27 @@ async def _seed_direct_recovery_case(
     secondary_subject = f"{PROVIDER_SUBJECT}-second"
     session.add(ProviderIdentity(user_id=provider_user.id, issuer=issuer, subject=secondary_subject))
     await session.commit()
-    return _DirectRecoveryCase(organization_a, organization_b, peer_a, peer_b, secondary_subject)
+    visible_ids = await session.scalars(
+        select(col(Membership.organization_id)).where(col(Membership.user_id) == provider_user.id)
+    )
+    return _DirectRecoveryCase(
+        organization_a,
+        organization_b,
+        peer_a,
+        peer_b,
+        secondary_subject,
+        {str(organization_id) for organization_id in visible_ids},
+    )
 
 
 def _configure_direct_recovery_mocks(
     case: _DirectRecoveryCase,
-    provider_user: User,
     issuer: str,
-    monkeypatch: pytest.MonkeyPatch,
+    dependencies: _DirectRecoveryDependencies,
+    count_member_queries: Callable[[], AbstractContextManager[dict[str, int]]],
 ) -> _DirectRecoveryMocks:
+    provider_user = dependencies.provider_user
+    monkeypatch = dependencies.monkeypatch
     claims = {
         "plain": {"sub": PROVIDER_SUBJECT, "email": provider_user.email, "iss": issuer},
         "selected_b": {
@@ -2502,7 +2516,9 @@ def _configure_direct_recovery_mocks(
     one_expansion = AsyncMock(wraps=list_users_for_organization)
     monkeypatch.setattr(organizations_api, "list_users_for_organizations", many_expansions)
     monkeypatch.setattr(organizations_api, "list_users_for_organization", one_expansion)
-    return _DirectRecoveryMocks({"Authorization": "Bearer plain"}, many_expansions, one_expansion)
+    return _DirectRecoveryMocks(
+        {"Authorization": "Bearer plain"}, many_expansions, one_expansion, count_member_queries
+    )
 
 
 async def _assert_direct_discovery_and_rejections(
@@ -2510,7 +2526,9 @@ async def _assert_direct_discovery_and_rejections(
     case: _DirectRecoveryCase,
     mocks: _DirectRecoveryMocks,
 ) -> None:
-    unselected = await client.get("/organizations", headers=mocks.plain_headers)
+    with mocks.count_member_queries() as unselected_queries:
+        unselected = await client.get("/organizations", headers=mocks.plain_headers)
+    assert unselected_queries["members"] == 0
     assert unselected.status_code == HTTPStatus.OK, unselected.text
     assert all(item["users"] == [] for item in unselected.json()["items"])
     assert case.peer_a.name not in unselected.text
@@ -2518,7 +2536,10 @@ async def _assert_direct_discovery_and_rejections(
     mocks.many_expansions.assert_not_awaited()
     mocks.one_expansion.assert_not_awaited()
 
-    claim_selected = await client.get("/organizations", headers={"Authorization": "Bearer selected_b"})
+    with mocks.count_member_queries() as selected_queries:
+        claim_selected = await client.get("/organizations", headers={"Authorization": "Bearer selected_b"})
+    # Positive control: the counter sees the expansion of a selected, enabled organization.
+    assert selected_queries["members"] == 1
     assert claim_selected.status_code == HTTPStatus.OK, claim_selected.text
     selected_b = next(item for item in claim_selected.json()["items"] if item["id"] == str(case.organization_b.id))
     assert any(user["name"] == case.peer_b.name for user in selected_b["users"])
@@ -2566,8 +2587,19 @@ async def _assert_direct_organization_recovery(
     )
     assert repeated_disable.status_code == HTTPStatus.NO_CONTENT, repeated_disable.text
 
-    recovery_list = await client.get("/organizations", headers=plain_headers)
+    expansion_calls_before_recovery_list = mocks.many_expansions.await_count
+    with mocks.count_member_queries() as recovery_queries:
+        recovery_list = await client.get("/organizations", headers=plain_headers)
     assert recovery_list.status_code == HTTPStatus.OK, recovery_list.text
+    listed = recovery_list.json()
+    assert {item["id"] for item in listed["items"]} == case.owner_visible_organization_ids
+    assert listed["total"] == len(case.owner_visible_organization_ids)
+    assert all(item["users"] == [] for item in listed["items"])
+    assert case.peer_a.name not in recovery_list.text
+    assert case.peer_b.name not in recovery_list.text
+    assert mocks.many_expansions.await_count == expansion_calls_before_recovery_list
+    mocks.one_expansion.assert_not_awaited()
+    assert recovery_queries["members"] == 0
     recovered_metadata = next(item for item in recovery_list.json()["items"] if item["id"] == str(organization_a.id))
     assert recovered_metadata["enabled"] is False
     assert recovered_metadata["users"] == []
@@ -2662,6 +2694,7 @@ async def test_direct_credentials_discover_and_restore_disabled_organization_the
     issuer: str,
     direct_credential_client: AsyncClient,
     direct_recovery_dependencies: _DirectRecoveryDependencies,
+    count_member_queries: Callable[[], AbstractContextManager[dict[str, int]]],
 ) -> None:
     """All direct providers share the same tenant recovery and account-disable path."""
     provider_user = direct_recovery_dependencies.provider_user
@@ -2671,7 +2704,7 @@ async def test_direct_credentials_discover_and_restore_disabled_organization_the
     direct_recovery_dependencies.auth_settings.auth_provider_issuer = issuer
     direct_recovery_dependencies.auth_settings.auth_provider_url = issuer
     case = await _seed_direct_recovery_case(direct_recovery_dependencies.session, provider_user, issuer)
-    mocks = _configure_direct_recovery_mocks(case, provider_user, issuer, direct_recovery_dependencies.monkeypatch)
+    mocks = _configure_direct_recovery_mocks(case, issuer, direct_recovery_dependencies, count_member_queries)
 
     await _assert_direct_discovery_and_rejections(direct_credential_client, case, mocks)
     await _assert_direct_organization_recovery(direct_credential_client, case, mocks)

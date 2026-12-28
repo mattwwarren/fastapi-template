@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
@@ -308,6 +309,7 @@ class _GatewayRecoveryCase:
     single_expansion: AsyncMock
     caller_headers: dict[str, str]
     owner_two_headers: dict[str, str]
+    count_member_queries: Callable[[], AbstractContextManager[dict[str, int]]]
 
 
 @dataclass(frozen=True)
@@ -320,6 +322,7 @@ class _RetainedDocument:
 
 async def _seed_gateway_recovery_case(
     dependencies: _OrganizationRecoveryDependencies,
+    count_member_queries: Callable[[], AbstractContextManager[dict[str, int]]],
 ) -> _GatewayRecoveryCase:
     identity_id = uuid4()
     organization_a, caller = await dependencies.tenant_factory(
@@ -411,23 +414,29 @@ async def _seed_gateway_recovery_case(
         single_expansion,
         caller_headers,
         owner_two_headers,
+        count_member_queries,
     )
 
 
 async def _assert_gateway_initial_discovery(client: AsyncClient, case: _GatewayRecoveryCase) -> None:
     absent_credentials = await client.get("/organizations")
     assert absent_credentials.status_code == HTTPStatus.UNAUTHORIZED
-    unselected = await client.get("/organizations", headers=case.caller_headers)
+    with case.count_member_queries() as unselected_queries:
+        unselected = await client.get("/organizations", headers=case.caller_headers)
+    assert unselected_queries["members"] == 0
     assert unselected.status_code == HTTPStatus.OK, unselected.text
     assert all(item["users"] == [] for item in unselected.json()["items"])
     assert case.peer_a.name not in unselected.text
     assert case.peer_b.name not in unselected.text
     case.expansion.assert_not_awaited()
 
-    selected_enabled = await client.get(
-        "/organizations",
-        headers={**case.caller_headers, "X-Selected-Org": str(case.organization_b.id)},
-    )
+    with case.count_member_queries() as selected_queries:
+        selected_enabled = await client.get(
+            "/organizations",
+            headers={**case.caller_headers, "X-Selected-Org": str(case.organization_b.id)},
+        )
+    # Positive control: the counter sees the expansion of a selected, enabled organization.
+    assert selected_queries["members"] == 1
     assert selected_enabled.status_code == HTTPStatus.OK, selected_enabled.text
     enabled_items = {item["id"]: item for item in selected_enabled.json()["items"]}
     assert any(user["name"] == case.peer_b.name for user in enabled_items[str(case.organization_b.id)]["users"])
@@ -594,9 +603,11 @@ async def _assert_gateway_disabled_discovery(client: AsyncClient, case: _Gateway
     assert str(case.organization_a.id) not in hidden_from_stranger.text
 
     expansions_before = case.expansion.await_count
-    metadata_selection = await client.get(
-        "/organizations", headers={**case.owner_two_headers, "X-Selected-Org": str(listed_id)}
-    )
+    with case.count_member_queries() as disabled_queries:
+        metadata_selection = await client.get(
+            "/organizations", headers={**case.owner_two_headers, "X-Selected-Org": str(listed_id)}
+        )
+    assert disabled_queries["members"] == 0
     assert metadata_selection.status_code == HTTPStatus.OK, metadata_selection.text
     assert all(item["users"] == [] for item in metadata_selection.json()["items"])
     assert case.peer_a.name not in metadata_selection.text
@@ -703,8 +714,9 @@ async def _assert_gateway_self_disable_and_audit(
 async def test_gateway_owner_can_disable_discover_and_restore_organization(
     gateway_client: AsyncClient,
     organization_recovery_dependencies: _OrganizationRecoveryDependencies,
+    count_member_queries: Callable[[], AbstractContextManager[dict[str, int]]],
 ) -> None:
-    case = await _seed_gateway_recovery_case(organization_recovery_dependencies)
+    case = await _seed_gateway_recovery_case(organization_recovery_dependencies, count_member_queries)
     await _assert_gateway_initial_discovery(gateway_client, case)
     document = await _upload_retained_document(gateway_client, case, organization_recovery_dependencies)
     await _assert_gateway_disable_refusals_and_disable(gateway_client, case)
