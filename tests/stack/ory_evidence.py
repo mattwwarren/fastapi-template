@@ -400,7 +400,12 @@ def transition(stack: Stack, request: dict[str, Any], *, denied: bool) -> dict[s
     uncertainty = round(float(str(result["finished"])) * 1000) - started
     if denied:
         records = observations(stack, scenario["since"])
-        closed = {record["sid"] for record in records if record["kind"] == "disconnect"}
+        # Only a socket gone before the bracket opened; the denial's own evictions are its evidence.
+        closed = {
+            record["sid"]
+            for record in records
+            if record["kind"] == "disconnect" and record["at"] < float(str(result["started"]))
+        }
         admitted = [
             record["sid"]
             for record in records

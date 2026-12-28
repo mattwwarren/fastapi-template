@@ -223,6 +223,24 @@ def test_a_revision_from_another_run_is_refused(tmp_path: Path) -> None:
         _wait(tmp_path, [_left(), _closed()], _denial(revision="api-pair-r1-another-run"))
 
 
+def test_only_sockets_closed_before_the_commit_bracket_are_left_out_of_a_denial(tmp_path: Path) -> None:
+    records = [
+        _record("connect", 50.0, sid=sid, subject="identity", organization=ORG_A, accepted=True)
+        for sid in ("closed-before", "evicted-by-the-denial")
+    ]
+    records.append(_record("disconnect", 100.9, sid="closed-before", reason="client disconnect"))
+    # Recorded after the bracket opened and before the collector read it back.
+    records.append(_record("disconnect", 101.05, sid="evicted-by-the-denial", reason=SERVER_DISCONNECT))
+    stub = StubStack(tmp_path, records)
+    stub.committed = _committed(revision=PAIR)
+    scenario = _scenario(run="run", subjects={"invitee": {"identity_id": "identity"}})
+
+    transition(_stack(stub, scenario), {"subjectAlias": "invitee", "serviceAlias": "api"}, denied=True)
+
+    saved = json.loads((tmp_path / SCENARIO_FILE).read_text(encoding="utf-8"))
+    assert saved["denial"]["sids"] == ["evicted-by-the-denial"]
+
+
 def _restore(stub: StubStack, subject: str = "invitee") -> dict[str, Any]:
     denial = _denial(subject_revision=1, service_revision=1)
     denial["run"] = "run"
