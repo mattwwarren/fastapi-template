@@ -310,13 +310,15 @@ async def _connect_gateway(
     if verified is None:
         return False
     identity, org_id = verified
+    # Staleness is measured from before the access check, not from after it.
+    check_started = check_clock()
     user_id = await _resolve_gateway_user(sid, identity, org_id, context)
     if user_id is None:
         return False
     snapshot: SocketSnapshot = SocketAccessSnapshot(
         user_id=user_id,
         org_id=org_id,
-        successful_check_started=check_clock(),
+        successful_check_started=check_started,
     )
     # COPIER:PROFILE-ORY-BEGIN
     policy_snapshot = await _admit_service(sid, identity, user_id, org_id, context)
