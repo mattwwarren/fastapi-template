@@ -211,6 +211,57 @@ do the same.
 To roll back, set ``TRUST_GATEWAY_IDENTITY_HEADERS=false`` before you restore
 the previous ingress.
 
+### Live gateway gates
+
+``tests/stack/test_ory_gateway.py`` runs in the template source repository only;
+generated projects do not contain ``tests/stack``. Each run generates a
+disposable Ory project, starts it with two application replicas and removes it
+afterwards. A missing prerequisite fails the gate; nothing is skipped.
+
+```bash
+REACT_TEMPLATE_PATH=/path/to/react-template \
+MOBILE_TEMPLATE_PATH=/path/to/mobile-template \
+uv run --with pyyaml pytest tests/stack/test_ory_gateway.py -o addopts= -v -s --timeout=3600
+```
+
+Add ``-k "not device"`` for the server and browser gates alone, or ``-k device``
+for the Android gate. CI runs the two as ``ory-browser-gate`` and
+``ory-device-gate``. Set ``ORY_GATE_WORKDIR`` to choose where run directories go.
+
+Prerequisites:
+
+- Every gate: Docker with Compose, ``uv``, ``copier``, ``git``, ``openssl`` and
+  ``curl``.
+- Browser gates: ``REACT_TEMPLATE_PATH``, Node 24 with ``npm`` and ``npx``. The
+  gate installs the Playwright Chromium.
+- Device gate: ``MOBILE_TEMPLATE_PATH``, Node 24, ``adb``, ``ANDROID_HOME``,
+  ``JAVA_HOME`` (Java 17) and access to ``/dev/kvm``. The SDK needs
+  ``cmdline-tools/latest``, ``platform-tools``, ``emulator``,
+  ``platforms;android-35``, ``platforms;android-36``, ``build-tools;36.0.0`` and
+  ``system-images;android-35;google_apis;x86_64``. The gate creates its own
+  virtual device and deletes only that one.
+
+The gates print these evidence lines:
+
+- ``ORY_GATE_SOCKETIO``: the installed ``python-socketio`` version.
+- ``ORY_GATE_SIGNING``: algorithm, key ID, issuer, audience and verification
+  outcome of the gateway JWT.
+- ``ORY_GATE_EVICTION``: how many sockets on both replicas one denial
+  disconnected, and the milliseconds it took.
+- ``ORY_GATE_BROWSER_PASS`` and ``ORY_GATE_BROWSER_SUMMARY``: each browser
+  transport check and their count.
+- ``ORY_GATE_DRIVER_PASS``, ``ORY_GATE_PASS`` and ``ORY_GATE_SUMMARY``: each
+  device driver step, each companion phase and the overall result.
+- ``ORY_GATE_RECEIPTS``: requests the second service received from the denied
+  subject and from the allowed control.
+
+Keep run directories private and do not upload them as artifacts. While a run is
+live they hold generated secrets, the signing key and the throwaway certificate
+authority; teardown removes those, but disposable email addresses and identity
+IDs can remain. Raw observation records, which name subjects and sessions, stay
+in container memory and go away with the containers. Treat Playwright traces
+and screenshots as private too.
+
 ### Private gateway policy and operator access
 
 Apply the application migrations before enabling Oathkeeper policy calls. The
