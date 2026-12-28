@@ -46,7 +46,9 @@ async def lock_organization_ids(
         select(col(Organization.id))
         .where(col(Organization.id).in_(organization_ids))
         .order_by(col(Organization.id))
-        .with_for_update()
+        # Why: FOR NO KEY UPDATE, so foreign-key inserts (e.g. a document held open
+        # during its storage upload) neither block this lock nor wait behind it.
+        .with_for_update(key_share=True)
     )
     locked_ids: list[UUID] = []
     for organization_id in result.scalars().all():

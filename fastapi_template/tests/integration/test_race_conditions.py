@@ -669,6 +669,34 @@ async def test_membership_removal_serializes_with_self_delete(
 
 
 @pytest.mark.asyncio
+async def test_organization_lock_does_not_block_referencing_inserts(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """An uncommitted membership removal leaves foreign-key inserts for the organization unblocked."""
+    _, _, organization_ids, first_memberships, _ = await _seed_service_owner_set(session_maker, 1)
+    newcomer = User(name="New Service Member", email=f"newcomer-{uuid4()}@example.com")
+    async with session_maker.begin() as seed_session:
+        seed_session.add(newcomer)
+        await seed_session.flush()
+        assert newcomer.id is not None
+
+    async with session_maker() as first_session, session_maker() as second_session:
+        first_membership = await first_session.get(Membership, first_memberships[0])
+        assert first_membership is not None
+        assert await delete_membership(first_session, first_membership) == 1
+        second_session.add(
+            Membership(user_id=newcomer.id, organization_id=organization_ids[0], role=MembershipRole.MEMBER)
+        )
+        insert = asyncio.create_task(second_session.flush())
+        try:
+            await asyncio.wait_for(asyncio.shield(insert), timeout=5)
+        finally:
+            await first_session.commit()
+            await asyncio.wait_for(asyncio.gather(insert, return_exceptions=True), timeout=10)
+        await second_session.commit()
+
+
+@pytest.mark.asyncio
 async def test_member_promotion_and_owner_removal_serializes_with_user_delete(
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
