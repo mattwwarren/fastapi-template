@@ -40,7 +40,7 @@ frontend refuse
     bind :80
     bind :4433
     bind :4455
-    http-request return status 401
+    http-request return status 401 hdr X-Seen-Referer %[req.fhdr(Referer)]
 """
 
 
@@ -146,3 +146,19 @@ def test_the_edge_logs_the_path_without_its_query(
         match = EDGE_STATUS.search(line)
         assert match is not None, line
         assert match.group(2) == logged
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize("listener", ["edge_port", "kratos_port"])
+def test_the_edge_forwards_a_referer_without_its_query(edge: Edge, protocol: str, listener: str) -> None:
+    # Kratos and Oathkeeper log request headers, and their redaction leaves Referer whole.
+    page = f"https://{EDGE_HOST}:{edge.edge_port}/recovery"
+    command = [executable("curl"), protocol, "--silent", "--show-error", "--output", "/dev/null"]
+    command += ["--retry", "20", "--retry-all-errors", "--retry-delay", "1"]
+    command += ["--write-out", "%header{x-seen-referer}", "--header", f"Referer: {page}?code={SENTINEL}"]
+    port = getattr(edge, listener)
+    command += ["--cacert", str(edge.certificate), "--resolve", f"{EDGE_HOST}:{port}:127.0.0.1"]
+
+    seen = run([*command, f"https://{EDGE_HOST}:{port}/api/users"], cwd=edge.workdir, label="edge-request")
+
+    assert seen == page
