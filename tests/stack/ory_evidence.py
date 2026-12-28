@@ -68,6 +68,7 @@ PROBES = {
     "tenant": "/api/memberships",
     "event": "/api/memberships",
 }
+# The edge logs the path alone, so HTTP/2's absolute request URL never reaches this line.
 EDGE_STATUS = re.compile(r'(?:\+?-?\d+/){4}\+?-?\d+ (\d{3}) .*"(?:GET|POST|PATCH|DELETE) (/api\S*) ')
 
 
@@ -162,6 +163,11 @@ def provision(stack: Stack) -> dict[str, Any]:
     for alias in ("org-a", "org-b"):
         scenario["organizations"][alias]["id"] = invitee["organizations"][scenario["organizations"][alias]["name"]]
     scenario["organizations"]["nonmember"]["id"] = nonmember_id
+    # Committed application rows, so a saved session is checked against something it did not supply.
+    scenario["users"] = {
+        user["identity_id"]: user["user_id"]
+        for user in (service_denied, invitee, link, replacement, changed, used, transport)
+    }
     scenario["subjects"] = {
         alias: {key: user[key] for key in ("email", "subject_id", "identity_id")}
         for alias, user in (("invitee", invitee), ("link-invitee", link), ("service-denied", service_denied))
@@ -198,6 +204,7 @@ class _Timeline:
         self.records = records
         self.aliases = {item["id"]: alias for alias, item in scenario["organizations"].items()}
         self.markers = set(scenario["published"].values())
+        self.users: dict[str, str] = scenario.get("users", {})
         self.connections: dict[str, str] = {}
         self.replicas: dict[str, str] = {}
 
@@ -233,9 +240,25 @@ class _Timeline:
         }
         return defaults | fields
 
+    def _require_saved_session(self, record: dict[str, Any]) -> None:
+        """An accepted socket's saved session must name exactly who was verified and what was asked for."""
+        expected = {
+            "subject": record["subject"],
+            "issuer": record["issuer"],
+            "user_id": self.users.get(record["subject"]),
+            "org_id": record["organization"],
+        }
+        saved = record["session"] or {}
+        wrong = [name for name, value in expected.items() if value is None or saved.get(name) != value]
+        if wrong:
+            msg = f"An admitted socket's saved session does not corroborate its {', '.join(wrong)}"
+            raise RuntimeError(msg)
+
     def _connect(self, record: dict[str, Any]) -> dict[str, Any]:
         subject, organization, sid = record["subject"], record["organization"], record["sid"]
         accepted = bool(record["accepted"])
+        if accepted:
+            self._require_saved_session(record)
         alias = self.aliases.get(organization, ABSENT)
         http = self._latest("http", subject=subject, organization=organization)
         upgrade = self._latest("upgrade", before=record["at"], subject=subject, replica=record["replica"])

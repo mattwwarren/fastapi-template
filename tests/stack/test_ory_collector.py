@@ -277,13 +277,29 @@ def test_a_restore_that_lands_on_moved_revisions_is_refused(tmp_path: Path, move
         _restore(stub)
 
 
+def _session(**extra: object) -> dict[str, object]:
+    session: dict[str, object] = {"subject": "subject", "issuer": "issuer", "user_id": "user", "org_id": ORG_A}
+    return session | extra
+
+
 def _connect(**extra: object) -> dict[str, Any]:
-    fields: dict[str, object] = {"sid": "sid-1", "subject": "subject", "organization": ORG_A, "accepted": True}
+    fields: dict[str, object] = {
+        "sid": "sid-1",
+        "subject": "subject",
+        "issuer": "issuer",
+        "organization": ORG_A,
+        "accepted": True,
+    }
+    fields["session"] = _session(org_id=extra.get("organization", ORG_A))
     return _record("connect", 10.0) | fields | extra
 
 
+def _admitted_scenario(**extra: object) -> dict[str, Any]:
+    return _scenario(users={"subject": "user"}, **extra)
+
+
 def _admission(records: list[dict[str, Any]]) -> dict[str, Any]:
-    events = _Timeline(records, _scenario()).events()
+    events = _Timeline(records, _admitted_scenario()).events()
     return next(event for event in events.values() if event["connectionAlias"] != "none")
 
 
@@ -325,8 +341,36 @@ def test_an_upgrade_that_is_not_this_connections_is_not_joined(upgrade: dict[str
     assert _admission([upgrade, _entered(), _connect()])["upgradeStatus"] is None
 
 
+@pytest.mark.parametrize(
+    "session",
+    [
+        _session(subject="someone-else"),
+        _session(issuer="another-issuer"),
+        _session(user_id="another-user"),
+        _session(org_id=ORG_B),
+        {},
+        None,
+    ],
+    ids=["subject", "issuer", "application-user", "organization", "empty", "unread"],
+)
+def test_an_admission_whose_saved_session_disagrees_is_refused(session: dict[str, object] | None) -> None:
+    with pytest.raises(RuntimeError, match="saved session"):
+        _admission([_upgrade(), _entered(), _connect(session=session)])
+
+
+def test_an_admission_of_an_unprovisioned_identity_is_refused() -> None:
+    with pytest.raises(RuntimeError, match="saved session"):
+        _Timeline([_entered(), _connect()], _scenario(users={})).events()
+
+
+def test_a_refused_connection_needs_no_saved_session() -> None:
+    event = _admission([_upgrade(), _connect(accepted=False, session=None)])
+
+    assert (event["namespaceOutcome"], event["admittedOrganizationId"]) == ("denied", None)
+
+
 def test_a_duplicated_observation_yields_one_event() -> None:
-    assert len(_Timeline([_connect(), _connect()], _scenario()).events()) == 1
+    assert len(_Timeline([_connect(), _connect()], _admitted_scenario()).events()) == 1
 
 
 def _delivery(sid: str, marker: str) -> dict[str, Any]:

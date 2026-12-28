@@ -190,14 +190,27 @@ def _observe_sockets(server: socketio.AsyncServer) -> None:
         if event == "connect":
             sid, environ = args[0], args[1]
             auth = next((item for item in args[2:] if isinstance(item, dict)), {})
-            _, subject = _verify_bearer(str(cast(dict[str, Any], environ).get("HTTP_AUTHORIZATION", "")))
+            evidence, subject = _verify_bearer(str(cast(dict[str, Any], environ).get("HTTP_AUTHORIZATION", "")))
             outcome = False
+            saved: object = None
             try:
                 result = await trigger(event, namespace, *args)
                 outcome = result is not False
+                if outcome:
+                    # Read before anything else can run; a session already gone stays unread.
+                    with contextlib.suppress(KeyError):
+                        saved = await sio.get_session(sid, namespace=namespace)
                 return result
             finally:
-                record("connect", sid=sid, subject=subject, organization=auth.get("org_id"), accepted=outcome)
+                record(
+                    "connect",
+                    sid=sid,
+                    subject=subject,
+                    issuer=evidence["iss"],
+                    organization=auth.get("org_id"),
+                    accepted=outcome,
+                    session=saved,
+                )
         if event == "disconnect":
             sid = args[0]
             record("disconnect", sid=sid, reason=str(args[1]) if len(args) > 1 else None)
