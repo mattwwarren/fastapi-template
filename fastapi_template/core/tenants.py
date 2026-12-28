@@ -389,10 +389,10 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
     users have access to the requested organization. It provides defense-in-depth
     security by enforcing tenant isolation at the middleware level.
 
-    Tenant Extraction Priority:
-    1. JWT claims (organization_id or org_id field) - Primary method
-    2. Path parameters (e.g., /orgs/{org_id}/resources) - For org-scoped endpoints
-    3. Query parameters (org_id=xxx) - Legacy/convenience method
+    Organization selectors (every supplied one must name the same organization):
+    - JWT claims (organization_id or org_id field)
+    - Path parameters (e.g., /orgs/{org_id}/resources) - For org-scoped endpoints
+    - Query parameters (org_id=xxx) - Legacy/convenience method
 
     Security Guarantees:
     - Returns 403 if user doesn't belong to requested organization

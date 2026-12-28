@@ -28,9 +28,11 @@ The implementation provides multiple layers of protection:
 Request → AuthMiddleware → TenantIsolationMiddleware → Endpoint (TenantDep) → Service Layer → Database
    ↓              ↓                    ↓                      ↓                    ↓             ↓
 Extract JWT   Validate user   Extract org_id from:     Require tenant    Filter queries   FK constraints
-              from token      - JWT claims (primary)   context present   by org_id        prevent orphans
+              from token      - JWT claims             context present   by org_id        prevent orphans
                              - Path params
                              - Query params
+                             (all supplied
+                              must agree)
 
                              Verify user ∈ org
 ```
@@ -67,10 +69,23 @@ class TenantContext(BaseModel):
 - Store tenant context in `request.state.tenant`
 - Return 403 if user doesn't belong to organization
 
-**Extraction Priority:**
-1. JWT claims (`organization_id` or `org_id` field)
-2. Path parameters (e.g., `/orgs/{org_id}/resources`)
-3. Query parameters (`org_id=xxx`)
+**Organization selectors:**
+- JWT claims (`organization_id` or `org_id` field)
+- Path parameters (e.g., `/orgs/{org_id}/resources`)
+- Query parameters (`org_id=xxx`)
+
+Every supplied selector is validated, and no source takes priority over another.
+All of them must name the same organization, otherwise the request gets 403
+`Conflicting organization selectors`. A repeated `org_id` query parameter gets
+400. So does a value that is not a UUID, including an empty `?org_id=`, even on
+the routes that accept no selection.
+
+A selection that names a disabled organization gets 403, except on the recovery
+routes: `GET /organizations`, `GET /organizations/{organization_id}`, the
+organization disable and enable routes, and `POST /users/me/disable`. The first
+four admit only an owner, and a route that names an organization admits a
+disabled selection only when it is that same organization. A token whose claim
+names a disabled organization is therefore refused everywhere else.
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
@@ -182,8 +197,20 @@ resource reads and writes to every member; it does not delete or rewrite data.
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 An enabled owner can disable the selected organization with
 `POST /organizations/{organization_id}/disable`. The caller must have OWNER in
-that exact selected organization. Repeating the current state is harmless. The
-owner can find a disabled organization in `GET /organizations`, then select
+that exact selected organization. Repeating the current state is harmless.
+
+Disable and enable return 204, or one of these errors:
+
+- 401: the caller is not authenticated, or their account is disabled.
+- 400: a trusted-gateway request has no `X-Selected-Org` selection, or the
+  `org_id` query parameter is repeated or invalid.
+- 403: the caller is not a member of the selected organization or is not an
+  OWNER of it, the supplied selectors conflict, or a direct request selects no
+  organization.
+- 404: the caller is an authorized owner of the selected organization, but the
+  path names a different one.
+
+The owner can find a disabled organization in `GET /organizations`, then select
 the listed ID and call `GET /organizations/{organization_id}` to read its
 metadata and `enabled` state. Disabled organization responses always have an
 empty `users` list. A disabled organization selection makes the full discovery
@@ -593,14 +620,14 @@ async def delete_org(
 - Privilege escalation attempts
 - Sole owners demoting themselves; this is also covered by last-owner protection below
 
-**Last Owner Protection**: The API refuses a membership deletion or role change that would leave a surviving organization with no OWNER. An authorized request receives HTTP 409 with `Cannot remove the last owner of an organization. Assign another owner first.` Existing role and tenant authorization checks still run first, so unauthorized requests keep their existing HTTP 403 response.
+**Last Owner Protection**: The API refuses a membership deletion or role change that would leave a surviving organization with no OWNER. It also refuses one that would leave an enabled organization with no enabled OWNER: an OWNER row held by a disabled user does not count there. An authorized request receives HTTP 409 with `Cannot remove the last owner of an organization. Assign another owner first.` Existing role and tenant authorization checks still run first, so unauthorized requests keep their existing HTTP 403 response.
 
 Transfer ownership before removing or demoting an OWNER. The service locks affected organization rows in ascending ID order and checks the current owner set after taking those locks. Concurrent membership changes and user deletions therefore serialize, and a losing request cannot remove the remaining owner.
 
 There is no platform-admin exception yet. Until platform-admin access exists, nobody can remove an organization's last OWNER through the API. Deleting the organization itself remains unchanged: an OWNER can delete the organization and its data.
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
-`DELETE /users/{id}` checks every organization where the user has a membership, regardless of the selected organization. If the user is the sole OWNER anywhere, the whole user deletion returns the same HTTP 409 and leaves the user and memberships intact. After another OWNER is assigned in every affected organization, self-deletion succeeds and removes only that user's memberships.
+`DELETE /users/{id}` checks every organization where the user has a membership, regardless of the selected organization. If the user is the sole OWNER anywhere, the whole user deletion returns the same HTTP 409 and leaves the user and memberships intact. After another OWNER is assigned in every affected organization, self-deletion succeeds and removes only that user's memberships. Deletion applies both rules, so a co-owner whose account is disabled does not release the last enabled OWNER of an enabled organization.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-STANDALONE-BEGIN -->
 In standalone's shared workspace, the reserved actor remains a MEMBER. Its membership DELETE and PATCH requests return HTTP 403 under the existing role checks.
