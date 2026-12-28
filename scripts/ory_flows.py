@@ -15,9 +15,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from http import HTTPMethod
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from importlib import import_module
 from typing import NoReturn, cast
 from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
+from urllib.request import Request as UrlRequest
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -707,6 +709,40 @@ def _session_cookie(client: httpx.Client) -> str:
     if not isinstance(value, str) or not value:
         fail("Kratos login did not return the expected session cookie")
     return value
+
+
+def assert_host_only_session_cookie(set_cookie_headers: list[str], jar: CookieJar) -> None:
+    """The session cookie is Secure, HttpOnly, Lax and host-only, so a sibling never receives it."""
+    issued = [header for header in set_cookie_headers if header.startswith("ory_kratos_session=")]
+    if not issued:
+        fail("Kratos login did not set the session cookie")
+    for header in issued:
+        attributes: dict[str, str] = {}
+        for part in header.split(";")[1:]:
+            name, _, value = part.strip().partition("=")
+            attributes[name.lower()] = value.lower()
+        if not {"secure", "httponly"} <= attributes.keys() or attributes.get("samesite") != "lax":
+            fail("The session cookie is not Secure, HttpOnly and SameSite=Lax")
+        if "domain" in attributes:
+            fail("The session cookie is shared with a parent domain")
+    # A browser keeps a cookie without Domain to its host; the jar's default policy does not.
+    browser = CookieJar(DefaultCookiePolicy(strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain))
+    for cookie in jar:
+        browser.set_cookie(cookie)
+    for host, expected in (("ory-gateway.test", True), ("sibling.ory-gateway.test", False)):
+        request = UrlRequest(f"https://{host}/")
+        browser.add_cookie_header(request)
+        if ("ory_kratos_session=" in (request.get_header("Cookie") or "")) is not expected:
+            fail(f"A browser would {'not ' if expected else ''}send the session cookie to {host}")
+
+
+def verify_session_cookie_scope(email: str, run_password: str) -> None:
+    """Check the cookie a real browser login is given."""
+    issued: list[str] = []
+    with api_client(KRATOS_PUBLIC) as browser:
+        browser.event_hooks = {"response": [lambda response: issued.extend(response.headers.get_list("set-cookie"))]}
+        login(browser, email, run_password)
+        assert_host_only_session_cookie(issued, browser.cookies.jar)
 
 
 def _gateway_headers(
@@ -1592,6 +1628,7 @@ def gateway_run(prefix: str) -> None:
     _assert_https_edge_routes()
 
     named_identity = _named_gateway_identity(identities_expected)
+    verify_session_cookie_scope(str(named_identity["email"]), run_password)
     with api_client(KRATOS_PUBLIC) as admin_browser:
         login(admin_browser, str(named_identity["email"]), run_password)
         admin_cookie = _session_cookie(admin_browser)
