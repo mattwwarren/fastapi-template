@@ -109,6 +109,10 @@ def _closed(at: float = 101.0, reason: str = SERVER_DISCONNECT) -> dict[str, Any
     return _record("disconnect", at, sid="sid-1", reason=reason)
 
 
+def _evicting(reason: str = "policy_changed", sid: str = "sid-1", at: float = 101.0) -> dict[str, Any]:
+    return _record("eviction", at, sid=sid, reason=reason)
+
+
 def _wait(
     tmp_path: Path,
     records: list[dict[str, Any]],
@@ -121,7 +125,7 @@ def _wait(
 
 
 def test_a_server_eviction_with_room_removal_is_accepted(tmp_path: Path) -> None:
-    result = _wait(tmp_path, [_left(), _closed()], _denial())
+    result = _wait(tmp_path, [_evicting(), _left(), _closed()], _denial())
 
     assert (result["elapsedMilliseconds"], result["serverInitiated"]) == (1000, True)
 
@@ -141,8 +145,27 @@ def test_incomplete_termination_evidence_is_refused(tmp_path: Path, records: lis
         _wait(tmp_path, records, _denial())
 
 
+@pytest.mark.parametrize(
+    "evictions",
+    [
+        [_evicting("authority_unavailable")],
+        [_evicting("renewal_expired")],
+        [_evicting("renewal_expired"), _evicting()],
+        [_evicting(at=99.0)],
+        [],
+    ],
+    ids=["authority-unavailable", "renewal-expired", "mixed", "before-the-commit", "unrecorded"],
+)
+def test_an_eviction_that_did_not_read_the_revocation_is_refused(
+    tmp_path: Path, evictions: list[dict[str, Any]]
+) -> None:
+    with pytest.raises(RuntimeError, match="not evicted for the policy change"):
+        _wait(tmp_path, [*evictions, _left(), _closed()], _denial())
+
+
 def _evicted(sid: str, replica: str, at: float) -> list[dict[str, Any]]:
     return [
+        _record("eviction", at, replica, sid=sid, reason="policy_changed"),
         _record("leave", at, replica, sid=sid, room=ROOM),
         _record("disconnect", at, replica, sid=sid, reason=SERVER_DISCONNECT),
     ]
@@ -168,7 +191,7 @@ def test_an_eviction_with_no_admitted_socket_is_refused(tmp_path: Path) -> None:
 
 
 def test_a_deadline_exceeded_only_through_uncertainty_is_refused(tmp_path: Path) -> None:
-    records = [_left(159.995), _closed(159.995)]
+    records = [_evicting(at=159.995), _left(159.995), _closed(159.995)]
 
     with pytest.raises(RuntimeError, match="deadline was exceeded"):
         _wait(tmp_path, records, _denial())
@@ -189,7 +212,7 @@ def test_a_pair_that_no_longer_matches_the_commit_is_refused(
     tmp_path: Path, snapshots: list[dict[str, object]]
 ) -> None:
     with pytest.raises(RuntimeError, match="committed denial changed"):
-        _wait(tmp_path, [_left(), _closed()], _denial(), snapshots=snapshots)
+        _wait(tmp_path, [_evicting(), _left(), _closed()], _denial(), snapshots=snapshots)
 
 
 def test_a_revision_from_another_run_is_refused(tmp_path: Path) -> None:

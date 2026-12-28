@@ -224,6 +224,19 @@ def _observe_sockets(server: socketio.AsyncServer) -> None:
     sio._send_eio_packet = observed_deliver
 
 
+def _observe_evictions(revocation_watcher: object) -> None:
+    """Record why the watcher evicted each socket; every cause disconnects alike."""
+    # Typed loosely on purpose: the observer replaces an attribute of the live watcher.
+    watcher: Any = revocation_watcher
+    evict = watcher._evict
+
+    async def observed_evict(sid: str, reason: str, elapsed: float) -> None:
+        record("eviction", sid=sid, reason=reason)
+        await evict(sid, reason, elapsed)
+
+    watcher._evict = observed_evict
+
+
 def _observe_direct_path(module: ModuleType) -> None:
     """Record any admission that falls through to the direct-provider verifier."""
     # Typed loosely on purpose: the observer replaces an attribute of the live module.
@@ -249,6 +262,7 @@ def observed_app() -> Application:
     def observed_init(*args: object, **kwargs: object) -> object:
         sockets = initialize(*args, **kwargs)
         _observe_sockets(server.get_sio())
+        _observe_evictions(server.get_revocation_watcher(server.get_sio()))
         return sockets
 
     # The application creates its Socket.IO server during startup.

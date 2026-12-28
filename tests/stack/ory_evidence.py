@@ -57,6 +57,8 @@ GENERATE_REACT = (
     "--data=use_mocks=false",
 )
 SERVER_DISCONNECT = "server disconnect"
+# The watcher disconnects the same way for an outage or a stale renewal; only this reason read the deny.
+REVOKED_REASON = "policy_changed"
 ORGANIZATION_ALIASES = ("org-a", "org-b", "nonmember")
 PROBES = {
     "http": "/api/memberships",
@@ -438,6 +440,10 @@ def wait_disconnect(stack: Stack, request: dict[str, Any]) -> dict[str, Any]:
             msg = "The revoked sockets were not disconnected in time"
             raise RuntimeError(msg)
         time.sleep(1)
+    evictions = [record for record in records if record["kind"] == "eviction"]
+    if any({item["reason"] for item in evictions if item["sid"] == sid} != {REVOKED_REASON} for sid in denial["sids"]):
+        msg = "A revoked socket was not evicted for the policy change"
+        raise RuntimeError(msg)
     active_denial(stack, request["revision"])
     stop = round(max(closed[sid]["at"] for sid in denial["sids"]) * 1000)
     if stop - denial["start"] + denial["uncertainty"] > EVICTION_MILLISECONDS:
