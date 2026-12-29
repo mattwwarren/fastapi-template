@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import CursorResult, ScalarSelect, delete, func, select
+from sqlalchemy import ColumnElement, CursorResult, ScalarSelect, and_, delete, func, or_, select
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
@@ -21,6 +21,7 @@ from fastapi_template.models.membership import (
     MembershipUpdate,
 )
 from fastapi_template.models.organization import Organization
+from fastapi_template.models.user import User
 
 LAST_OWNER_DETAIL = "Cannot remove the last owner of an organization. Assign another owner first."
 
@@ -32,9 +33,27 @@ class LastOwnerError(RuntimeError):
         super().__init__(LAST_OWNER_DETAIL)
 
 
-def user_org_ids_stmt(user_id: UUID) -> ScalarSelect[UUID]:
-    """Build a query for organization IDs visible through the user's memberships."""
-    return select(col(Membership.organization_id)).where(col(Membership.user_id) == user_id).scalar_subquery()
+SELF_DISABLE_OWNER_DETAIL = (
+    "Cannot disable account while you are the only enabled owner of an enabled organization. "
+    "Assign another enabled owner or disable that organization first."
+)
+
+
+class SelfDisableLastOwnerError(RuntimeError):
+    """Raised when account disablement would strand an enabled organization."""
+
+    def __init__(self) -> None:
+        super().__init__(SELF_DISABLE_OWNER_DETAIL)
+
+
+def user_org_ids_stmt(user_id: UUID, *, include_disabled: bool = False) -> ScalarSelect[UUID]:
+    """Build organization IDs visible through enabled memberships by default."""
+    statement = select(col(Membership.organization_id)).where(col(Membership.user_id) == user_id)
+    if not include_disabled:
+        statement = statement.join(Organization, col(Organization.id) == col(Membership.organization_id)).where(
+            col(Organization.enabled).is_(True)
+        )
+    return statement.scalar_subquery()
 
 
 async def lock_organization_ids(
@@ -63,34 +82,65 @@ async def ensure_owner_remains(
     session: AsyncSession,
     organization_ids: Sequence[UUID],
     user_id: UUID,
+    *,
+    self_disable: bool = False,
 ) -> None:
-    """Reject if the user is the sole owner in any affected organization."""
+    """Protect enabled owners and, for destructive changes, retained owner rows."""
     if not organization_ids:
         return
 
     owner_count = func.count(col(Membership.id))
-    affected_user_owner_count = func.count(col(Membership.id)).filter(col(Membership.user_id) == user_id)
-    sole_owner_organization_id = await session.scalar(
+    enabled_owner_count = func.count(col(Membership.id)).filter(col(User.enabled).is_(True))
+    affected_owner_count = func.count(col(Membership.id)).filter(col(Membership.user_id) == user_id)
+    affected_enabled_owner_count = func.count(col(Membership.id)).filter(
+        and_(col(Membership.user_id) == user_id, col(User.enabled).is_(True))
+    )
+    strands_enabled_organization = and_(
+        col(Organization.enabled).is_(True),
+        enabled_owner_count == 1,
+        affected_enabled_owner_count == 1,
+    )
+    removes_last_owner_row = and_(owner_count == 1, affected_owner_count == 1)
+    # Self-disable keeps the OWNER row, so only destructive changes guard it.
+    blocked = (
+        strands_enabled_organization if self_disable else or_(removes_last_owner_row, strands_enabled_organization)
+    )
+    blocked_organization_id = await session.scalar(
         select(col(Membership.organization_id))
+        .join(User, col(User.id) == col(Membership.user_id))
+        .join(Organization, col(Organization.id) == col(Membership.organization_id))
         .where(
             col(Membership.organization_id).in_(organization_ids),
             col(Membership.role) == MembershipRole.OWNER,
         )
-        .group_by(col(Membership.organization_id))
-        .having(owner_count == 1, affected_user_owner_count == 1)
+        .group_by(col(Membership.organization_id), col(Organization.enabled))
+        .having(blocked)
         .limit(1)
     )
-    if sole_owner_organization_id is not None:
-        raise LastOwnerError
+    if blocked_organization_id is None:
+        return
+    if self_disable:
+        raise SelfDisableLastOwnerError
+    raise LastOwnerError
 
 
 async def get_membership(session: AsyncSession, membership_id: UUID) -> Membership | None:
-    result = await session.execute(select(Membership).where(col(Membership.id) == membership_id))
+    result = await session.execute(
+        select(Membership)
+        .join(Organization, col(Organization.id) == col(Membership.organization_id))
+        .where(col(Membership.id) == membership_id, col(Organization.enabled).is_(True))
+    )
     return result.scalar_one_or_none()
 
 
 async def list_memberships(session: AsyncSession, offset: int = 0, limit: int = 100) -> list[Membership]:
-    result = await session.execute(select(Membership).offset(offset).limit(limit))
+    result = await session.execute(
+        select(Membership)
+        .join(Organization, col(Organization.id) == col(Membership.organization_id))
+        .where(col(Organization.enabled).is_(True))
+        .offset(offset)
+        .limit(limit)
+    )
     return list(result.scalars().all())
 
 
@@ -150,6 +200,9 @@ async def get_membership_role(
     session: AsyncSession,
     user_id: UUID,
     organization_id: UUID,
+    *,
+    allow_disabled_organization: bool = False,
+    disabled_owner_only: bool = True,
 ) -> MembershipRole | None:
     """Return a user's role in an organization, or None when they are not a member.
 
@@ -161,9 +214,21 @@ async def get_membership_role(
     Returns:
         The membership role, or None when no membership exists
     """
+    organization_access: ColumnElement[bool] = col(Organization.enabled).is_(True)
+    if allow_disabled_organization:
+        disabled_access: ColumnElement[bool] = col(Organization.enabled).is_(False)
+        if disabled_owner_only:
+            disabled_access = and_(disabled_access, col(Membership.role) == MembershipRole.OWNER)
+        organization_access = or_(organization_access, disabled_access)
     result = await session.execute(
-        select(col(Membership.role)).where(
-            col(Membership.user_id) == user_id, col(Membership.organization_id) == organization_id
+        select(col(Membership.role))
+        .join(User, col(User.id) == col(Membership.user_id))
+        .join(Organization, col(Organization.id) == col(Membership.organization_id))
+        .where(
+            col(Membership.user_id) == user_id,
+            col(Membership.organization_id) == organization_id,
+            col(User.enabled).is_(True),
+            organization_access,
         )
     )
     return result.scalar_one_or_none()

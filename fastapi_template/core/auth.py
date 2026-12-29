@@ -79,6 +79,7 @@ TOKEN_EXPIRY_LEEWAY_SECONDS = 10
 SUCCESSFUL_HTTP_STATUS = 200
 JWKS_CACHE_TTL_SECONDS = 3600  # 1 hour cache for JWKS
 
+
 # JWKS cache for providers that use JSON Web Key Sets (Cognito, Auth0, etc.)
 # This avoids fetching JWKS on every request, significantly improving performance.
 _jwks_cache: dict[str, Any] | None = None
@@ -1212,7 +1213,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         Returns:
             Response from downstream middleware/endpoint
         """
-        request.state.identity_resolver = IdentityResolver()
+        request.state.identity_resolver = IdentityResolver.for_request(request)
         request.state.user = None
 
         # Extract Authorization header
@@ -1489,7 +1490,7 @@ async def get_user_from_headers(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=msg)
     resolver = getattr(request.state, "identity_resolver", None)
     if not isinstance(resolver, IdentityResolver):
-        resolver = IdentityResolver()
+        resolver = IdentityResolver.for_request(request)
         request.state.identity_resolver = resolver
     user_id = await resolver.resolve_kratos(session, str(subject_id), issuer)
     if user_id is None:

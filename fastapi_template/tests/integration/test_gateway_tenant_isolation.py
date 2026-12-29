@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -24,17 +26,25 @@ from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 from starlette.types import Message, Receive, Scope, Send
 
+from fastapi_template.api import organizations as organizations_api
+from fastapi_template.api import users as users_api
+from fastapi_template.core.activity_logging import log_activity
 from fastapi_template.core.auth import AuthMiddleware
 from fastapi_template.core.storage import get_storage_service
 from fastapi_template.core.storage_providers import LocalStorageService
 from fastapi_template.core.tenants import TenantContext, TenantIsolationMiddleware, require_tenant_context
 from fastapi_template.main import _restore_socket_slash
+from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.shared import CurrentUser
 from fastapi_template.models.user import User
 from fastapi_template.services.identity_service import IdentityResolver
+from fastapi_template.services.organization_service import (
+    list_users_for_organization,
+    list_users_for_organizations,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -265,6 +275,613 @@ async def test_gateway_organization_discovery_is_metadata_only_until_selection(
     assert multi_org_tenants.peer_b_email not in selected.text
 
 
+@dataclass(frozen=True)
+class _OrganizationRecoveryDependencies:
+    session: AsyncSession
+    session_maker: async_sessionmaker[AsyncSession]
+    tenant_factory: TenantFactory
+    tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch
+
+
+@pytest.fixture
+def organization_recovery_dependencies(
+    session: AsyncSession,
+    session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: TenantFactory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> _OrganizationRecoveryDependencies:
+    return _OrganizationRecoveryDependencies(session, session_maker, tenant_factory, tmp_path, monkeypatch)
+
+
+@dataclass(frozen=True)
+class _GatewayRecoveryCase:
+    organization_a: Organization
+    caller: User
+    organization_b: Organization
+    peer_b: User
+    owner_two: User
+    peer_a: User
+    admin_a_identity: UUID
+    admin_a: User
+    member_a: User
+    peer_a_membership: Membership
+    expansion: AsyncMock
+    single_expansion: AsyncMock
+    caller_headers: dict[str, str]
+    owner_two_headers: dict[str, str]
+    count_member_queries: Callable[[], AbstractContextManager[dict[str, int]]]
+
+
+@dataclass(frozen=True)
+class _RetainedDocument:
+    document_id: UUID
+    document_bytes: bytes
+    storage_path: Path
+    stored_files: set[Path]
+
+
+async def _seed_gateway_recovery_case(
+    dependencies: _OrganizationRecoveryDependencies,
+    count_member_queries: Callable[[], AbstractContextManager[dict[str, int]]],
+) -> _GatewayRecoveryCase:
+    identity_id = uuid4()
+    organization_a, caller = await dependencies.tenant_factory(
+        "Recovery Organization A",
+        "Recovery Owner",
+        "recovery-owner@example.com",
+        kratos_identity_id=identity_id,
+    )
+    organization_b, peer_b = await dependencies.tenant_factory(
+        "Recovery Organization B",
+        "Recovery B Peer",
+        "recovery-b-peer@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    owner_two_identity = uuid4()
+    owner_two = User(
+        name="Second Recovery Owner",
+        email="recovery-owner-two@example.com",
+        kratos_identity_id=owner_two_identity,
+    )
+    peer_a = User(name="Recovery A Peer", email="recovery-a-peer@example.com")
+    admin_a_identity = uuid4()
+    admin_a = User(
+        name="Recovery A Admin",
+        email="recovery-a-admin@example.com",
+        kratos_identity_id=admin_a_identity,
+    )
+    member_a = User(
+        name="Recovery A Member",
+        email="recovery-a-member@example.com",
+        kratos_identity_id=uuid4(),
+    )
+    session = dependencies.session
+    session.add_all([owner_two, peer_a, admin_a, member_a])
+    await session.flush()
+    assert organization_a.id is not None
+    assert organization_b.id is not None
+    assert caller.id is not None
+    assert owner_two.id is not None
+    assert peer_a.id is not None
+    assert admin_a.id is not None
+    assert member_a.id is not None
+    caller_membership = await session.scalar(
+        select(Membership).where(
+            col(Membership.user_id) == caller.id,
+            col(Membership.organization_id) == organization_a.id,
+        )
+    )
+    assert caller_membership is not None
+    caller_membership.role = MembershipRole.OWNER
+    session.add_all(
+        [
+            Membership(user_id=owner_two.id, organization_id=organization_a.id, role=MembershipRole.OWNER),
+            Membership(user_id=peer_a.id, organization_id=organization_a.id),
+            Membership(user_id=admin_a.id, organization_id=organization_a.id, role=MembershipRole.ADMIN),
+            Membership(user_id=caller.id, organization_id=organization_b.id, role=MembershipRole.MEMBER),
+            Membership(user_id=member_a.id, organization_id=organization_a.id),
+        ]
+    )
+    await session.commit()
+    assert peer_b.id is not None
+    peer_a_membership = await session.scalar(
+        select(Membership).where(
+            col(Membership.user_id) == peer_a.id,
+            col(Membership.organization_id) == organization_a.id,
+        )
+    )
+    assert peer_a_membership is not None
+    assert peer_a_membership.id is not None
+
+    expansion = AsyncMock(wraps=list_users_for_organizations)
+    single_expansion = AsyncMock(wraps=list_users_for_organization)
+    dependencies.monkeypatch.setattr(organizations_api, "list_users_for_organizations", expansion)
+    dependencies.monkeypatch.setattr(organizations_api, "list_users_for_organization", single_expansion)
+    caller_headers = {"X-User-ID": str(identity_id), "X-Email": caller.email}
+    owner_two_headers = {"X-User-ID": str(owner_two_identity), "X-Email": owner_two.email}
+    return _GatewayRecoveryCase(
+        organization_a,
+        caller,
+        organization_b,
+        peer_b,
+        owner_two,
+        peer_a,
+        admin_a_identity,
+        admin_a,
+        member_a,
+        peer_a_membership,
+        expansion,
+        single_expansion,
+        caller_headers,
+        owner_two_headers,
+        count_member_queries,
+    )
+
+
+async def _assert_gateway_initial_discovery(client: AsyncClient, case: _GatewayRecoveryCase) -> None:
+    absent_credentials = await client.get("/organizations")
+    assert absent_credentials.status_code == HTTPStatus.UNAUTHORIZED
+    with case.count_member_queries() as unselected_queries:
+        unselected = await client.get("/organizations", headers=case.caller_headers)
+    assert unselected_queries["members"] == 0
+    assert unselected.status_code == HTTPStatus.OK, unselected.text
+    assert all(item["users"] == [] for item in unselected.json()["items"])
+    assert case.peer_a.name not in unselected.text
+    assert case.peer_b.name not in unselected.text
+    case.expansion.assert_not_awaited()
+
+    with case.count_member_queries() as selected_queries:
+        selected_enabled = await client.get(
+            "/organizations",
+            headers={**case.caller_headers, "X-Selected-Org": str(case.organization_b.id)},
+        )
+    # Positive control: the counter sees the expansion of a selected, enabled organization.
+    assert selected_queries["members"] == 1
+    assert selected_enabled.status_code == HTTPStatus.OK, selected_enabled.text
+    enabled_items = {item["id"]: item for item in selected_enabled.json()["items"]}
+    assert any(user["name"] == case.peer_b.name for user in enabled_items[str(case.organization_b.id)]["users"])
+    assert enabled_items[str(case.organization_a.id)]["users"] == []
+    assert case.peer_a.name not in selected_enabled.text
+    assert case.expansion.await_count == 1
+
+
+async def _upload_retained_document(
+    client: AsyncClient,
+    case: _GatewayRecoveryCase,
+    dependencies: _OrganizationRecoveryDependencies,
+) -> _RetainedDocument:
+    storage_path = dependencies.tmp_path / "gateway-storage"
+    document_bytes = b"retained while organization is disabled"
+    upload = await client.post(
+        "/documents",
+        headers={**case.caller_headers, "X-Selected-Org": str(case.organization_a.id)},
+        files={"file": ("retained.txt", document_bytes, "text/plain")},
+    )
+    assert upload.status_code == HTTPStatus.CREATED, upload.text
+    stored_files = _stored_files(storage_path)
+    assert stored_files
+    return _RetainedDocument(UUID(upload.json()["id"]), document_bytes, storage_path, stored_files)
+
+
+async def _assert_gateway_disable_refusals_and_disable(client: AsyncClient, case: _GatewayRecoveryCase) -> None:
+    organization_a = case.organization_a
+    caller_headers = case.caller_headers
+    missing_selection = await client.post(f"/organizations/{organization_a.id}/disable", headers=caller_headers)
+    wrong_target = await client.post(
+        f"/organizations/{organization_a.id}/disable",
+        headers={**caller_headers, "X-Selected-Org": str(case.organization_b.id)},
+    )
+    conflicting_selection = await client.get(
+        f"/organizations?org_id={organization_a.id}",
+        headers={**caller_headers, "X-Selected-Org": str(case.organization_b.id)},
+    )
+    member_disable = await client.post(
+        f"/organizations/{organization_a.id}/disable",
+        headers={
+            "X-User-ID": str(case.member_a.kratos_identity_id),
+            "X-Email": case.member_a.email,
+            "X-Selected-Org": str(organization_a.id),
+        },
+    )
+    assert missing_selection.status_code == HTTPStatus.BAD_REQUEST
+    # The caller is only a MEMBER of the selected organization.
+    assert wrong_target.status_code == HTTPStatus.FORBIDDEN
+    assert conflicting_selection.status_code == HTTPStatus.FORBIDDEN
+    assert member_disable.status_code == HTTPStatus.FORBIDDEN
+
+    selected_headers = {**caller_headers, "X-Selected-Org": str(organization_a.id)}
+    disabled = await client.post(f"/organizations/{organization_a.id}/disable", headers=selected_headers)
+    repeated_disable = await client.post(f"/organizations/{organization_a.id}/disable", headers=selected_headers)
+    assert disabled.status_code == HTTPStatus.NO_CONTENT, disabled.text
+    assert repeated_disable.status_code == HTTPStatus.NO_CONTENT, repeated_disable.text
+
+
+async def _assert_gateway_disabled_resource_denials(
+    client: AsyncClient,
+    case: _GatewayRecoveryCase,
+    document: _RetainedDocument,
+    session: AsyncSession,
+) -> None:
+    organization_a = case.organization_a
+    organization_b = case.organization_b
+    caller_headers = case.caller_headers
+    member_headers = {"X-User-ID": str(case.member_a.kratos_identity_id), "X-Email": case.member_a.email}
+    member_selection = {**member_headers, "X-Selected-Org": str(organization_a.id)}
+    failed_recovery = await client.post(f"/organizations/{organization_a.id}/enable", headers=member_selection)
+    disabled_member_get = await client.get(f"/organizations/{organization_a.id}", headers=member_selection)
+    assert failed_recovery.status_code == HTTPStatus.FORBIDDEN
+    assert disabled_member_get.status_code == HTTPStatus.FORBIDDEN
+
+    denied_download = await client.get(
+        f"/documents/{document.document_id}", headers={**caller_headers, "X-Selected-Org": str(organization_a.id)}
+    )
+    denied_delete = await client.delete(
+        f"/documents/{document.document_id}", headers={**caller_headers, "X-Selected-Org": str(organization_a.id)}
+    )
+    cross_tenant_document = await client.get(
+        f"/documents/{document.document_id}", headers={**caller_headers, "X-Selected-Org": str(organization_b.id)}
+    )
+    cross_tenant_organization = await client.get(
+        f"/organizations/{organization_a.id}",
+        headers={**caller_headers, "X-Selected-Org": str(organization_b.id)},
+    )
+    cross_tenant_memberships = await client.get(
+        "/memberships", headers={**caller_headers, "X-Selected-Org": str(organization_b.id)}
+    )
+    cross_tenant_user = await client.get(
+        f"/users/{case.peer_a.id}", headers={**caller_headers, "X-Selected-Org": str(organization_b.id)}
+    )
+    assert denied_download.status_code == HTTPStatus.FORBIDDEN
+    assert denied_delete.status_code == HTTPStatus.FORBIDDEN
+    assert cross_tenant_document.status_code == HTTPStatus.NOT_FOUND
+    assert cross_tenant_organization.status_code == HTTPStatus.NOT_FOUND
+    assert cross_tenant_memberships.status_code == HTTPStatus.OK, cross_tenant_memberships.text
+    assert all(item["organization_id"] == str(organization_b.id) for item in cross_tenant_memberships.json()["items"])
+    assert case.peer_a_membership.id not in {item["id"] for item in cross_tenant_memberships.json()["items"]}
+    assert cross_tenant_user.status_code == HTTPStatus.NOT_FOUND
+
+    disabled_selection = {**caller_headers, "X-Selected-Org": str(organization_a.id)}
+    denied_upload = await client.post(
+        "/documents",
+        headers=disabled_selection,
+        files={"file": ("blocked.txt", b"must stay out", "text/plain")},
+    )
+    disabled_memberships = await client.get("/memberships", headers=disabled_selection)
+    disabled_member_expansion = await client.get(f"/users/{case.peer_a.id}", headers=disabled_selection)
+    disabled_membership_create = await client.post(
+        "/memberships",
+        headers=disabled_selection,
+        json={"user_id": str(case.peer_b.id), "organization_id": str(organization_a.id), "role": "member"},
+    )
+    disabled_membership_patch = await client.patch(
+        f"/memberships/{case.peer_a_membership.id}", headers=disabled_selection, json={"role": "member"}
+    )
+    disabled_membership_delete = await client.delete(
+        f"/memberships/{case.peer_a_membership.id}", headers=disabled_selection
+    )
+    assert await session.get(Document, document.document_id) is not None
+    assert denied_upload.status_code == HTTPStatus.FORBIDDEN
+    assert disabled_memberships.status_code == HTTPStatus.FORBIDDEN
+    assert disabled_member_expansion.status_code == HTTPStatus.FORBIDDEN
+    assert disabled_membership_create.status_code == HTTPStatus.FORBIDDEN
+    assert disabled_membership_patch.status_code == HTTPStatus.FORBIDDEN
+    assert disabled_membership_delete.status_code == HTTPStatus.FORBIDDEN
+    assert _stored_files(document.storage_path) == document.stored_files
+
+
+async def _assert_gateway_disabled_discovery(client: AsyncClient, case: _GatewayRecoveryCase) -> UUID:
+    first_page = await client.get("/organizations?page=1&size=1", headers=case.caller_headers)
+    second_page = await client.get("/organizations?page=2&size=1", headers=case.caller_headers)
+    assert first_page.status_code == HTTPStatus.OK, first_page.text
+    assert second_page.status_code == HTTPStatus.OK, second_page.text
+    assert first_page.json()["total"] == 2
+    assert second_page.json()["total"] == 2
+    assert len(first_page.json()["items"]) == 1
+    assert len(second_page.json()["items"]) == 1
+    assert all(item["users"] == [] for item in first_page.json()["items"])
+    assert all(item["users"] == [] for item in second_page.json()["items"])
+
+    recovery = await client.get("/organizations", headers=case.owner_two_headers)
+    assert recovery.status_code == HTTPStatus.OK, recovery.text
+    disabled_item = next(item for item in recovery.json()["items"] if item["id"] == str(case.organization_a.id))
+    assert disabled_item["enabled"] is False
+    assert disabled_item["users"] == []
+    listed_id = UUID(disabled_item["id"])
+
+    member_headers = {"X-User-ID": str(case.member_a.kratos_identity_id), "X-Email": case.member_a.email}
+    hidden_from_member = await client.get("/organizations", headers=member_headers)
+    assert hidden_from_member.status_code == HTTPStatus.OK, hidden_from_member.text
+    assert hidden_from_member.json()["total"] == 0
+    admin_headers = {"X-User-ID": str(case.admin_a_identity), "X-Email": case.admin_a.email}
+    hidden_from_admin = await client.get("/organizations", headers=admin_headers)
+    assert hidden_from_admin.status_code == HTTPStatus.OK, hidden_from_admin.text
+    assert hidden_from_admin.json()["total"] == 0
+    assert str(case.organization_a.id) not in hidden_from_admin.text
+    stranger_headers = {"X-User-ID": str(case.peer_b.kratos_identity_id), "X-Email": case.peer_b.email}
+    hidden_from_stranger = await client.get("/organizations", headers=stranger_headers)
+    assert hidden_from_stranger.status_code == HTTPStatus.OK, hidden_from_stranger.text
+    assert str(case.organization_a.id) not in hidden_from_stranger.text
+
+    expansions_before = case.expansion.await_count
+    with case.count_member_queries() as disabled_queries:
+        metadata_selection = await client.get(
+            "/organizations", headers={**case.owner_two_headers, "X-Selected-Org": str(listed_id)}
+        )
+    assert disabled_queries["members"] == 0
+    assert metadata_selection.status_code == HTTPStatus.OK, metadata_selection.text
+    assert all(item["users"] == [] for item in metadata_selection.json()["items"])
+    assert case.peer_a.name not in metadata_selection.text
+    assert case.peer_b.name not in metadata_selection.text
+    assert case.expansion.await_count == expansions_before
+    disabled_get = await client.get(
+        f"/organizations/{listed_id}", headers={**case.owner_two_headers, "X-Selected-Org": str(listed_id)}
+    )
+    assert disabled_get.status_code == HTTPStatus.OK, disabled_get.text
+    assert disabled_get.json()["enabled"] is False
+    assert disabled_get.json()["users"] == []
+    case.single_expansion.assert_not_awaited()
+    return listed_id
+
+
+async def _restore_gateway_organization(
+    client: AsyncClient,
+    case: _GatewayRecoveryCase,
+    document: _RetainedDocument,
+    listed_id: UUID,
+) -> None:
+    owner_selection = {**case.owner_two_headers, "X-Selected-Org": str(listed_id)}
+    restored = await client.post(f"/organizations/{listed_id}/enable", headers=owner_selection)
+    repeated_enable = await client.post(f"/organizations/{listed_id}/enable", headers=owner_selection)
+    assert restored.status_code == HTTPStatus.NO_CONTENT, restored.text
+    assert repeated_enable.status_code == HTTPStatus.NO_CONTENT, repeated_enable.text
+    restored_get = await client.get(f"/organizations/{listed_id}", headers=owner_selection)
+    assert restored_get.status_code == HTTPStatus.OK, restored_get.text
+    assert restored_get.json()["enabled"] is True
+    assert any(user["name"] == case.peer_a.name for user in restored_get.json()["users"])
+    assert case.single_expansion.await_count == 1
+    retained_download = await client.get(
+        f"/documents/{document.document_id}",
+        headers={**case.caller_headers, "X-Selected-Org": str(case.organization_a.id)},
+    )
+    assert retained_download.status_code == HTTPStatus.OK, retained_download.text
+    assert retained_download.content == document.document_bytes
+    assert _stored_files(document.storage_path) == document.stored_files
+
+
+async def _assert_gateway_self_disable_and_audit(
+    client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    case: _GatewayRecoveryCase,
+    listed_id: UUID,
+) -> None:
+    self_disable = await client.post("/users/me/disable", headers=case.caller_headers)
+    retry_disabled_user = await client.get("/organizations", headers=case.caller_headers)
+    assert self_disable.status_code == HTTPStatus.NO_CONTENT, self_disable.text
+    assert retry_disabled_user.status_code == HTTPStatus.UNAUTHORIZED
+
+    assert case.caller.id is not None
+    assert case.owner_two.id is not None
+    async with session_maker() as verification_session:
+        organization_updates = list(
+            (
+                await verification_session.scalars(
+                    select(ActivityLog).where(
+                        col(ActivityLog.resource_id) == listed_id,
+                        col(ActivityLog.resource_type) == "organization",
+                        col(ActivityLog.action) == ActivityAction.UPDATE,
+                    )
+                )
+            ).all()
+        )
+        stored_user = await verification_session.get(User, case.caller.id)
+        user_updates = list(
+            (
+                await verification_session.scalars(
+                    select(ActivityLog).where(
+                        col(ActivityLog.resource_id) == case.caller.id,
+                        col(ActivityLog.resource_type) == "user",
+                        col(ActivityLog.action) == ActivityAction.UPDATE,
+                    )
+                )
+            ).all()
+        )
+        stored_memberships = list(
+            (
+                await verification_session.scalars(
+                    select(Membership).where(col(Membership.organization_id) == listed_id)
+                )
+            ).all()
+        )
+    assert len(organization_updates) == 2
+    assert stored_user is not None
+    assert stored_user.enabled is False
+    assert len(user_updates) == 1
+    assert user_updates[0].details == {"actor_user_id": str(case.caller.id), "enabled": False}
+    assert {(row.details["actor_user_id"], row.details["enabled"]) for row in organization_updates} == {
+        (str(case.caller.id), False),
+        (str(case.owner_two.id), True),
+    }
+    assert {
+        (membership.user_id, membership.role)
+        for membership in stored_memberships
+        if membership.user_id in {case.caller.id, case.owner_two.id}
+    } == {
+        (case.caller.id, MembershipRole.OWNER),
+        (case.owner_two.id, MembershipRole.OWNER),
+    }
+
+
+async def test_gateway_owner_can_disable_discover_and_restore_organization(
+    gateway_client: AsyncClient,
+    organization_recovery_dependencies: _OrganizationRecoveryDependencies,
+    count_member_queries: Callable[[], AbstractContextManager[dict[str, int]]],
+) -> None:
+    case = await _seed_gateway_recovery_case(organization_recovery_dependencies, count_member_queries)
+    await _assert_gateway_initial_discovery(gateway_client, case)
+    document = await _upload_retained_document(gateway_client, case, organization_recovery_dependencies)
+    await _assert_gateway_disable_refusals_and_disable(gateway_client, case)
+    await _assert_gateway_disabled_resource_denials(
+        gateway_client,
+        case,
+        document,
+        organization_recovery_dependencies.session,
+    )
+    listed_id = await _assert_gateway_disabled_discovery(gateway_client, case)
+    await _restore_gateway_organization(gateway_client, case, document, listed_id)
+    await _assert_gateway_self_disable_and_audit(
+        gateway_client,
+        organization_recovery_dependencies.session_maker,
+        case,
+        listed_id,
+    )
+
+
+async def test_access_operations_have_bodyless_openapi_contract(gateway_client: AsyncClient) -> None:
+    openapi = (await gateway_client.get("/openapi.json")).json()
+    expected = {
+        ("/organizations/{organization_id}/disable", "post"): (
+            "Disable the selected organization. Only an enabled owner can disable it. Members lose access to its "
+            "resources, while enabled owners can still find the organization and re-enable it. Data and memberships "
+            "are retained."
+        ),
+        ("/organizations/{organization_id}/enable", "post"): (
+            "Re-enable the selected organization using the ID returned by organization discovery. Only an enabled "
+            "owner can restore access. Existing memberships and roles are preserved."
+        ),
+        ("/users/me/disable", "post"): (
+            "Disable your application account and access through all linked identities. No organization selection is "
+            "required. Returns 409 if you are the only enabled owner of any enabled organization. Assign another "
+            "enabled owner or disable that organization first."
+        ),
+    }
+    for (path, method), description in expected.items():
+        operation = openapi["paths"][path][method]
+        assert operation["description"] == description
+        assert "requestBody" not in operation
+        assert "204" in operation["responses"]
+
+    schemas = openapi["components"]["schemas"]
+    assert schemas["OrganizationRead"]["properties"]["enabled"]["readOnly"] is True
+    assert "enabled" not in schemas["OrganizationCreate"]["properties"]
+    assert "enabled" not in schemas["OrganizationUpdate"]["properties"]
+    assert "enabled" not in schemas["UserCreate"]["properties"]
+    assert "enabled" not in schemas["UserUpdate"]["properties"]
+
+
+async def test_flag_bearing_crud_payloads_cannot_change_access_state(
+    gateway_client: AsyncClient,
+    session: AsyncSession,
+    tenant_factory: TenantFactory,
+) -> None:
+    organization, user = await tenant_factory(
+        "Immutable Access Inputs", "Immutable Access Owner", "immutable-access@example.com", kratos_identity_id=uuid4()
+    )
+    assert organization.id is not None
+    assert user.id is not None
+    assert user.kratos_identity_id is not None
+    headers = {
+        "X-User-ID": str(user.kratos_identity_id),
+        "X-Email": user.email,
+        "X-Selected-Org": str(organization.id),
+    }
+
+    created = await gateway_client.post(
+        "/organizations", headers=headers, json={"name": "Input Flag Org", "enabled": False}
+    )
+    assert created.status_code == HTTPStatus.CREATED, created.text
+    created_id = UUID(created.json()["id"])
+    assert created.json()["enabled"] is True
+    updated_org = await gateway_client.patch(
+        f"/organizations/{created_id}",
+        headers={**headers, "X-Selected-Org": str(created_id)},
+        json={"name": "Updated Input Flag Org", "enabled": False},
+    )
+    updated_user = await gateway_client.patch(
+        f"/users/{user.id}", headers=headers, json={"name": "Still Enabled Owner", "enabled": False}
+    )
+
+    assert updated_org.status_code == HTTPStatus.OK, updated_org.text
+    assert updated_org.json()["enabled"] is True
+    assert updated_user.status_code == HTTPStatus.OK, updated_user.text
+    assert "enabled" not in updated_user.json()
+    # Column selects read the database; session.get would return the seeded identity-map object.
+    assert await session.scalar(select(col(User.enabled)).where(col(User.id) == user.id)) is True
+    assert await session.scalar(select(col(Organization.enabled)).where(col(Organization.id) == created_id)) is True
+
+
+@pytest.mark.parametrize("operation", ["organization", "self"])
+async def test_disable_rolls_back_when_the_activity_write_fails(
+    gateway_client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    tenant_factory: TenantFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    organization, owner = await tenant_factory(
+        "Rollback Organization", "Rollback Owner", "rollback-owner@example.com", kratos_identity_id=uuid4()
+    )
+    assert organization.id is not None
+    assert owner.id is not None
+    assert owner.kratos_identity_id is not None
+    async with session_maker() as session:
+        second_owner = User(name="Rollback Co-owner", email="rollback-co-owner@example.com")
+        session.add(second_owner)
+        await session.flush()
+        assert second_owner.id is not None
+        membership = await session.scalar(select(Membership).where(col(Membership.user_id) == owner.id))
+        assert membership is not None
+        membership.role = MembershipRole.OWNER
+        session.add(Membership(user_id=second_owner.id, organization_id=organization.id, role=MembershipRole.OWNER))
+        await session.commit()
+
+    async def stage_then_fail(
+        action: ActivityAction,
+        resource_type: str,
+        resource_id: UUID,
+        details: dict[str, object],
+        *,
+        session: AsyncSession,
+    ) -> None:
+        # The flag change and the activity row are both in the transaction when it fails.
+        await log_activity(action, resource_type, resource_id, details, session=session)
+        await session.flush()
+        message = "activity write failed"
+        raise RuntimeError(message)
+
+    failing = AsyncMock(side_effect=stage_then_fail)
+    monkeypatch.setattr(organizations_api, "log_activity", failing)
+    monkeypatch.setattr(users_api, "log_activity", failing)
+    path = f"/organizations/{organization.id}/disable" if operation == "organization" else "/users/me/disable"
+    headers = {
+        "X-User-ID": str(owner.kratos_identity_id),
+        "X-Email": owner.email,
+        "X-Selected-Org": str(organization.id),
+    }
+
+    response = await gateway_client.post(path, headers=headers)
+
+    assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR, response.text
+    failing.assert_awaited_once()
+    async with session_maker() as verification_session:
+        organization_enabled = await verification_session.scalar(
+            select(col(Organization.enabled)).where(col(Organization.id) == organization.id)
+        )
+        owner_enabled = await verification_session.scalar(select(col(User.enabled)).where(col(User.id) == owner.id))
+        activity_count = await verification_session.scalar(
+            select(func.count())
+            .select_from(ActivityLog)
+            .where(
+                col(ActivityLog.action) == ActivityAction.UPDATE,
+                col(ActivityLog.resource_id).in_([organization.id, owner.id]),
+            )
+        )
+    assert organization_enabled is True
+    assert owner_enabled is True
+    assert activity_count == 0
+
+
 @pytest.mark.parametrize("organization_field", ["organization_a", "organization_b"])
 async def test_gateway_membership_rows_and_totals_follow_selected_organization(
     gateway_client: AsyncClient,
@@ -468,6 +1085,8 @@ TENANT_SELECTION_ROUTES = frozenset(
         ("GET", "/organizations/{organization_id}"),
         ("PATCH", "/organizations/{organization_id}"),
         ("DELETE", "/organizations/{organization_id}"),
+        ("POST", "/organizations/{organization_id}/disable"),
+        ("POST", "/organizations/{organization_id}/enable"),
         ("POST", "/memberships"),
         ("GET", "/memberships"),
         ("PATCH", "/memberships/{membership_id}"),
@@ -481,6 +1100,7 @@ TENANT_SELECTION_ROUTES = frozenset(
 SELECTION_OPTIONAL_ROUTES = frozenset(
     {
         ("GET", "/organizations"),
+        ("POST", "/users/me/disable"),
         ("POST", "/users"),
         ("GET", "/users"),
         ("GET", "/users/{user_id}"),
@@ -502,6 +1122,46 @@ async def test_every_gateway_tenant_route_is_classified(app: FastAPI) -> None:
     }
     # debug/headers is registered even where it is hidden from the schema.
     assert registered | {("GET", "/users/debug/headers")} == TENANT_SELECTION_ROUTES | SELECTION_OPTIONAL_ROUTES
+
+
+@pytest.mark.parametrize("action", ["disable", "enable"])
+async def test_gateway_owner_cannot_toggle_an_unselected_organization(
+    gateway_client: AsyncClient,
+    session: AsyncSession,
+    tenants: Tenants,
+    action: str,
+) -> None:
+    response = await gateway_client.post(
+        f"/organizations/{tenants.other_org}/{action}",
+        headers={**tenants.headers, "X-Selected-Org": str(tenants.own_org)},
+    )
+
+    assert response.status_code == HTTPStatus.NOT_FOUND, response.text
+    assert await session.scalar(select(col(Organization.enabled)).where(col(Organization.id) == tenants.other_org))
+
+
+@pytest.mark.parametrize("path", ["/organizations", "/users/me/disable"])
+async def test_optional_selection_middleware_refuses_a_disabled_header_identity(
+    app: FastAPI,
+    session: AsyncSession,
+    tenants: Tenants,
+    path: str,
+) -> None:
+    """The middleware resolves headers itself here, and must answer 401 rather than fail."""
+    app.state.settings = app.state.settings.model_copy(
+        update={"trust_gateway_identity_headers": True, "enforce_tenant_isolation": True}
+    )
+    app.add_middleware(TenantIsolationMiddleware, configuration=app.state.settings)
+    user = await session.scalar(select(User).where(col(User.email) == tenants.headers["X-Email"]))
+    assert user is not None
+    user.enabled = False
+    await session.commit()
+    method = "GET" if path == "/organizations" else "POST"
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.request(method, path, headers=tenants.headers)
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED, response.text
 
 
 @pytest.mark.parametrize(("method", "path"), sorted(TENANT_SELECTION_ROUTES))
@@ -582,6 +1242,35 @@ async def test_gateway_headers_must_agree_with_the_tenant_middleware(
         response = await client.get(f"/memberships?org_id={multi_org_tenants.organization_a}", headers=headers)
 
     assert response.status_code == expected_status, response.text
+
+
+@pytest.mark.parametrize("identity", ["absent", "other"])
+async def test_gateway_discovery_checks_headers_behind_an_authenticated_principal(
+    app: FastAPI,
+    session: AsyncSession,
+    multi_org_tenants: MultiOrgTenants,
+    identity: str,
+) -> None:
+    other_identity = uuid4()
+    session.add(User(name="Other Caller", email="other-caller@example.com", kratos_identity_id=other_identity))
+    await session.commit()
+    app.state.settings = app.state.settings.model_copy(update={"trust_gateway_identity_headers": True})
+
+    @app.middleware("http")
+    async def authenticated(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        request.state.user = CurrentUser(
+            id=multi_org_tenants.caller_id, subject="token-subject", email="mapped-caller@example.com"
+        )
+        return await call_next(request)
+
+    headers = {}
+    if identity == "other":
+        headers = {"X-User-ID": str(other_identity), "X-Email": "other-caller@example.com"}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/organizations", headers=headers)
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED, response.text
 
 
 @pytest.mark.parametrize("method", ["GET", "PATCH", "DELETE"])

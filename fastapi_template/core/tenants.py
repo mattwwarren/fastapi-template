@@ -81,7 +81,7 @@ from fastapi_template.core.config import (
     injected_settings,
     settings,
 )
-from fastapi_template.core.exemptions import is_exempt_path
+from fastapi_template.core.exemptions import disabled_organization_policy, is_exempt_path, tenant_selection_optional
 from fastapi_template.db.session import SessionDep
 from fastapi_template.models.membership import MembershipRole
 from fastapi_template.models.shared import CurrentUser
@@ -225,9 +225,15 @@ def _extract_org_id_from_query(request: Request) -> tuple[UUID | None, Response 
         If successful, returns (UUID, None)
         If error, returns (None, JSONResponse with 400)
     """
-    org_id_query = request.query_params.get("org_id")
-    if not org_id_query:
+    org_id_values = request.query_params.getlist("org_id")
+    if not org_id_values:
         return None, None
+    if len(org_id_values) > 1:
+        return None, JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"detail": "Duplicate organization selector"},
+        )
+    org_id_query = org_id_values[0]
 
     try:
         organization_id = UUID(org_id_query)
@@ -266,18 +272,25 @@ async def _validate_tenant_context(
         - On success: (TenantContext, None)
         - On failure: (None, JSONResponse with 401/403)
     """
-    # Extract organization_id from multiple sources with priority order
-    organization_id = _extract_org_id_from_jwt(current_user)
-
-    if not organization_id:
-        organization_id, error_response = _extract_org_id_from_path(request)
-        if error_response:
-            return None, error_response
-
-    if not organization_id:
-        organization_id, error_response = _extract_org_id_from_query(request)
-        if error_response:
-            return None, error_response
+    # Validate every supplied selector before using the established source priority.
+    claim_organization_id = _extract_org_id_from_jwt(current_user)
+    path_organization_id, error_response = _extract_org_id_from_path(request)
+    if error_response:
+        return None, error_response
+    query_organization_id, error_response = _extract_org_id_from_query(request)
+    if error_response:
+        return None, error_response
+    supplied_ids = {
+        organization_id
+        for organization_id in (claim_organization_id, path_organization_id, query_organization_id)
+        if organization_id is not None
+    }
+    if len(supplied_ids) > 1:
+        return None, JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": "Conflicting organization selectors"},
+        )
+    organization_id = claim_organization_id or path_organization_id or query_organization_id
 
     # Fail closed if no organization_id found
     if not organization_id:
@@ -292,7 +305,7 @@ async def _validate_tenant_context(
     # Reuse provided session if available, otherwise create temporary one
     resolver = getattr(request.state, "identity_resolver", None)
     if not isinstance(resolver, IdentityResolver):
-        resolver = IdentityResolver()
+        resolver = IdentityResolver.for_request(request)
     if session is not None:
         user_role = await resolver.membership_role(session, current_user.id, organization_id)
     else:
@@ -376,10 +389,10 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
     users have access to the requested organization. It provides defense-in-depth
     security by enforcing tenant isolation at the middleware level.
 
-    Tenant Extraction Priority:
-    1. JWT claims (organization_id or org_id field) - Primary method
-    2. Path parameters (e.g., /orgs/{org_id}/resources) - For org-scoped endpoints
-    3. Query parameters (org_id=xxx) - Legacy/convenience method
+    Organization selectors (every supplied one must name the same organization):
+    - JWT claims (organization_id or org_id field)
+    - Path parameters (e.g., /orgs/{org_id}/resources) - For org-scoped endpoints
+    - Query parameters (org_id=xxx) - Legacy/convenience method
 
     Security Guarantees:
     - Returns 403 if user doesn't belong to requested organization
@@ -424,34 +437,105 @@ class TenantIsolationMiddleware(BaseHTTPMiddleware):
 
         injected = injected_settings(request, self.configuration)
         configuration = injected if injected is not None else settings
-        # COPIER:PUBLIC-BEGIN
-        if public_single_tenant_enabled(configuration):
-            return await _dispatch_shared_tenant_request(request, call_next)
-        # COPIER:PUBLIC-END
-
-        # Skip tenant isolation if enforcement is disabled
-        if not configuration.enforce_tenant_isolation:
-            LOGGER.debug("Tenant isolation enforcement disabled by configuration")
-            request.state.tenant = None
-            return await call_next(request)
+        early_response = await _dispatch_before_tenant_auth(request, call_next, configuration)
+        if early_response is not None:
+            return early_response
 
         # Get authenticated user from AuthMiddleware
         current_user: CurrentUser | None = getattr(request.state, "user", None)
-        if not current_user:
-            missing_auth_msg = "Authentication required for tenant-isolated endpoint"
-            LOGGER.warning("Tenant isolation check failed: no authenticated user")
-            return JSONResponse(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={"detail": missing_auth_msg},
+        if tenant_selection_optional(request.method, request.url.path):
+            current_user, optional_response = await _optional_tenant_selection_response(
+                request,
+                current_user,
+                call_next,
             )
+            if optional_response is not None:
+                return optional_response
+        _, organization_target_id = disabled_organization_policy(request.method, request.url.path)
+        if (
+            _trusts_gateway(request)
+            and current_user is None
+            and organization_target_id is not None
+            and any(request.headers.getlist(name) for name in ("x-user-id", "x-email", "x-selected-org"))
+        ):
+            # A trusted gateway dependency resolves header identity and selection
+            # after routing, including organization lifecycle paths whose target
+            # parameter is named organization_id rather than org_id.
+            request.state.tenant = None
+            return await call_next(request)
+        return await _dispatch_authenticated_tenant_request(request, current_user, call_next)
 
-        tenant_context, error_response = await _validate_tenant_context(request, current_user)
-        if error_response:
-            return error_response
 
-        # Set tenant context for downstream use
-        request.state.tenant = tenant_context
+async def _dispatch_authenticated_tenant_request(
+    request: Request,
+    current_user: CurrentUser | None,
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> Response:
+    """Validate the resolved principal's tenant and continue the request."""
+    if not current_user:
+        missing_auth_msg = "Authentication required for tenant-isolated endpoint"
+        LOGGER.warning("Tenant isolation check failed: no authenticated user")
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": missing_auth_msg},
+        )
+
+    tenant_context, error_response = await _validate_tenant_context(request, current_user)
+    if error_response:
+        return error_response
+
+    request.state.tenant = tenant_context
+    return await call_next(request)
+
+
+async def _dispatch_before_tenant_auth(
+    request: Request,
+    call_next: Callable[[Request], Awaitable[Response]],
+    configuration: Settings,
+) -> Response | None:
+    """Handle shared-tenant and disabled-enforcement requests."""
+    # COPIER:PUBLIC-BEGIN
+    if public_single_tenant_enabled(configuration):
+        return await _dispatch_shared_tenant_request(request, call_next)
+    # COPIER:PUBLIC-END
+    if not configuration.enforce_tenant_isolation:
+        LOGGER.debug("Tenant isolation enforcement disabled by configuration")
+        request.state.tenant = None
         return await call_next(request)
+    return None
+
+
+async def _optional_tenant_selection_response(
+    request: Request,
+    current_user: CurrentUser | None,
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> tuple[CurrentUser | None, Response | None]:
+    """Allow optional-selection routes through only when no selection was supplied."""
+    has_selection = (
+        (current_user is not None and current_user.organization_id is not None)
+        or "org_id" in request.query_params
+        or "org_id" in request.path_params
+    )
+    if current_user is not None and not has_selection:
+        request.state.tenant = None
+        return current_user, await call_next(request)
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    if _trusts_gateway(request) and current_user is None:
+        try:
+            async with request.app.state.async_session_maker() as session:
+                current_user = await get_user_from_headers_optional(request, session)
+        except HTTPException as error:
+            # Middleware sits outside the exception handlers, so answer here.
+            return None, JSONResponse(status_code=error.status_code, content={"detail": error.detail})
+        if current_user is None:
+            request.state.tenant = None
+            return None, await call_next(request)
+        request.state.user = current_user
+        if current_user.organization_id is None and "org_id" not in request.query_params:
+            request.state.tenant = None
+            return current_user, await call_next(request)
+    # COPIER:PROFILE-INTEGRATION-END
+    return current_user, None
 
 
 def _trusts_gateway(request: Request) -> bool:
@@ -482,6 +566,9 @@ async def _gateway_tenant_context(request: Request, session: AsyncSession) -> Te
     Middleware that already established a tenant keeps its authority, and any
     gateway headers on the same request must agree with it.
     """
+    query_organization_id, error_response = _extract_org_id_from_query(request)
+    if error_response is not None:
+        raise HTTPException(status_code=error_response.status_code, detail="Organization selection is invalid")
     existing: TenantContext | None = getattr(request.state, "tenant", None)
     if existing is not None:
         current_user = await get_user_from_headers_optional(request, session)
@@ -498,10 +585,14 @@ async def _gateway_tenant_context(request: Request, session: AsyncSession) -> Te
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Conflicting tenant contexts",
             )
+        if query_organization_id is not None and query_organization_id != existing.organization_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Conflicting tenant contexts")
         return existing
 
     current_user = await _gateway_caller(request, session)
     organization_id = current_user.organization_id
+    if organization_id is not None and query_organization_id not in (None, organization_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Conflicting organization selections")
     if organization_id is None:
         _log_access_refusal(
             RefusalReason.MISSING_ORG_SELECTOR,
@@ -515,7 +606,7 @@ async def _gateway_tenant_context(request: Request, session: AsyncSession) -> Te
 
     resolver = getattr(request.state, "identity_resolver", None)
     if not isinstance(resolver, IdentityResolver):
-        resolver = IdentityResolver()
+        resolver = IdentityResolver.for_request(request)
     role = await resolver.membership_role(session, current_user.id, organization_id)
     if role is None:
         _log_access_refusal(
@@ -627,9 +718,15 @@ class DiscoveryContext:
 
 async def get_discovery_context(request: Request, session: SessionDep) -> DiscoveryContext:
     """Dependency for organization discovery, the one tenant-less tenant read."""
+    current_user: CurrentUser | None = getattr(request.state, "user", None)
     # COPIER:PROFILE-INTEGRATION-BEGIN
     if _trusts_gateway(request) and getattr(request.state, "tenant", None) is None:
         current_user = await _gateway_caller(request, session)
+        if "org_id" in request.query_params:
+            # A query selector is checked, but only the header selects here.
+            _, error_response = await _validate_tenant_context(request, current_user, session)
+            if error_response is not None:
+                raise HTTPException(status_code=error_response.status_code, detail="Organization selection is invalid")
         return DiscoveryContext(
             user_id=current_user.id,
             organization_id=current_user.organization_id,
@@ -637,6 +734,13 @@ async def get_discovery_context(request: Request, session: SessionDep) -> Discov
             tenant=None,
         )
     # COPIER:PROFILE-INTEGRATION-END
+    if current_user is not None and current_user.organization_id is None and "org_id" not in request.query_params:
+        return DiscoveryContext(
+            user_id=current_user.id,
+            organization_id=None,
+            gateway_mode=False,
+            tenant=None,
+        )
     tenant = await require_tenant_context(request, session)
     return DiscoveryContext(
         user_id=tenant.user_id,

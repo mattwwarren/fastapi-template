@@ -23,13 +23,16 @@ from fastapi_template.models.membership import Membership, MembershipCreate, Mem
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 from fastapi_template.services.membership_service import (
+    SELF_DISABLE_OWNER_DETAIL,
     LastOwnerError,
+    SelfDisableLastOwnerError,
     create_membership,
     delete_membership,
     get_membership,
     list_memberships,
     update_membership,
 )
+from fastapi_template.services.user_service import disable_self
 
 
 class TestGetMembership:
@@ -583,6 +586,97 @@ class TestLastOwnerProtection:
         assert updated.role is MembershipRole.ADMIN
         assert await delete_membership(session, updated) == 1
         await session.commit()
+
+    @pytest.mark.asyncio
+    async def test_self_disable_succeeds_without_organizations(self, session: AsyncSession) -> None:
+        user = User(name="Unattached User", email=f"unattached-{uuid4()}@example.com")
+        session.add(user)
+        await session.commit()
+        assert user.id is not None
+
+        await disable_self(session, user.id)
+        await session.commit()
+
+        stored_user = await session.get(User, user.id)
+        assert stored_user is not None
+        assert stored_user.enabled is False
+
+    @pytest.mark.asyncio
+    async def test_self_disable_refuses_if_any_enabled_sole_ownership_remains(
+        self,
+        session: AsyncSession,
+    ) -> None:
+        user = User(name="Two Orgs Owner", email=f"two-orgs-owner-{uuid4()}@example.com")
+        disabled_org = Organization(name=f"Disabled Sole Org {uuid4()}", enabled=False)
+        enabled_org = Organization(name=f"Enabled Sole Org {uuid4()}")
+        session.add_all([user, disabled_org, enabled_org])
+        await session.flush()
+        assert user.id is not None
+        assert disabled_org.id is not None
+        assert enabled_org.id is not None
+        session.add_all(
+            [
+                Membership(user_id=user.id, organization_id=disabled_org.id, role=MembershipRole.OWNER),
+                Membership(user_id=user.id, organization_id=enabled_org.id, role=MembershipRole.OWNER),
+            ]
+        )
+        await session.commit()
+        user_id = user.id
+
+        with pytest.raises(SelfDisableLastOwnerError, match=SELF_DISABLE_OWNER_DETAIL):
+            await disable_self(session, user_id)
+        await session.rollback()
+
+        stored_user = await session.get(User, user_id)
+        assert stored_user is not None
+        assert stored_user.enabled is True
+
+    @pytest.mark.asyncio
+    async def test_self_disable_allows_sole_owner_of_disabled_organization(self, session: AsyncSession) -> None:
+        user = User(name="Disabled Org Owner", email=f"disabled-org-owner-{uuid4()}@example.com")
+        organization = Organization(name=f"Disabled Org {uuid4()}", enabled=False)
+        session.add_all([user, organization])
+        await session.flush()
+        assert user.id is not None
+        assert organization.id is not None
+        session.add(Membership(user_id=user.id, organization_id=organization.id, role=MembershipRole.OWNER))
+        await session.commit()
+
+        await disable_self(session, user.id)
+        await session.commit()
+
+        stored_user = await session.get(User, user.id)
+        assert stored_user is not None
+        assert stored_user.enabled is False
+
+    @pytest.mark.asyncio
+    async def test_disabled_organization_keeps_unconditional_last_owner_row_guard(
+        self,
+        session: AsyncSession,
+    ) -> None:
+        user = User(name="Retained Owner", email=f"retained-owner-{uuid4()}@example.com")
+        organization = Organization(name=f"Retained Org {uuid4()}", enabled=False)
+        session.add_all([user, organization])
+        await session.flush()
+        assert user.id is not None
+        assert organization.id is not None
+        owner = Membership(user_id=user.id, organization_id=organization.id, role=MembershipRole.OWNER)
+        session.add(owner)
+        await session.commit()
+        user_id, organization_id = user.id, organization.id
+
+        with pytest.raises(LastOwnerError):
+            await delete_membership(session, owner)
+        await session.rollback()
+
+        stored_owner = await session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == user_id,
+                col(Membership.organization_id) == organization_id,
+            )
+        )
+        assert stored_owner is not None
+        assert stored_owner.role is MembershipRole.OWNER
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("operation", ["delete", "update"], ids=["delete", "patch"])

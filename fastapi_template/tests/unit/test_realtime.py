@@ -75,10 +75,9 @@ def _configure_gateway_trust(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app_settings, "oathkeeper_audience", "fastapi-template")
 
 
-# COPIER:PROFILE-ORY-BEGIN
 @pytest.fixture(autouse=True)
-def _stub_gateway_policy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep socket handler unit tests isolated from database policy fixtures."""
+def _stub_revocation_watcher(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ordinary handler tests isolated from periodic database renewals."""
 
     class NoopWatcher:
         def __init__(self, *_args: object) -> None:
@@ -93,10 +92,17 @@ def _stub_gateway_policy(monkeypatch: pytest.MonkeyPatch) -> None:
         async def close(self) -> None:
             return None
 
+    monkeypatch.setattr(server_mod, "SocketRevocationWatcher", NoopWatcher)
+
+
+# COPIER:PROFILE-ORY-BEGIN
+@pytest.fixture(autouse=True)
+def _stub_gateway_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep Ory handler tests isolated from database policy fixtures."""
+
     async def allow(*_args: object) -> GatewayPolicyDecision:
         return GatewayPolicyDecision(True, GatewayDecisionReason.ALLOWED, 1, 1, 0)
 
-    monkeypatch.setattr(server_mod, "SocketRevocationWatcher", NoopWatcher)
     monkeypatch.setattr(server_mod, "check_service_access", allow)
 
 
@@ -415,6 +421,8 @@ class TestConnectHandler:
         handler = sio.handlers["/"]["connect"]
         sio.enter_room = AsyncMock()
         sio.save_session = AsyncMock()
+        # A direct handler call has no live connection for the server to report.
+        sio.manager.is_connected = MagicMock(return_value=True)
 
         def token(key: rsa.RSAPrivateKey, issuer: str) -> str:
             return jwt.encode(
@@ -939,6 +947,7 @@ class TestConnectHandler:
         self,
         caplog: pytest.LogCaptureFixture,
         test_settings_factory: Callable[..., Settings],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         caplog.set_level(logging.INFO)
         configuration = test_settings_factory(auth_provider_type="ory", auth_provider_issuer="https://direct.test/")
@@ -946,14 +955,30 @@ class TestConnectHandler:
         context.__aenter__ = AsyncMock(return_value=MagicMock())
         context.__aexit__ = AsyncMock(return_value=None)
         session_maker = MagicMock(return_value=context)
+        claims = {"sub": "opaque-subject", "iss": "https://direct.test/", "email": "user@example.com"}
+        app_user_id = uuid4()
+
+        class RecordingWatcher:
+            def __init__(self, *_args: object) -> None:
+                self.watched: list[tuple[str, object]] = []
+                self.unwatched: list[str] = []
+
+            async def watch(self, sid: str, snapshot: object) -> None:
+                self.watched.append((sid, snapshot))
+
+            async def unwatch(self, sid: str) -> None:
+                self.unwatched.append(sid)
+
+            async def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(server_mod, "SocketRevocationWatcher", RecordingWatcher)
         sio, handler = self._init_sio_and_get_connect_handler(
             session_maker=session_maker,
             configuration=configuration,
         )
         sio.enter_room = AsyncMock()
         sio.save_session = AsyncMock()
-        claims = {"sub": "opaque-subject", "iss": "https://direct.test/", "email": "user@example.com"}
-        app_user_id = uuid4()
         with (
             patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims),
             patch(
@@ -978,6 +1003,140 @@ class TestConnectHandler:
         direct_event = next(record for record in caplog.records if record.message == "socketio_connected")
         assert getattr(direct_event, "org_id", None) is None
         assert not hasattr(direct_event, "room")
+        watcher = cast(RecordingWatcher, server_mod.get_revocation_watcher(sio))
+        assert len(watcher.watched) == 1
+        assert watcher.watched[0][0] == "direct-sid"
+        disconnect_handler = sio.handlers["/"]["disconnect"]
+        await disconnect_handler("direct-sid")
+        assert watcher.unwatched == ["direct-sid"]
+
+    @pytest.mark.asyncio
+    async def test_direct_failed_watcher_registration_unwinds_room(
+        self,
+        test_settings_factory: Callable[..., Settings],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        configuration = test_settings_factory(auth_provider_type="ory", auth_provider_issuer="https://direct.test/")
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=MagicMock())
+        context.__aexit__ = AsyncMock(return_value=None)
+        app_user_id = uuid4()
+        organization_id = uuid4()
+
+        class FailingWatcher:
+            def __init__(self, *_args: object) -> None:
+                self.unwatched: list[str] = []
+
+            async def watch(self, _sid: str, _snapshot: object) -> None:
+                message = "registration refused"
+                raise RuntimeError(message)
+
+            async def unwatch(self, sid: str) -> None:
+                self.unwatched.append(sid)
+
+            async def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(server_mod, "SocketRevocationWatcher", FailingWatcher)
+        sio, handler = self._init_sio_and_get_connect_handler(
+            session_maker=MagicMock(return_value=context),
+            configuration=configuration,
+        )
+        sio.enter_room = AsyncMock()
+        sio.leave_room = AsyncMock()
+        sio.save_session = AsyncMock()
+        claims = {
+            "sub": "opaque-subject",
+            "iss": "https://direct.test/",
+            "email": "user@example.com",
+            "org_id": str(organization_id),
+        }
+        with (
+            patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims),
+            patch(
+                "fastapi_template.realtime.server.IdentityResolver.resolve_provider",
+                new_callable=AsyncMock,
+                return_value=app_user_id,
+            ),
+            patch(
+                "fastapi_template.realtime.server.IdentityResolver.membership_role",
+                new_callable=AsyncMock,
+                return_value=MembershipRole.MEMBER,
+            ),
+        ):
+            result = await handler("direct-failed-sid", {}, {"token": "direct-token"})
+
+        assert result is False
+        sio.enter_room.assert_awaited_once_with("direct-failed-sid", f"org:{organization_id}")
+        sio.leave_room.assert_awaited_once_with("direct-failed-sid", f"org:{organization_id}")
+        sio.save_session.assert_awaited_once()
+        watcher = cast(FailingWatcher, server_mod.get_revocation_watcher(sio))
+        assert watcher.unwatched == ["direct-failed-sid"]
+
+    @pytest.mark.asyncio
+    async def test_direct_disconnect_during_watcher_registration_unwinds_admission(
+        self,
+        test_settings_factory: Callable[..., Settings],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        configuration = test_settings_factory(auth_provider_type="ory", auth_provider_issuer="https://direct.test/")
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=MagicMock())
+        context.__aexit__ = AsyncMock(return_value=None)
+        app_user_id = uuid4()
+        organization_id = uuid4()
+
+        class RecordingWatcher:
+            def __init__(self, *_args: object) -> None:
+                self.watched: list[str] = []
+                self.unwatched: list[str] = []
+
+            async def watch(self, sid: str, _snapshot: object) -> None:
+                self.watched.append(sid)
+
+            async def unwatch(self, sid: str) -> None:
+                self.unwatched.append(sid)
+
+            async def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(server_mod, "SocketRevocationWatcher", RecordingWatcher)
+        sio, handler = self._init_sio_and_get_connect_handler(
+            session_maker=MagicMock(return_value=context),
+            configuration=configuration,
+        )
+        sio.manager.is_connected = MagicMock(side_effect=[True, False])
+        sio.enter_room = AsyncMock()
+        sio.leave_room = AsyncMock()
+        sio.save_session = AsyncMock()
+        claims = {
+            "sub": "opaque-subject",
+            "iss": "https://direct.test/",
+            "email": "user@example.com",
+            "org_id": str(organization_id),
+        }
+        with (
+            patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims),
+            patch(
+                "fastapi_template.realtime.server.IdentityResolver.resolve_provider",
+                new_callable=AsyncMock,
+                return_value=app_user_id,
+            ),
+            patch(
+                "fastapi_template.realtime.server.IdentityResolver.membership_role",
+                new_callable=AsyncMock,
+                return_value=MembershipRole.MEMBER,
+            ),
+        ):
+            result = await handler("direct-race-sid", {}, {"token": "direct-token"})
+
+        assert result is False
+        sio.enter_room.assert_awaited_once_with("direct-race-sid", f"org:{organization_id}")
+        sio.leave_room.assert_awaited_once_with("direct-race-sid", f"org:{organization_id}")
+        sio.save_session.assert_awaited_once()
+        watcher = cast(RecordingWatcher, server_mod.get_revocation_watcher(sio))
+        assert watcher.watched == ["direct-race-sid"]
+        assert watcher.unwatched == ["direct-race-sid"]
 
 
 # ---------------------------------------------------------------------------

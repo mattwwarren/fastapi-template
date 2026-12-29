@@ -2,6 +2,7 @@
 
 import re
 from typing import Literal
+from uuid import UUID
 
 _Layer = Literal["auth", "tenant"]
 _BOTH_LAYERS: frozenset[_Layer] = frozenset(("auth", "tenant"))
@@ -23,6 +24,11 @@ _EXEMPTION_RULES: tuple[tuple[re.Pattern[str], frozenset[_Layer]], ...] = (
     # COPIER:PROFILE-ORY-END
 )
 
+_ORGANIZATION_LIST_PATH = re.compile(r"/organizations/?")
+_ORGANIZATION_TARGET_PATH = re.compile(r"/organizations/([^/]+)")
+_ORGANIZATION_ACTION_PATH = re.compile(r"/organizations/([^/]+)/(disable|enable)")
+_SELF_DISABLE_PATH = re.compile(r"/users/me/disable")
+
 
 def is_exempt_path(path: str, *, layer: _Layer) -> bool:
     """Return whether a complete URL path is exempt for one middleware layer.
@@ -32,3 +38,39 @@ def is_exempt_path(path: str, *, layer: _Layer) -> bool:
     subtree. ``/redoc`` remains tenant-exempt and auth-protected.
     """
     return any(pattern.fullmatch(path) and layer in layers for pattern, layers in _EXEMPTION_RULES)
+
+
+def disabled_organization_policy(method: str, path: str) -> tuple[Literal["deny", "owner", "membership"], UUID | None]:
+    """Return request-local membership policy for exact organization recovery routes."""
+    normalized_method = method.upper()
+    if normalized_method == "GET":
+        if _ORGANIZATION_LIST_PATH.fullmatch(path):
+            return "owner", None
+        target_id = _matched_organization_id(_ORGANIZATION_TARGET_PATH, path)
+        if target_id is not None:
+            return "owner", target_id
+    elif normalized_method == "POST":
+        if _SELF_DISABLE_PATH.fullmatch(path):
+            return "membership", None
+        target_id = _matched_organization_id(_ORGANIZATION_ACTION_PATH, path)
+        if target_id is not None:
+            return "owner", target_id
+    return "deny", None
+
+
+def _matched_organization_id(pattern: re.Pattern[str], path: str) -> UUID | None:
+    match = pattern.fullmatch(path)
+    if match is None:
+        return None
+    try:
+        return UUID(match.group(1))
+    except ValueError:
+        return None
+
+
+def tenant_selection_optional(method: str, path: str) -> bool:
+    """Whether this authenticated route accepts no tenant selection."""
+    normalized_method = method.upper()
+    return (normalized_method == "GET" and _ORGANIZATION_LIST_PATH.fullmatch(path) is not None) or (
+        normalized_method == "POST" and _SELF_DISABLE_PATH.fullmatch(path) is not None
+    )

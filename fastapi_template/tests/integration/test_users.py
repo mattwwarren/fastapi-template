@@ -3,6 +3,7 @@
 Tests cover CRUD operations, validation, relationships, and error handling.
 """
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -11,21 +12,26 @@ from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, select, update
+from fastapi import FastAPI, Request
+from httpx import ASGITransport, AsyncClient, Response
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
+from fastapi_template.api import organizations as organizations_api
+from fastapi_template.api.organizations import router as organizations_router
 from fastapi_template.api.users import router as users_router
 from fastapi_template.core.config import settings
 from fastapi_template.db.session import get_session
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.membership import Membership, MembershipRole
-from fastapi_template.models.organization import Organization
+from fastapi_template.models.organization import Organization, OrganizationCreate
 from fastapi_template.models.user import User, UserCreate, UserRead
+from fastapi_template.services.membership_service import SELF_DISABLE_OWNER_DETAIL
+from fastapi_template.services.organization_service import create_organization
 from fastapi_template.services.user_service import list_organizations_for_users
+from fastapi_template.tests.conftest import wait_for_session_blocker
 
 # Test constants
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
@@ -450,6 +456,154 @@ class TestUserCRUD:
             (shared_org.id, co_owner.id, MembershipRole.OWNER),
         }
         assert len(delete_activities) == 1
+
+    @pytest.mark.parametrize("provider", ["ory", "auth0", "keycloak", "cognito"])
+    @pytest.mark.asyncio
+    async def test_self_disable_refuses_enabled_sole_ownership_without_changing_state(
+        self,
+        provider: str,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        sole_org, shared_org, user, _co_owner = await _seed_last_owner_case(session_maker, tenant_factory)
+        assert sole_org.id is not None
+        assert shared_org.id is not None
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+        app = _real_identity_app(session_maker)
+        app.state.settings = settings.model_copy(
+            update={"trust_gateway_identity_headers": True, "auth_provider_type": provider}
+        )
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            response = await http.post("/users/me/disable", headers=headers)
+
+        assert response.status_code == HTTPStatus.CONFLICT
+        assert response.json() == {"detail": SELF_DISABLE_OWNER_DETAIL}
+        async with session_maker() as verification_session:
+            stored_user = await verification_session.get(User, user.id)
+            update_activities = list(
+                (
+                    await verification_session.scalars(
+                        select(ActivityLog).where(
+                            col(ActivityLog.resource_type) == "user",
+                            col(ActivityLog.resource_id) == user.id,
+                            col(ActivityLog.action) == ActivityAction.UPDATE,
+                        )
+                    )
+                ).all()
+            )
+            owner_rows = list(
+                (
+                    await verification_session.scalars(
+                        select(Membership).where(
+                            col(Membership.user_id) == user.id,
+                            col(Membership.role) == MembershipRole.OWNER,
+                        )
+                    )
+                ).all()
+            )
+        assert stored_user is not None
+        assert stored_user.enabled is True
+        assert {(membership.organization_id, membership.role) for membership in owner_rows} == {
+            (sole_org.id, MembershipRole.OWNER),
+            (shared_org.id, MembershipRole.OWNER),
+        }
+        assert update_activities == []
+
+    @pytest.mark.asyncio
+    async def test_self_disable_succeeds_after_disabling_last_owned_organization(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        sole_org, shared_org, user, _co_owner = await _seed_last_owner_case(session_maker, tenant_factory)
+        assert sole_org.id is not None
+        assert shared_org.id is not None
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+        app = _real_identity_app(session_maker)
+        app.include_router(organizations_router)
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            disabled_org = await http.post(
+                f"/organizations/{sole_org.id}/disable",
+                headers={**headers, "X-Selected-Org": str(sole_org.id)},
+            )
+            disabled_self = await http.post("/users/me/disable", headers=headers)
+
+        assert disabled_org.status_code == HTTPStatus.NO_CONTENT, disabled_org.text
+        assert disabled_self.status_code == HTTPStatus.NO_CONTENT, disabled_self.text
+        async with session_maker() as verification_session:
+            stored_user = await verification_session.get(User, user.id)
+            stored_org = await verification_session.get(Organization, sole_org.id)
+            memberships = list(
+                (
+                    await verification_session.scalars(select(Membership).where(col(Membership.user_id) == user.id))
+                ).all()
+            )
+            updates = list(
+                (
+                    await verification_session.scalars(
+                        select(ActivityLog).where(
+                            col(ActivityLog.action) == ActivityAction.UPDATE,
+                            col(ActivityLog.resource_id).in_([user.id, sole_org.id]),
+                        )
+                    )
+                ).all()
+            )
+        assert stored_user is not None
+        assert stored_user.enabled is False
+        assert stored_org is not None
+        assert stored_org.enabled is False
+        assert {(membership.organization_id, membership.role) for membership in memberships} == {
+            (sole_org.id, MembershipRole.OWNER),
+            (shared_org.id, MembershipRole.OWNER),
+        }
+        assert len(updates) == 2
+
+    @pytest.mark.asyncio
+    async def test_self_disable_refuses_when_co_owner_is_disabled(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],
+    ) -> None:
+        sole_org, shared_org, user, co_owner = await _seed_last_owner_case(session_maker, tenant_factory)
+        assert user.id is not None
+        assert user.kratos_identity_id is not None
+        assert co_owner.id is not None
+        async with session_maker.begin() as seed_session:
+            sole_membership = await seed_session.scalar(
+                select(Membership).where(
+                    col(Membership.organization_id) == sole_org.id,
+                    col(Membership.user_id) == user.id,
+                )
+            )
+            assert sole_membership is not None
+            seed_session.add(
+                Membership(
+                    user_id=co_owner.id,
+                    organization_id=sole_membership.organization_id,
+                    role=MembershipRole.OWNER,
+                )
+            )
+            stored_co_owner = await seed_session.get(User, co_owner.id)
+            assert stored_co_owner is not None
+            stored_co_owner.enabled = False
+
+        app = _real_identity_app(session_maker)
+        headers = {"X-User-ID": str(user.kratos_identity_id), "X-Email": user.email}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+            response = await http.post("/users/me/disable", headers=headers)
+
+        assert response.status_code == HTTPStatus.CONFLICT
+        async with session_maker() as verification_session:
+            stored_user = await verification_session.get(User, user.id)
+            assert stored_user is not None
+            assert stored_user.enabled is True
+            assert await verification_session.get(Organization, shared_org.id) is not None
 
     @pytest.mark.asyncio
     async def test_update_user(
@@ -1306,3 +1460,99 @@ class TestUserErrorHandling:
         """Getting user with invalid UUID should return 422."""
         response = await client.get("/users/not-a-uuid")
         assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+
+
+@pytest.mark.asyncio
+async def test_organization_creation_serializes_with_self_disable(
+    session_maker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initial OWNER creation either commits before disable or sees a disabled user."""
+    identity_id = uuid4()
+    user = User(name="Creator Race User", email=f"creator-race-{uuid4()}@example.com", kratos_identity_id=identity_id)
+    organization = Organization(name=f"Creator Race Existing Org {uuid4()}")
+    async with session_maker.begin() as seed_session:
+        seed_session.add_all([user, organization])
+        await seed_session.flush()
+        assert user.id is not None
+        assert organization.id is not None
+        seed_session.add(Membership(user_id=user.id, organization_id=organization.id, role=MembershipRole.OWNER))
+
+    app = FastAPI()
+    app.state.async_session_maker = session_maker
+    app.state.settings = settings.model_copy(update={"trust_gateway_identity_headers": True})
+    app.include_router(organizations_router)
+    app.include_router(users_router)
+    create_entered = asyncio.Event()
+    release_create = asyncio.Event()
+    disable_session_ready = asyncio.Event()
+    backend_pids: dict[str, int] = {}
+
+    async def hold_owner_creation(session: AsyncSession, payload: OrganizationCreate) -> Organization:
+        create_entered.set()
+        await release_create.wait()
+        return await create_organization(session, payload)
+
+    async def get_test_session(request: Request) -> AsyncGenerator[AsyncSession]:
+        async with session_maker() as session:
+            backend_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(backend_pid, int)
+            backend_pids[request.url.path] = backend_pid
+            if request.url.path == "/users/me/disable":
+                disable_session_ready.set()
+            yield session
+
+    app.dependency_overrides[get_session] = get_test_session
+    monkeypatch.setattr(organizations_api, "create_organization", hold_owner_creation)
+    headers = {
+        "X-User-ID": str(identity_id),
+        "X-Email": user.email,
+        "X-Selected-Org": str(organization.id),
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        create_task = asyncio.create_task(
+            http.post("/organizations", headers=headers, json={"name": "Created in race"})
+        )
+        await create_entered.wait()
+        disable_task = asyncio.create_task(
+            http.post("/users/me/disable", headers={"X-User-ID": str(identity_id), "X-Email": user.email})
+        )
+        try:
+            await disable_session_ready.wait()
+            await wait_for_session_blocker(
+                session_maker,
+                backend_pids["/users/me/disable"],
+                backend_pids["/organizations"],
+            )
+        finally:
+            release_create.set()
+            await asyncio.wait_for(asyncio.gather(create_task, disable_task, return_exceptions=True), timeout=10)
+
+    await _assert_organization_creation_race_results(session_maker, user.id, create_task, disable_task)
+
+
+async def _assert_organization_creation_race_results(
+    session_maker: async_sessionmaker[AsyncSession],
+    user_id: UUID,
+    create_task: asyncio.Task[Response],
+    disable_task: asyncio.Task[Response],
+) -> None:
+    created = create_task.result()
+    disabled = disable_task.result()
+    assert created.status_code == 201, created.text
+    assert disabled.status_code == 409, disabled.text
+    async with session_maker() as verification_session:
+        stored_user = await verification_session.get(User, user_id)
+        owned_organizations = list(
+            (
+                await verification_session.scalars(
+                    select(col(Membership.organization_id)).where(
+                        col(Membership.user_id) == user_id,
+                        col(Membership.role) == MembershipRole.OWNER,
+                    )
+                )
+            ).all()
+        )
+    assert stored_user is not None
+    assert stored_user.enabled is True
+    assert len(owned_organizations) == 2

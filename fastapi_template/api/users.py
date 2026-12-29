@@ -1,6 +1,6 @@
 """User CRUD endpoints and membership expansion."""
 
-from typing import cast
+from typing import Annotated, cast
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
@@ -10,18 +10,28 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, NoResultFound
 from sqlmodel import col
 
-from fastapi_template.core.activity_logging import log_activity_decorator
-from fastapi_template.core.auth import CurrentUserFromHeaders
+from fastapi_template.core.activity_logging import log_activity, log_activity_decorator
+from fastapi_template.core.auth import (
+    CurrentUserFromHeaders,
+    get_current_user,
+    get_user_from_headers_optional,
+)
 from fastapi_template.core.background_tasks import send_welcome_email_task
 from fastapi_template.core.pagination import ParamsDep
 from fastapi_template.db.session import SessionDep
 from fastapi_template.models.activity_log import ActivityAction
-from fastapi_template.models.shared import OrganizationInfo
+from fastapi_template.models.shared import CurrentUser, OrganizationInfo
 from fastapi_template.models.user import User, UserCreate, UserRead, UserUpdate
-from fastapi_template.services.membership_service import LAST_OWNER_DETAIL, LastOwnerError
+from fastapi_template.services.membership_service import (
+    LAST_OWNER_DETAIL,
+    SELF_DISABLE_OWNER_DETAIL,
+    LastOwnerError,
+    SelfDisableLastOwnerError,
+)
 from fastapi_template.services.user_service import (
     create_user,
     delete_user,
+    disable_self,
     get_user,
     list_organizations_for_user,
     list_organizations_for_users,
@@ -30,6 +40,16 @@ from fastapi_template.services.user_service import (
 )
 
 router = APIRouter(prefix="/users", tags=["users"])
+
+
+async def _self_disable_principal(
+    request: Request,
+    header_user: Annotated[CurrentUser | None, Depends(get_user_from_headers_optional)],
+) -> CurrentUser:
+    """Prefer any supplied trusted identity, then use authenticated middleware state."""
+    if header_user is not None:
+        return header_user
+    return get_current_user(request)
 
 
 async def _set_user_reads_repeatable_read(session: SessionDep) -> None:
@@ -216,6 +236,36 @@ async def delete_user_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         ) from None
+
+
+@router.post(
+    "/me/disable",
+    status_code=status.HTTP_204_NO_CONTENT,
+    description=(
+        "Disable your application account and access through all linked identities. No organization selection is "
+        "required. Returns 409 if you are the only enabled owner of any enabled organization. Assign another "
+        "enabled owner or disable that organization first."
+    ),
+)
+async def disable_self_endpoint(
+    session: SessionDep,
+    current_user: Annotated[CurrentUser, Depends(_self_disable_principal)],
+) -> None:
+    try:
+        await disable_self(session, current_user.id)
+    except SelfDisableLastOwnerError:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=SELF_DISABLE_OWNER_DETAIL) from None
+    except NoResultFound:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required") from None
+
+    await log_activity(
+        ActivityAction.UPDATE,
+        "user",
+        current_user.id,
+        {"actor_user_id": str(current_user.id), "enabled": False},
+        session=session,
+    )
+    await session.commit()
 
 
 @router.get("/debug/headers")

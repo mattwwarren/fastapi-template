@@ -52,9 +52,10 @@ from fastapi_template.core.config import Settings
 from fastapi_template.models.gateway_policy import GatewaySubject, GatewaySubjectState
 
 # COPIER:PROFILE-ORY-END
-from fastapi_template.models.membership import Membership
+from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import ProviderIdentity, User
+from fastapi_template.realtime import revocation as realtime_revocation
 from fastapi_template.realtime import server as realtime_server
 from fastapi_template.realtime.contracts import (
     TASK_COMPLETED,
@@ -317,12 +318,11 @@ async def _gateway_stack(
         yield port, sio_instance
     finally:
         try:
-            if sio is not None and server is not None and task is not None:
-                # COPIER:PROFILE-ORY-BEGIN
+            if sio is not None:
                 watcher = realtime_server.get_revocation_watcher(sio)
                 if watcher is not None:
                     await watcher.close()
-                # COPIER:PROFILE-ORY-END
+            if sio is not None and server is not None and task is not None:
                 await _stop_server(sio, server, task)
             elif sio is not None:
                 await _shutdown_socketio(sio)
@@ -496,14 +496,6 @@ class _GatewayRevocationCase:
     configuration: Settings
 
 
-@dataclass(frozen=True)
-class _RevocationClients:
-    clients: list[socketio.AsyncClient]
-    collectors: list[_EventCollector]
-    disconnect_events: list[asyncio.Event]
-    sids: tuple[str, str, str]
-
-
 @pytest.fixture
 def gateway_revocation_case(
     session_maker: async_sessionmaker[AsyncSession],
@@ -530,7 +522,7 @@ def gateway_revocation_case(
     )
 
 
-async def _connect_revocation_clients(
+async def _connect_gateway_revocation_clients(
     connect: Callable[[int, str | None, str | None], Awaitable[socketio.AsyncClient]],
     case: _GatewayRevocationCase,
     port_a: int,
@@ -541,43 +533,21 @@ async def _connect_revocation_clients(
     assert org_b.id is not None
     assert user_a.kratos_identity_id is not None
     assert user_b.kratos_identity_id is not None
-    clients = [
-        await connect(
-            port_a,
-            case.signer.sign(
-                subject=user_a.kratos_identity_id, claims={"exp": int(datetime.now(UTC).timestamp()) + 300}
-            ),
-            str(org_a.id),
-        ),
-        await connect(
-            port_b,
-            case.signer.sign(
-                subject=user_a.kratos_identity_id, claims={"exp": int(datetime.now(UTC).timestamp()) + 300}
-            ),
-            str(org_a.id),
-        ),
-        await connect(
-            port_b,
-            case.signer.sign(
-                subject=user_b.kratos_identity_id, claims={"exp": int(datetime.now(UTC).timestamp()) + 300}
-            ),
-            str(org_b.id),
-        ),
-    ]
-    collectors = [_EventCollector() for _ in clients]
-    disconnect_events = [asyncio.Event() for _ in clients]
-    for index, (client, collector) in enumerate(zip(clients, collectors, strict=True)):
-        client.on("policy-probe", collector.handler("policy-probe"))
 
-        async def disconnected(*_args: object, position: int = index) -> None:
-            disconnect_events[position].set()
+    def authenticate(port: int, identity_id: UUID, org_id: UUID) -> Callable[[], Awaitable[socketio.AsyncClient]]:
+        async def _connect() -> socketio.AsyncClient:
+            token = case.signer.sign(subject=identity_id, claims={"exp": int(datetime.now(UTC).timestamp()) + 300})
+            return await connect(port, token, str(org_id))
 
-        client.on("disconnect", disconnected)
-    sid_a, sid_b, sid_control = (client.get_sid() for client in clients)
-    if sid_a is None or sid_b is None or sid_control is None:
-        message = "a revocation test client did not receive a server SID"
-        raise RuntimeError(message)
-    return _RevocationClients(clients, collectors, disconnect_events, (sid_a, sid_b, sid_control))
+        return _connect
+
+    return await _connect_revocation_clients(
+        (
+            authenticate(port_a, user_a.kratos_identity_id, org_a.id),
+            authenticate(port_b, user_a.kratos_identity_id, org_a.id),
+            authenticate(port_b, user_b.kratos_identity_id, org_b.id),
+        )
+    )
 
 
 async def _gateway_subject_record_id(case: _GatewayRevocationCase, identity_id: UUID) -> UUID:
@@ -722,6 +692,37 @@ class _EventCollector:
         """Wait briefly and assert NO events arrived."""
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(self._got_event.wait(), timeout=duration)
+
+
+@dataclass(frozen=True)
+class _RevocationClients:
+    """Two sockets of one user on two replicas, then an unrelated control socket."""
+
+    clients: list[socketio.AsyncClient]
+    collectors: list[_EventCollector]
+    disconnect_events: list[asyncio.Event]
+    sids: tuple[str, str, str]
+
+
+async def _connect_revocation_clients(
+    connections: tuple[Callable[[], Awaitable[socketio.AsyncClient]], ...],
+) -> _RevocationClients:
+    """Connect each client its own way and record what it receives and when it drops."""
+    clients = [await connect() for connect in connections]
+    collectors = [_EventCollector() for _ in clients]
+    disconnect_events = [asyncio.Event() for _ in clients]
+    for index, (client, collector) in enumerate(zip(clients, collectors, strict=True)):
+        client.on("policy-probe", collector.handler("policy-probe"))
+
+        async def disconnected(*_args: object, position: int = index) -> None:
+            disconnect_events[position].set()
+
+        client.on("disconnect", disconnected)
+    sid_a, sid_b, sid_control = (client.get_sid() for client in clients)
+    if sid_a is None or sid_b is None or sid_control is None:
+        message = "a revocation test client did not receive a server SID"
+        raise RuntimeError(message)
+    return _RevocationClients(clients, collectors, disconnect_events, (sid_a, sid_b, sid_control))
 
 
 # ---------------------------------------------------------------------------
@@ -1093,18 +1094,27 @@ class TestRealtimeTeardown:
         session_maker: async_sessionmaker[AsyncSession],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """An error inside the stack still stops the server and restores the globals."""
+        """An error inside the stack still drains the watcher, stops the server and restores the globals."""
         previous_server, previous_app = object(), object()
         monkeypatch.setattr(realtime_server, "_sio", previous_server)
         monkeypatch.setattr(realtime_server, "_sio_app", previous_app)
         message = "early exit"
         entered: list[socketio.AsyncServer] = []
+        registrations: list[tuple[realtime_revocation.SocketRevocationWatcher, asyncio.Task[None]]] = []
+        snapshot = realtime_revocation.SocketAccessSnapshot(
+            user_id=uuid4(), org_id=None, successful_check_started=realtime_revocation.check_clock()
+        )
 
         async def _fail_inside_stack() -> None:
             async with _gateway_stack(session_maker) as (_port, sio):
                 entered.append(sio)
                 assert realtime_server._sio is sio
                 assert realtime_server._sio_app is not previous_app
+                watcher = realtime_server.get_revocation_watcher(sio)
+                assert watcher is not None
+                await watcher.watch("registered-sid", snapshot)
+                registrations.append((watcher, watcher._tasks["registered-sid"]))
+                assert set(watcher._deadlines) == {"registered-sid"}
                 raise RuntimeError(message)
 
         with (
@@ -1118,6 +1128,13 @@ class TestRealtimeTeardown:
         stopped_sio, _server, task = stop_server.await_args.args
         assert entered == [stopped_sio]
         assert task.done()
+        [(watcher, renewal)] = registrations
+        assert renewal.cancelled()
+        assert not watcher._tasks
+        assert not watcher._deadlines
+        assert not watcher._expiries
+        with pytest.raises(realtime_revocation.SocketRevocationWatcherClosedError):
+            await watcher.watch("late-sid", snapshot)
         assert realtime_server._sio is previous_server
         assert realtime_server._sio_app is previous_app
 
@@ -1141,6 +1158,36 @@ class TestRealtimeTeardown:
 
             assert [client.connected for client in entered] == [False, False]
             assert [client.reconnection for client in entered] == [False, False]
+
+
+async def _deliver_before_probes(
+    active: _RevocationClients,
+    servers: tuple[socketio.AsyncServer, socketio.AsyncServer],
+    organization_ids: tuple[UUID, UUID],
+) -> None:
+    """Prove every client's room delivers before access changes."""
+    sio_a, sio_b = servers
+    org_a_id, org_b_id = organization_ids
+    await sio_a.emit("policy-probe", {"phase": "before"}, room=f"org:{org_a_id}")
+    await sio_b.emit("policy-probe", {"phase": "before"}, room=f"org:{org_a_id}")
+    await sio_b.emit("policy-probe", {"phase": "before"}, room=f"org:{org_b_id}")
+    await asyncio.wait_for(
+        asyncio.gather(*(collector._got_event.wait() for collector in active.collectors)),
+        timeout=EVENT_TIMEOUT,
+    )
+
+
+async def _set_enabled(
+    session_maker: async_sessionmaker[AsyncSession],
+    model: type[User | Organization],
+    record_id: UUID,
+    *,
+    enabled: bool,
+) -> None:
+    async with session_maker.begin() as session:
+        record = await session.get(model, record_id)
+        assert record is not None
+        record.enabled = enabled
 
 
 @dataclass(frozen=True)
@@ -1169,6 +1216,40 @@ def gateway_counting(
         yield _GatewayCounting(gateway_signer, count_identity_queries)
 
 
+async def _assert_user_a_evicted(
+    active: _RevocationClients,
+    servers: tuple[socketio.AsyncServer, socketio.AsyncServer],
+    organization_ids: tuple[UUID, UUID],
+) -> None:
+    """Both user A sockets drop and get nothing more, while the control keeps working."""
+    sio_a, sio_b = servers
+    org_a_id, org_b_id = organization_ids
+    await asyncio.wait_for(
+        asyncio.gather(active.disconnect_events[0].wait(), active.disconnect_events[1].wait()),
+        timeout=5,
+    )
+    assert not active.clients[0].connected
+    assert not active.clients[1].connected
+    assert active.clients[2].connected
+    watcher_a = realtime_server.get_revocation_watcher(sio_a)
+    watcher_b = realtime_server.get_revocation_watcher(sio_b)
+    assert watcher_a is not None
+    assert watcher_b is not None
+    assert not watcher_a._tasks
+    assert not watcher_a._deadlines
+    assert not [sid for sid in watcher_b._tasks if sid != active.clients[2].get_sid()]
+
+    await sio_a.emit("policy-probe", {"phase": "after"}, room=f"org:{org_a_id}")
+    await sio_b.emit("policy-probe", {"phase": "after"}, room=f"org:{org_a_id}")
+    await sio_b.emit("policy-probe", {"phase": "after"}, room=f"org:{org_b_id}")
+    async with asyncio.timeout(EVENT_TIMEOUT):
+        while ("policy-probe", {"phase": "after"}) not in active.collectors[2].events:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(NO_EVENT_WAIT)
+    assert ("policy-probe", {"phase": "after"}) not in active.collectors[0].events
+    assert ("policy-probe", {"phase": "after"}) not in active.collectors[1].events
+
+
 @pytest.mark.integration
 class TestGatewayRealtime:
     """Exercise the production connect handler through the mounted FastAPI path."""
@@ -1183,13 +1264,12 @@ class TestGatewayRealtime:
             yield
 
     @pytest.fixture
-    async def gateway_server_stack(
+    def gateway_configuration(
         self,
-        session_maker: async_sessionmaker[AsyncSession],
         test_settings_factory: Callable[..., Settings],
         gateway_signer: GatewayTokenSigner,
-    ) -> AsyncGenerator[tuple[int, socketio.AsyncServer]]:
-        configuration = test_settings_factory(
+    ) -> Settings:
+        return test_settings_factory(
             auth_provider_type="ory",
             oathkeeper_jwks_url=gateway_signer.jwks_url,
             oathkeeper_issuer=gateway_signer.issuer,
@@ -1199,7 +1279,14 @@ class TestGatewayRealtime:
             gateway_policy_token="realtime-policy-test-token-157-long-enough",
             # COPIER:PROFILE-ORY-END
         )
-        async with _gateway_stack(session_maker, configuration) as stack:
+
+    @pytest.fixture
+    async def gateway_server_stack(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        gateway_configuration: Settings,
+    ) -> AsyncGenerator[tuple[int, socketio.AsyncServer]]:
+        async with _gateway_stack(session_maker, gateway_configuration) as stack:
             yield stack
 
     # COPIER:PROFILE-ORY-BEGIN
@@ -1213,6 +1300,11 @@ class TestGatewayRealtime:
         return _GatewayDisconnectContext(gateway_server_stack, gateway_tenants, gateway_signer)
 
     # COPIER:PROFILE-ORY-END
+    @pytest.fixture
+    def fast_renewal(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Let idle sockets be rechecked within a test's timeout."""
+        monkeypatch.setattr(realtime_revocation, "RENEWAL_INTERVAL_SECONDS", 0.02)
+
     @pytest.fixture
     async def direct_server_stack(
         self,
@@ -1326,6 +1418,20 @@ class TestGatewayRealtime:
             wait_timeout=EVENT_TIMEOUT,
         )
         return client
+
+    async def _connect_direct_revocation_clients(
+        self,
+        port_a: int,
+        port_b: int,
+    ) -> _RevocationClients:
+        """Authenticate by token in the handshake payload: user A twice, user B as control."""
+        return await _connect_revocation_clients(
+            (
+                lambda: self._connect(port_a, auth={"token": "user-a"}),
+                lambda: self._connect(port_b, auth={"token": "user-a"}),
+                lambda: self._connect(port_b, auth={"token": "user-b"}),
+            )
+        )
 
     async def _assert_namespace_rejected(
         self,
@@ -1684,6 +1790,205 @@ class TestGatewayRealtime:
             await self._assert_namespace_rejected(port, sio, auth=auth, headers=unmapped)
         assert unmapped_counts == {"kratos": 1, "provider": 0, "membership": 0}
 
+    @pytest.mark.asyncio
+    async def test_direct_handshake_rejects_disabled_identity_and_disabled_owner_tenant(
+        self,
+        direct_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        port, sio = direct_server_stack
+        org_a, user_a, _org_b, _user_b = gateway_tenants
+        assert user_a.id is not None
+        assert org_a.id is not None
+        claims = {"sub": DIRECT_SUBJECT_A, "iss": DIRECT_ISSUER, "email": user_a.email}
+        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
+            async with session_maker.begin() as session:
+                stored_user = await session.get(User, user_a.id)
+                assert stored_user is not None
+                stored_user.enabled = False
+            await self._assert_namespace_rejected(port, sio, auth={"token": "provider-token"})
+
+        claims["org_id"] = str(org_a.id)
+        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, return_value=claims):
+            async with session_maker.begin() as session:
+                stored_user = await session.get(User, user_a.id)
+                stored_org = await session.get(Organization, org_a.id)
+                assert stored_user is not None
+                assert stored_org is not None
+                stored_user.enabled = True
+                stored_org.enabled = False
+                membership = await session.scalar(
+                    select(Membership).where(
+                        col(Membership.user_id) == user_a.id,
+                        col(Membership.organization_id) == org_a.id,
+                    )
+                )
+                assert membership is not None
+                membership.role = MembershipRole.OWNER
+            await self._assert_namespace_rejected(
+                port,
+                sio,
+                auth={"token": "provider-token", "org_id": str(org_a.id)},
+            )
+
+    @pytest.mark.usefixtures("gateway_jwks_http")
+    @pytest.mark.asyncio
+    async def test_gateway_handshake_rejects_disabled_identity_and_disabled_owner_tenant(
+        self,
+        gateway_server_stack: tuple[int, socketio.AsyncServer],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        gateway_signer: GatewayTokenSigner,
+        session_maker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        port, sio = gateway_server_stack
+        org_a, user_a, _org_b, _user_b = gateway_tenants
+        assert org_a.id is not None
+        assert user_a.id is not None
+        assert user_a.kratos_identity_id is not None
+        auth = {"org_id": str(org_a.id)}
+        headers = _bearer(gateway_signer.sign(subject=user_a.kratos_identity_id))
+        # Positive control: this handshake is admitted while both flags are set.
+        admitted = await self._connect(port, auth=auth, headers=headers)
+        await admitted.disconnect()
+
+        async with session_maker.begin() as session:
+            stored_user = await session.get(User, user_a.id)
+            assert stored_user is not None
+            stored_user.enabled = False
+        caplog.clear()
+        await self._assert_namespace_rejected(port, sio, auth=auth, headers=headers)
+        assert _logged_reasons(caplog, "socketio_connect_rejected") == ["unknown_identity"]
+
+        async with session_maker.begin() as session:
+            stored_user = await session.get(User, user_a.id)
+            stored_org = await session.get(Organization, org_a.id)
+            membership = await session.scalar(
+                select(Membership).where(
+                    col(Membership.user_id) == user_a.id,
+                    col(Membership.organization_id) == org_a.id,
+                )
+            )
+            assert stored_user is not None
+            assert stored_org is not None
+            assert membership is not None
+            stored_user.enabled = True
+            stored_org.enabled = False
+            membership.role = MembershipRole.OWNER
+        caplog.clear()
+        await self._assert_namespace_rejected(port, sio, auth=auth, headers=headers)
+        assert _logged_reasons(caplog, "socketio_connect_rejected") == ["not_member"]
+
+    @pytest.mark.parametrize("disabled", [User, Organization], ids=["account", "organization"])
+    @pytest.mark.asyncio
+    async def test_direct_idle_sockets_revoke_across_replicas_after_disable(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        test_settings_factory: Callable[..., Settings],
+        monkeypatch: pytest.MonkeyPatch,
+        disabled: type[User | Organization],
+    ) -> None:
+        """The shared local watcher evicts revoked direct sockets on every replica."""
+        org_a, user_a, org_b, user_b = gateway_tenants
+        assert org_a.id is not None
+        assert org_b.id is not None
+        assert user_a.id is not None
+        assert user_b.id is not None
+        disabled_id = user_a.id if disabled is User else org_a.id
+        configuration = test_settings_factory(
+            auth_provider_type="ory",
+            auth_provider_issuer=DIRECT_ISSUER,
+            oathkeeper_jwks_url=None,
+            oathkeeper_issuer=None,
+            oathkeeper_audience=None,
+        )
+        monkeypatch.setattr(realtime_revocation, "RENEWAL_INTERVAL_SECONDS", 0.02)
+        claims_by_token = {
+            "user-a": {
+                "sub": DIRECT_SUBJECT_A,
+                "iss": DIRECT_ISSUER,
+                "email": user_a.email,
+                "org_id": str(org_a.id),
+            },
+            "user-b": {
+                "sub": DIRECT_SUBJECT_B,
+                "iss": DIRECT_ISSUER,
+                "email": user_b.email,
+                "org_id": str(org_b.id),
+            },
+        }
+
+        async def verify(token: str, *_args: object) -> dict[str, Any]:
+            return claims_by_token[token]
+
+        with patch("fastapi_template.core.auth.verify_token", new_callable=AsyncMock, side_effect=verify):
+            async with (
+                _gateway_stack(session_maker, configuration) as (port_a, sio_a),
+                _gateway_stack(session_maker, configuration) as (port_b, sio_b),
+            ):
+                active = await self._connect_direct_revocation_clients(port_a, port_b)
+                await _deliver_before_probes(active, (sio_a, sio_b), (org_a.id, org_b.id))
+
+                await _set_enabled(session_maker, disabled, disabled_id, enabled=False)
+
+                await _assert_user_a_evicted(active, (sio_a, sio_b), (org_a.id, org_b.id))
+                watcher_a = realtime_server.get_revocation_watcher(sio_a)
+                watcher_b = realtime_server.get_revocation_watcher(sio_b)
+                assert watcher_a is not None
+                assert watcher_b is not None
+
+                await _set_enabled(session_maker, disabled, disabled_id, enabled=True)
+                fresh = await self._connect(port_a, auth={"token": "user-a"})
+                assert fresh.connected
+                assert _tenant_rooms(sio_a, str(fresh.get_sid())) == [f"org:{org_a.id}"]
+                await fresh.disconnect()
+                await active.clients[2].disconnect()
+                assert not watcher_a._tasks
+                assert not watcher_a._deadlines
+                assert not watcher_b._tasks
+                assert not watcher_b._deadlines
+
+    @pytest.mark.parametrize("disabled", [User, Organization], ids=["account", "organization"])
+    @pytest.mark.usefixtures("gateway_jwks_http", "fast_renewal")
+    @pytest.mark.asyncio
+    async def test_gateway_idle_sockets_revoke_across_replicas_after_disable(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        gateway_tenants: tuple[Organization, User, Organization, User],
+        gateway_configuration: Settings,
+        gateway_signer: GatewayTokenSigner,
+        disabled: type[User | Organization],
+    ) -> None:
+        """Signed-bearer sockets are evicted on every replica after a disable."""
+        org_a, user_a, org_b, user_b = gateway_tenants
+        assert org_a.id is not None
+        assert org_b.id is not None
+        assert user_a.id is not None
+        assert user_a.kratos_identity_id is not None
+        assert user_b.kratos_identity_id is not None
+        disabled_id = user_a.id if disabled is User else org_a.id
+        token_a = gateway_signer.sign(subject=user_a.kratos_identity_id)
+        token_b = gateway_signer.sign(subject=user_b.kratos_identity_id)
+
+        async with (
+            _gateway_stack(session_maker, gateway_configuration) as (port_a, sio_a),
+            _gateway_stack(session_maker, gateway_configuration) as (port_b, sio_b),
+        ):
+            active = await _connect_revocation_clients(
+                (
+                    lambda: self._connect_gateway(port_a, token_a, str(org_a.id)),
+                    lambda: self._connect_gateway(port_b, token_a, str(org_a.id)),
+                    lambda: self._connect_gateway(port_b, token_b, str(org_b.id)),
+                )
+            )
+            await _deliver_before_probes(active, (sio_a, sio_b), (org_a.id, org_b.id))
+
+            await _set_enabled(session_maker, disabled, disabled_id, enabled=False)
+
+            await _assert_user_a_evicted(active, (sio_a, sio_b), (org_a.id, org_b.id))
+
     # COPIER:PROFILE-ORY-BEGIN
     @pytest.mark.parametrize(
         ("revocation", "fanout"),
@@ -1718,7 +2023,7 @@ class TestGatewayRealtime:
         async with AsyncExitStack() as stacks:
             port_a, sio_a = await stacks.enter_async_context(_gateway_stack(case.session_maker, case.configuration))
             port_b, sio_b = await stacks.enter_async_context(_gateway_stack(case.session_maker, case.configuration))
-            active = await _connect_revocation_clients(self._connect_gateway, case, port_a, port_b)
+            active = await _connect_gateway_revocation_clients(self._connect_gateway, case, port_a, port_b)
             await sio_a.emit("policy-probe", {"phase": "before"}, room=f"org:{org_a.id}")
             # Over Redis one publish already reaches the sockets of both replicas.
             if fanout == "local":

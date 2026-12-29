@@ -16,9 +16,18 @@ from fastapi_template.db.session import get_session
 from fastapi_template.models.membership import Membership, MembershipRole, MembershipUpdate
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
-from fastapi_template.services.membership_service import LastOwnerError, delete_membership, update_membership
-from fastapi_template.services.user_service import delete_user
-from fastapi_template.tests.conftest import SeedUser
+from fastapi_template.services.membership_service import (
+    LastOwnerError,
+    SelfDisableLastOwnerError,
+    delete_membership,
+    update_membership,
+)
+from fastapi_template.services.organization_service import (
+    OrganizationActionDeniedError,
+    set_organization_enabled,
+)
+from fastapi_template.services.user_service import delete_user, disable_self
+from fastapi_template.tests.conftest import SeedUser, wait_for_session_blocker
 
 LAST_OWNER_DETAIL = "Cannot remove the last owner of an organization. Assign another owner first."
 
@@ -94,25 +103,6 @@ async def _seed_service_owner_set(
         )
 
 
-async def _wait_for_session_blocker(
-    session_maker: async_sessionmaker[AsyncSession],
-    waiter_pid: int,
-    blocker_pid: int,
-) -> None:
-    """Wait a bounded time for one test connection to block on another."""
-    deadline = asyncio.get_running_loop().time() + 5
-    while asyncio.get_running_loop().time() < deadline:
-        async with session_maker() as observer:
-            blocked = await observer.scalar(
-                text("SELECT :blocker_pid = ANY(pg_blocking_pids(:waiter_pid))"),
-                {"waiter_pid": waiter_pid, "blocker_pid": blocker_pid},
-            )
-        if blocked:
-            return
-        await asyncio.sleep(0.01)
-    pytest.fail(f"PostgreSQL backend {waiter_pid} did not block on {blocker_pid}")
-
-
 async def _wait_for_tagged_http_blockers(
     session_maker: async_sessionmaker[AsyncSession],
     tags: tuple[str, str],
@@ -157,9 +147,11 @@ async def _assert_one_owner_per_organization(
     async with session_maker() as session:
         rows = await session.execute(
             select(col(Membership.organization_id), func.count())
+            .join(User, col(User.id) == col(Membership.user_id))
             .where(
                 col(Membership.organization_id).in_(organization_ids),
                 col(Membership.role) == MembershipRole.OWNER,
+                col(User.enabled).is_(True),
             )
             .group_by(col(Membership.organization_id))
         )
@@ -659,7 +651,7 @@ async def test_membership_removal_serializes_with_self_delete(
         assert isinstance(second_pid, int)
         second_delete = asyncio.create_task(delete_user(second_session, second_user))
         try:
-            await _wait_for_session_blocker(session_maker, second_pid, first_pid)
+            await wait_for_session_blocker(session_maker, second_pid, first_pid)
         finally:
             await first_session.commit()
             await asyncio.wait_for(asyncio.gather(second_delete, return_exceptions=True), timeout=10)
@@ -741,7 +733,7 @@ async def test_member_promotion_and_owner_removal_serializes_with_user_delete(
         assert isinstance(second_pid, int)
         user_delete = asyncio.create_task(delete_user(second_session, promoted_user))
         try:
-            await _wait_for_session_blocker(session_maker, second_pid, first_pid)
+            await wait_for_session_blocker(session_maker, second_pid, first_pid)
         finally:
             await first_session.commit()
             await asyncio.wait_for(asyncio.gather(user_delete, return_exceptions=True), timeout=10)
@@ -771,7 +763,7 @@ async def test_user_deletions_lock_shared_organizations_in_order(
         assert isinstance(second_pid, int)
         second_delete = asyncio.create_task(delete_user(second_session, second_user))
         try:
-            await _wait_for_session_blocker(session_maker, second_pid, first_pid)
+            await wait_for_session_blocker(session_maker, second_pid, first_pid)
         finally:
             await first_session.commit()
             await asyncio.wait_for(asyncio.gather(second_delete, return_exceptions=True), timeout=10)
@@ -779,3 +771,139 @@ async def test_user_deletions_lock_shared_organizations_in_order(
             await asyncio.wait_for(second_delete, timeout=10)
         await second_session.rollback()
     await _assert_one_owner_per_organization(session_maker, organization_ids)
+
+
+@pytest.mark.asyncio
+async def test_two_owners_cannot_both_disable_themselves(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Organization row locks and a fresh owner count preserve one enabled owner."""
+    first_id, second_id, organization_ids, _, _ = await _seed_service_owner_set(session_maker, 1)
+    async with session_maker() as first_session, session_maker() as second_session:
+        first_user = await first_session.get(User, first_id)
+        second_user = await second_session.get(User, second_id)
+        assert first_user is not None
+        assert second_user is not None
+        await disable_self(first_session, first_id)
+        first_pid = await first_session.scalar(text("SELECT pg_backend_pid()"))
+        second_pid = await second_session.scalar(text("SELECT pg_backend_pid()"))
+        assert isinstance(first_pid, int)
+        assert isinstance(second_pid, int)
+        second_disable = asyncio.create_task(disable_self(second_session, second_id))
+        try:
+            await wait_for_session_blocker(session_maker, second_pid, first_pid)
+        finally:
+            await first_session.commit()
+            await asyncio.wait_for(asyncio.gather(second_disable, return_exceptions=True), timeout=10)
+        with pytest.raises(SelfDisableLastOwnerError):
+            await asyncio.wait_for(second_disable, timeout=10)
+        await second_session.rollback()
+
+    async with session_maker() as verification_session:
+        enabled_users = list(
+            (
+                await verification_session.scalars(
+                    select(User).where(col(User.id).in_([first_id, second_id]), col(User.enabled).is_(True))
+                )
+            ).all()
+        )
+    assert len(enabled_users) == 1
+    await _assert_one_owner_per_organization(session_maker, organization_ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["delete", "demote"])
+async def test_self_disable_serializes_with_other_owner_removal(
+    mutation: str,
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A concurrent delete or demotion cannot remove the remaining enabled owner."""
+    first_id, second_id, organization_ids, _, second_membership_ids = await _seed_service_owner_set(session_maker, 1)
+    async with session_maker() as disable_session, session_maker() as mutation_session:
+        second_user = await mutation_session.get(User, second_id)
+        second_membership = await mutation_session.get(Membership, second_membership_ids[0])
+        assert second_user is not None
+        assert second_membership is not None
+        membership_to_demote = second_membership
+        await disable_self(disable_session, first_id)
+        disable_pid = await disable_session.scalar(text("SELECT pg_backend_pid()"))
+        mutation_pid = await mutation_session.scalar(text("SELECT pg_backend_pid()"))
+        assert isinstance(disable_pid, int)
+        assert isinstance(mutation_pid, int)
+
+        async def remove_owner() -> None:
+            if mutation == "delete":
+                await delete_user(mutation_session, second_user)
+            else:
+                await update_membership(
+                    mutation_session,
+                    membership_to_demote,
+                    MembershipUpdate(role=MembershipRole.MEMBER),
+                )
+
+        owner_mutation = asyncio.create_task(remove_owner())
+        try:
+            await wait_for_session_blocker(session_maker, mutation_pid, disable_pid)
+        finally:
+            await disable_session.commit()
+            await asyncio.wait_for(asyncio.gather(owner_mutation, return_exceptions=True), timeout=10)
+        with pytest.raises(LastOwnerError):
+            await asyncio.wait_for(owner_mutation, timeout=10)
+        await mutation_session.rollback()
+
+    async with session_maker() as verification_session:
+        stored_first = await verification_session.get(User, first_id)
+        stored_second = await verification_session.get(User, second_id)
+        second_membership = await verification_session.scalar(
+            select(Membership).where(
+                col(Membership.user_id) == second_id,
+                col(Membership.organization_id) == organization_ids[0],
+            )
+        )
+    assert stored_first is not None
+    assert stored_first.enabled is False
+    assert stored_second is not None
+    assert stored_second.enabled is True
+    assert second_membership is not None
+    assert second_membership.role is MembershipRole.OWNER
+
+
+@pytest.mark.asyncio
+async def test_self_disable_and_organization_enable_recheck_stale_authority(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """An enable waiting behind self-disable cannot use the now-disabled actor."""
+    user = User(name="Racing Recovery Owner", email=f"racing-recovery-{uuid4()}@example.com")
+    organization = Organization(name=f"Racing Disabled Org {uuid4()}", enabled=False)
+    async with session_maker.begin() as seed_session:
+        seed_session.add_all([user, organization])
+        await seed_session.flush()
+        assert user.id is not None
+        assert organization.id is not None
+        seed_session.add(Membership(user_id=user.id, organization_id=organization.id, role=MembershipRole.OWNER))
+
+    async with session_maker() as disable_session, session_maker() as enable_session:
+        await disable_self(disable_session, user.id)
+        disable_pid = await disable_session.scalar(text("SELECT pg_backend_pid()"))
+        enable_pid = await enable_session.scalar(text("SELECT pg_backend_pid()"))
+        assert isinstance(disable_pid, int)
+        assert isinstance(enable_pid, int)
+        enable_task = asyncio.create_task(
+            set_organization_enabled(enable_session, organization.id, user.id, enabled=True)
+        )
+        try:
+            await wait_for_session_blocker(session_maker, enable_pid, disable_pid)
+        finally:
+            await disable_session.commit()
+            await asyncio.wait_for(asyncio.gather(enable_task, return_exceptions=True), timeout=10)
+        with pytest.raises(OrganizationActionDeniedError, match="User is disabled"):
+            await asyncio.wait_for(enable_task, timeout=10)
+        await enable_session.rollback()
+
+    async with session_maker() as verification_session:
+        stored_user = await verification_session.get(User, user.id)
+        stored_organization = await verification_session.get(Organization, organization.id)
+    assert stored_user is not None
+    assert stored_user.enabled is False
+    assert stored_organization is not None
+    assert stored_organization.enabled is False
