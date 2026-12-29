@@ -1,6 +1,6 @@
 """Organization CRUD endpoints and membership expansion."""
 
-from typing import NoReturn
+from typing import NoReturn, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -126,7 +126,7 @@ async def list_orgs(
         response = OrganizationRead.model_validate(organization)
         response.users = [UserInfo.model_validate(user) for user in users_by_org.get(organization.id, [])]
         items.append(response)
-    return create_page(items, total=page.total, params=params)  # type: ignore[return-value]
+    return cast(Page[OrganizationRead], create_page(items, total=page.total, params=params))
 
 
 @router.get("/{organization_id}", response_model=OrganizationRead)
@@ -136,7 +136,8 @@ async def get_org(
     session: SessionDep,
     tenant: tenant_core.TenantDep,
 ) -> OrganizationRead:
-    tenant_core.require_tenant_target(tenant, organization_id)
+    if tenant.gateway_mode:
+        tenant_core.require_tenant_target(tenant, organization_id)
     # COPIER:PUBLIC-BEGIN
     is_shared_tenant = isinstance(tenant, tenant_core.SharedTenantContext)
     if is_shared_tenant:

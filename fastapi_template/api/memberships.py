@@ -49,7 +49,8 @@ async def create_membership_endpoint(
 
     Requires ADMIN role or higher (OWNER).
     """
-    tenant_core.require_tenant_target(tenant, payload.organization_id)
+    if tenant.gateway_mode:
+        tenant_core.require_tenant_target(tenant, payload.organization_id)
     # Ownership is granted only from inside the organization being changed.
     if payload.role == MembershipRole.OWNER and (
         tenant.role != MembershipRole.OWNER or payload.organization_id != tenant.organization_id
@@ -58,6 +59,8 @@ async def create_membership_endpoint(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only an owner can grant the owner role",
         )
+    if not tenant.gateway_mode:
+        await tenant_core.validate_tenant_ownership(session, tenant, payload.organization_id)
     user = await get_user(session, payload.user_id)
     if not user:
         raise HTTPException(

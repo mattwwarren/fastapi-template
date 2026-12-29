@@ -149,8 +149,21 @@ organization is selected. Each ``users`` list is empty except for the selected
 organization. ``GET /memberships`` requires ``X-Selected-Org`` and counts only
 that organization.
 
-``POST /memberships`` with role ``OWNER`` returns 403 unless the caller owns the
-selected organization and the membership is for it.
+``POST /memberships`` with role ``OWNER`` is refused unless the caller owns the
+selected organization and the membership is for it. The refusal returns 403,
+except that with gateway identity trust enabled a mismatched target returns 404.
+
+The selected organization also scopes privileged writes. ``PATCH`` and
+``DELETE /organizations/{organization_id}``, ``POST /memberships``, and
+``PATCH`` and ``DELETE /memberships/{membership_id}`` require the caller's
+selected organization to match the target. A mismatched path target returns
+404. A mismatched membership-creation target returns 403 without gateway
+identity trust and 404 with it enabled. A role held in one
+organization does not authorize writes to another, even when the caller is an
+owner there. After ``POST /organizations`` creates the creator's OWNER
+membership, explicitly select the new organization before making these writes.
+Organization detail reads retain their discovery rules, so a non-gateway caller
+can still read another organization where they are a member.
 
 Each request reads its page and, for organizations, expanded users from one
 PostgreSQL ``REPEATABLE READ`` snapshot. A membership change committed before

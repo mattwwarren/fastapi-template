@@ -112,6 +112,7 @@ from sqlalchemy import (
     create_engine,
     # COPIER:PROFILE-DEMO-BEGIN
     event,
+    func,
     select,
     text,
     # COPIER:PROFILE-DEMO-END
@@ -167,6 +168,11 @@ from fastapi_template.core.tenants import TenantContext
 # COPIER:PROFILE-DEMO-END
 from fastapi_template.main import create_app
 
+# COPIER:PROFILE-DEMO-BEGIN
+from fastapi_template.models.activity_log import ActivityLog
+from fastapi_template.models.document import Document
+
+# COPIER:PROFILE-DEMO-END
 # COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.models.gateway_policy import (
     GatewayDeny,
@@ -225,6 +231,16 @@ MockHTTPClientFactory = Callable[..., MagicMock]
 # COPIER:PROFILE-INTEGRATION-END
 # COPIER:PROFILE-DEMO-BEGIN
 SeedUser = Callable[[str, str], Awaitable[dict[str, Any]]]
+
+
+def created_org_headers(organization_id: str) -> dict[str, str]:
+    """Select an organization created by the seeded default test user."""
+    return {
+        "X-Test-User-ID": "00000000-0000-0000-0000-000000000001",
+        "X-Test-Org-ID": organization_id,
+    }
+
+
 # COPIER:PROFILE-DEMO-END
 
 # Port constants
@@ -1036,6 +1052,31 @@ async def wait_for_session_blocker(
     pytest.fail(f"PostgreSQL backend {waiter_pid} did not block on {blocker_pid}")
 
 
+async def snapshot_tenant_state(session_maker: async_sessionmaker[AsyncSession]) -> list[object]:
+    """Read persisted tenant state in a fresh session for denial assertions."""
+    async with session_maker() as session:
+        counts = [
+            await session.scalar(select(func.count()).select_from(model))
+            for model in (Organization, Membership, Document, User)
+        ]
+        organizations = list(
+            (
+                await session.execute(
+                    select(col(Organization.id), col(Organization.name), col(Organization.enabled)).order_by(
+                        col(Organization.id)
+                    )
+                )
+            ).all()
+        )
+        memberships = list(
+            (
+                await session.execute(select(col(Membership.id), col(Membership.role)).order_by(col(Membership.id)))
+            ).all()
+        )
+        activity_ids = list((await session.scalars(select(col(ActivityLog.id)).order_by(col(ActivityLog.id)))).all())
+    return [counts, organizations, memberships, activity_ids]
+
+
 def _install_test_auth(application: FastAPI) -> None:
     """Install test identity injection on one factory-created application."""
     # COPIER:PROFILE-INTEGRATION-BEGIN
@@ -1186,6 +1227,7 @@ async def user_with_org(
             "user_id": test_user["id"],
             "organization_id": test_organization["id"],
         },
+        headers=created_org_headers(test_organization["id"]),
     )
     assert membership_response.status_code == HTTPStatus.CREATED
 

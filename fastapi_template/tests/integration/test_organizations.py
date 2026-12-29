@@ -8,7 +8,7 @@ from http import HTTPStatus
 import pytest
 from httpx import AsyncClient
 
-from fastapi_template.tests.conftest import SeedUser
+from fastapi_template.tests.conftest import SeedUser, created_org_headers
 
 # Test constants
 NUM_TEST_ORGS = 3
@@ -49,9 +49,10 @@ class TestOrganizationCRUD:
             json={"name": "Tech Startup"},
         )
         org_id = create_response.json()["id"]
+        headers = created_org_headers(org_id)
 
         # Read organization
-        get_response = await client.get(f"/organizations/{org_id}")
+        get_response = await client.get(f"/organizations/{org_id}", headers=headers)
         assert get_response.status_code == HTTPStatus.OK
         org = get_response.json()
         assert org["id"] == org_id
@@ -66,11 +67,13 @@ class TestOrganizationCRUD:
             json={"name": "Original Org"},
         )
         org_id = create_response.json()["id"]
+        headers = created_org_headers(org_id)
 
         # Update organization
         update_response = await client.patch(
             f"/organizations/{org_id}",
             json={"name": "Updated Org"},
+            headers=headers,
         )
         assert update_response.status_code == HTTPStatus.OK
         updated_org = update_response.json()
@@ -85,13 +88,14 @@ class TestOrganizationCRUD:
             json={"name": "To Delete"},
         )
         org_id = create_response.json()["id"]
+        headers = created_org_headers(org_id)
 
         # Delete organization
-        delete_response = await client.delete(f"/organizations/{org_id}")
+        delete_response = await client.delete(f"/organizations/{org_id}", headers=headers)
         assert delete_response.status_code == HTTPStatus.NO_CONTENT
 
         # Verify deleted
-        get_response = await client.get(f"/organizations/{org_id}")
+        get_response = await client.get(f"/organizations/{org_id}", headers=headers)
         assert get_response.status_code == HTTPStatus.NOT_FOUND
 
     @pytest.mark.asyncio
@@ -155,11 +159,13 @@ class TestOrganizationValidation:
             json={"name": "Valid Org"},
         )
         org_id = create_response.json()["id"]
+        headers = created_org_headers(org_id)
 
         # Try to update to empty name
         update_response = await client.patch(
             f"/organizations/{org_id}",
             json={"name": ""},
+            headers=headers,
         )
         assert update_response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
@@ -183,23 +189,27 @@ class TestOrganizationUserRelationship:
             "/organizations",
             json={"name": "Test Org"},
         )
+        assert org_response.status_code == HTTPStatus.CREATED
         org_id = org_response.json()["id"]
+        headers = created_org_headers(org_id)
 
         # Get org to see initial user count (including auto-created OWNER membership)
-        initial_get = await client.get(f"/organizations/{org_id}")
+        initial_get = await client.get(f"/organizations/{org_id}", headers=headers)
         initial_user_count = len(initial_get.json()["users"])
 
         # Create membership for our test user
-        await client.post(
+        membership_response = await client.post(
             "/memberships",
             json={
                 "user_id": user_id,
                 "organization_id": org_id,
             },
+            headers=headers,
         )
+        assert membership_response.status_code == HTTPStatus.CREATED
 
         # Get organization and verify users
-        get_response = await client.get(f"/organizations/{org_id}")
+        get_response = await client.get(f"/organizations/{org_id}", headers=headers)
         assert get_response.status_code == HTTPStatus.OK
         org = get_response.json()
         assert "users" in org
@@ -243,11 +253,13 @@ class TestOrganizationUserRelationship:
             "/organizations",
             json={"name": "Multi User Org"},
         )
+        assert org_response.status_code == HTTPStatus.CREATED
         org_id = org_response.json()["id"]
+        headers = created_org_headers(org_id)
 
         # Get org to see initial user count (POST returns empty users list,
         # but GET shows the auto-created OWNER membership)
-        initial_get = await client.get(f"/organizations/{org_id}")
+        initial_get = await client.get(f"/organizations/{org_id}", headers=headers)
         initial_user_count = len(initial_get.json()["users"])
 
         # Create multiple users and add them to the org
@@ -257,16 +269,18 @@ class TestOrganizationUserRelationship:
             user_ids.append(user_id)
 
             # Create membership
-            await client.post(
+            membership_response = await client.post(
                 "/memberships",
                 json={
                     "user_id": user_id,
                     "organization_id": org_id,
                 },
+                headers=headers,
             )
+            assert membership_response.status_code == HTTPStatus.CREATED
 
         # Get organization and verify users
-        get_response = await client.get(f"/organizations/{org_id}")
+        get_response = await client.get(f"/organizations/{org_id}", headers=headers)
         assert get_response.status_code == HTTPStatus.OK
         org = get_response.json()
         # Org has initial users (from auto-created memberships) + our test users
@@ -286,7 +300,9 @@ class TestOrganizationUserRelationship:
             "/organizations",
             json={"name": "Test Org"},
         )
+        assert org_response.status_code == HTTPStatus.CREATED
         org_id = org_response.json()["id"]
+        headers = created_org_headers(org_id)
 
         # Create membership
         membership_response = await client.post(
@@ -295,15 +311,16 @@ class TestOrganizationUserRelationship:
                 "user_id": user_id,
                 "organization_id": org_id,
             },
+            headers=headers,
         )
         membership_id = membership_response.json()["id"]
 
         # Delete organization
-        delete_response = await client.delete(f"/organizations/{org_id}")
+        delete_response = await client.delete(f"/organizations/{org_id}", headers=headers)
         assert delete_response.status_code == HTTPStatus.NO_CONTENT
 
         # Verify membership is deleted (cascade)
-        membership_get = await client.delete(f"/memberships/{membership_id}")
+        membership_get = await client.delete(f"/memberships/{membership_id}", headers=headers)
         # Should get 404 since cascade delete already removed it
         assert membership_get.status_code == HTTPStatus.NOT_FOUND
 

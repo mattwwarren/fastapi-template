@@ -9,6 +9,8 @@ from http import HTTPStatus
 import pytest
 from httpx import AsyncClient
 
+from fastapi_template.tests.conftest import created_org_headers
+
 # SQL injection payloads constant - all 14 payloads
 SQL_INJECTION_PAYLOADS = [
     "' OR '1'='1",
@@ -192,12 +194,14 @@ class TestSQLInjectionOrganizations:
         )
         assert create_response.status_code == HTTPStatus.CREATED
         org_id = create_response.json()["id"]
+        headers = created_org_headers(org_id)
 
         # Try to inject via update
         for payload in SQL_INJECTION_PAYLOADS[:5]:  # Test subset
             response = await client.patch(
                 f"/organizations/{org_id}",
                 json={"name": payload},
+                headers=headers,
             )
             if response.status_code == HTTPStatus.OK:
                 updated_org = response.json()
