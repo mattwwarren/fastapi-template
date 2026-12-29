@@ -57,7 +57,7 @@ from fastapi_template.services.organization_service import (
     list_users_for_organization,
     list_users_for_organizations,
 )
-from fastapi_template.tests.conftest import remove_auth_middleware
+from fastapi_template.tests.conftest import remove_auth_middleware, snapshot_tenant_state
 
 if TYPE_CHECKING:
     from fastapi_template.tests.conftest import GatewayTokenSigner, MockHTTPClientFactory
@@ -2542,6 +2542,7 @@ def _configure_direct_recovery_mocks(
 
 async def _assert_direct_discovery_and_rejections(
     client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
     case: _DirectRecoveryCase,
     mocks: _DirectRecoveryMocks,
 ) -> None:
@@ -2563,6 +2564,15 @@ async def _assert_direct_discovery_and_rejections(
     selected_b = next(item for item in claim_selected.json()["items"] if item["id"] == str(case.organization_b.id))
     assert any(user["name"] == case.peer_b.name for user in selected_b["users"])
     assert mocks.many_expansions.await_count == 1
+
+    before_cross_target_write = await snapshot_tenant_state(session_maker)
+    cross_target_write = await client.patch(
+        f"/organizations/{case.organization_b.id}?org_id={case.organization_a.id}",
+        headers={"Authorization": "Bearer selected_a"},
+        json={"name": "Must remain unchanged"},
+    )
+    assert cross_target_write.status_code == HTTPStatus.NOT_FOUND, cross_target_write.text
+    assert await snapshot_tenant_state(session_maker) == before_cross_target_write
 
     empty_selector = await client.get("/organizations?org_id=", headers=mocks.plain_headers)
     duplicate_selector = await client.get(
@@ -2755,7 +2765,12 @@ async def test_direct_credentials_discover_and_restore_disabled_organization_the
     case = await _seed_direct_recovery_case(direct_recovery_dependencies.session, provider_user, issuer)
     mocks = _configure_direct_recovery_mocks(case, issuer, direct_recovery_dependencies, count_member_queries)
 
-    await _assert_direct_discovery_and_rejections(direct_credential_client, case, mocks)
+    await _assert_direct_discovery_and_rejections(
+        direct_credential_client,
+        direct_recovery_dependencies.session_maker,
+        case,
+        mocks,
+    )
     await _assert_direct_organization_recovery(direct_credential_client, case, mocks)
     await _assert_direct_self_disable(
         direct_credential_client,

@@ -31,7 +31,7 @@ from fastapi_template.models.user import User, UserCreate, UserRead
 from fastapi_template.services.membership_service import SELF_DISABLE_OWNER_DETAIL
 from fastapi_template.services.organization_service import create_organization
 from fastapi_template.services.user_service import list_organizations_for_users
-from fastapi_template.tests.conftest import wait_for_session_blocker
+from fastapi_template.tests.conftest import created_org_headers, wait_for_session_blocker
 
 # Test constants
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
@@ -1402,7 +1402,9 @@ class TestUserOrganizationRelationship:
             "/organizations",
             json={"name": "Test Org"},
         )
+        assert org_response.status_code == HTTPStatus.CREATED
         org_id = org_response.json()["id"]
+        headers = created_org_headers(org_id)
 
         # Create membership
         membership_response = await client.post(
@@ -1411,18 +1413,24 @@ class TestUserOrganizationRelationship:
                 "user_id": user_id,
                 "organization_id": org_id,
             },
+            headers=headers,
         )
+        assert membership_response.status_code == HTTPStatus.CREATED
         membership_id = membership_response.json()["id"]
 
         # Delete user (pass X-User-ID header matching the user being deleted)
         delete_response = await client.delete(
             f"/users/{user_id}",
-            headers={"X-User-ID": str(user_id), "X-Email": "cascade@example.com"},
+            headers={
+                **headers,
+                "X-User-ID": str(user_id),
+                "X-Email": "cascade@example.com",
+            },
         )
         assert delete_response.status_code == HTTPStatus.NO_CONTENT
 
         # Verify membership is deleted (cascade)
-        membership_get = await client.delete(f"/memberships/{membership_id}")
+        membership_get = await client.delete(f"/memberships/{membership_id}", headers=headers)
         # Should get 404 since cascade delete already removed it
         assert membership_get.status_code == HTTPStatus.NOT_FOUND
 

@@ -45,6 +45,7 @@ from fastapi_template.services.organization_service import (
     list_users_for_organization,
     list_users_for_organizations,
 )
+from fastapi_template.tests.conftest import snapshot_tenant_state
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -57,6 +58,7 @@ class Tenants:
 
     headers: dict[str, str]
     own_org: UUID
+    own_user: UUID
     other_org: UUID
     other_user: UUID
     other_membership: UUID
@@ -106,6 +108,7 @@ async def tenants(tenant_factory: TenantFactory, session: AsyncSession) -> Tenan
     return Tenants(
         headers={"X-User-ID": str(identity_id), "X-Email": "member@example.com"},
         own_org=own.id,
+        own_user=member.id,
         other_org=other.id,
         other_user=stranger.id,
         other_membership=membership.id,
@@ -174,21 +177,6 @@ async def multi_org_tenants(tenant_factory: TenantFactory, session: AsyncSession
     )
 
 
-async def _snapshot(session_maker: async_sessionmaker[AsyncSession]) -> list[object]:
-    async with session_maker() as session:
-        counts = [
-            await session.scalar(select(func.count()).select_from(model))
-            for model in (Organization, Membership, Document, User)
-        ]
-        names = list((await session.scalars(select(col(Organization.name)).order_by(col(Organization.name)))).all())
-        roles = list(
-            (
-                await session.execute(select(col(Membership.id), col(Membership.role)).order_by(col(Membership.id)))
-            ).all()
-        )
-    return [counts, names, roles]
-
-
 @pytest.mark.parametrize("selector", ["none", "own", "other"])
 @pytest.mark.parametrize(
     "route",
@@ -224,7 +212,7 @@ async def test_tenant_routes_stay_closed_without_the_optional_middleware(
         body = {"user_id": str(tenants.other_user), "organization_id": str(tenants.other_org), "role": "member"}
     elif method in {"POST", "PATCH"}:
         body = {"name": "taken over", "role": "owner"}
-    before = await _snapshot(session_maker)
+    before = await snapshot_tenant_state(session_maker)
 
     response = await gateway_client.request(method, url, headers=headers, json=body)
 
@@ -236,7 +224,7 @@ async def test_tenant_routes_stay_closed_without_the_optional_middleware(
     assert response.status_code == expected_status, response.text
     assert "Other" not in response.text
     assert "secret.txt" not in response.text
-    assert await _snapshot(session_maker) == before
+    assert await snapshot_tenant_state(session_maker) == before
 
 
 async def test_gateway_organization_discovery_is_metadata_only_until_selection(
@@ -947,11 +935,11 @@ async def test_gateway_owner_role_grant_requires_selected_organization_owner(
         "X-Selected-Org": str(organization.id),
     }
     payload = {"user_id": str(target.id), "organization_id": str(organization.id), "role": "owner"}
-    before = await _snapshot(session_maker)
+    before = await snapshot_tenant_state(session_maker)
     refused = await gateway_client.post("/memberships", headers=headers, json=payload)
     assert refused.status_code == HTTPStatus.FORBIDDEN, refused.text
     assert refused.json()["detail"] == "Only an owner can grant the owner role"
-    assert await _snapshot(session_maker) == before
+    assert await snapshot_tenant_state(session_maker) == before
 
     caller_membership.role = MembershipRole.OWNER
     await session.commit()
@@ -980,7 +968,7 @@ async def test_gateway_denied_upload_has_no_storage_or_database_side_effects(
     headers = dict(tenants.headers)
     if selector == "other":
         headers["X-Selected-Org"] = str(tenants.other_org)
-    before_rows = await _snapshot(session_maker)
+    before_rows = await snapshot_tenant_state(session_maker)
     before_files = _stored_files(storage_path)
 
     response = await gateway_client.post(
@@ -990,7 +978,7 @@ async def test_gateway_denied_upload_has_no_storage_or_database_side_effects(
     )
 
     assert response.status_code == expected_status, response.text
-    assert await _snapshot(session_maker) == before_rows
+    assert await snapshot_tenant_state(session_maker) == before_rows
     assert _stored_files(storage_path) == before_files
 
 
@@ -1013,7 +1001,7 @@ async def test_selecting_another_organization_is_refused(
 ) -> None:
     headers = {**tenants.headers, "X-Selected-Org": str(tenants.other_org)}
     body = {"name": "taken over", "email": "new@example.com"} if method in {"POST", "PATCH"} else None
-    before = await _snapshot(session_maker)
+    before = await snapshot_tenant_state(session_maker)
 
     response = await gateway_client.request(
         method, path.format(other_user=tenants.other_user), headers=headers, json=body
@@ -1021,7 +1009,7 @@ async def test_selecting_another_organization_is_refused(
 
     assert response.status_code == HTTPStatus.FORBIDDEN, response.text
     assert response.json()["detail"] == "User is not a member of the selected organization"
-    assert await _snapshot(session_maker) == before
+    assert await snapshot_tenant_state(session_maker) == before
 
 
 async def test_gateway_selector_failures_are_logged_without_input_values(
@@ -1068,14 +1056,14 @@ async def test_another_tenants_user_cannot_be_changed(
 ) -> None:
     """Cover fastapi_template/api/users.py:160 (update) and :194 (delete) checks."""
     headers = {**tenants.headers, "X-Selected-Org": str(tenants.own_org)}
-    before = await _snapshot(session_maker)
+    before = await snapshot_tenant_state(session_maker)
 
     response = await gateway_client.request(
         method, f"/users/{tenants.other_user}", headers=headers, json={"name": "taken over"}
     )
 
     assert response.status_code == HTTPStatus.FORBIDDEN, response.text
-    assert await _snapshot(session_maker) == before
+    assert await snapshot_tenant_state(session_maker) == before
 
 
 # Every registered route outside the public probes, by how the gateway scopes it.
@@ -1175,14 +1163,14 @@ async def test_tenant_routes_require_a_selection(
     url = path.format(organization_id=tenants.own_org, membership_id=uuid4(), document_id=uuid4())
     body = {"name": "x", "role": "member", "user_id": str(uuid4()), "organization_id": str(tenants.own_org)}
     files = {"file": ("x.txt", b"x", "text/plain")} if (method, path) == ("POST", "/documents") else None
-    before = await _snapshot(session_maker)
+    before = await snapshot_tenant_state(session_maker)
 
     response = await gateway_client.request(
         method, url, headers=tenants.headers, json=None if files else body, files=files
     )
 
     assert response.status_code == HTTPStatus.BAD_REQUEST, response.text
-    assert await _snapshot(session_maker) == before
+    assert await snapshot_tenant_state(session_maker) == before
 
 
 @pytest.mark.parametrize("repeated", ["X-User-ID", "X-Email"])
@@ -1293,14 +1281,14 @@ async def test_gateway_owner_role_does_not_reach_another_membership(
     await session.commit()
     headers = {**multi_org_tenants.headers, "X-Selected-Org": str(multi_org_tenants.organization_a)}
     body = {"name": "taken over"} if method == "PATCH" else None
-    before = await _snapshot(session_maker)
+    before = await snapshot_tenant_state(session_maker)
 
     response = await gateway_client.request(
         method, f"/organizations/{multi_org_tenants.organization_b}", headers=headers, json=body
     )
 
     assert response.status_code == HTTPStatus.NOT_FOUND, response.text
-    assert await _snapshot(session_maker) == before
+    assert await snapshot_tenant_state(session_maker) == before
     control = await gateway_client.request(
         method, f"/organizations/{multi_org_tenants.organization_a}", headers=headers, json=body
     )
@@ -1385,12 +1373,18 @@ async def test_gateway_refusals_name_their_reason_and_keep_input_values_out(
         path = f"/organizations/{tenants.other_org}"
     caplog.set_level(logging.DEBUG)
 
+    if case == "foreign-target":
+        headers["X-Request-ID"] = "request-correlation-sentinel"
     await gateway_client.get(path, headers=headers)
 
     refusals = [record for record in caplog.records if record.message == "access_refused"]
     assert [(str(record.__dict__["reason"]), record.__dict__["auth_source"]) for record in refusals] == [
         (reason, "trusted_headers")
     ]
+    if case == "foreign-target":
+        assert refusals[0].__dict__["user_id"] == str(tenants.own_user)
+        assert refusals[0].__dict__["organization_id"] == str(tenants.own_org)
+        assert refusals[0].__dict__["request_id"] == "request-correlation-sentinel"
     application = [record for record in caplog.records if record.name.startswith("fastapi_template")]
     logged = [str(value) for record in application for value in record.__dict__.values()]
     assert not [value for value in logged for sentinel in sentinels if sentinel in value]
@@ -1528,7 +1522,7 @@ async def test_owner_grant_without_gateway_trust_stays_inside_the_selected_organ
     organization_id = (
         multi_org_tenants.organization_a if target_field == "organization_a" else multi_org_tenants.organization_b
     )
-    before = await _snapshot(session_maker)
+    before = await snapshot_tenant_state(session_maker)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(
@@ -1539,7 +1533,7 @@ async def test_owner_grant_without_gateway_trust_stays_inside_the_selected_organ
 
     assert response.status_code == expected_status, response.text
     if expected_status != HTTPStatus.CREATED:
-        assert await _snapshot(session_maker) == before
+        assert await snapshot_tenant_state(session_maker) == before
 
 
 @pytest.mark.parametrize(

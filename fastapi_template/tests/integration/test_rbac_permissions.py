@@ -10,7 +10,10 @@ organizations. These tests ensure:
 5. Users cannot escalate their own roles
 """
 
+import logging
+from dataclasses import dataclass
 from http import HTTPStatus
+from uuid import UUID
 
 import pytest
 from httpx import AsyncClient
@@ -23,11 +26,65 @@ from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.membership import Membership, MembershipRole, MembershipUpdate
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
-from fastapi_template.tests.conftest import SeedUser
+from fastapi_template.tests.conftest import SeedUser, snapshot_tenant_state
 
 # Test constants
 NONEXISTENT_UUID = "ffffffff-ffff-ffff-ffff-ffffffffffff"
 LAST_OWNER_DETAIL = "Cannot remove the last owner of an organization. Assign another owner first."
+
+
+@pytest.fixture
+async def org_b_with_owner_and_peer(
+    org_b_with_user_b: tuple[Organization, User],
+    seed_user: SeedUser,
+    session: AsyncSession,
+) -> tuple[Organization, User, User]:
+    """Use existing B peer fixture and explicitly add a distinct B owner."""
+    organization, peer = org_b_with_user_b
+    assert organization.id is not None
+    owner_data = await seed_user("B Owner", "b-owner@example.com")
+    owner_id = UUID(owner_data["id"])
+    owner = await session.get(User, owner_id)
+    assert owner is not None
+    session.add(Membership(user_id=owner_id, organization_id=organization.id, role=MembershipRole.OWNER))
+    await session.commit()
+    return organization, owner, peer
+
+
+@dataclass
+class CrossOrgWriteContext:
+    client: AsyncClient
+    session: AsyncSession
+    session_maker: async_sessionmaker[AsyncSession]
+    organization_a: Organization
+    owner_a: User
+    admin_a: User
+    organization_b: Organization
+    owner_b: User
+    peer_b: User
+
+
+@pytest.fixture
+def cross_org_write_context(
+    client: AsyncClient,
+    session: AsyncSession,
+    session_maker: async_sessionmaker[AsyncSession],
+    org_with_owner_admin_member: tuple[Organization, User, User, User],
+    org_b_with_owner_and_peer: tuple[Organization, User, User],
+) -> CrossOrgWriteContext:
+    organization_a, owner_a, admin_a, _member_a = org_with_owner_admin_member
+    organization_b, owner_b, peer_b = org_b_with_owner_and_peer
+    return CrossOrgWriteContext(
+        client=client,
+        session=session,
+        session_maker=session_maker,
+        organization_a=organization_a,
+        owner_a=owner_a,
+        admin_a=admin_a,
+        organization_b=organization_b,
+        owner_b=owner_b,
+        peer_b=peer_b,
+    )
 
 
 @pytest.fixture
@@ -859,3 +916,218 @@ class TestDataMigrationRoleAssignment:
         # Verify default role is MEMBER
         membership_data = response.json()
         assert membership_data["role"] == "member"
+
+
+@pytest.mark.parametrize("actor_role_in_b", ["none", "member", "owner"])
+@pytest.mark.parametrize(
+    ("operation", "expected_status"),
+    [
+        ("organization-patch", HTTPStatus.NOT_FOUND),
+        ("organization-delete", HTTPStatus.NOT_FOUND),
+        ("membership-patch", HTTPStatus.NOT_FOUND),
+        ("membership-delete", HTTPStatus.NOT_FOUND),
+    ],
+)
+@pytest.mark.asyncio
+async def test_privileged_path_writes_require_selecting_the_target_organization(
+    operation: str,
+    expected_status: HTTPStatus,
+    actor_role_in_b: str,
+    cross_org_write_context: CrossOrgWriteContext,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """B membership cannot lend its role to writes while caller selects A.
+
+    org_b_with_user_b (backed by tenant_factory) supplies B and its peer. A
+    separate seeded user is B's owner; the A actor's B role is explicit below.
+    """
+    organization_a = cross_org_write_context.organization_a
+    owner_a = cross_org_write_context.owner_a
+    admin_a = cross_org_write_context.admin_a
+    organization_b = cross_org_write_context.organization_b
+    peer_b = cross_org_write_context.peer_b
+    actor = admin_a if operation in {"organization-patch", "membership-delete"} else owner_a
+    assert organization_a.id is not None
+    assert organization_b.id is not None
+    assert actor.id is not None
+    assert peer_b.id is not None
+
+    if actor_role_in_b != "none":
+        cross_org_write_context.session.add(
+            Membership(
+                user_id=actor.id,
+                organization_id=organization_b.id,
+                role=MembershipRole(actor_role_in_b),
+            )
+        )
+        await cross_org_write_context.session.commit()
+
+    peer_membership = await cross_org_write_context.session.scalar(
+        select(Membership).where(
+            col(Membership.user_id) == peer_b.id,
+            col(Membership.organization_id) == organization_b.id,
+        )
+    )
+    assert peer_membership is not None
+    assert peer_membership.id is not None
+    headers = {"X-Test-User-ID": str(actor.id), "X-Test-Org-ID": str(organization_a.id)}
+    before = await snapshot_tenant_state(cross_org_write_context.session_maker)
+    caplog.set_level(logging.DEBUG)
+    caplog.clear()
+
+    if operation == "organization-patch":
+        response = await cross_org_write_context.client.patch(
+            f"/organizations/{organization_b.id}",
+            json={"name": "Must remain unchanged"},
+            headers=headers,
+        )
+    elif operation == "organization-delete":
+        response = await cross_org_write_context.client.delete(f"/organizations/{organization_b.id}", headers=headers)
+    elif operation == "membership-patch":
+        response = await cross_org_write_context.client.patch(
+            f"/memberships/{peer_membership.id}",
+            json={"role": MembershipRole.ADMIN.value},
+            headers=headers,
+        )
+    else:
+        response = await cross_org_write_context.client.delete(f"/memberships/{peer_membership.id}", headers=headers)
+
+    assert response.status_code == expected_status, response.text
+    assert await snapshot_tenant_state(cross_org_write_context.session_maker) == before
+    assert not any(
+        record.message == "access_refused" and record.__dict__.get("auth_source") == "trusted_headers"
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize("actor_role_in_b", ["none", "member", "owner"])
+@pytest.mark.parametrize("payload_role", [None, "member", "admin", "owner"])
+@pytest.mark.asyncio
+async def test_membership_creation_requires_selecting_the_target_organization(
+    actor_role_in_b: str,
+    payload_role: str | None,
+    cross_org_write_context: CrossOrgWriteContext,
+    seed_user: SeedUser,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reject omitted and explicit membership roles before looking up targets."""
+    organization_a = cross_org_write_context.organization_a
+    admin_a = cross_org_write_context.admin_a
+    organization_b = cross_org_write_context.organization_b
+    assert organization_a.id is not None
+    assert organization_b.id is not None
+    assert admin_a.id is not None
+    if actor_role_in_b != "none":
+        cross_org_write_context.session.add(
+            Membership(
+                user_id=admin_a.id,
+                organization_id=organization_b.id,
+                role=MembershipRole(actor_role_in_b),
+            )
+        )
+        await cross_org_write_context.session.commit()
+
+    unassociated_user = await seed_user("Unassociated Member", "unassociated@example.com")
+    payload: dict[str, str] = {
+        "user_id": unassociated_user["id"],
+        "organization_id": str(organization_b.id),
+    }
+    if payload_role is not None:
+        payload["role"] = payload_role
+    before = await snapshot_tenant_state(cross_org_write_context.session_maker)
+    caplog.set_level(logging.DEBUG)
+    caplog.clear()
+
+    response = await cross_org_write_context.client.post(
+        "/memberships",
+        json=payload,
+        headers={"X-Test-User-ID": str(admin_a.id), "X-Test-Org-ID": str(organization_a.id)},
+    )
+
+    assert response.status_code == HTTPStatus.FORBIDDEN, response.text
+    assert await snapshot_tenant_state(cross_org_write_context.session_maker) == before
+    assert not any(
+        record.message == "access_refused" and record.__dict__.get("auth_source") == "trusted_headers"
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize("selected_role", [MembershipRole.MEMBER, MembershipRole.OWNER])
+@pytest.mark.asyncio
+async def test_same_target_authority_comes_from_selected_organization_role(
+    selected_role: MembershipRole,
+    cross_org_write_context: CrossOrgWriteContext,
+) -> None:
+    organization_a = cross_org_write_context.organization_a
+    owner_a = cross_org_write_context.owner_a
+    organization_b = cross_org_write_context.organization_b
+    assert organization_a.id is not None
+    assert organization_b.id is not None
+    assert owner_a.id is not None
+    cross_org_write_context.session.add(
+        Membership(user_id=owner_a.id, organization_id=organization_b.id, role=selected_role)
+    )
+    await cross_org_write_context.session.commit()
+    before = await snapshot_tenant_state(cross_org_write_context.session_maker)
+
+    response = await cross_org_write_context.client.patch(
+        f"/organizations/{organization_b.id}",
+        json={"name": f"Updated by {selected_role.value}"},
+        headers={"X-Test-User-ID": str(owner_a.id), "X-Test-Org-ID": str(organization_b.id)},
+    )
+
+    if selected_role == MembershipRole.OWNER:
+        assert response.status_code == HTTPStatus.OK, response.text
+        assert response.json()["name"] == "Updated by owner"
+    else:
+        assert response.status_code == HTTPStatus.FORBIDDEN, response.text
+        assert await snapshot_tenant_state(cross_org_write_context.session_maker) == before
+
+
+@pytest.mark.asyncio
+async def test_non_gateway_get_keeps_visible_cross_organization_read(
+    cross_org_write_context: CrossOrgWriteContext,
+) -> None:
+    organization_a = cross_org_write_context.organization_a
+    owner_a = cross_org_write_context.owner_a
+    organization_b = cross_org_write_context.organization_b
+    assert organization_a.id is not None
+    assert organization_b.id is not None
+    assert owner_a.id is not None
+    cross_org_write_context.session.add(
+        Membership(user_id=owner_a.id, organization_id=organization_b.id, role=MembershipRole.MEMBER)
+    )
+    await cross_org_write_context.session.commit()
+
+    response = await cross_org_write_context.client.get(
+        f"/organizations/{organization_b.id}",
+        headers={"X-Test-User-ID": str(owner_a.id), "X-Test-Org-ID": str(organization_a.id)},
+    )
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert response.json()["id"] == str(organization_b.id)
+
+
+@pytest.mark.parametrize("action", ["disable", "enable"])
+@pytest.mark.asyncio
+async def test_enable_disable_still_reject_another_selected_organization(
+    action: str,
+    client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    org_with_owner_admin_member: tuple[Organization, User, User, User],
+    org_b_with_owner_and_peer: tuple[Organization, User, User],
+) -> None:
+    organization_a, owner_a, _admin_a, _member_a = org_with_owner_admin_member
+    organization_b, _owner_b, _peer_b = org_b_with_owner_and_peer
+    assert organization_a.id is not None
+    assert organization_b.id is not None
+    assert owner_a.id is not None
+    before = await snapshot_tenant_state(session_maker)
+
+    response = await client.post(
+        f"/organizations/{organization_b.id}/{action}",
+        headers={"X-Test-User-ID": str(owner_a.id), "X-Test-Org-ID": str(organization_a.id)},
+    )
+
+    assert response.status_code == HTTPStatus.NOT_FOUND, response.text
+    assert await snapshot_tenant_state(session_maker) == before

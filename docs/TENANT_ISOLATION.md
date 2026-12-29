@@ -606,6 +606,18 @@ async def delete_org(
 | `PATCH /memberships/{id}` | OWNER | Change member roles |
 | `GET /memberships` | MEMBER | List organization members |
 
+Privileged writes use the selected organization's role and must target that
+same organization: organization PATCH and DELETE, membership POST, and
+membership PATCH and DELETE. An ADMIN or OWNER selected in A cannot write to B
+based on a role held in B; explicitly select B first. A mismatched path target
+returns 404, and a mismatched membership POST returns 403. The existing
+OWNER-grant rule still requires OWNER in the selected organization. Creating an
+organization adds the creator as its OWNER but does not change the current
+selection, so select the new ID before managing it. Organization detail reads
+keep their visibility rule: outside gateway mode, a caller can still GET any
+other organization where they are a member. Organization list and membership
+list visibility also remain unchanged.
+
 ### Role Change Rules
 
 1. **Only OWNER can change roles** - Prevents privilege escalation

@@ -759,16 +759,17 @@ async def set_repeatable_read(session: SessionDep) -> None:
 
 
 def require_tenant_target(tenant: TenantContext, organization_id: UUID) -> None:
-    """Keep a gateway caller's selected role bound to the organization it targets."""
-    if not tenant.gateway_mode or organization_id == tenant.organization_id:
+    """Keep a selected organization's role bound to the organization it targets."""
+    if organization_id == tenant.organization_id:
         return
     # COPIER:PROFILE-INTEGRATION-BEGIN
-    _log_access_refusal(
-        RefusalReason.TARGET_MISMATCH,
-        auth_source=TRUSTED_HEADER_SOURCE,
-        user_id=tenant.user_id,
-        organization_id=tenant.organization_id,
-    )
+    if tenant.gateway_mode:
+        _log_access_refusal(
+            RefusalReason.TARGET_MISMATCH,
+            auth_source=TRUSTED_HEADER_SOURCE,
+            user_id=tenant.user_id,
+            organization_id=tenant.organization_id,
+        )
     # COPIER:PROFILE-INTEGRATION-END
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found")
 

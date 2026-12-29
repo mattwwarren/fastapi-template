@@ -27,7 +27,7 @@ from fastapi_template.services.organization_service import (
     set_organization_enabled,
 )
 from fastapi_template.services.user_service import delete_user, disable_self
-from fastapi_template.tests.conftest import SeedUser, wait_for_session_blocker
+from fastapi_template.tests.conftest import SeedUser, created_org_headers, wait_for_session_blocker
 
 LAST_OWNER_DETAIL = "Cannot remove the last owner of an organization. Assign another owner first."
 
@@ -181,6 +181,7 @@ async def test_concurrent_role_changes(
     )
     assert org_response.status_code == HTTPStatus.CREATED
     org_id = org_response.json()["id"]
+    headers = created_org_headers(org_id)
 
     # Create membership as MEMBER (no pre-existing membership between user and org)
     membership_response = await client_bypass_auth.post(
@@ -190,6 +191,7 @@ async def test_concurrent_role_changes(
             "organization_id": org_id,
             "role": MembershipRole.MEMBER.value,
         },
+        headers=headers,
     )
     assert membership_response.status_code == HTTPStatus.CREATED
     membership_id = membership_response.json()["id"]
@@ -199,6 +201,7 @@ async def test_concurrent_role_changes(
         return await client_bypass_auth.patch(
             f"/memberships/{membership_id}",
             json={"role": MembershipRole.ADMIN.value},
+            headers=headers,
         )
 
     results = await asyncio.gather(
@@ -217,7 +220,7 @@ async def test_concurrent_role_changes(
     assert all(response.status_code in (HTTPStatus.OK, HTTPStatus.CONFLICT) for response in responses)
 
     # Final state should be ADMIN (check via list endpoint)
-    list_response = await client_bypass_auth.get("/memberships")
+    list_response = await client_bypass_auth.get("/memberships", headers=headers)
     memberships = [m for m in list_response.json()["items"] if m["id"] == str(membership_id)]
     assert len(memberships) == 1
     assert memberships[0]["role"] == MembershipRole.ADMIN.value
@@ -245,6 +248,7 @@ async def test_concurrent_membership_creation(
     )
     assert org_response.status_code == HTTPStatus.CREATED
     org_id = org_response.json()["id"]
+    headers = created_org_headers(org_id)
 
     # Try to create the same membership twice concurrently
     async def create_membership() -> Response:
@@ -255,6 +259,7 @@ async def test_concurrent_membership_creation(
                 "organization_id": org_id,
                 "role": MembershipRole.MEMBER.value,
             },
+            headers=headers,
         )
 
     results = await asyncio.gather(
@@ -275,7 +280,7 @@ async def test_concurrent_membership_creation(
     assert any(code in (HTTPStatus.BAD_REQUEST, HTTPStatus.CONFLICT) for code in status_codes)
 
     # Verify only one membership exists
-    list_response = await client_bypass_auth.get("/memberships")
+    list_response = await client_bypass_auth.get("/memberships", headers=headers)
     assert list_response.status_code == HTTPStatus.OK
     memberships = [
         m for m in list_response.json()["items"] if m["user_id"] == user_id and m["organization_id"] == org_id
@@ -305,6 +310,7 @@ async def test_concurrent_role_changes_different_roles(
     )
     assert org_response.status_code == HTTPStatus.CREATED
     org_id = org_response.json()["id"]
+    headers = created_org_headers(org_id)
 
     # Create membership as MEMBER (no pre-existing membership between user and org)
     membership_response = await client_bypass_auth.post(
@@ -314,6 +320,7 @@ async def test_concurrent_role_changes_different_roles(
             "organization_id": org_id,
             "role": MembershipRole.MEMBER.value,
         },
+        headers=headers,
     )
     assert membership_response.status_code == HTTPStatus.CREATED
     membership_id = membership_response.json()["id"]
@@ -323,12 +330,14 @@ async def test_concurrent_role_changes_different_roles(
         return await client_bypass_auth.patch(
             f"/memberships/{membership_id}",
             json={"role": MembershipRole.ADMIN.value},
+            headers=headers,
         )
 
     async def promote_to_owner() -> Response:
         return await client_bypass_auth.patch(
             f"/memberships/{membership_id}",
             json={"role": MembershipRole.OWNER.value},
+            headers=headers,
         )
 
     results = await asyncio.gather(
@@ -347,7 +356,7 @@ async def test_concurrent_role_changes_different_roles(
     assert any(response.status_code == HTTPStatus.OK for response in responses)
 
     # Final state should be one of the requested roles (check via list endpoint)
-    list_response = await client_bypass_auth.get("/memberships")
+    list_response = await client_bypass_auth.get("/memberships", headers=headers)
     memberships = [m for m in list_response.json()["items"] if m["id"] == str(membership_id)]
     assert len(memberships) == 1
     final_role = memberships[0]["role"]
@@ -376,6 +385,7 @@ async def test_concurrent_membership_deletion(
     )
     assert org_response.status_code == HTTPStatus.CREATED
     org_id = org_response.json()["id"]
+    headers = created_org_headers(org_id)
 
     # Create membership (no pre-existing membership between user and org)
     membership_response = await client_bypass_auth.post(
@@ -385,13 +395,14 @@ async def test_concurrent_membership_deletion(
             "organization_id": org_id,
             "role": MembershipRole.MEMBER.value,
         },
+        headers=headers,
     )
     assert membership_response.status_code == HTTPStatus.CREATED
     membership_id = membership_response.json()["id"]
 
     # Try to delete twice concurrently
     async def delete_membership() -> Response:
-        return await client_bypass_auth.delete(f"/memberships/{membership_id}")
+        return await client_bypass_auth.delete(f"/memberships/{membership_id}", headers=headers)
 
     results = await asyncio.gather(
         delete_membership(),
@@ -411,7 +422,7 @@ async def test_concurrent_membership_deletion(
     assert HTTPStatus.NOT_FOUND in status_codes
 
     # Verify membership is deleted (check via list endpoint)
-    list_response = await client_bypass_auth.get("/memberships")
+    list_response = await client_bypass_auth.get("/memberships", headers=headers)
     memberships = [m for m in list_response.json()["items"] if m["id"] == str(membership_id)]
     assert len(memberships) == 0
 
@@ -462,6 +473,7 @@ async def test_concurrent_create_and_delete(
     )
     assert org_response.status_code == HTTPStatus.CREATED
     org_id = org_response.json()["id"]
+    headers = created_org_headers(org_id)
 
     # Create membership first
     membership_response = await client_bypass_auth.post(
@@ -471,12 +483,13 @@ async def test_concurrent_create_and_delete(
             "organization_id": org_id,
             "role": MembershipRole.MEMBER.value,
         },
+        headers=headers,
     )
     assert membership_response.status_code == HTTPStatus.CREATED
     membership_id = membership_response.json()["id"]
 
     # Delete it
-    delete_response = await client_bypass_auth.delete(f"/memberships/{membership_id}")
+    delete_response = await client_bypass_auth.delete(f"/memberships/{membership_id}", headers=headers)
     assert delete_response.status_code == HTTPStatus.NO_CONTENT
 
     # Try to create and delete concurrently
@@ -488,16 +501,17 @@ async def test_concurrent_create_and_delete(
                 "organization_id": org_id,
                 "role": MembershipRole.MEMBER.value,
             },
+            headers=headers,
         )
 
     async def delete_if_exists() -> Response | None:
         # First check if it exists
-        list_response = await client_bypass_auth.get("/memberships")
+        list_response = await client_bypass_auth.get("/memberships", headers=headers)
         memberships = [
             m for m in list_response.json()["items"] if m["user_id"] == user_id and m["organization_id"] == org_id
         ]
         if memberships:
-            return await client_bypass_auth.delete(f"/memberships/{memberships[0]['id']}")
+            return await client_bypass_auth.delete(f"/memberships/{memberships[0]['id']}", headers=headers)
         return None
 
     results = await asyncio.gather(
@@ -516,7 +530,7 @@ async def test_concurrent_create_and_delete(
     assert results[0].status_code == HTTPStatus.CREATED
 
     # Final state check - membership might exist or not depending on timing
-    list_response = await client_bypass_auth.get("/memberships")
+    list_response = await client_bypass_auth.get("/memberships", headers=headers)
     memberships = [
         m for m in list_response.json()["items"] if m["user_id"] == user_id and m["organization_id"] == org_id
     ]
