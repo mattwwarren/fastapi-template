@@ -610,7 +610,8 @@ Privileged writes use the selected organization's role and must target that
 same organization: organization PATCH and DELETE, membership POST, and
 membership PATCH and DELETE. An ADMIN or OWNER selected in A cannot write to B
 based on a role held in B; explicitly select B first. A mismatched path target
-returns 404, and a mismatched membership POST returns 403. The existing
+returns 404. A mismatched membership POST returns 403 without gateway identity
+trust and 404 with gateway identity trust enabled. The existing
 OWNER-grant rule still requires OWNER in the selected organization. Creating an
 organization adds the creator as its OWNER but does not change the current
 selection, so select the new ID before managing it. Organization detail reads
