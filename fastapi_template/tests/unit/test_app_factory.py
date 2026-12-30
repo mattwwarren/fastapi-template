@@ -751,11 +751,12 @@ def test_kratos_registration_token_is_optional_masked_and_independent(
     [
         "",
         "short",
+        "Reg1stration.token-0123456789.A",
         "a" * 32,
         "Reg1stration.token-0123456789.AB!",
         "__KRATOS_REGISTRATION_TOKEN__",
     ],
-    ids=["blank", "short", "low-variety", "unsafe-character", "placeholder"],
+    ids=["blank", "short", "one-below-minimum", "low-variety", "unsafe-character", "placeholder"],
 )
 def test_kratos_registration_token_rejects_invalid_values(
     registration_token: str,

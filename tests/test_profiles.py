@@ -4727,7 +4727,7 @@ def test_ory_launcher_rejects_tokens_that_would_alter_the_configuration(
 
 @pytest.mark.parametrize(
     "case",
-    ["blank", "short", "low-variety", "unsafe", "placeholder", "policy-token"],
+    ["blank", "short", "one-below-minimum", "low-variety", "unsafe", "placeholder", "policy-token"],
 )
 def test_ory_launcher_rejects_invalid_registration_tokens_before_compose(
     case: str,
@@ -4738,6 +4738,7 @@ def test_ory_launcher_rejects_invalid_registration_tokens_before_compose(
     values = {
         "blank": "",
         "short": "short",
+        "one-below-minimum": "Reg1stration.token-0123456789.A",
         "low-variety": "a" * 32,
         "unsafe": "Abcdef12" * 4 + "!",
         "placeholder": "__KRATOS_REGISTRATION_TOKEN__",
