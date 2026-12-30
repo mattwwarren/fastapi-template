@@ -3183,6 +3183,8 @@ def test_ory_run_uses_the_validated_kratos_snapshot_if_prepared_file_is_replaced
         "    raise SystemExit(91)\n"
         'if "replacement-host" in runtime_text or token not in runtime_text:\n'
         "    raise SystemExit(92)\n"
+        'if runtime_webhook["auth"]["config"]["value"] != token:\n'
+        "    raise SystemExit(95)\n"
         "if token in oathkeeper or policy_token in runtime_text:\n"
         "    raise SystemExit(93)\n"
         'if token in (config_dir / "kratos.yaml").read_text(encoding="utf-8"):\n'
