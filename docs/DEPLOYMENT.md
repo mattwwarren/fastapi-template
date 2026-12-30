@@ -202,7 +202,8 @@ Each must return HTTP 400 with ``error.id`` ``self_service_flow_disabled``,
 which is what ``scripts/test-kratos.sh`` requires while registration is
 disabled. For the reference stack, take the certificate from
 ``KRATOS_CONFIG_DIR`` (``build/kratos`` by default) and use your
-``KRATOS_PORT`` in place of ``8444``:
+``KRATOS_PORT`` in place of ``8444``. Run this, then run it again with
+``browser`` in place of ``api``:
 
 ```bash
 curl --cacert <kratos-config-dir>/ory-edge-ca.pem \
@@ -290,8 +291,8 @@ the matching config and restart both workloads.
 
 - To a release that has the credential: restore its FastAPI image, its Kratos
   config and one token for both. With the reference stack, run this from that
-  release's checkout, with its ``FASTAPI_IMAGE``, ``KRATOS_CONFIG_DIR`` and the
-  token exported:
+  release's checkout, with its ``FASTAPI_IMAGE``, ``KRATOS_CONFIG_DIR``, the
+  token and the other runtime inputs exported:
 
   ```bash
   ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
@@ -303,12 +304,25 @@ the matching config and restart both workloads.
   any caller that reaches it, so check that the route is still private. With
   the reference stack, run this from that release's checkout, with its
   ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` exported. Its Compose file mounts
-  the prepared ``kratos.yaml`` from that directory:
+  the prepared ``kratos.yaml`` from that directory. That file also requires
+  ``POSTGRES_USER``, ``POSTGRES_PASSWORD``, ``SECRETS_COOKIE``,
+  ``SECRETS_CIPHER`` and ``GATEWAY_POLICY_TOKEN``, so export them too, with any
+  non-default ``ORY_EDGE_PORT``, ``KRATOS_PORT`` and ``CORS_ALLOWED_ORIGINS``:
 
   ```bash
   docker compose --project-name fastapi-ory --file compose.kratos.yaml \
     up --detach --no-build --no-deps --force-recreate fastapi-template kratos
   ```
+
+Exported values die with the shell. With the reference stack, for either kind of
+rollback, set ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's
+persistent environment to the restored release's values, or remove them if the
+restored release used the defaults. Otherwise the next Compose command, restart
+or redeploy runs the replaced image and config directory. Under a release
+without the credential, Compose passes that image no
+``KRATOS_REGISTRATION_TOKEN``, and callbacks get 503. If you retagged the
+replaced image to ``fastapi-kratos-api:local``, removing ``FASTAPI_IMAGE``
+still selects it; see "Rollback if the candidate fails" below.
 
 For a release with the credential, run the private success and public denial
 checks before you resume registration. A release without it has no token to

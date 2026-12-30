@@ -2793,6 +2793,17 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos" in first_upgrade
     assert f"{launcher} \\ up --detach --force-recreate fastapi-template kratos" in rotation
     assert "docker compose --project-name fastapi-ory --file compose.kratos.yaml" in rollback
+    # Exported values die with the shell, so both rollbacks reset the persisted ones before registration resumes.
+    persist = rollback.index(
+        "set ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's persistent environment"
+    )
+    assert rollback.rindex("--force-recreate fastapi-template kratos") < persist
+    assert persist < rollback.rindex("before you resume registration")
+    assert "or remove them if the restored release used the defaults" in rollback[persist:]
+    without_credential = rollback.split("- To a release without it:", 1)[1].split("```bash", 1)[0]
+    required = ("POSTGRES_USER", "POSTGRES_PASSWORD", "SECRETS_COOKIE", "SECRETS_CIPHER", "GATEWAY_POLICY_TOKEN")
+    for name in required:
+        assert f"``{name}``" in without_credential, name
     assert "old credential available" not in section
     kubernetes = normalized.split("#### Kubernetes cut-over", 1)[1].split("#### Compose cut-over", 1)[0]
     for term in ("KRATOS_REGISTRATION_TOKEN", "__KRATOS_REGISTRATION_TOKEN__", "Kratos's ``--config``"):
