@@ -2838,7 +2838,11 @@ def _assert_ory_first_upgrade_guide(first_upgrade: str, launcher: str) -> None:
     edgeless_upgrade = first_upgrade.split("If it has ``GATEWAY_POLICY_TOKEN`` but no ``ory-edge`` service", 1)[1]
     edgeless_switch = "up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge"
     assert f"{launcher} \\ {edgeless_switch}" in edgeless_upgrade
-    assert 'Follow "Compose cut-over" below' in edgeless_upgrade.split("If it has no ``GATEWAY_POLICY_TOKEN``", 1)[1]
+    # A release with no gateway policy is sent to the cut-over before any command can migrate its database.
+    before_commands = first_upgrade.split("```bash", 1)[0]
+    pre_policy = before_commands.split("``GATEWAY_POLICY_TOKEN``, it predates the gateway policy", 1)[1]
+    assert "run no command from this section" in pre_policy
+    assert 'Follow "Compose cut-over" below' in pre_policy
     # The switches pass --no-deps, so the new image is built and migrated by hand before either one.
     build = first_upgrade.index(f"{launcher} build fastapi-template")
     migrate = first_upgrade.index(f"{launcher} run --rm -T --no-deps app-migrate")

@@ -263,7 +263,8 @@ Before you resume registration, verify both directions:
   request without the header returns 403. Read the header from a protected file,
   for example with ``curl --header @<header-file>``, so that the value is not a
   command argument.
-- Public denial: the same path through public ingress is refused.
+- Public denial: public ingress itself refuses the same path. A refusal from the
+  application does not count.
 
 With the reference stack, this job sends both private requests from inside the
 Compose network, with the runtime inputs exported. It prints ``422`` and then
@@ -285,15 +286,20 @@ PY
 ```
 
 Then check public denial at the edge, with your ``ORY_EDGE_PORT`` in place of
-``8443``. It prints ``403``:
+``8443``. It prints the response body and then ``403``:
 
 ```bash
 curl --cacert <edge-config-dir>/ory-edge-ca.pem \
   --resolve ory-gateway.test:8443:127.0.0.1 \
   --silent --show-error --request POST \
-  --output /dev/null --write-out '%{http_code}\n' \
+  --write-out '\n%{http_code}\n' \
   https://ory-gateway.test:8443/api/_admin/webhooks/kratos/registration
 ```
+
+The status alone is not enough, because the application also answers ``403`` to
+this request. A body of ``{"detail":"Registration caller rejected"}`` means the
+request reached the application: the check failed, so keep registration paused
+and fix public ingress.
 
 To resume, reverse the pause. In Kubernetes, restore the ``enabled`` value or
 the override, render or apply it the same way and restart Kratos. With the
@@ -315,7 +321,14 @@ token.
 ##### First upgrade from an uncredentialed callback
 
 Earlier releases send no credential and check none, so there is no old token to
-keep. Change both services in one window:
+keep.
+
+First check the serving release's ``compose.kratos.yaml``. If it has no
+``GATEWAY_POLICY_TOKEN``, it predates the gateway policy: run no command from
+this section. Follow "Compose cut-over" below, which also enrolls existing
+accounts and switches every service.
+
+Otherwise, change both services in one window:
 
 1. Pause registration on the release that is still serving, and confirm that it
    is refused.
@@ -364,10 +377,6 @@ edge and UI:
 Clients then reach Kratos over TLS at
 ``https://ory-gateway.test:<kratos-port>``, no longer over plain HTTP, and the
 default ``KRATOS_PORT`` changes from 4433 to 8444.
-
-If it has no ``GATEWAY_POLICY_TOKEN``, it predates the gateway policy and these
-commands are not enough. Follow "Compose cut-over" below, which also enrolls
-existing accounts and switches every service.
 
 Keep the new ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's
 persistent environment, so that later Compose commands use them.
