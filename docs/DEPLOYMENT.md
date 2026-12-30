@@ -202,10 +202,14 @@ Each must return HTTP 400 with ``error.id`` ``self_service_flow_disabled``,
 which is what ``scripts/test-kratos.sh`` requires while registration is
 disabled.
 
+A release with no ``ory-edge`` needs no certificate: make these requests at its
+Kratos port over plain HTTP, ``http://127.0.0.1:<kratos-port>``, without
+``--cacert``.
+
 For the reference stack, take the certificate from the directory that the
 running ``ory-edge`` container mounts. That is the ``KRATOS_CONFIG_DIR`` in
 effect when the container was last created, which is not always the current one:
-the first upgrade, the cut-over and both rollbacks change ``KRATOS_CONFIG_DIR``
+the first upgrade and both rollbacks change ``KRATOS_CONFIG_DIR``
 and leave ``ory-edge`` running. Print the mounted file, and use its directory as
 ``<edge-config-dir>``:
 
@@ -792,8 +796,12 @@ With traffic still stopped, switch the application, gateway and Kratos together.
 Kratos must be recreated to receive the registration token:
 
 ```bash
-./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge
 ```
+
+The command names ``ory-ui`` and ``ory-edge`` because ``--no-deps`` would not
+create them, and a release that predates them would be left with no host path to
+Kratos or the gateway.
 
 Verify readiness, access for adopted identities, denial for an unadopted
 identity, and refusal of public ``/_admin`` access through controlled probes,
@@ -843,6 +851,10 @@ Postgres and Kratos running, and stop the candidate application and gateway:
 ```bash
 docker compose --project-name fastapi-ory stop oathkeeper fastapi-template
 ```
+
+If the previous release has no ``ory-edge``, also stop ``ory-ui`` and
+``ory-edge`` before you restore it: its Kratos publishes its own host port, and
+the candidate edge must not keep serving beside it.
 
 First, the mapping review. List every application link the operator job
 created, and decide for each whether the previous release's access rules may

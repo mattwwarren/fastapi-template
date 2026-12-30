@@ -2735,7 +2735,7 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
         "gateway-operator adopt <kratos-identity-uuid>",
         f"{launcher} run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL "
         "gateway-operator map-user <subject-uuid> --user-id <application-user-uuid>",
-        f"{launcher} up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos",
+        f"{launcher} up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge",
     )
     assert all(command in normalized_upgrade for command in ordered_commands)
     build, migrate, enroll, adopt, mapping, switch = map(normalized_upgrade.index, ordered_commands)
