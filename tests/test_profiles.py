@@ -2802,8 +2802,19 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     rotation, rollback = rotation.split("##### Rolling back the registration credential", 1)
     assert first_upgrade.index("Pause registration") < first_upgrade.index("Switch FastAPI and Kratos together")
     assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos" in first_upgrade
+    # A release with no ory-edge publishes Kratos itself: two services alone would leave it no host port.
+    edgeless_upgrade = first_upgrade.split("If it has ``GATEWAY_POLICY_TOKEN`` but no ``ory-edge`` service", 1)[1]
+    edgeless_switch = "up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge"
+    assert f"{launcher} \\ {edgeless_switch}" in edgeless_upgrade
+    assert 'Follow "Compose cut-over" below' in edgeless_upgrade.split("If it has no ``GATEWAY_POLICY_TOKEN``", 1)[1]
     assert f"{launcher} \\ up --detach --force-recreate fastapi-template kratos" in rotation
     assert "docker compose --project-name fastapi-ory --file compose.kratos.yaml" in rollback
+    # The candidate edge holds the port an edgeless release's Kratos publishes, so it stops first.
+    edgeless_rollback = rollback.split("A release with no ``ory-edge`` publishes Kratos", 1)[1]
+    assert 'follow "Rollback if the candidate fails" below' in edgeless_rollback
+    stop_edge = edgeless_rollback.index("docker compose --project-name fastapi-ory stop ory-ui ory-edge")
+    restore_edgeless = f"{launcher} \\ up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper"
+    assert stop_edge < edgeless_rollback.index(f"{restore_edgeless} kratos")
     # Exported values die with the shell, so both rollbacks reset the persisted ones before registration resumes.
     persist = rollback.index(
         "set ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's persistent environment"

@@ -209,8 +209,8 @@ Kratos port over plain HTTP, ``http://127.0.0.1:<kratos-port>``, without
 For the reference stack, take the certificate from the directory that the
 running ``ory-edge`` container mounts. That is the ``KRATOS_CONFIG_DIR`` in
 effect when the container was last created, which is not always the current one:
-the first upgrade and both rollbacks change ``KRATOS_CONFIG_DIR``
-and leave ``ory-edge`` running. Print the mounted file, and use its directory as
+the first upgrade and both rollbacks change ``KRATOS_CONFIG_DIR``, and between
+releases that both have ``ory-edge`` they leave it running. Print the mounted file, and use its directory as
 ``<edge-config-dir>``:
 
 ```bash
@@ -278,7 +278,7 @@ keep. Change both services in one window:
 1. Pause registration on the release that is still serving, and confirm that it
    is refused.
 2. Generate the token in the secret manager.
-3. Keep the previous FastAPI image and Kratos config for rollback.
+3. Keep the previous FastAPI image, Kratos config and checkout for rollback.
 4. Render the new Kratos config into its protected mount and set
    ``KRATOS_REGISTRATION_TOKEN`` for FastAPI, without restarting either service.
 5. Switch FastAPI and Kratos together.
@@ -288,14 +288,33 @@ In Kubernetes, step 5 is a restart of both workloads; see "Kubernetes cut-over"
 below. With the reference stack, export the token with the other runtime inputs,
 and set a new ``FASTAPI_IMAGE`` tag and a new absolute ``KRATOS_CONFIG_DIR`` so
 that the previous image and config remain. Apply any migrations the new release
-adds, then build and recreate both services, checking each command's exit
-status:
+adds, then build and recreate the services, checking each command's exit
+status. Which services depends on the serving release's ``compose.kratos.yaml``.
+If it has an ``ory-edge`` service, recreate FastAPI and Kratos:
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory build fastapi-template
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
   up --detach --no-deps --force-recreate fastapi-template kratos
 ```
+
+If it has ``GATEWAY_POLICY_TOKEN`` but no ``ory-edge`` service, its Kratos
+publishes its own host port and the new Compose file publishes none. The command
+above would leave Kratos unreachable from the host. After the same ``build``,
+switch with this command instead, which also creates the edge and UI:
+
+```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge
+```
+
+Clients then reach Kratos over TLS at
+``https://ory-gateway.test:<kratos-port>``, no longer over plain HTTP, and the
+default ``KRATOS_PORT`` changes from 4433 to 8444.
+
+If it has no ``GATEWAY_POLICY_TOKEN``, it predates the gateway policy and these
+commands are not enough. Follow "Compose cut-over" below, which also enrolls
+existing accounts and switches every service.
 
 Keep the new ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's
 persistent environment, so that later Compose commands use them.
@@ -344,6 +363,26 @@ the matching config and restart both workloads.
   docker compose --project-name fastapi-ory --file compose.kratos.yaml \
     up --detach --no-build --no-deps --force-recreate fastapi-template kratos
   ```
+
+  That command is for a release that has ``ory-edge``. A release with no
+  ``ory-edge`` publishes Kratos on its own host port, which the candidate edge
+  holds if ``KRATOS_PORT`` is the same, and its Compose file does not stop the
+  edge. If its ``compose.kratos.yaml`` has no ``GATEWAY_POLICY_TOKEN`` either,
+  follow "Rollback if the candidate fails" below, including its keep-out steps.
+  If it has the token, stop the edge and UI, then recreate the services through
+  that release's launcher. The launcher supplies the Oathkeeper runtime config,
+  which plain Compose does not. Run this from that release's checkout, with the
+  inputs above and ``OATHKEEPER_JWKS`` exported, and with ``KRATOS_PORT`` set as
+  that release used it (unset if it used the default):
+
+  ```bash
+  docker compose --project-name fastapi-ory stop ory-ui ory-edge
+  ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+    up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
+  ```
+
+  Clients reach that Kratos over plain HTTP at
+  ``http://127.0.0.1:<kratos-port>`` again.
 
 Exported values die with the shell. With the reference stack, for either kind of
 rollback, set ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's
