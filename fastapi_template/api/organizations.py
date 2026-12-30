@@ -215,7 +215,7 @@ async def update_org(
 
 def _caller_role_for_write(tenant: tenant_core.TenantContext, role: MembershipRole) -> MembershipRole | None:
     """Include a write response role only for a context with caller identity."""
-    # SharedTenantContext is the only TenantContext subclass and has no caller identity.
+    # Contexts without a caller identity have no caller-specific role.
     return role if type(tenant) is tenant_core.TenantContext else None
 
 
