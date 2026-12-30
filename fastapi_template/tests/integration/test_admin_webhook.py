@@ -267,7 +267,9 @@ class TestKratosRegistrationWebhook:
         self,
         unconfigured_client: AsyncClient,
         session_maker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
+        caplog.set_level(logging.DEBUG)
         response = await unconfigured_client.post(
             REGISTRATION_URL,
             headers={"X-Kratos-Registration": REGISTRATION_TOKEN},
@@ -277,6 +279,8 @@ class TestKratosRegistrationWebhook:
         assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
         assert response.json() == {"detail": "Registration authority unavailable"}
         assert await _registration_counts(session_maker) == (0, 0, 0)
+        assert REGISTRATION_TOKEN not in response.text + caplog.text
+        assert POLICY_TOKEN not in response.text + caplog.text
 
     @pytest.mark.asyncio
     async def test_valid_registration_credential_keeps_payload_validation(
