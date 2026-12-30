@@ -11,13 +11,14 @@ Security Note:
 
 import logging
 import time
+from datetime import datetime
+from typing import cast
 from uuid import UUID
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
-from sqlmodel import select as sqlmodel_select
-from sqlmodel.sql.expression import SelectOfScalar
 
 from fastapi_template.core.config import settings
 from fastapi_template.core.logging import get_logging_context
@@ -30,6 +31,7 @@ from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import (
     Organization,
     OrganizationCreate,
+    OrganizationRead,
     OrganizationUpdate,
 )
 from fastapi_template.models.user import User
@@ -118,23 +120,18 @@ async def list_organizations(
     return list(result.scalars().all())
 
 
-def discoverable_organizations_stmt(user_id: UUID) -> SelectOfScalar[Organization]:
-    """Build owner-aware organization discovery without exposing disabled resources."""
-    return (
-        sqlmodel_select(Organization)
-        .join(Membership, col(Membership.organization_id) == col(Organization.id))
-        .join(User, col(User.id) == col(Membership.user_id))
-        .where(
-            col(Membership.user_id) == user_id,
-            col(User.enabled).is_(True),
-            or_(
-                col(Organization.enabled).is_(True),
-                and_(
-                    col(Organization.enabled).is_(False),
-                    col(Membership.role) == MembershipRole.OWNER,
-                ),
+def discoverable_organization_condition(user_id: UUID) -> ColumnElement[bool]:
+    """Build the shared visibility rules for organization discovery."""
+    return and_(
+        col(Membership.user_id) == user_id,
+        col(User.enabled).is_(True),
+        or_(
+            col(Organization.enabled).is_(True),
+            and_(
+                col(Organization.enabled).is_(False),
+                col(Membership.role) == MembershipRole.OWNER,
             ),
-        )
+        ),
     )
 
 
@@ -142,12 +139,26 @@ async def get_discoverable_organization(
     session: AsyncSession,
     organization_id: UUID,
     user_id: UUID,
-) -> Organization | None:
+) -> OrganizationRead | None:
     """Fetch enabled member organizations or disabled organizations owned by viewer."""
     result = await session.execute(
-        discoverable_organizations_stmt(user_id).where(col(Organization.id) == organization_id)
+        select(
+            cast(ColumnElement[UUID | None], col(Organization.id)),
+            cast(ColumnElement[str], col(Organization.name)),
+            cast(ColumnElement[datetime | None], col(Organization.created_at)),
+            cast(ColumnElement[datetime | None], col(Organization.updated_at)),
+            cast(ColumnElement[bool], col(Organization.enabled)),
+            cast(ColumnElement[MembershipRole], col(Membership.role)).label("caller_role"),
+        )
+        .join(Membership, col(Membership.organization_id) == col(Organization.id))
+        .join(User, col(User.id) == col(Membership.user_id))
+        .where(
+            discoverable_organization_condition(user_id),
+            col(Organization.id) == organization_id,
+        )
     )
-    return result.scalar_one_or_none()
+    row = result.one_or_none()
+    return OrganizationRead.model_validate(row) if row is not None else None
 
 
 async def create_organization(session: AsyncSession, payload: OrganizationCreate) -> Organization:
