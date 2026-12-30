@@ -284,11 +284,13 @@ class TestLifespanEvents:
     async def test_lifespan_startup_validates_config(
         self,
         test_settings_factory: Callable[..., Settings],
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Should validate configuration on startup."""
         mock_app = MagicMock()
         mock_app.state = MagicMock()
-        mock_app.state.settings = test_settings_factory(database_url="postgresql+psycopg://user:pass@host/db")
+        database_url = "postgresql+psycopg://startup_user_164:startup_password_164@host:5432/db"
+        mock_app.state.settings = test_settings_factory(database_url=database_url)
         # COPIER:PUBLIC-BEGIN
         mock_app.state.public_single_tenant_enabled = False
         # COPIER:PUBLIC-END
@@ -317,11 +319,15 @@ class TestLifespanEvents:
             patch("fastapi_template.main.create_session_maker"),
             patch("fastapi_template.main._initialize_optional_services", new=AsyncMock()),
         ):
+            caplog.set_level("INFO", logger="fastapi_template.main")
             async with lifespan(mock_app):
                 pass
 
             validate_config.assert_called_once_with(mock_app.state.settings)
             mock_engine.dispose.assert_called_once()
+            assert any(
+                record.getMessage() == "Database connection successful: host:5432/db" for record in caplog.records
+            )
 
     @pytest.mark.asyncio
     async def test_lifespan_startup_raises_on_config_error(
@@ -347,7 +353,8 @@ class TestLifespanEvents:
         """Should raise RuntimeError on database connection failure."""
         mock_app = MagicMock()
         mock_app.state = MagicMock()
-        mock_app.state.settings = test_settings_factory(database_url="postgresql+psycopg://user:pass@host/db")
+        database_url = "postgresql+psycopg://startup_user_164:startup_password_164@host:5432/db"
+        mock_app.state.settings = test_settings_factory(database_url=database_url)
 
         mock_engine = AsyncMock()
         connection_error = ConnectionError("Connection refused")
@@ -366,5 +373,11 @@ class TestLifespanEvents:
                 async with lifespan(mock_app):
                     pass
 
+            error_message = str(exc_info.value)
+            assert "Check DATABASE_URL=host:5432/db" in error_message
+            assert "Connection refused" in error_message
+            assert "startup_password_164" not in error_message
+            assert "startup_user_164" not in error_message
+            assert database_url not in error_message
             assert exc_info.value.__cause__ is connection_error
             mock_engine.dispose.assert_awaited_once()
