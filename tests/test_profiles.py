@@ -2735,7 +2735,7 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
         "gateway-operator adopt <kratos-identity-uuid>",
         f"{launcher} run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL "
         "gateway-operator map-user <subject-uuid> --user-id <application-user-uuid>",
-        f"{launcher} up --detach --no-deps --force-recreate fastapi-template oathkeeper",
+        f"{launcher} up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos",
     )
     assert all(command in normalized_upgrade for command in ordered_commands)
     build, migrate, enroll, adopt, mapping, switch = map(normalized_upgrade.index, ordered_commands)
@@ -2760,7 +2760,7 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
         < restore
     )
     assert rollback.index("--entrypoint /app/.venv/bin/python gateway-operator - <kratos-identity-uuid>") < restore
-    assert "up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper" in rollback[restore:]
+    assert "up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos" in rollback[restore:]
     # The exports die with the shell; candidate values persisted after the switch must go before traffic returns.
     persist = rollback.index("change them in the deployment's persistent environment", restore)
     retag_back = rollback.index("docker tag <preserved-old-image-tag> fastapi-kratos-api:local", persist)
@@ -2768,6 +2768,27 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
     # A build or an exec here would overwrite the candidate tooling or need a running candidate.
     assert "--build" not in rollback
     assert "exec -T fastapi-template" not in rollback
+    assert "KRATOS_REGISTRATION_TOKEN" in normalized_upgrade[:build]
+    _assert_ory_registration_credential_guide(guide)
+
+
+def _assert_ory_registration_credential_guide(guide: str) -> None:
+    """Both services switch together on every path, because one token is accepted at a time."""
+    normalized = " ".join(guide.split())
+    launcher = "./scripts/prepare-kratos.sh --run --project-name fastapi-ory"
+    section = normalized.split("#### Registration callback credential and rollout", 1)[1]
+    section = section.split("The preparation check rejects", 1)[0]
+    first_upgrade = section.split("##### First upgrade from an uncredentialed callback", 1)[1]
+    first_upgrade, rotation = first_upgrade.split("##### Rotating the registration token", 1)
+    rotation, rollback = rotation.split("##### Rolling back the registration credential", 1)
+    assert first_upgrade.index("Pause registration") < first_upgrade.index("Switch FastAPI and Kratos together")
+    assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos" in first_upgrade
+    assert f"{launcher} \\ up --detach --force-recreate fastapi-template kratos" in rotation
+    assert "docker compose --project-name fastapi-ory --file compose.kratos.yaml" in rollback
+    assert "old credential available" not in section
+    kubernetes = normalized.split("#### Kubernetes cut-over", 1)[1].split("#### Compose cut-over", 1)[0]
+    for term in ("KRATOS_REGISTRATION_TOKEN", "__KRATOS_REGISTRATION_TOKEN__", "Kratos's ``--config``"):
+        assert term in kubernetes, term
 
 
 def _assert_ory_schema_contract(destination: Path) -> None:

@@ -289,3 +289,21 @@ class TestKratosRegistrationWebhook:
 
         assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
         assert await _registration_counts(session_maker) == (0, 0, 0)
+
+    @pytest.mark.asyncio
+    async def test_empty_body_probe_separates_credential_from_payload(
+        self,
+        client: AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """The deployment guide verifies a rollout with this probe, which must provision nothing."""
+        rejected = await client.post(REGISTRATION_URL, json={})
+        accepted = await client.post(
+            REGISTRATION_URL,
+            headers={"X-Kratos-Registration": REGISTRATION_TOKEN},
+            json={},
+        )
+
+        assert rejected.status_code == HTTPStatus.FORBIDDEN
+        assert accepted.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        assert await _registration_counts(session_maker) == (0, 0, 0)

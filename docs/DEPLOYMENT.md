@@ -151,14 +151,102 @@ validates and writes placeholder-only inspection files without the token.
 rendered config from the same validated in-memory snapshot through the
 environment-backed Compose secret; it does not write a secret-bearing file.
 
-Rotate the secret as a coordinated change: pause registration, deliver the new
-value to Kratos and FastAPI, restart or roll both workloads, verify private
-callback success and public denial, then resume registration. For upgrades,
-keep the old credential available until both new workloads are healthy. For
-rollback, pause registration again and restore the matching prior Kratos
-config and FastAPI secret together; never roll back only one side of the
-credential pair. Keep registration paused until the private callback test and
-public denial check both pass.
+FastAPI accepts exactly one token, so no change to it has an overlap window. A
+callback gets 503 while the application has no token, and 403 while Kratos
+sends no header or a different one. ``response.ignore: false`` fails the signup
+in each case, so pause registration around every install, upgrade, rotation and
+rollback. To pause, set
+``data.kratos.yaml.selfservice.flows.registration.enabled`` to ``false``, the
+shipped value, leave no ``SELFSERVICE_FLOWS_REGISTRATION_ENABLED`` override
+set to ``true``, restart Kratos and let in-flight signups finish.
+
+Before you resume registration, verify both directions:
+
+- Private success: from the Kratos network boundary, ``POST`` an empty JSON
+  object to the callback with the ``X-Kratos-Registration`` header. It returns
+  422, which shows the token was accepted and provisions nothing. The same
+  request without the header returns 403. Read the header from a protected file,
+  for example with ``curl --header @<header-file>``, so that the value is not a
+  command argument.
+- Public denial: the same path through public ingress is refused.
+
+After you resume, complete one test signup to confirm that Kratos sends the
+token.
+
+##### First upgrade from an uncredentialed callback
+
+Earlier releases send no credential and check none, so there is no old token to
+keep. Change both services in one window:
+
+1. Pause registration.
+2. Generate the token in the secret manager.
+3. Keep the previous FastAPI image and Kratos config for rollback.
+4. Render the new Kratos config into its protected mount and set
+   ``KRATOS_REGISTRATION_TOKEN`` for FastAPI, without restarting either service.
+5. Switch FastAPI and Kratos together.
+6. Verify private success and public denial, then resume registration.
+
+In Kubernetes, step 5 is a restart of both workloads; see "Kubernetes cut-over"
+below. With the reference stack, export the token with the other runtime inputs,
+and set a new ``FASTAPI_IMAGE`` tag and a new absolute ``KRATOS_CONFIG_DIR`` so
+that the previous image and config remain. Apply any migrations the new release
+adds, then build and recreate both services, checking each command's exit
+status:
+
+```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory build fastapi-template
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --no-deps --force-recreate fastapi-template kratos
+```
+
+Keep the new ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's
+persistent environment, so that later Compose commands use them.
+
+##### Rotating the registration token
+
+Pause registration, store the new token, deliver it to both services, restart
+them together, verify, then resume. In Kubernetes, update the application secret
+and the rendered Kratos configuration secret. The reference stack hands Kratos
+the token only through an environment-backed secret, so a restart keeps the old
+value: export the new token with the other runtime inputs and recreate both
+containers.
+
+```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --force-recreate fastapi-template kratos
+```
+
+##### Rolling back the registration credential
+
+Pause registration first. The FastAPI image, its token and the Kratos config go
+back together; never restore only one side. In Kubernetes, point Kratos back at
+the matching config and restart both workloads.
+
+- To a release that has the credential: restore its FastAPI image, its Kratos
+  config and one token for both. With the reference stack, run this from that
+  release's checkout, with its ``FASTAPI_IMAGE``, ``KRATOS_CONFIG_DIR`` and the
+  token exported:
+
+  ```bash
+  ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+    up --detach --no-build --no-deps --force-recreate fastapi-template kratos
+  ```
+
+- To a release without it: restore its FastAPI image together with its Kratos
+  config, which has no ``auth`` block. That release accepts the callback from
+  any caller that reaches it, so check that the route is still private. With
+  the reference stack, run this from that release's checkout, with its
+  ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` exported. Its Compose file mounts
+  the prepared ``kratos.yaml`` from that directory:
+
+  ```bash
+  docker compose --project-name fastapi-ory --file compose.kratos.yaml \
+    up --detach --no-build --no-deps --force-recreate fastapi-template kratos
+  ```
+
+For a release with the credential, run the private success and public denial
+checks before you resume registration. A release without it has no token to
+check: verify public denial and that only Kratos can reach the callback.
 
 The preparation check rejects malformed URLs, unexpected callback paths,
 missing route coverage, protected rules that reach public, admin or metrics
@@ -367,6 +455,9 @@ In Kubernetes, update the application secret and the rendered Oathkeeper
 configuration secret (see "Kubernetes cut-over" below), then restart both
 workloads.
 
+``KRATOS_REGISTRATION_TOKEN`` is a separate secret shared by the application and
+Kratos; see "Rotating the registration token" above.
+
 To rotate an operator password, set it with ``\password`` in ``psql``, which
 keeps the new value out of statement logs, and replace it in that operator's
 protected store:
@@ -488,9 +579,11 @@ Verify each mapping before switching the application and gateway together.
 
 #### Kubernetes cut-over
 
-For Kubernetes, stop traffic in the maintenance window and use the deployment's
-existing Secret or secret-manager mount. Set ``KRATOS_ADMIN_URL``,
-``GATEWAY_POLICY_TOKEN`` and ``OATHKEEPER_AUDIENCE=api`` on the new application.
+For Kubernetes, stop traffic in the maintenance window, keep registration
+paused and use the deployment's existing Secret or secret-manager mount. Set
+``KRATOS_ADMIN_URL``, ``GATEWAY_POLICY_TOKEN``,
+``KRATOS_REGISTRATION_TOKEN`` and ``OATHKEEPER_AUDIENCE=api`` on the new
+application. The two tokens must differ.
 Render Oathkeeper's ``config.yaml`` with the same policy token in place of
 ``__GATEWAY_POLICY_TOKEN__``, taking the token from your secret manager. Put
 the rendered file in a Kubernetes Secret, or a secret-manager mount, and point
@@ -499,11 +592,22 @@ placeholder token and every protected request is refused. The
 ``oathkeeper-config`` ConfigMap keeps only the placeholder: require exactly one
 placeholder in the source, and verify none remain in the rendered file without
 printing the config or token. Never write the token into the ConfigMap, and
-never commit the rendered file. Use this same rendering step for fresh
-Kubernetes installs. Apply the new application, Oathkeeper configuration and
-access rules together with the matching application token, and restart both
-workloads together. Verify an adopted account is admitted, an unadopted account
-gets 403, and public ``/_admin`` access is refused before reopening traffic.
+never commit the rendered file.
+
+Render Kratos's ``kratos.yaml`` the same way, with the registration token in
+place of ``__KRATOS_REGISTRATION_TOKEN__``. First check in that same source that
+the registration hook names the private application callback and keeps the
+``api_key`` auth block and ``response.ignore: false``. Put the rendered file in
+a Kubernetes Secret, or a secret-manager mount, and point Kratos's ``--config``
+at that mount. The ``kratos-config`` ConfigMap keeps only the placeholder:
+require exactly one in the source and none in the rendered file.
+
+Use these same rendering steps for fresh Kubernetes installs. Apply the new
+application, Kratos configuration, Oathkeeper configuration and access rules
+together with the matching application tokens, and restart the application,
+Kratos and Oathkeeper together. Verify an adopted account is admitted, an
+unadopted account gets 403, public ``/_admin`` access is refused and the
+registration callback checks above pass before reopening traffic.
 
 #### Compose cut-over
 
@@ -512,7 +616,11 @@ name, database and Kratos inputs. Back up the database, disable any old
 migration Job or dependency that could rerun, and preserve the old image tag,
 config directory, audience and rules. Build with a distinct ``FASTAPI_IMAGE``
 tag and a separate absolute ``KRATOS_CONFIG_DIR``. Keep the policy token valid
-and in the secret manager. Prefix every candidate Compose command below with
+and in the secret manager. Generate a ``KRATOS_REGISTRATION_TOKEN`` that differs
+from it, keep it in the secret manager too and export both with the other
+runtime inputs: every ``--run`` command requires them. Keep registration paused
+until the last check passes, because Kratos stays up during this sequence.
+Prefix every candidate Compose command below with
 ``./scripts/prepare-kratos.sh --run --project-name fastapi-ory``; check its
 exit status before the next command.
 
@@ -559,16 +667,17 @@ fails.
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL gateway-operator map-user <subject-uuid> --user-id <application-user-uuid>
 ```
 
-With traffic still stopped, switch the application and gateway together:
+With traffic still stopped, switch the application, gateway and Kratos together.
+Kratos must be recreated to receive the registration token:
 
 ```bash
-./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --detach --no-deps --force-recreate fastapi-template oathkeeper
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos
 ```
 
 Verify readiness, access for adopted identities, denial for an unadopted
-identity, and refusal of public ``/_admin`` access through controlled probes.
-Confirm Postgres and Kratos remain running. Reopen traffic only after all
-checks pass.
+identity, and refusal of public ``/_admin`` access through controlled probes,
+and run the registration callback checks above. Confirm Postgres stayed up and
+the recreated Kratos is running. Reopen traffic only after all checks pass.
 
 After a successful switch, make the candidate values permanent. Without them
 ``compose.kratos.yaml`` uses ``fastapi-kratos-api:local``, which still holds
@@ -718,10 +827,12 @@ needs ``reactivate``. Retain the candidate image, config directory and checkout
 until account deactivation and session revocation are verified.
 
 Then restore the preserved old image, config directory, rules and audience
-together. Do not run the previous image's migration step: it does not contain
-the ``157a00000001`` and ``157a00000002`` revisions, so ``alembic upgrade head``
-fails with ``Can't locate revision identified by '157a00000002'``, and an
-application that waits for that step does not start. Do not downgrade with the
+together, with the Kratos configuration that belongs to that image (see "Rolling
+back the registration credential" above). Do not run the previous image's
+migration step: it does not contain the ``157a00000001`` and ``157a00000002``
+revisions, so ``alembic upgrade head`` fails with
+``Can't locate revision identified by '157a00000002'``, and an application that
+waits for that step does not start. Do not downgrade with the
 previous image either; it cannot resolve the newer revision. Leave the additive
 migrations applied. In Kubernetes, leave out the migration Job or init
 container.
@@ -730,16 +841,17 @@ With Compose, run this from a checkout of the previous release, which has the
 old gateway settings and audience, with the stack's runtime inputs exported.
 Point ``FASTAPI_IMAGE`` at the preserved old tag and ``KRATOS_CONFIG_DIR`` at
 the preserved old config directory; the candidate values are still set in the
-shell that ran the cut-over. Recreate only the application and gateway, without
-their dependencies and without building, so that neither release's image is
-overwritten:
+shell that ran the cut-over. Recreate only the application, gateway and Kratos,
+without their dependencies and without building, so that neither release's image
+is overwritten. Kratos is included so that it stops serving the candidate's
+credentialed hook:
 
 ```bash
 export FASTAPI_IMAGE=<preserved-old-image-tag>
 export KRATOS_CONFIG_DIR=<preserved-old-config-directory>
 docker image inspect "$FASTAPI_IMAGE" >/dev/null &&
   docker compose --project-name fastapi-ory --file compose.kratos.yaml \
-    up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper
+    up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
 ```
 
 The ``export`` lines change only this shell. If the cut-over added the
