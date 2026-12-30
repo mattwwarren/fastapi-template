@@ -7,10 +7,12 @@ from typing import ClassVar
 from uuid import UUID
 
 import sqlalchemy as sa
-from pydantic import ConfigDict, ValidationInfo, field_validator
+from pydantic import ValidationInfo, field_validator
 from sqlmodel import Field, SQLModel
+from sqlmodel._compat import SQLModelConfig
 
 from fastapi_template.models.base import TimestampedTable
+from fastapi_template.models.membership import MembershipRole
 from fastapi_template.models.shared import UserInfo
 
 # Constants for validation
@@ -70,8 +72,17 @@ class OrganizationRead(OrganizationBase):
     )
     users: list[UserInfo] = Field(default_factory=list)
 
-    # SQLModel expects SQLModelConfig but accepts ConfigDict at runtime
-    model_config: ClassVar[ConfigDict] = ConfigDict(from_attributes=True)  # type: ignore[assignment]
+    model_config: ClassVar[SQLModelConfig] = {"from_attributes": True}
+
+
+class OrganizationDiscoveryRead(OrganizationRead):
+    caller_role: MembershipRole | None = Field(
+        description=(
+            "The signed-in caller's membership role in this organization, regardless of which tenant is selected, "
+            "or null for anonymous standalone access."
+        ),
+        schema_extra={"json_schema_extra": {"readOnly": True}},
+    )
 
 
 class OrganizationUpdate(SQLModel):

@@ -19,6 +19,7 @@ from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import (
     Organization,
     OrganizationCreate,
+    OrganizationDiscoveryRead,
     OrganizationRead,
     OrganizationUpdate,
 )
@@ -80,14 +81,14 @@ async def create_org(
 
 @router.get(
     "",
-    response_model=Page[OrganizationRead],
+    response_model=Page[OrganizationDiscoveryRead],
     dependencies=[Depends(tenant_core.set_repeatable_read)],
 )
 async def list_orgs(
     session: SessionDep,
     params: ParamsDep,
     viewer: tenant_core.DiscoveryDep,
-) -> Page[OrganizationRead]:
+) -> Page[OrganizationDiscoveryRead]:
     """List the caller's organizations.
 
     A gateway response names members only for the validated selected
@@ -104,7 +105,7 @@ async def list_orgs(
         statement = statement.where(col(Organization.id) == shared_tenant.organization_id)
     # COPIER:PUBLIC-END
     page = await apaginate(session, statement, params)
-    organizations = page.items
+    organizations = [OrganizationDiscoveryRead.model_validate(organization) for organization in page.items]
     selected_organization_enabled = False
     if viewer.organization_id is not None:
         selected_organization_enabled = (
@@ -121,21 +122,24 @@ async def list_orgs(
     if viewer.gateway_mode:
         expanded_ids = [org_id for org_id in expanded_ids if org_id == viewer.organization_id]
     users_by_org = await list_users_for_organizations(session, expanded_ids) if expanded_ids else {}
-    items: list[OrganizationRead] = []
-    for organization in organizations:
-        response = OrganizationRead.model_validate(organization)
-        response.users = [UserInfo.model_validate(user) for user in users_by_org.get(organization.id, [])]
+    items: list[OrganizationDiscoveryRead] = []
+    for response in organizations:
+        # COPIER:PUBLIC-BEGIN
+        if shared_tenant is not None:
+            response.caller_role = None
+        # COPIER:PUBLIC-END
+        response.users = [UserInfo.model_validate(user) for user in users_by_org.get(response.id, [])]
         items.append(response)
-    return cast(Page[OrganizationRead], create_page(items, total=page.total, params=params))
+    return cast(Page[OrganizationDiscoveryRead], create_page(items, total=page.total, params=params))
 
 
-@router.get("/{organization_id}", response_model=OrganizationRead)
+@router.get("/{organization_id}", response_model=OrganizationDiscoveryRead)
 @log_activity_decorator(ActivityAction.READ, "organization")
 async def get_org(
     organization_id: UUID,
     session: SessionDep,
     tenant: tenant_core.TenantDep,
-) -> OrganizationRead:
+) -> OrganizationDiscoveryRead:
     if tenant.gateway_mode:
         tenant_core.require_tenant_target(tenant, organization_id)
     # COPIER:PUBLIC-BEGIN
@@ -150,14 +154,18 @@ async def get_org(
             )
     # COPIER:PUBLIC-END
     organization = await get_discoverable_organization(session, organization_id, tenant.user_id)
-    if not organization:
+    if organization is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Organization not found",
         )
-    response = OrganizationRead.model_validate(organization)
-    if organization.enabled:
-        users = await list_users_for_organization(session, organization_id)
+    response = OrganizationDiscoveryRead.model_validate(organization)
+    # COPIER:PUBLIC-BEGIN
+    if is_shared_tenant:
+        response.caller_role = None
+    # COPIER:PUBLIC-END
+    if response.enabled:
+        users = await list_users_for_organization(session, response.id)
         response.users = [UserInfo.model_validate(user) for user in users]
     return response
 

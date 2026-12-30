@@ -138,6 +138,47 @@ async def org_with_owner_admin_member(
     return org, owner_user, admin_user, member_user
 
 
+@pytest.mark.asyncio
+async def test_organization_reads_include_callers_own_role_and_audit_detail_reads(
+    client: AsyncClient,
+    session_maker: async_sessionmaker[AsyncSession],
+    org_with_owner_admin_member: tuple[Organization, User, User, User],
+) -> None:
+    organization, owner, admin, member = org_with_owner_admin_member
+    assert organization.id is not None
+    callers = (
+        (owner, MembershipRole.OWNER),
+        (admin, MembershipRole.ADMIN),
+        (member, MembershipRole.MEMBER),
+    )
+
+    for caller, expected_role in callers:
+        headers = {"X-Test-User-ID": str(caller.id), "X-Test-Org-ID": str(organization.id)}
+        listed = await client.get("/organizations", headers=headers)
+        assert listed.status_code == HTTPStatus.OK, listed.text
+        item = next(row for row in listed.json()["items"] if row["id"] == str(organization.id))
+        assert item["caller_role"] == expected_role.value
+
+        detail = await client.get(f"/organizations/{organization.id}", headers=headers)
+        assert detail.status_code == HTTPStatus.OK, detail.text
+        assert detail.json()["caller_role"] == expected_role.value
+
+    async with session_maker() as verification_session:
+        read_logs = list(
+            (
+                await verification_session.scalars(
+                    select(ActivityLog).where(
+                        col(ActivityLog.resource_id) == organization.id,
+                        col(ActivityLog.resource_type) == "organization",
+                        col(ActivityLog.action) == ActivityAction.READ,
+                    )
+                )
+            ).all()
+        )
+    assert len(read_logs) == len(callers)
+    assert all(log.resource_id == organization.id for log in read_logs)
+
+
 class TestOrganizationDeletePermissions:
     """Test that only OWNER can delete organizations."""
 
@@ -1106,6 +1147,7 @@ async def test_non_gateway_get_keeps_visible_cross_organization_read(
 
     assert response.status_code == HTTPStatus.OK, response.text
     assert response.json()["id"] == str(organization_b.id)
+    assert response.json()["caller_role"] == MembershipRole.MEMBER.value
 
 
 @pytest.mark.parametrize("action", ["disable", "enable"])

@@ -275,6 +275,7 @@ async def _exercise_primary_requests(
     organization = await client.get(f"/organizations/{identity.organization_id}")
     assert organization.status_code == HTTPStatus.OK
     assert UUID(organization.json()["id"]) == identity.organization_id
+    assert organization.json()["caller_role"] is None
     assert (await client.get(f"/documents/{other_document_id}")).status_code == HTTPStatus.NOT_FOUND
 
     org_page = await client.get(
@@ -285,6 +286,7 @@ async def _exercise_primary_requests(
     assert org_page.status_code == HTTPStatus.OK
     assert org_page.json()["total"] == 1
     assert UUID(org_page.json()["items"][0]["id"]) == identity.organization_id
+    assert org_page.json()["items"][0]["caller_role"] is None
     assert len(org_page.json()["items"][0]["users"]) == 1
 
     membership_page = await client.get("/memberships")

@@ -275,6 +275,7 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         assert (package / relative_path).is_file()
 
     demo_files = (
+        "api/organizations.py",
         "api/documents.py",
         "api/memberships.py",
         "core/activity_logging.py",
@@ -2019,6 +2020,14 @@ def _assert_profile_runtime_source(package: Path, profile: str) -> None:
     assert ("Application running in single-tenant mode with shared default actor" in main_source) is (
         profile == "standalone"
     )
+
+    organization_source = package / "models/organization.py"
+    if profile in DEMO_PROFILES:
+        rendered_organization = organization_source.read_text(encoding="utf-8")
+        assert "class OrganizationDiscoveryRead(OrganizationRead):" in rendered_organization
+        assert "caller_role: MembershipRole | None" in rendered_organization
+    else:
+        assert not organization_source.exists()
 
 
 def _assert_profile_postgres_references(destination: Path, profile: str) -> None:

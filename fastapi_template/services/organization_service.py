@@ -11,13 +11,15 @@ Security Note:
 
 import logging
 import time
+from datetime import datetime
+from typing import cast
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import Select, and_, or_, select
+from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
-from sqlmodel import select as sqlmodel_select
-from sqlmodel.sql.expression import SelectOfScalar
 
 from fastapi_template.core.config import settings
 from fastapi_template.core.logging import get_logging_context
@@ -118,10 +120,19 @@ async def list_organizations(
     return list(result.scalars().all())
 
 
-def discoverable_organizations_stmt(user_id: UUID) -> SelectOfScalar[Organization]:
+def discoverable_organizations_stmt(
+    user_id: UUID,
+) -> Select[tuple[UUID | None, str, datetime | None, datetime | None, bool, MembershipRole]]:
     """Build owner-aware organization discovery without exposing disabled resources."""
     return (
-        sqlmodel_select(Organization)
+        select(
+            cast(ColumnElement[UUID | None], col(Organization.id)),
+            cast(ColumnElement[str], col(Organization.name)),
+            cast(ColumnElement[datetime | None], col(Organization.created_at)),
+            cast(ColumnElement[datetime | None], col(Organization.updated_at)),
+            cast(ColumnElement[bool], col(Organization.enabled)),
+            cast(ColumnElement[MembershipRole], col(Membership.role)).label("caller_role"),
+        )
         .join(Membership, col(Membership.organization_id) == col(Organization.id))
         .join(User, col(User.id) == col(Membership.user_id))
         .where(
@@ -142,12 +153,12 @@ async def get_discoverable_organization(
     session: AsyncSession,
     organization_id: UUID,
     user_id: UUID,
-) -> Organization | None:
+) -> Row[tuple[UUID | None, str, datetime | None, datetime | None, bool, MembershipRole]] | None:
     """Fetch enabled member organizations or disabled organizations owned by viewer."""
     result = await session.execute(
         discoverable_organizations_stmt(user_id).where(col(Organization.id) == organization_id)
     )
-    return result.scalar_one_or_none()
+    return result.one_or_none()
 
 
 async def create_organization(session: AsyncSession, payload: OrganizationCreate) -> Organization:
