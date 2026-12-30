@@ -151,8 +151,9 @@ requesting user's ``owner``, ``admin``, or ``member`` role for that organization
 The value is based on the caller's membership, even before gateway organization
 selection. A disabled organization remains available to its enabled owners as
 metadata, with an empty ``users`` list and ``caller_role`` set to ``owner``.
-Anonymous standalone organization reads return ``caller_role: null``. This
-field is informational; the server still enforces every authorization check.
+Anonymous standalone organization reads return ``caller_role: null``. Create
+and update responses return the caller's role when known and ``null`` otherwise.
+This field is informational; the server still enforces every authorization check.
 
 With gateway identity trust enabled, ``GET /organizations`` also works before an
 organization is selected. Each ``users`` list is empty except for the selected

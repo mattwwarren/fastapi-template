@@ -71,18 +71,17 @@ class OrganizationRead(OrganizationBase):
         schema_extra={"json_schema_extra": {"readOnly": True}},
     )
     users: list[UserInfo] = Field(default_factory=list)
-
-    model_config: ClassVar[SQLModelConfig] = {"from_attributes": True}
-
-
-class OrganizationDiscoveryRead(OrganizationRead):
     caller_role: MembershipRole | None = Field(
+        default=None,
         description=(
-            "The signed-in caller's membership role in this organization, regardless of which tenant is selected, "
-            "or null for anonymous standalone access."
+            "The signed-in caller's membership role in this organization, regardless of which tenant is selected. "
+            "Create and update responses include the role when known; otherwise this field is null, including for "
+            "anonymous standalone access."
         ),
         schema_extra={"json_schema_extra": {"readOnly": True}},
     )
+
+    model_config: ClassVar[SQLModelConfig] = {"from_attributes": True}
 
 
 class OrganizationUpdate(SQLModel):

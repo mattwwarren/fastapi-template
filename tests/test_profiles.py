@@ -2024,8 +2024,9 @@ def _assert_profile_runtime_source(package: Path, profile: str) -> None:
     organization_source = package / "models/organization.py"
     if profile in DEMO_PROFILES:
         rendered_organization = organization_source.read_text(encoding="utf-8")
-        assert "class OrganizationDiscoveryRead(OrganizationRead):" in rendered_organization
-        assert "caller_role: MembershipRole | None" in rendered_organization
+        assert "class OrganizationRead(OrganizationBase):" in rendered_organization
+        assert "caller_role: MembershipRole | None = Field(" in rendered_organization
+        assert "class OrganizationDiscoveryRead" not in rendered_organization
     else:
         assert not organization_source.exists()
 

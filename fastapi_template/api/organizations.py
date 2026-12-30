@@ -1,5 +1,6 @@
 """Organization CRUD endpoints and membership expansion."""
 
+from datetime import datetime
 from typing import NoReturn, cast
 from uuid import UUID
 
@@ -7,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi_pagination import Page, create_page
 from fastapi_pagination.ext.sqlalchemy import apaginate
 from sqlalchemy import select
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col
 
 from fastapi_template.core import tenants as tenant_core
@@ -19,7 +21,6 @@ from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import (
     Organization,
     OrganizationCreate,
-    OrganizationDiscoveryRead,
     OrganizationRead,
     OrganizationUpdate,
 )
@@ -29,7 +30,7 @@ from fastapi_template.services.organization_service import (
     OrganizationActionDeniedError,
     create_organization,
     delete_organization,
-    discoverable_organizations_stmt,
+    discoverable_organization_condition,
     get_discoverable_organization,
     get_organization,
     list_users_for_organization,
@@ -71,6 +72,7 @@ async def create_org(
     await session.flush()
 
     response = OrganizationRead.model_validate(organization)
+    response.caller_role = _caller_role_for_write(tenant, MembershipRole.OWNER)
     if not tenant.gateway_mode:
         # Keep existing non-gateway response behavior. Gateway creation returns
         # only metadata until the caller explicitly selects the new organization.
@@ -81,14 +83,14 @@ async def create_org(
 
 @router.get(
     "",
-    response_model=Page[OrganizationDiscoveryRead],
+    response_model=Page[OrganizationRead],
     dependencies=[Depends(tenant_core.set_repeatable_read)],
 )
 async def list_orgs(
     session: SessionDep,
     params: ParamsDep,
     viewer: tenant_core.DiscoveryDep,
-) -> Page[OrganizationDiscoveryRead]:
+) -> Page[OrganizationRead]:
     """List the caller's organizations.
 
     A gateway response names members only for the validated selected
@@ -99,13 +101,26 @@ async def list_orgs(
     if shared_tenant is not None:
         await tenant_core.revalidate_shared_tenant(session, shared_tenant)
     # COPIER:PUBLIC-END
-    statement = discoverable_organizations_stmt(viewer.user_id).order_by(col(Organization.created_at))
+    statement = (
+        select(
+            cast(ColumnElement[UUID | None], col(Organization.id)),
+            cast(ColumnElement[str], col(Organization.name)),
+            cast(ColumnElement[datetime | None], col(Organization.created_at)),
+            cast(ColumnElement[datetime | None], col(Organization.updated_at)),
+            cast(ColumnElement[bool], col(Organization.enabled)),
+            cast(ColumnElement[MembershipRole], col(Membership.role)).label("caller_role"),
+        )
+        .join(Membership, col(Membership.organization_id) == col(Organization.id))
+        .join(User, col(User.id) == col(Membership.user_id))
+        .where(discoverable_organization_condition(viewer.user_id))
+        .order_by(col(Organization.created_at))
+    )
     # COPIER:PUBLIC-BEGIN
     if shared_tenant is not None:
         statement = statement.where(col(Organization.id) == shared_tenant.organization_id)
     # COPIER:PUBLIC-END
     page = await apaginate(session, statement, params)
-    organizations = [OrganizationDiscoveryRead.model_validate(organization) for organization in page.items]
+    organizations = [OrganizationRead.model_validate(organization) for organization in page.items]
     selected_organization_enabled = False
     if viewer.organization_id is not None:
         selected_organization_enabled = (
@@ -122,7 +137,7 @@ async def list_orgs(
     if viewer.gateway_mode:
         expanded_ids = [org_id for org_id in expanded_ids if org_id == viewer.organization_id]
     users_by_org = await list_users_for_organizations(session, expanded_ids) if expanded_ids else {}
-    items: list[OrganizationDiscoveryRead] = []
+    items: list[OrganizationRead] = []
     for response in organizations:
         # COPIER:PUBLIC-BEGIN
         if shared_tenant is not None:
@@ -130,16 +145,16 @@ async def list_orgs(
         # COPIER:PUBLIC-END
         response.users = [UserInfo.model_validate(user) for user in users_by_org.get(response.id, [])]
         items.append(response)
-    return cast(Page[OrganizationDiscoveryRead], create_page(items, total=page.total, params=params))
+    return cast(Page[OrganizationRead], create_page(items, total=page.total, params=params))
 
 
-@router.get("/{organization_id}", response_model=OrganizationDiscoveryRead)
+@router.get("/{organization_id}", response_model=OrganizationRead)
 @log_activity_decorator(ActivityAction.READ, "organization")
 async def get_org(
     organization_id: UUID,
     session: SessionDep,
     tenant: tenant_core.TenantDep,
-) -> OrganizationDiscoveryRead:
+) -> OrganizationRead:
     if tenant.gateway_mode:
         tenant_core.require_tenant_target(tenant, organization_id)
     # COPIER:PUBLIC-BEGIN
@@ -159,7 +174,7 @@ async def get_org(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Organization not found",
         )
-    response = OrganizationDiscoveryRead.model_validate(organization)
+    response = organization
     # COPIER:PUBLIC-BEGIN
     if is_shared_tenant:
         response.caller_role = None
@@ -193,8 +208,15 @@ async def update_org(
     updated = await update_organization(session, organization, payload)
     users = await list_users_for_organization(session, organization_id)
     response = OrganizationRead.model_validate(updated)
+    response.caller_role = _caller_role_for_write(tenant, tenant.role)
     response.users = [UserInfo.model_validate(user) for user in users]
     return response
+
+
+def _caller_role_for_write(tenant: tenant_core.TenantContext, role: MembershipRole) -> MembershipRole | None:
+    """Include a write response role only for a context with caller identity."""
+    # SharedTenantContext is the only TenantContext subclass and has no caller identity.
+    return role if type(tenant) is tenant_core.TenantContext else None
 
 
 @router.delete("/{organization_id}", status_code=status.HTTP_204_NO_CONTENT)

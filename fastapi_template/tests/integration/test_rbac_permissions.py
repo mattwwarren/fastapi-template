@@ -264,6 +264,7 @@ class TestOrganizationUpdatePermissions:
         )
         assert response.status_code == HTTPStatus.OK
         assert response.json()["name"] == "Updated by Owner"
+        assert response.json()["caller_role"] == MembershipRole.OWNER.value
 
     @pytest.mark.asyncio
     async def test_admin_can_update_organization(
@@ -284,6 +285,7 @@ class TestOrganizationUpdatePermissions:
         )
         assert response.status_code == HTTPStatus.OK
         assert response.json()["name"] == "Updated by Admin"
+        assert response.json()["caller_role"] == MembershipRole.ADMIN.value
 
     @pytest.mark.asyncio
     async def test_member_cannot_update_organization(
@@ -901,6 +903,8 @@ class TestDataMigrationRoleAssignment:
             "/organizations",
             json={"name": "New Org"},
         )
+        assert org_response.status_code == HTTPStatus.CREATED, org_response.text
+        assert org_response.json()["caller_role"] == MembershipRole.OWNER.value
         org_id = org_response.json()["id"]
 
         # Create a new user to add as first explicit member

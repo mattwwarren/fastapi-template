@@ -37,7 +37,7 @@ from fastapi_template.main import _restore_socket_slash
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
-from fastapi_template.models.organization import Organization
+from fastapi_template.models.organization import Organization, OrganizationRead
 from fastapi_template.models.shared import CurrentUser
 from fastapi_template.models.user import User
 from fastapi_template.services.identity_service import IdentityResolver
@@ -763,13 +763,15 @@ async def test_access_operations_have_bodyless_openapi_contract(gateway_client: 
 
     schemas = openapi["components"]["schemas"]
     assert schemas["OrganizationRead"]["properties"]["enabled"]["readOnly"] is True
-    assert "caller_role" not in schemas["OrganizationRead"]["properties"]
-    discovery_schema = schemas["OrganizationDiscoveryRead"]
-    caller_role_schema = discovery_schema["properties"]["caller_role"]
-    assert "caller_role" in discovery_schema["required"]
+    assert "OrganizationDiscoveryRead" not in schemas
+    organization_schema = schemas["OrganizationRead"]
+    caller_role_schema = organization_schema["properties"]["caller_role"]
+    assert "caller_role" not in organization_schema["required"]
+    assert OrganizationRead.model_fields["caller_role"].default is None
     assert caller_role_schema["description"] == (
-        "The signed-in caller's membership role in this organization, regardless of which tenant is selected, "
-        "or null for anonymous standalone access."
+        "The signed-in caller's membership role in this organization, regardless of which tenant is selected. "
+        "Create and update responses include the role when known; otherwise this field is null, including for "
+        "anonymous standalone access."
     )
     assert caller_role_schema["readOnly"] is True
     assert {"$ref": "#/components/schemas/MembershipRole"} in caller_role_schema["anyOf"]
@@ -784,9 +786,9 @@ async def test_access_operations_have_bodyless_openapi_contract(gateway_client: 
     list_schema_ref = organization_path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
     detail_schema_ref = detail_path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
     assert schemas[list_schema_ref.rsplit("/", 1)[-1]]["properties"]["items"]["items"]["$ref"] == (
-        "#/components/schemas/OrganizationDiscoveryRead"
+        "#/components/schemas/OrganizationRead"
     )
-    assert detail_schema_ref == "#/components/schemas/OrganizationDiscoveryRead"
+    assert detail_schema_ref == "#/components/schemas/OrganizationRead"
     create_schema_ref = organization_path["post"]["responses"]["201"]["content"]["application/json"]["schema"]["$ref"]
     update_schema_ref = detail_path["patch"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
     assert create_schema_ref == "#/components/schemas/OrganizationRead"
