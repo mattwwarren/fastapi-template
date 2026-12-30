@@ -2787,6 +2787,13 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     assert f"{launcher} --file <override-file> \\ up --detach --no-deps --force-recreate kratos" in pause
     for term in ("/self-service/registration/api", "/self-service/registration/browser", "self_service_flow_disabled"):
         assert term in pause, term
+    # A moved KRATOS_CONFIG_DIR holds a CA the running edge never loaded: the check reads the edge's own mount.
+    locate = pause.index("""docker inspect fastapi-ory-ory-edge-1 | grep '"Source": .*/ory-edge\\.pem"'""")
+    assert locate < pause.index("curl --cacert <edge-config-dir>/ory-edge-ca.pem")
+    assert "<kratos-config-dir>" not in normalized
+    assert f"{launcher} \\ up --detach --no-deps --force-recreate ory-edge" in pause
+    edge = normalized.split("### Gateway edge", 1)[1].split("### Live gateway gates", 1)[0]
+    assert "the directory it was created with" in edge
     first_upgrade, rotation = first_upgrade.split("##### Rotating the registration token", 1)
     rotation, rollback = rotation.split("##### Rolling back the registration credential", 1)
     assert first_upgrade.index("Pause registration") < first_upgrade.index("Switch FastAPI and Kratos together")

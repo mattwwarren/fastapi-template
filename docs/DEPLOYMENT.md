@@ -200,17 +200,43 @@ public Kratos URL with ``Accept: application/json``, at both
 ``/self-service/registration/api`` and ``/self-service/registration/browser``.
 Each must return HTTP 400 with ``error.id`` ``self_service_flow_disabled``,
 which is what ``scripts/test-kratos.sh`` requires while registration is
-disabled. For the reference stack, take the certificate from
-``KRATOS_CONFIG_DIR`` (``build/kratos`` by default) and use your
-``KRATOS_PORT`` in place of ``8444``. Run this, then run it again with
-``browser`` in place of ``api``:
+disabled.
+
+For the reference stack, take the certificate from the directory that the
+running ``ory-edge`` container mounts. That is the ``KRATOS_CONFIG_DIR`` in
+effect when the container was last created, which is not always the current one:
+the first upgrade, the cut-over and both rollbacks change ``KRATOS_CONFIG_DIR``
+and leave ``ory-edge`` running. Print the mounted file, and use its directory as
+``<edge-config-dir>``:
 
 ```bash
-curl --cacert <kratos-config-dir>/ory-edge-ca.pem \
+docker inspect fastapi-ory-ory-edge-1 | grep '"Source": .*/ory-edge\.pem"'
+```
+
+Then use your ``KRATOS_PORT`` in place of ``8444``. Run this, then run it again
+with ``browser`` in place of ``api``:
+
+```bash
+curl --cacert <edge-config-dir>/ory-edge-ca.pem \
   --resolve ory-gateway.test:8444:127.0.0.1 \
   --header 'Accept: application/json' \
   https://ory-gateway.test:8444/self-service/registration/api
 ```
+
+The certificate lasts seven days, and preparation replaces one that is within a
+day of expiry without reloading ``ory-edge``. If ``curl`` reports a certificate
+error, or the mounted directory is gone, recreate the edge and print the mounted
+file again. On a release with the credential:
+
+```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --no-deps --force-recreate ory-edge
+```
+
+On a release without it, run ``./scripts/prepare-kratos.sh --reference`` to
+renew the certificate, then the plain Compose command above with ``ory-edge`` in
+place of ``kratos``. Test clients must then trust the ``ory-edge-ca.pem`` in
+that directory.
 
 Before you resume registration, verify both directions:
 
@@ -406,7 +432,9 @@ session inputs, a caller-supplied ``X-Session-Token`` and token query
 parameters. It removes caller-supplied identity and forwarding headers.
 ``prepare-kratos.sh`` writes a throwaway certificate authority to
 ``ory-edge-ca.pem`` in ``KRATOS_CONFIG_DIR``. Trust it in test clients only.
-Production needs its own certificate and private ingress with the same route
+The running edge keeps the certificate from the directory it was created with;
+after ``KRATOS_CONFIG_DIR`` changes, find that directory as "Pausing and
+resuming registration" describes. Production needs its own certificate and private ingress with the same route
 and header rules.
 
 The generated ``.env`` sets ``CORS_ALLOWED_ORIGINS`` for port 8443. When you
