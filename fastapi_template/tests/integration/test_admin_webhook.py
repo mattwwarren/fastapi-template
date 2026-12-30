@@ -1,5 +1,6 @@
 """Integration tests for the private Kratos registration webhook."""
 
+import logging
 from collections.abc import AsyncGenerator, Callable
 from http import HTTPStatus
 from uuid import UUID, uuid4
@@ -247,6 +248,8 @@ class TestKratosRegistrationWebhook:
         headers: list[tuple[str, str]] | list[tuple[bytes, bytes]],
     ) -> None:
         identity_id = uuid4()
+        # The default capture level would hide an INFO or DEBUG record that carries a credential.
+        caplog.set_level(logging.DEBUG)
         response = await client.post(
             REGISTRATION_URL,
             headers=headers,
