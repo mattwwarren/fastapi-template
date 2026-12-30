@@ -1,32 +1,29 @@
-"""Integration tests for the Kratos registration webhook.
+"""Integration tests for the private Kratos registration webhook."""
 
-Exercises ``handle_registration`` in ``api/admin.py`` end-to-end through the
-mounted ``/_admin/webhooks/kratos/registration`` route. These tests pin the
-current, correct behaviour (user/org/owner-membership creation and idempotency)
-so the ``col()`` typing wraps applied to the handler's queries can be verified
-as pure no-ops.
-
-Uses the plain ``client`` fixture (not ``authenticated_client``): this is an
-admin/system webhook, intentionally unauthenticated by design, and the
-handler depends only on ``payload``/``session``. ``AuthMiddleware`` is also
-disabled by default in this template (see ``main.py``), so no 401 currently
-occurs regardless.
-"""
-
+from collections.abc import AsyncGenerator, Callable
 from http import HTTPStatus
 from uuid import UUID, uuid4
 
 import pytest
-from httpx import AsyncClient
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
+from fastapi_template.core.auth import AuthMiddleware
+from fastapi_template.core.config import Settings
+from fastapi_template.core.tenants import TenantIsolationMiddleware
+from fastapi_template.main import create_app
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 
 REGISTRATION_URL = "/_admin/webhooks/kratos/registration"
+REGISTRATION_TOKEN = "Reg1stration.token-0123456789.ABC"
+POLICY_TOKEN = "Policy-token_0123456789.ABCDEFGH"
+CALLER_REJECTED = {"detail": "Registration caller rejected"}
 
 
 def _payload(identity_id: str, email: str) -> dict[str, object]:
@@ -41,18 +38,112 @@ def _payload(identity_id: str, email: str) -> dict[str, object]:
     }
 
 
+def _registration_app(
+    settings_factory: Callable[..., Settings],
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    protected: bool,
+    registration_token: SecretStr | None,
+) -> FastAPI:
+    configuration = settings_factory(
+        kratos_admin_url="http://kratos.test",
+        gateway_policy_token=POLICY_TOKEN,
+        kratos_registration_token=registration_token,
+        enforce_tenant_isolation=protected,
+        oathkeeper_jwks_url="http://oathkeeper.test/.well-known/jwks.json" if protected else None,
+        oathkeeper_issuer="http://oathkeeper.test/" if protected else None,
+        oathkeeper_audience="api" if protected else None,
+    )
+    application = create_app(configuration)
+    application.state.async_session_maker = sessions
+    if protected:
+        # Tenant first, then Auth, as documented: the last added runs first.
+        application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
+        application.add_middleware(AuthMiddleware, configuration=configuration)
+    return application
+
+
+@pytest.fixture(autouse=True)
+async def default_auth_user_in_org(reset_db: None) -> None:
+    """Use the autouse reset_db fixture without seeding unrelated tenant rows."""
+    assert reset_db is None
+
+
+@pytest.fixture
+async def client(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_settings_factory: Callable[..., Settings],
+) -> AsyncGenerator[AsyncClient]:
+    application = _registration_app(
+        test_settings_factory,
+        session_maker,
+        protected=False,
+        registration_token=SecretStr(REGISTRATION_TOKEN),
+    )
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as test_client:
+        yield test_client
+
+
+@pytest.fixture
+async def protected_client(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_settings_factory: Callable[..., Settings],
+) -> AsyncGenerator[AsyncClient]:
+    application = _registration_app(
+        test_settings_factory,
+        session_maker,
+        protected=True,
+        registration_token=SecretStr(REGISTRATION_TOKEN),
+    )
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as test_client:
+        yield test_client
+
+
+@pytest.fixture
+async def unconfigured_client(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_settings_factory: Callable[..., Settings],
+) -> AsyncGenerator[AsyncClient]:
+    application = _registration_app(
+        test_settings_factory,
+        session_maker,
+        protected=False,
+        registration_token=None,
+    )
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as test_client:
+        yield test_client
+
+
+async def _registration_counts(sessions: async_sessionmaker[AsyncSession]) -> tuple[int, int, int]:
+    async with sessions() as session:
+        users = await session.scalar(select(func.count()).select_from(User))
+        organizations = await session.scalar(select(func.count()).select_from(Organization))
+        memberships = await session.scalar(select(func.count()).select_from(Membership))
+    assert users is not None
+    assert organizations is not None
+    assert memberships is not None
+    return users, organizations, memberships
+
+
 class TestKratosRegistrationWebhook:
-    """Test handle_registration end-to-end."""
+    """Test credential enforcement, provisioning and idempotency through FastAPI."""
 
     @pytest.mark.asyncio
     async def test_registration_creates_user_org_and_owner_membership(
-        self, client: AsyncClient, session: AsyncSession
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        session_maker: async_sessionmaker[AsyncSession],
     ) -> None:
-        """A fresh identity creates a user, an organization, and an OWNER membership."""
+        """A credentialed hook creates one user, organization, and OWNER membership."""
         identity_id = uuid4()
         email = f"webhook-{identity_id}@example.com"
 
-        response = await client.post(REGISTRATION_URL, json=_payload(str(identity_id), email))
+        response = await client.post(
+            REGISTRATION_URL,
+            headers={"X-Kratos-Registration": REGISTRATION_TOKEN},
+            json=_payload(str(identity_id), email),
+        )
 
         assert response.status_code == HTTPStatus.OK
         body = response.json()
@@ -77,34 +168,124 @@ class TestKratosRegistrationWebhook:
             )
         ).scalar_one()
         assert membership.role == MembershipRole.OWNER
+        assert await _registration_counts(session_maker) == (1, 1, 1)
 
     @pytest.mark.asyncio
-    async def test_registration_is_idempotent_for_existing_identity(
-        self, client: AsyncClient, session: AsyncSession
+    async def test_registration_is_idempotent_with_production_middlewares(
+        self,
+        protected_client: AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
     ) -> None:
-        """Repeated registration for the same identity returns the same ids and no duplicates."""
+        """The exact callback exemption leaves its own credential check in place."""
         identity_id = uuid4()
         email = f"webhook-idem-{identity_id}@example.com"
+        headers = {"X-Kratos-Registration": REGISTRATION_TOKEN}
 
-        first = await client.post(REGISTRATION_URL, json=_payload(str(identity_id), email))
+        first = await protected_client.post(REGISTRATION_URL, headers=headers, json=_payload(str(identity_id), email))
         assert first.status_code == HTTPStatus.OK
         first_body = first.json()
         assert first_body["status"] == "created"
+        after_first = await _registration_counts(session_maker)
+        assert after_first == (1, 1, 1)
 
-        second = await client.post(REGISTRATION_URL, json=_payload(str(identity_id), email))
+        second = await protected_client.post(REGISTRATION_URL, headers=headers, json=_payload(str(identity_id), email))
         assert second.status_code == HTTPStatus.OK
         second_body = second.json()
 
         assert second_body["status"] == "already_exists"
         assert second_body["user_id"] == first_body["user_id"]
         assert second_body["organization_id"] == first_body["organization_id"]
+        assert await _registration_counts(session_maker) == after_first
 
-        users = (
-            (await session.execute(select(User).where(col(User.kratos_identity_id) == identity_id))).scalars().all()
+        rejected = await protected_client.post(
+            REGISTRATION_URL,
+            json=_payload(str(uuid4()), f"rejected-{uuid4()}@example.com"),
         )
-        assert len(users) == 1
+        assert rejected.status_code == HTTPStatus.FORBIDDEN
+        assert await _registration_counts(session_maker) == after_first
 
-        memberships = (
-            (await session.execute(select(Membership).where(col(Membership.user_id) == users[0].id))).scalars().all()
+        neighbor = await protected_client.post(
+            f"{REGISTRATION_URL}/",
+            headers=headers,
+            json=_payload(str(uuid4()), f"neighbor-{uuid4()}@example.com"),
         )
-        assert len(memberships) == 1
+        assert neighbor.status_code == HTTPStatus.UNAUTHORIZED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            pytest.param([], id="missing"),
+            pytest.param([("X-Kratos-Registration", "")], id="empty"),
+            pytest.param([("X-Kratos-Registration", "wrong-registration-token-0000000000")], id="wrong"),
+            pytest.param(
+                [
+                    ("X-Kratos-Registration", REGISTRATION_TOKEN),
+                    ("X-Kratos-Registration", REGISTRATION_TOKEN),
+                ],
+                id="duplicate-correct",
+            ),
+            pytest.param(
+                [
+                    ("X-Kratos-Registration", REGISTRATION_TOKEN),
+                    ("X-Kratos-Registration", "wrong-registration-token-0000000000"),
+                ],
+                id="duplicate-mixed",
+            ),
+            pytest.param([(b"X-Kratos-Registration", b"\xff")], id="non-ascii-byte"),
+            pytest.param([("Authorization", "Bearer ignored-token")], id="bearer-only"),
+            pytest.param([("X-User-ID", str(uuid4()))], id="identity-only"),
+            pytest.param([("X-Gateway-Policy", POLICY_TOKEN)], id="policy-only"),
+            pytest.param([("X-Kratos-Registration", POLICY_TOKEN)], id="policy-token-not-registration-token"),
+        ],
+    )
+    async def test_invalid_registration_credentials_do_not_provision_rows(
+        self,
+        client: AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+        caplog: pytest.LogCaptureFixture,
+        headers: list[tuple[str, str]] | list[tuple[bytes, bytes]],
+    ) -> None:
+        identity_id = uuid4()
+        response = await client.post(
+            REGISTRATION_URL,
+            headers=headers,
+            json=_payload(str(identity_id), f"invalid-{identity_id}@example.com"),
+        )
+
+        assert response.status_code == HTTPStatus.FORBIDDEN
+        assert response.json() == CALLER_REJECTED
+        assert await _registration_counts(session_maker) == (0, 0, 0)
+        assert REGISTRATION_TOKEN not in response.text + caplog.text
+        assert POLICY_TOKEN not in response.text + caplog.text
+
+    @pytest.mark.asyncio
+    async def test_unconfigured_registration_credential_returns_503(
+        self,
+        unconfigured_client: AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        response = await unconfigured_client.post(
+            REGISTRATION_URL,
+            headers={"X-Kratos-Registration": REGISTRATION_TOKEN},
+            json=_payload(str(uuid4()), "unconfigured@example.com"),
+        )
+
+        assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+        assert response.json() == {"detail": "Registration authority unavailable"}
+        assert await _registration_counts(session_maker) == (0, 0, 0)
+
+    @pytest.mark.asyncio
+    async def test_valid_registration_credential_keeps_payload_validation(
+        self,
+        client: AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        response = await client.post(
+            REGISTRATION_URL,
+            headers={"X-Kratos-Registration": REGISTRATION_TOKEN},
+            json=_payload(str(uuid4()), "invalid-email"),
+        )
+
+        assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+        assert await _registration_counts(session_maker) == (0, 0, 0)

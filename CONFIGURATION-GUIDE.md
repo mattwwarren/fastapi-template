@@ -149,6 +149,16 @@ origin) and `GATEWAY_POLICY_TOKEN` (at least 32 characters, shared with
 Oathkeeper). Policy checks are denied without them. See the private gateway
 policy section of [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
+The Kratos registration callback has a separate `KRATOS_REGISTRATION_TOKEN`
+secret (at least 32 characters, eight distinct characters, URL-safe). Configure
+it in FastAPI and in Kratos's `X-Kratos-Registration` hook header. It is
+required when that hook runs; offline configuration preparation and app startup
+without a configured hook remain possible. The route returns 403 for a missing
+or invalid caller and 503 when the app secret is absent. Restrict the callback
+to the serving Kratos workload, use private TLS for the callback connection,
+and block it at public ingress. Disabling self-service registration alone
+does not disable the callback's provisioning authority.
+
 Oathkeeper's policy call, `POST /_admin/internal/check-service`, carries no
 bearer token, so both middleware exempt that exact path. The route checks
 `X-Gateway-Policy` itself.

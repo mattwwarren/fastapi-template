@@ -31,6 +31,7 @@ from fastapi_template.services.gateway_policy import GatewayDecisionReason, chec
 
 # COPIER:PROFILE-ORY-BEGIN
 POLICY_UNAVAILABLE_DETAIL = "Policy authority unavailable"
+REGISTRATION_UNAVAILABLE_DETAIL = "Registration authority unavailable"
 SUBJECT_FORMAT_MESSAGE = "subject must be a canonical UUID"
 # COPIER:PROFILE-ORY-END
 
@@ -145,15 +146,31 @@ class KratosRegistrationPayload(BaseModel):
     identity: KratosIdentity
 
 
-@webhooks_router.post("/registration")
+async def _authenticate_kratos_registration(request: Request) -> None:
+    """Require the private credential assigned to the Kratos registration hook."""
+    configuration = request.app.state.settings
+    token = configuration.kratos_registration_token
+    if token is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=REGISTRATION_UNAVAILABLE_DETAIL,
+        )
+
+    values = request.headers.getlist("x-kratos-registration")
+    expected = token.get_secret_value().encode()
+    if len(values) != 1 or not hmac.compare_digest(values[0].encode(), expected):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Registration caller rejected")
+
+
+@webhooks_router.post("/registration", dependencies=[Depends(_authenticate_kratos_registration)])
 async def handle_registration(
     payload: KratosRegistrationPayload,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> dict[str, str]:
     """Handle Kratos registration webhook.
 
-    SECURITY: This endpoint MUST be blocked from external access via Traefik.
-    Only Ory Kratos (internal cluster traffic) should reach this.
+    SECURITY: Require the dedicated callback secret and restrict private network
+    access to the serving Kratos workload. Public ingress must block this path.
 
     Called by Kratos after successful registration to create:
     1. app_user record with kratos_identity_id

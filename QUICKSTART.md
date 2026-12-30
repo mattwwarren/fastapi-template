@@ -120,6 +120,14 @@ Set `KRATOS_ADMIN_URL` (the private Kratos admin origin) and
 `GATEWAY_POLICY_TOKEN` (at least 32 random characters, the same value
 Oathkeeper sends as `X-Gateway-Policy`) together. Without them the policy route
 answers 503 and the gateway refuses protected requests.
+
+The Kratos registration callback uses a different secret. Generate at least
+32 URL-safe random characters, set `KRATOS_REGISTRATION_TOKEN` in the app
+environment, and give the same value to Kratos as `X-Kratos-Registration`.
+The registration route returns 403 for an invalid caller and 503 when its
+secret is not configured. Keep the callback reachable only by the serving
+Kratos workload, and deny it at public ingress. Turning off self-service
+registration does not disable callback provisioning.
 <!-- COPIER:PROFILE-ORY-END -->
 
 **Available Providers**: ory, auth0, keycloak, cognito

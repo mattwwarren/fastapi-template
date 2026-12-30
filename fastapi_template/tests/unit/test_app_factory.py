@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+
+# COPIER:PROFILE-ORY-BEGIN
+from pathlib import Path
+
+# COPIER:PROFILE-ORY-END
 from types import SimpleNamespace
 
 # COPIER:PROFILE-INTEGRATION-BEGIN
@@ -717,6 +722,67 @@ def test_gateway_policy_configuration_is_optional_but_must_be_complete(
     for overrides in invalid:
         with pytest.raises(ConfigurationError):
             test_settings_factory(**overrides).validate_config()
+
+
+def test_kratos_registration_token_is_optional_masked_and_independent(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    """Keep ordinary startup token-free and mask the separately configured callback secret."""
+    # Away from the repository, no developer .env file reaches this environment load.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("KRATOS_ADMIN_URL", raising=False)
+    monkeypatch.delenv("GATEWAY_POLICY_TOKEN", raising=False)
+    monkeypatch.setenv("KRATOS_REGISTRATION_TOKEN", "Reg1stration.token-0123456789.ABC")
+
+    environment_settings = Settings()
+    environment_settings.validate_config()
+    assert environment_settings.kratos_registration_token == SecretStr("Reg1stration.token-0123456789.ABC")
+    assert "Reg1stration.token-0123456789.ABC" not in repr(environment_settings)
+    assert "Reg1stration.token-0123456789.ABC" not in str(environment_settings.kratos_registration_token)
+
+    test_settings_factory(kratos_registration_token=None).validate_config()
+    test_settings_factory(kratos_registration_token=SecretStr("Reg1stration.token-0123456789.ABC")).validate_config()
+
+
+@pytest.mark.parametrize(
+    "registration_token",
+    [
+        "",
+        "short",
+        "a" * 32,
+        "Reg1stration.token-0123456789.AB!",
+        "__KRATOS_REGISTRATION_TOKEN__",
+    ],
+    ids=["blank", "short", "low-variety", "unsafe-character", "placeholder"],
+)
+def test_kratos_registration_token_rejects_invalid_values(
+    registration_token: str,
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    with pytest.raises(ConfigurationError) as failure:
+        test_settings_factory(kratos_registration_token=SecretStr(registration_token)).validate_config()
+
+    assert "KRATOS_REGISTRATION_TOKEN" in str(failure.value)
+    # The empty string is a substring of every message, so it has no value to leak.
+    assert not registration_token or registration_token not in str(failure.value)
+
+
+def test_kratos_registration_token_cannot_reuse_the_policy_token(
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    token = "Policy-token_0123456789.ABCDEFGH"
+
+    with pytest.raises(ConfigurationError) as failure:
+        test_settings_factory(
+            kratos_admin_url="http://kratos:4434",
+            gateway_policy_token=token,
+            kratos_registration_token=SecretStr(token),
+        ).validate_config()
+
+    assert "KRATOS_REGISTRATION_TOKEN" in str(failure.value)
+    assert token not in str(failure.value)
 
 
 # COPIER:PROFILE-ORY-END

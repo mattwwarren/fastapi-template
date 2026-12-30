@@ -39,6 +39,7 @@ import pytest
 import yaml
 from sqlalchemy.engine import make_url
 
+KRATOS_REGISTRATION_ENV_KEY = "KRATOS_REGISTRATION_TOKEN"
 PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
@@ -677,8 +678,31 @@ def _assert_update_guides_pinned(root: Path, where: str) -> None:
             _assert_update_commands_pinned((root / name).read_text(encoding="utf-8"), f"{where} {name}")
 
 
+def _assert_profile_ory_documentation(destination: Path, profile: str, expected: bool) -> None:
+    """Check conditional Ory files and references in generated documentation."""
+    settings = (destination / "test_project/core/config.py").read_text(encoding="utf-8")
+    assert ("KRATOS_REGISTRATION_TOKEN" in settings) is expected, profile
+    assert (destination / "test_project/api/admin.py").is_file() is expected, profile
+    assert (destination / "test_project/tests/integration/test_admin_webhook.py").is_file() is expected
+    for name in (
+        "dotenv.example",
+        "README.md",
+        "QUICKSTART.md",
+        "CONFIGURATION-GUIDE.md",
+        "docs/configuration.rst",
+        "docs/PRODUCTION_CHECKLIST.md",
+        "docs/api.rst",
+        "docs/DEPLOYMENT.md",
+        "ARCHITECTURE.md",
+    ):
+        text = (destination / name).read_text(encoding="utf-8")
+        assert ("KRATOS_REGISTRATION_TOKEN" in text) is expected, f"{profile}: {name}"
+
+
 def _assert_profile_documentation(destination: Path, profile: str) -> None:
     """Check conditional package references and retained rendered guidance."""
+    _assert_profile_ory_documentation(destination, profile, profile == "ory")
+
     api = (destination / "test_project/api/CLAUDE.md").read_text(encoding="utf-8")
     core = (destination / "test_project/core/CLAUDE.md").read_text(encoding="utf-8")
     models = (destination / "test_project/models/CLAUDE.md").read_text(encoding="utf-8")
@@ -2634,6 +2658,7 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     secrets = cast(dict[str, object], compose["secrets"])
     assert secrets["oathkeeper-jwks"] == {"environment": "OATHKEEPER_JWKS"}
     assert secrets["oathkeeper-runtime-config"] == {"environment": "OATHKEEPER_RUNTIME_CONFIG"}
+    assert secrets["kratos-runtime-config"] == {"environment": "KRATOS_RUNTIME_CONFIG"}
     edge_service = cast(dict[str, object], services["ory-edge"])
     assert edge_service["image"] == "haproxy:3.2.29-alpine"
     assert edge_service["ports"] == [
@@ -2641,6 +2666,15 @@ def _assert_ory_compose_contract(destination: Path) -> None:
         "127.0.0.1:${KRATOS_PORT:-8444}:${KRATOS_PORT:-8444}",
     ]
     assert all("ports" not in cast(dict[str, object], services[name]) for name in ("kratos", "kratos-migrate"))
+    kratos_service = cast(dict[str, object], services["kratos"])
+    assert kratos_service["command"] == ["serve", "-c", "/run/secrets/kratos.yaml", "--watch-courier"]
+    assert kratos_service["secrets"] == [{"source": "kratos-runtime-config", "target": "kratos.yaml"}]
+    kratos_volumes = cast(list[str], kratos_service["volumes"])
+    assert all("/etc/config/kratos.yaml" not in volume for volume in kratos_volumes)
+    migration_service = cast(dict[str, object], services["kratos-migrate"])
+    assert "secrets" not in migration_service
+    migration_volumes = cast(list[str], migration_service["volumes"])
+    assert any(volume.endswith("/kratos.yaml:/etc/config/kratos.yaml:ro") for volume in migration_volumes)
     app_service = cast(dict[str, object], services["fastapi-template"])
     app_environment = cast(dict[str, object], app_service["environment"])
     operator_service = cast(dict[str, object], services["gateway-operator"])
@@ -2660,8 +2694,13 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     assert app_environment["KRATOS_ADMIN_URL"] == "http://kratos:4434"
     token_name = "GATEWAY" + "_POLICY_TOKEN"
     assert app_environment[token_name] == "${" + token_name + ":?Set " + token_name + "}"
+    registration_env_key = KRATOS_REGISTRATION_ENV_KEY
+    assert app_environment[registration_env_key] == (
+        "${" + registration_env_key + ":?Set " + registration_env_key + "}"
+    )
     oathkeeper_environment = cast(dict[str, object], cast(dict[str, object], services["oathkeeper"])["environment"])
     assert token_name not in oathkeeper_environment
+    assert registration_env_key not in oathkeeper_environment
     assert app_environment["TRUST_GATEWAY_IDENTITY_HEADERS"] == "true"
     assert app_environment["OATHKEEPER_JWKS_URL"] == "http://oathkeeper:4456/.well-known/jwks.json"
     assert app_environment["OATHKEEPER_ISSUER"] == "http://oathkeeper:4456/"
@@ -2852,6 +2891,15 @@ def _assert_ory_webhook_contract(destination: Path) -> None:
     hooks = cast(list[dict[str, object]], password_after["hooks"])
     assert [hook["hook"] for hook in hooks] == ["web_hook", "session"]
     webhook = cast(dict[str, object], hooks[0]["config"])
+    assert webhook["response"] == {"ignore": False}
+    assert webhook["auth"] == {
+        "type": "api_key",
+        "config": {
+            "in": "header",
+            "name": "X-Kratos-Registration",
+            "value": "__KRATOS_REGISTRATION_TOKEN__",
+        },
+    }
     body = str(webhook["body"])
     assert body.startswith("base64://")
     assert "ctx.identity.traits" in base64.b64decode(body.removeprefix("base64://")).decode()
@@ -2906,6 +2954,7 @@ def _ory_runtime_env(config_dir: Path) -> dict[str, str]:
         ),
     }
     runtime_env["GATEWAY" + "_POLICY_TOKEN"] = "synthetic-gateway-token-canary-1234567890"
+    runtime_env[KRATOS_REGISTRATION_ENV_KEY] = "synthetic-registration-token-canary-123456"
     return runtime_env
 
 
@@ -2920,8 +2969,13 @@ def test_ory_source_tree_prepares_with_runnable_defaults(tmp_path: Path) -> None
     assert kratos["serve"]["public"]["cors"]["allowed_origins"] == ["https://ory-gateway.test:8443"]
 
 
+def _prepared_artifacts(config_dir: Path) -> bytes:
+    """Every file preparation left behind, so a leak cannot hide in an unlisted one."""
+    return b"".join(path.read_bytes() for path in sorted(config_dir.iterdir()) if path.is_file())
+
+
 def test_ory_runtime_launcher_injects_token_only_into_compose_environment(tmp_path: Path) -> None:
-    """The runtime wrapper substitutes the validated token without creating a secret file."""
+    """The launcher gives Kratos and Oathkeeper only their own runtime secrets."""
     source_root = Path(__file__).parents[1]
     config_dir = tmp_path / "runtime-ory"
     env = _ory_runtime_env(config_dir)
@@ -2929,9 +2983,11 @@ def test_ory_runtime_launcher_injects_token_only_into_compose_environment(tmp_pa
     expected_token_length = 32
     expected_unique_character_count = 8
     env[token_name] = "Abcdef12" * 4
+    env[KRATOS_REGISTRATION_ENV_KEY] = "01234567890123456789012345678901"
     assert len(env[token_name]) == expected_token_length
     assert len(set(env[token_name])) == expected_unique_character_count
     policy_token = env[token_name]
+    registration_token = env["KRATOS_REGISTRATION_TOKEN"]
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake_docker = fake_bin / "docker"
@@ -2939,8 +2995,24 @@ def test_ory_runtime_launcher_injects_token_only_into_compose_environment(tmp_pa
         "#!/bin/sh\n"
         "set -eu\n"
         'test "$1" = compose\n'
-        'case "$OATHKEEPER_RUNTIME_CONFIG" in *"$GATEWAY_POLICY_TOKEN"*) ;; *) exit 90 ;; esac\n'
-        'case "$OATHKEEPER_RUNTIME_CONFIG" in *__GATEWAY_POLICY_TOKEN__*) exit 91 ;; esac\n'
+        "uv run --no-project --with pyyaml python - <<'PY'\n"
+        "import os\n"
+        "import yaml\n"
+        "\n"
+        'oathkeeper = os.environ["OATHKEEPER_RUNTIME_CONFIG"]\n'
+        'kratos = yaml.safe_load(os.environ["KRATOS_RUNTIME_CONFIG"])\n'
+        'policy_token = os.environ["GATEWAY_POLICY_TOKEN"]\n'
+        'registration_token = os.environ["KRATOS_REGISTRATION_TOKEN"]\n'
+        'hooks = kratos["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"]\n'
+        'webhook = next(hook["config"] for hook in hooks if hook["hook"] == "web_hook")\n'
+        'value = webhook["auth"]["config"]["value"]\n'
+        "if not isinstance(value, str) or value != registration_token:\n"
+        "    raise SystemExit(90)\n"
+        "if policy_token not in oathkeeper or registration_token in oathkeeper:\n"
+        "    raise SystemExit(91)\n"
+        "if registration_token in oathkeeper or policy_token in str(kratos):\n"
+        "    raise SystemExit(92)\n"
+        "PY\n"
         "printf '%s' 'runtime config check passed'\n",
         encoding="utf-8",
     )
@@ -2957,9 +3029,93 @@ def test_ory_runtime_launcher_injects_token_only_into_compose_environment(tmp_pa
     assert launched.returncode == 0, launched.stdout + launched.stderr
     assert launched.stdout == "runtime config check passed"
     assert policy_token not in launched.stdout + launched.stderr
+    assert registration_token not in launched.stdout + launched.stderr
     runtime_file = config_dir / "oathkeeper.yaml"
     assert "__GATEWAY_POLICY_TOKEN__" in runtime_file.read_text(encoding="utf-8")
     assert policy_token not in runtime_file.read_text(encoding="utf-8")
+    prepared_kratos = (config_dir / "kratos.yaml").read_text(encoding="utf-8")
+    assert "__KRATOS_REGISTRATION_TOKEN__" in prepared_kratos
+    assert registration_token not in prepared_kratos
+    prepared_files = _prepared_artifacts(config_dir)
+    assert policy_token.encode() not in prepared_files
+    assert registration_token.encode() not in prepared_files
+    assert not (config_dir / "kratos-runtime.yaml").exists()
+
+
+def test_ory_run_uses_the_validated_kratos_snapshot_if_prepared_file_is_replaced(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    original_url = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+    replacement_url = "http://replacement-host:8000/_admin/webhooks/kratos/registration"
+    script = destination / "scripts/prepare-kratos.sh"
+    source = script.read_text(encoding="utf-8")
+    marker = 'write_output(config_dir / "kratos.yaml", yaml.safe_dump(kratos_config, sort_keys=False))\n'
+    replacement = textwrap.dedent(
+        """\
+        replaced_config = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
+        replaced_hooks = replaced_config["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"]
+        replaced_webhook = next(hook["config"] for hook in replaced_hooks if hook["hook"] == "web_hook")
+        replaced_webhook["url"] = "http://replacement-host:8000/_admin/webhooks/kratos/registration"
+        write_output(config_dir / "kratos.yaml", yaml.safe_dump(replaced_config, sort_keys=False))
+        """
+    )
+    assert source.count(marker) == 1
+    script.write_text(source.replace(marker, marker + replacement), encoding="utf-8")
+
+    fake_bin = tmp_path / "replacement-bin"
+    fake_bin.mkdir()
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "uv run --no-project --with pyyaml python - <<'PY'\n"
+        "import os\n"
+        "from pathlib import Path\n"
+        "import yaml\n"
+        "\n"
+        'config_dir = Path(os.environ["KRATOS_CONFIG_DIR"])\n'
+        'prepared = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))\n'
+        'prepared_hooks = prepared["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"]\n'
+        'prepared_webhook = next(hook["config"] for hook in prepared_hooks if hook["hook"] == "web_hook")\n'
+        'runtime_text = os.environ["KRATOS_RUNTIME_CONFIG"]\n'
+        "runtime = yaml.safe_load(runtime_text)\n"
+        'runtime_hooks = runtime["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"]\n'
+        'runtime_webhook = next(hook["config"] for hook in runtime_hooks if hook["hook"] == "web_hook")\n'
+        'token = os.environ["KRATOS_REGISTRATION_TOKEN"]\n'
+        'policy_token = os.environ["GATEWAY_POLICY_TOKEN"]\n'
+        'oathkeeper = os.environ["OATHKEEPER_RUNTIME_CONFIG"]\n'
+        'if prepared_webhook["url"] != "http://replacement-host:8000/_admin/webhooks/kratos/registration":\n'
+        "    raise SystemExit(90)\n"
+        'if runtime_webhook["url"] != "http://fastapi-template:8000/_admin/webhooks/kratos/registration":\n'
+        "    raise SystemExit(91)\n"
+        'if "replacement-host" in runtime_text or token not in runtime_text:\n'
+        "    raise SystemExit(92)\n"
+        "if token in oathkeeper or policy_token in runtime_text:\n"
+        "    raise SystemExit(93)\n"
+        'if token in (config_dir / "kratos.yaml").read_text(encoding="utf-8"):\n'
+        "    raise SystemExit(94)\n"
+        "PY\n"
+        "printf '%s' 'validated snapshot preserved'\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+
+    launched = _run_ory_prepare(destination, env, "--run", "--version")
+
+    assert launched.returncode == 0, launched.stdout + launched.stderr
+    assert launched.stdout == "validated snapshot preserved"
+    assert env["KRATOS_REGISTRATION_TOKEN"] not in launched.stdout + launched.stderr
+    assert env["GATEWAY_POLICY_TOKEN"] not in launched.stdout + launched.stderr
+    prepared_files = _prepared_artifacts(config_dir)
+    assert env["KRATOS_REGISTRATION_TOKEN"].encode() not in prepared_files
+    assert env["GATEWAY_POLICY_TOKEN"].encode() not in prepared_files
+    prepared = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
+    hooks = prepared["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"]
+    assert next(hook["config"]["url"] for hook in hooks if hook["hook"] == "web_hook") == replacement_url
+    assert original_url != replacement_url
 
 
 # Captured from GET /rules on oryd/oathkeeper:v26.2.0 serving k8s/oathkeeper-rules.yaml: unset lists are
@@ -3047,6 +3203,92 @@ def _ory_prepare_project(template_path: Path, tmp_path: Path) -> tuple[Path, Pat
     legacy_kratos_env.write_text("existing kratos value stays untouched\n", encoding="utf-8")
     legacy_app_env.write_text("existing app value stays untouched\n", encoding="utf-8")
     return destination, config_dir, _ory_runtime_env(config_dir)
+
+
+def test_ory_direct_runtime_renderer_uses_a_validated_snapshot_and_preserves_strings(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    env[KRATOS_REGISTRATION_ENV_KEY] = "01234567890123456789012345678901"
+    prepared = _run_ory_prepare(destination, env, "--reference")
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+
+    rendered = _run_ory_prepare(destination, env, "--render-prepared-runtime")
+    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
+    runtime = yaml.safe_load(rendered.stdout)
+    hooks = runtime["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"]
+    webhook = next(hook["config"] for hook in hooks if hook["hook"] == "web_hook")
+    assert webhook["url"] == "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+    assert webhook["auth"]["config"]["value"] == env["KRATOS_REGISTRATION_TOKEN"]
+    assert isinstance(webhook["auth"]["config"]["value"], str)
+    assert "__KRATOS_REGISTRATION_TOKEN__" in (config_dir / "kratos.yaml").read_text(encoding="utf-8")
+    prepared_files = _prepared_artifacts(config_dir)
+    assert env["KRATOS_REGISTRATION_TOKEN"].encode() not in prepared_files
+    assert env["GATEWAY_POLICY_TOKEN"].encode() not in prepared_files
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "destination",
+        "auth-type",
+        "header-name",
+        "header-location",
+        "competing-header",
+        "response-ignore",
+        "duplicate-placeholder",
+        "literal-credential",
+    ],
+)
+def test_ory_direct_runtime_renderer_rejects_changed_callback_before_launch(
+    case: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    prepared = _run_ory_prepare(destination, env, "--reference")
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    path = config_dir / "kratos.yaml"
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    hooks = config["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"]
+    webhook = next(hook["config"] for hook in hooks if hook["hook"] == "web_hook")
+    auth = webhook["auth"]
+    if case == "destination":
+        webhook["url"] = webhook["url"].replace("fastapi-template", "replacement-host")
+    elif case == "auth-type":
+        auth["type"] = "bearer"
+    elif case == "header-name":
+        auth["config"]["name"] = "X-Other-Secret"
+    elif case == "header-location":
+        auth["config"]["in"] = "query"
+    elif case == "competing-header":
+        webhook["headers"] = {"X-Other-Secret": "value"}
+    elif case == "response-ignore":
+        webhook["response"]["ignore"] = True
+    elif case == "duplicate-placeholder":
+        config["log"]["level"] = "__KRATOS_REGISTRATION_TOKEN__"
+    else:
+        auth["config"]["value"] = "literal-registration-secret"
+    path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    failed = _run_ory_prepare(destination, env, "--render-prepared-runtime")
+
+    assert failed.returncode != 0, case
+    assert env["KRATOS_REGISTRATION_TOKEN"] not in failed.stdout + failed.stderr
+
+
+def test_ory_preparation_does_not_require_the_registration_token_without_launch(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    del env["KRATOS_REGISTRATION_TOKEN"]
+
+    prepared = _run_ory_prepare(destination, env, "--reference")
+
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    assert "__KRATOS_REGISTRATION_TOKEN__" in (config_dir / "kratos.yaml").read_text(encoding="utf-8")
 
 
 def _run_ory_prepare(
@@ -3173,6 +3415,8 @@ def test_ory_preparation_is_deterministic_and_rejects_unsafe_paths(
         env["POSTGRES_PASSWORD"],
         env["SECRETS_CIPHER"],
         env["SECRETS_COOKIE"],
+        env["GATEWAY_POLICY_TOKEN"],
+        env["KRATOS_REGISTRATION_TOKEN"],
         "synthetic-private-jwk-canary",
     )
     assert not any(canary in artifact_contents for canary in runtime_canaries)
@@ -3270,6 +3514,71 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
             kratos,
             ("selfservice", "flows", "registration", "after", "password", "hooks", 0, "config", "method"),
         ),
+        "webhook-auth": (
+            kratos,
+            ("selfservice", "flows", "registration", "after", "password", "hooks", 0, "config", "auth"),
+        ),
+        "webhook-auth-type": (
+            kratos,
+            ("selfservice", "flows", "registration", "after", "password", "hooks", 0, "config", "auth", "type"),
+        ),
+        "webhook-auth-location": (
+            kratos,
+            (
+                "selfservice",
+                "flows",
+                "registration",
+                "after",
+                "password",
+                "hooks",
+                0,
+                "config",
+                "auth",
+                "config",
+                "in",
+            ),
+        ),
+        "webhook-auth-name": (
+            kratos,
+            (
+                "selfservice",
+                "flows",
+                "registration",
+                "after",
+                "password",
+                "hooks",
+                0,
+                "config",
+                "auth",
+                "config",
+                "name",
+            ),
+        ),
+        "webhook-auth-value": (
+            kratos,
+            (
+                "selfservice",
+                "flows",
+                "registration",
+                "after",
+                "password",
+                "hooks",
+                0,
+                "config",
+                "auth",
+                "config",
+                "value",
+            ),
+        ),
+        "webhook-response-ignore": (
+            kratos,
+            ("selfservice", "flows", "registration", "after", "password", "hooks", 0, "config", "response", "ignore"),
+        ),
+        "webhook-competing-header": (
+            kratos,
+            ("selfservice", "flows", "registration", "after", "password", "hooks", 0, "config", "headers"),
+        ),
+        "webhook-duplicate-placeholder": (kratos, ("log", "level")),
         "session-url": (oathkeeper, ("authenticators", "cookie_session", "config", "check_session_url")),
         "membership-url": (oathkeeper, ("authorizers", "remote_json", "config", "remote")),
         "smtp-uri": (kratos, ("courier", "smtp", "connection_uri")),
@@ -3283,6 +3592,14 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
     edits = {
         "wrong-webhook-path": ("webhook-url", "http://fastapi-template:8000/_admin/webhooks/kratos/other"),
         "wrong-webhook-method": ("webhook-method", "PUT"),
+        "missing-webhook-auth": ("webhook-auth", None),
+        "wrong-webhook-auth-type": ("webhook-auth-type", "bearer"),
+        "wrong-webhook-auth-location": ("webhook-auth-location", "query"),
+        "wrong-webhook-auth-name": ("webhook-auth-name", "X-Other-Secret"),
+        "literal-webhook-credential": ("webhook-auth-value", "literal-registration-secret"),
+        "webhook-response-ignore": ("webhook-response-ignore", True),
+        "webhook-competing-header": ("webhook-competing-header", {"X-Other-Secret": "value"}),
+        "webhook-duplicate-placeholder": ("webhook-duplicate-placeholder", "__KRATOS_REGISTRATION_TOKEN__"),
         "credentialed-webhook": (
             "webhook-url",
             "https://operator:do-not-print@api.apps.svc:8443/_admin/webhooks/kratos/registration",
@@ -3829,6 +4146,14 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
     elif case in {
         "wrong-webhook-path",
         "wrong-webhook-method",
+        "missing-webhook-auth",
+        "wrong-webhook-auth-type",
+        "wrong-webhook-auth-location",
+        "wrong-webhook-auth-name",
+        "literal-webhook-credential",
+        "webhook-response-ignore",
+        "webhook-competing-header",
+        "webhook-duplicate-placeholder",
         "credentialed-webhook",
         "reference-webhook",
         "wrong-session-path",
@@ -4075,6 +4400,14 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
     ("case", "expected_diagnostic"),
     [
         ("credentialed-webhook", "web_hook URL must not contain credentials"),
+        ("missing-webhook-auth", "Expected password registration web_hook auth to be a mapping"),
+        ("wrong-webhook-auth-type", "must use API-key authentication"),
+        ("wrong-webhook-auth-location", "one registration-token header placeholder"),
+        ("wrong-webhook-auth-name", "one registration-token header placeholder"),
+        ("literal-webhook-credential", "one registration-token header placeholder"),
+        ("webhook-response-ignore", "must fail on an unsuccessful response"),
+        ("webhook-competing-header", "must not define competing header sources"),
+        ("webhook-duplicate-placeholder", "one registration-token header placeholder"),
         ("wrong-webhook-path", "web_hook URL must use its required callback path"),
         ("wrong-webhook-method", "web_hook must use POST"),
         ("wrong-session-path", "session check URL must use its required callback path"),
@@ -4146,8 +4479,8 @@ ORY_EDGE_EDITS = {
     ),
     "exposed-port": (
         "compose.kratos.yaml",
-        '    command: ["serve", "-c", "/etc/config/kratos.yaml", "--watch-courier"]\n',
-        '    command: ["serve", "-c", "/etc/config/kratos.yaml", "--watch-courier"]\n'
+        '    command: ["serve", "-c", "/run/secrets/kratos.yaml", "--watch-courier"]\n',
+        '    command: ["serve", "-c", "/run/secrets/kratos.yaml", "--watch-courier"]\n'
         '    ports: ["127.0.0.1:4433:4433"]\n',
         "Only the HTTPS edge may publish loopback ports",
     ),
@@ -4337,6 +4670,50 @@ def test_ory_launcher_rejects_tokens_that_would_alter_the_configuration(
     assert failed.returncode != 0
     assert "GATEWAY_POLICY_TOKEN" in failed.stderr
     assert not (config_dir / "kratos.json").exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["blank", "short", "low-variety", "unsafe", "placeholder", "policy-token"],
+)
+def test_ory_launcher_rejects_invalid_registration_tokens_before_compose(
+    case: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    values = {
+        "blank": "",
+        "short": "short",
+        "low-variety": "a" * 32,
+        "unsafe": "Abcdef12" * 4 + "!",
+        "placeholder": "__KRATOS_REGISTRATION_TOKEN__",
+        "policy-token": env["GATEWAY_POLICY_TOKEN"],
+    }
+    registration_token = values[case]
+    fake_bin = tmp_path / "invalid-token-bin"
+    fake_bin.mkdir()
+    compose_marker = tmp_path / "compose-invoked"
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text('#!/bin/sh\n: > "$DOCKER_CALLED_FILE"\n', encoding="utf-8")
+    fake_docker.chmod(0o755)
+    invalid_env = env | {
+        "KRATOS_REGISTRATION_TOKEN": registration_token,
+        "DOCKER_CALLED_FILE": str(compose_marker),
+        "PATH": f"{fake_bin}:{env['PATH']}",
+    }
+    failed = _run_ory_prepare(
+        destination,
+        invalid_env,
+        "--run",
+        "version",
+    )
+
+    assert failed.returncode != 0, case
+    assert "KRATOS_REGISTRATION_TOKEN" in failed.stderr
+    assert not registration_token or registration_token not in failed.stdout + failed.stderr
+    assert not (config_dir / "kratos.json").exists()
+    assert not compose_marker.exists()
 
 
 @pytest.mark.parametrize(

@@ -294,9 +294,12 @@ Each layer is fail-closed:
   dangerous operations.
 
 <!-- COPIER:PROFILE-ORY-BEGIN -->
-The `/_admin` routers (webhooks for Kratos/Oathkeeper, internal lookups) are
-**not** protected in-app — they must be blocked at the edge (Traefik /
-Oathkeeper rules in `k8s/`).
+The `/_admin` routers must be blocked at public ingress. The Kratos registration
+callback is the only Ory webhook exempt from bearer and tenant middleware, and
+it checks one dedicated `X-Kratos-Registration` secret
+(`KRATOS_REGISTRATION_TOKEN`) before provisioning. Restrict its private network access to the serving Kratos workload. Disabling
+self-service registration does not revoke the callback's owner-provisioning
+authority. Other internal routes keep their own caller checks and policy.
 
 ### Invite-only gateway service policy
 

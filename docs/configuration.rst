@@ -26,6 +26,15 @@ checks. Run ``uv sync --dev`` before building the generated Compose project.
 For deployment inputs, migration rehearsal, backup, and restore guidance, see
 the Ory section in ``DEPLOYMENT.md``.
 
+The registration callback needs a separate ``KRATOS_REGISTRATION_TOKEN`` in
+FastAPI and the Kratos ``X-Kratos-Registration`` header. Generate at least 32
+URL-safe random characters with eight distinct characters. Preparation and app
+startup can omit the token when the hook is not running; launching the hook
+requires it. The callback rejects bad credentials with 403 and missing app
+configuration with 503. Restrict network access to the serving Kratos workload
+and deny the callback at public ingress. Disabling self-service registration
+does not remove the callback's provisioning authority.
+
 For existing Ory projects, changing ``CORS_ALLOWED_ORIGINS`` updates FastAPI
 and the Socket.IO fallback, not the Kratos browser allowlist. Update Kratos
 origins and return URLs in ``k8s/kratos-config.yaml`` separately.

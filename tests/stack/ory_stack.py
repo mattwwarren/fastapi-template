@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -34,10 +35,126 @@ APP_SERVICE = "fastapi-template"
 REPLICA_SERVICE = "fastapi-template-b"
 COMMAND_TIMEOUT = 900
 READY_ATTEMPTS = 120
+KRATOS_REGISTRATION_CREDENTIAL_PLACEHOLDER = "__KRATOS_REGISTRATION_TOKEN__"
+KRATOS_REGISTRATION_CALLBACK = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+MIN_REGISTRATION_CREDENTIAL_LENGTH = 32
+MIN_REGISTRATION_CREDENTIAL_DISTINCT_CHARACTERS = 8
 
 
 class StackError(RuntimeError):
     """A stack step failed; the message carries no runtime values."""
+
+
+def render_kratos_runtime_config(source: str, registration_token: str, policy_token: str) -> str:
+    """Validate and render one prepared Kratos snapshot without persisting its secret."""
+    if source.count(KRATOS_REGISTRATION_CREDENTIAL_PLACEHOLDER) != 1 or registration_token in source:
+        msg = "Prepared Kratos config must contain one registration token placeholder"
+        raise StackError(msg)
+    try:
+        loaded = yaml.safe_load(source)
+    except yaml.YAMLError:
+        msg = "Prepared Kratos config is invalid"
+        raise StackError(msg) from None
+    if not isinstance(loaded, dict):
+        msg = "Prepared Kratos config is invalid"
+        raise StackError(msg)
+
+    auth_config = _validated_prepared_kratos_auth_config(loaded)
+    if not _is_valid_registration_credential(registration_token, policy_token):
+        msg = "KRATOS_REGISTRATION_TOKEN is invalid"
+        raise StackError(msg)
+
+    auth_config["value"] = registration_token
+    rendered = yaml.safe_dump(loaded, sort_keys=False)
+    if KRATOS_REGISTRATION_CREDENTIAL_PLACEHOLDER in rendered or rendered.count(registration_token) != 1:
+        msg = "Kratos runtime config did not render one registration credential"
+        raise StackError(msg)
+    _validate_rendered_kratos_runtime_config(rendered, registration_token)
+    return rendered
+
+
+def _registration_hooks(document: object, error_message: str) -> list[object]:
+    value = document
+    for key in ("selfservice", "flows", "registration", "after", "password", "hooks"):
+        value = value.get(key) if isinstance(value, dict) else None
+    if not isinstance(value, list):
+        raise StackError(error_message)
+    return value
+
+
+def _validated_prepared_kratos_auth_config(loaded: dict[str, object]) -> dict[str, object]:
+    hooks = _registration_hooks(loaded, "Prepared Kratos password registration hooks are invalid")
+    webhooks = [hook for hook in hooks if isinstance(hook, dict) and hook.get("hook") == "web_hook"]
+    session_hooks = [hook for hook in hooks if isinstance(hook, dict) and hook.get("hook") == "session"]
+    if len(webhooks) != 1 or len(session_hooks) != 1 or hooks.index(webhooks[0]) >= hooks.index(session_hooks[0]):
+        msg = "Prepared Kratos registration hook order is invalid"
+        raise StackError(msg)
+
+    webhook = webhooks[0].get("config")
+    if not isinstance(webhook, dict) or set(webhook) != {"url", "method", "body", "response", "auth"}:
+        msg = "Prepared Kratos callback defines a competing header source"
+        raise StackError(msg)
+    response = webhook.get("response")
+    auth = webhook.get("auth")
+    if webhook.get("url") != KRATOS_REGISTRATION_CALLBACK or webhook.get("method") != "POST":
+        msg = "Prepared Kratos callback destination or method is invalid"
+        raise StackError(msg)
+    if not isinstance(response, dict) or response.get("ignore") is not False:
+        msg = "Prepared Kratos callback must fail on an unsuccessful response"
+        raise StackError(msg)
+    if not isinstance(auth, dict) or auth.get("type") != "api_key":
+        msg = "Prepared Kratos callback authentication is invalid"
+        raise StackError(msg)
+
+    auth_config = auth.get("config")
+    if (
+        not isinstance(auth_config, dict)
+        or set(auth_config) != {"in", "name", "value"}
+        or auth_config.get("in") != "header"
+        or auth_config.get("name") != "X-Kratos-Registration"
+        or auth_config.get("value") != KRATOS_REGISTRATION_CREDENTIAL_PLACEHOLDER
+    ):
+        msg = "Prepared Kratos callback authentication is invalid"
+        raise StackError(msg)
+    return auth_config
+
+
+def _is_valid_registration_credential(registration_token: str, policy_token: str) -> bool:
+    return (
+        len(registration_token) >= MIN_REGISTRATION_CREDENTIAL_LENGTH
+        and len(set(registration_token)) >= MIN_REGISTRATION_CREDENTIAL_DISTINCT_CHARACTERS
+        and registration_token not in (KRATOS_REGISTRATION_CREDENTIAL_PLACEHOLDER, policy_token)
+        and re.fullmatch(r"[A-Za-z0-9._~-]+", registration_token) is not None
+    )
+
+
+def _validate_rendered_kratos_runtime_config(rendered: str, registration_token: str) -> None:
+    try:
+        runtime_document = yaml.safe_load(rendered)
+    except yaml.YAMLError:
+        msg = "Kratos runtime config is invalid"
+        raise StackError(msg) from None
+    runtime_hooks = _registration_hooks(
+        runtime_document,
+        "Kratos runtime config did not preserve its registration hook",
+    )
+    runtime_webhooks = [hook for hook in runtime_hooks if isinstance(hook, dict) and hook.get("hook") == "web_hook"]
+    if len(runtime_webhooks) != 1:
+        msg = "Kratos runtime config did not preserve its registration hook"
+        raise StackError(msg)
+    runtime_config = runtime_webhooks[0].get("config")
+    if not isinstance(runtime_config, dict):
+        msg = "Kratos runtime config did not preserve its registration callback"
+        raise StackError(msg)
+    runtime_auth = runtime_config.get("auth")
+    runtime_auth_config = runtime_auth.get("config") if isinstance(runtime_auth, dict) else None
+    runtime_auth_value = runtime_auth_config.get("value") if isinstance(runtime_auth_config, dict) else None
+    if runtime_config.get("url") != KRATOS_REGISTRATION_CALLBACK:
+        msg = "Kratos runtime config changed the validated callback destination"
+        raise StackError(msg)
+    if not isinstance(runtime_auth_value, str) or runtime_auth_value != registration_token:
+        msg = "Kratos runtime config did not preserve the registration credential as a string"
+        raise StackError(msg)
 
 
 def run(
@@ -170,6 +287,7 @@ class Stack:
             "SECRETS_COOKIE": secrets.token_urlsafe(32),
             "SECRETS_CIPHER": secrets.token_hex(16),
             "GATEWAY_POLICY_TOKEN": secrets.token_urlsafe(36),
+            "KRATOS_REGISTRATION_TOKEN": secrets.token_urlsafe(36),
             "GATEWAY_AUDIT_REFERENCE_KEY": secrets.token_urlsafe(36),
             "OATHKEEPER_JWKS": jwks,
         }
@@ -188,6 +306,13 @@ class Stack:
         runtime = Path(self.env["KRATOS_CONFIG_DIR"]) / "oathkeeper.yaml"
         environment["OATHKEEPER_RUNTIME_CONFIG"] = runtime.read_text(encoding="utf-8").replace(
             "__GATEWAY_POLICY_TOKEN__", self.env["GATEWAY_POLICY_TOKEN"]
+        )
+        kratos_runtime = Path(self.env["KRATOS_CONFIG_DIR"]) / "kratos.yaml"
+        kratos_source = kratos_runtime.read_text(encoding="utf-8")
+        environment["KRATOS_RUNTIME_CONFIG"] = render_kratos_runtime_config(
+            kratos_source,
+            environment["KRATOS_REGISTRATION_TOKEN"],
+            environment["GATEWAY_POLICY_TOKEN"],
         )
         command = ["docker", "compose", "-f", "compose.kratos.yaml", "-f", "compose.gate.yaml", "-p", self.project]
         return run([*command, *arguments], cwd=self.api, env=environment, stdin=stdin, label=f"compose-{label}")

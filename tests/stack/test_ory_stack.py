@@ -11,7 +11,18 @@ from types import ModuleType
 
 import httpx
 import pytest
+import yaml
 from ory_stack import STATE_FILE, TEMPLATE_ROOT, Stack, StackError, run
+
+REGISTRATION_CREDENTIAL = "registration-test-token-0123456789.ABC"
+REGISTRATION_CREDENTIAL_PLACEHOLDER = "__KRATOS_REGISTRATION_TOKEN__"
+REGISTRATION_CALLBACK = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+
+
+def _prepared_kratos_source() -> str:
+    manifest = yaml.safe_load((TEMPLATE_ROOT / "k8s/kratos-config.yaml").read_text(encoding="utf-8"))
+    data = manifest["data"]
+    return str(data["kratos.yaml"])
 
 
 def test_a_failed_command_writes_none_of_its_output_to_disk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -31,6 +42,7 @@ def _stack(workdir: Path) -> Stack:
     config = workdir / "ory-config"
     config.mkdir()
     (config / "secret").write_text("key", encoding="utf-8")
+    (config / "kratos.yaml").write_text(_prepared_kratos_source(), encoding="utf-8")
     (workdir / "api").mkdir()
     env = {
         "KRATOS_CONFIG_DIR": str(config),
@@ -38,6 +50,7 @@ def _stack(workdir: Path) -> Stack:
         "KRATOS_PORT": "2",
         "FASTAPI_IMAGE": "none",
         "GATEWAY_POLICY_TOKEN": "",
+        "KRATOS_REGISTRATION_TOKEN": REGISTRATION_CREDENTIAL,
     }
     stack = Stack(workdir, {"project": "gate", "env": env})
     stack.save()
@@ -58,7 +71,11 @@ def test_a_failing_compose_down_still_removes_the_private_files(
     (tmp_path / "api" / "compose.gate.yaml").write_text("", encoding="utf-8")
     (tmp_path / "ory-config" / "oathkeeper.yaml").write_text("", encoding="utf-8")
 
+    called = False
+
     def refuse(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal called
+        called = True
         return subprocess.CompletedProcess([], 1, "", "")
 
     monkeypatch.setattr(subprocess, "run", refuse)
@@ -66,8 +83,97 @@ def test_a_failing_compose_down_still_removes_the_private_files(
     with pytest.raises(StackError):
         stack.down()
 
+    assert called
     assert not (tmp_path / "ory-config").exists()
     assert not (tmp_path / STATE_FILE).exists()
+
+
+def test_compose_renders_the_current_kratos_snapshot_without_persisting_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    stack = _stack(tmp_path)
+    (tmp_path / "ory-config" / "oathkeeper.yaml").write_text("", encoding="utf-8")
+    stack._enable_recovery_links()
+    captured_environment: dict[str, str] = {}
+
+    def capture(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        environment = kwargs["env"]
+        assert isinstance(environment, dict)
+        captured_environment.update(environment)
+        return subprocess.CompletedProcess([], 0, "compose called", "")
+
+    monkeypatch.setattr(subprocess, "run", capture)
+    assert stack.compose("config", "--quiet", label="runtime-config") == "compose called"
+
+    runtime = yaml.safe_load(captured_environment["KRATOS_RUNTIME_CONFIG"])
+    hooks = runtime["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"]
+    webhook = next(hook["config"] for hook in hooks if hook["hook"] == "web_hook")
+    assert webhook["url"] == REGISTRATION_CALLBACK
+    assert webhook["auth"]["config"]["value"] == REGISTRATION_CREDENTIAL
+    assert isinstance(webhook["auth"]["config"]["value"], str)
+    assert runtime["selfservice"]["methods"]["link"] == {"enabled": True}
+    prepared = (tmp_path / "ory-config" / "kratos.yaml").read_text(encoding="utf-8")
+    assert REGISTRATION_CREDENTIAL_PLACEHOLDER in prepared
+    assert REGISTRATION_CREDENTIAL not in prepared
+    state = (tmp_path / STATE_FILE).read_text(encoding="utf-8")
+    assert "KRATOS_RUNTIME_CONFIG" not in state
+    assert captured_environment["KRATOS_REGISTRATION_TOKEN"] == REGISTRATION_CREDENTIAL
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "destination",
+        "auth-type",
+        "header-name",
+        "header-location",
+        "competing-header",
+        "duplicate-placeholder",
+        "literal-credential",
+    ],
+)
+def test_compose_refuses_a_changed_kratos_callback_before_launch(
+    case: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    stack = _stack(tmp_path)
+    (tmp_path / "ory-config" / "oathkeeper.yaml").write_text("", encoding="utf-8")
+    config_path = tmp_path / "ory-config" / "kratos.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    hooks = config["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"]
+    webhook = next(hook["config"] for hook in hooks if hook["hook"] == "web_hook")
+    auth = webhook["auth"]
+    if case == "destination":
+        webhook["url"] = REGISTRATION_CALLBACK.replace("fastapi-template", "replacement-host")
+    elif case == "auth-type":
+        auth["type"] = "bearer"
+    elif case == "header-name":
+        auth["config"]["name"] = "X-Other-Secret"
+    elif case == "header-location":
+        auth["config"]["in"] = "query"
+    elif case == "competing-header":
+        webhook["headers"] = {"X-Other-Secret": "value"}
+    elif case == "duplicate-placeholder":
+        config["duplicate"] = REGISTRATION_CREDENTIAL_PLACEHOLDER
+    else:
+        auth["config"]["value"] = "literal-registration-secret"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    called = False
+
+    def capture(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal called
+        called = True
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", capture)
+
+    with pytest.raises(StackError) as failure:
+        stack.compose("up", label="invalid-runtime-config")
+
+    assert not called
+    assert REGISTRATION_CREDENTIAL not in str(failure.value)
 
 
 def _ory_flows() -> ModuleType:

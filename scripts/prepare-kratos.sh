@@ -35,12 +35,102 @@ fi
 mkdir -p "$KRATOS_CONFIG_DIR"
 chmod 755 "$KRATOS_CONFIG_DIR"
 export PROJECT_ROOT KRATOS_CONFIG_DIR
+if [[ "${1:-}" == "--render-prepared-runtime" ]]; then
+  shift
+  if [[ $# -ne 0 ]]; then
+    echo "Usage: scripts/prepare-kratos.sh --render-prepared-runtime" >&2
+    exit 2
+  fi
+  uv run --no-project --with pyyaml python - <<'PY'
+import os
+import re
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+
+import yaml
+
+REFERENCE_WEBHOOK_URL = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+PLACEHOLDER = "__KRATOS_REGISTRATION_TOKEN__"
+
+
+def mapping(value: object) -> Mapping[str, object]:
+    if not isinstance(value, Mapping) or not all(isinstance(key, str) for key in value):
+        raise SystemExit("Prepared Kratos callback configuration is invalid")
+    return value
+
+
+source = (Path(os.environ["KRATOS_CONFIG_DIR"]) / "kratos.yaml").read_text(encoding="utf-8")
+if source.count(PLACEHOLDER) != 1:
+    raise SystemExit("Prepared Kratos callback must contain one registration token placeholder")
+try:
+    config = yaml.safe_load(source)
+except yaml.YAMLError:
+    raise SystemExit("Prepared Kratos callback configuration is invalid") from None
+selfservice = mapping(mapping(config).get("selfservice"))
+flows = mapping(selfservice.get("flows"))
+registration = mapping(flows.get("registration"))
+registration_after = mapping(registration.get("after"))
+password_after = mapping(registration_after.get("password"))
+hooks = password_after.get("hooks")
+if not isinstance(hooks, list):
+    raise SystemExit("Prepared Kratos password registration hooks are invalid")
+webhooks = [hook for hook in hooks if isinstance(hook, Mapping) and hook.get("hook") == "web_hook"]
+session_hooks = [hook for hook in hooks if isinstance(hook, Mapping) and hook.get("hook") == "session"]
+if len(webhooks) != 1 or len(session_hooks) != 1 or hooks.index(webhooks[0]) >= hooks.index(session_hooks[0]):
+    raise SystemExit("Prepared Kratos registration hook order is invalid")
+webhook = mapping(webhooks[0].get("config"))
+if set(webhook) != {"url", "method", "body", "response", "auth"}:
+    raise SystemExit("Prepared Kratos callback defines a competing header source")
+if webhook.get("url") != REFERENCE_WEBHOOK_URL or webhook.get("method") != "POST":
+    raise SystemExit("Prepared Kratos callback destination or method is invalid")
+response = mapping(webhook.get("response"))
+if response.get("ignore") is not False:
+    raise SystemExit("Prepared Kratos callback must fail on an unsuccessful response")
+auth = mapping(webhook.get("auth"))
+auth_config = mapping(auth.get("config"))
+if (
+    auth.get("type") != "api_key"
+    or set(auth_config) != {"in", "name", "value"}
+    or auth_config.get("in") != "header"
+    or auth_config.get("name") != "X-Kratos-Registration"
+    or auth_config.get("value") != PLACEHOLDER
+):
+    raise SystemExit("Prepared Kratos callback auth structure is invalid")
+token = os.environ.get("KRATOS_REGISTRATION_TOKEN", "")
+policy_token = os.environ.get("GATEWAY_POLICY_TOKEN", "")
+if (
+    len(token) < 32
+    or len(set(token)) < 8
+    or token == PLACEHOLDER
+    or token == policy_token
+    or re.fullmatch(r"[A-Za-z0-9._~-]+", token) is None
+):
+    raise SystemExit("KRATOS_REGISTRATION_TOKEN is invalid")
+auth_config = dict(auth_config)
+auth_config["value"] = token
+auth = dict(auth)
+auth["config"] = auth_config
+webhook = dict(webhook)
+webhook["auth"] = auth
+hook = dict(mapping(webhooks[0]))
+hook["config"] = webhook
+hooks[hooks.index(webhooks[0])] = hook
+runtime_config = yaml.safe_dump(config, sort_keys=False)
+if PLACEHOLDER in runtime_config or runtime_config.count(token) != 1 or webhook.get("url") != REFERENCE_WEBHOOK_URL:
+    raise SystemExit("Kratos runtime callback did not preserve the validated destination")
+sys.stdout.write(runtime_config)
+PY
+  exit $?
+fi
 export KRATOS_LAUNCH_MODE="$RUN_COMPOSE"
 
+run_prepare() {
 uv run --no-project --with pyyaml --with cryptography python - "$@" <<'PY'
 import argparse
 import ast
 import base64
+import copy
 import datetime
 import ipaddress
 import json
@@ -92,6 +182,8 @@ LAST_NAME_HEADER = "X-Name-Last"
 SERVICE_ID_HEADER = "X-Service-ID"
 LAUNCH_MODE_VARIABLE = "KRATOS_LAUNCH_MODE"
 POLICY_CALLER_VARIABLE = "GATEWAY_POLICY_TOKEN"
+REGISTRATION_CALLER_VARIABLE = "KRATOS_REGISTRATION_TOKEN"
+REGISTRATION_TOKEN_PLACEHOLDER = "__KRATOS_REGISTRATION_TOKEN__"
 PROTECTED_RULE_PREFIX = "http://<[^/]+>/<((?:"
 PROTECTED_RULE_SUFFIX = ")(?:/.*)?)>"
 RESERVED_PROTECTED_PREFIXES = {"_admin", "metrics", "health", "ping", "docs", "openapi.json"}
@@ -231,6 +323,7 @@ if len(signing_kids) != len(set(signing_kids)):
 
 if os.environ.get(LAUNCH_MODE_VARIABLE) == "true":
     policy_token = os.environ.get(POLICY_CALLER_VARIABLE, "")
+    registration_token = os.environ.get(REGISTRATION_CALLER_VARIABLE, "")
     # The same bounds the application applies at startup.
     if (
         len(policy_token) < MIN_POLICY_TOKEN_LENGTH
@@ -241,6 +334,15 @@ if os.environ.get(LAUNCH_MODE_VARIABLE) == "true":
     # The token is substituted into a quoted YAML scalar, so nothing in it may need escaping.
     if not re.fullmatch(r"[A-Za-z0-9._~-]+", policy_token):
         raise SystemExit("GATEWAY_POLICY_TOKEN must use only RFC 3986 unreserved characters")
+    if (
+        len(registration_token) < 32
+        or len(set(registration_token)) < 8
+        or registration_token == REGISTRATION_TOKEN_PLACEHOLDER
+        or registration_token == policy_token
+    ):
+        raise SystemExit("KRATOS_REGISTRATION_TOKEN is invalid")
+    if not re.fullmatch(r"[A-Za-z0-9._~-]+", registration_token):
+        raise SystemExit("KRATOS_REGISTRATION_TOKEN must use only RFC 3986 unreserved characters")
 
 port = os.environ.get("KRATOS_PORT", "8444")
 if not port.isdecimal() or not 1 <= int(port) <= 65535:
@@ -258,8 +360,8 @@ def go_action(body: str) -> str:
 def load_config_map(path: Path, expected_name: str) -> dict[str, str]:
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as error:
-        raise SystemExit(f"Invalid ConfigMap YAML: {path.relative_to(root)}") from error
+    except (OSError, yaml.YAMLError):
+        raise SystemExit(f"Invalid ConfigMap YAML: {path.relative_to(root)}") from None
     config_map = mapping(document, f"ConfigMap {path.name}")
     metadata = mapping(config_map.get("metadata"), "ConfigMap metadata")
     data = mapping(config_map.get("data"), "ConfigMap data")
@@ -273,8 +375,8 @@ def load_config_map(path: Path, expected_name: str) -> dict[str, str]:
 def parse_yaml(contents: str, description: str) -> Mapping[str, object]:
     try:
         parsed = yaml.safe_load(contents)
-    except yaml.YAMLError as error:
-        raise SystemExit(f"Invalid {description} YAML") from error
+    except yaml.YAMLError:
+        raise SystemExit(f"Invalid {description} YAML") from None
     return mapping(parsed, description)
 
 
@@ -328,8 +430,25 @@ if len(webhooks) != 1 or len(session_hooks) != 1:
 if hooks.index(webhooks[0]) >= hooks.index(session_hooks[0]):
     raise SystemExit("Password registration web_hook must precede the session hook")
 webhook = mapping(webhooks[0].get("config"), "password registration web_hook config")
+if set(webhook) != {"url", "method", "body", "response", "auth"}:
+    raise SystemExit("Password registration web_hook must not define competing header sources")
 if webhook.get("method") != "POST":
     raise SystemExit("Password registration web_hook must use POST")
+response = mapping(webhook.get("response"), "password registration web_hook response")
+if response.get("ignore") is not False:
+    raise SystemExit("Password registration web_hook must fail on an unsuccessful response")
+auth = mapping(webhook.get("auth"), "password registration web_hook auth")
+if auth.get("type") != "api_key":
+    raise SystemExit("Password registration web_hook must use API-key authentication")
+auth_config = mapping(auth.get("config"), "password registration web_hook API-key config")
+if (
+    set(auth_config) != {"in", "name", "value"}
+    or auth_config.get("in") != "header"
+    or auth_config.get("name") != "X-Kratos-Registration"
+    or auth_config.get("value") != REGISTRATION_TOKEN_PLACEHOLDER
+    or kratos_source.count(REGISTRATION_TOKEN_PLACEHOLDER) != 1
+):
+    raise SystemExit("Password registration web_hook must use one registration-token header placeholder")
 webhook_url = validate_http_endpoint(
     webhook.get("url"), "Password registration web_hook URL", "/_admin/webhooks/kratos/registration"
 )
@@ -1044,8 +1163,13 @@ if (
 ):
     raise SystemExit("Only the HTTPS edge may publish loopback ports; application and Ory services stay private")
 kratos_command = kratos_service.get("command")
-if not isinstance(kratos_command, list) or "--dev" in kratos_command:
-    raise SystemExit("Compose Kratos must run without development mode to issue Secure cookies")
+if kratos_command != ["serve", "-c", "/run/secrets/kratos.yaml", "--watch-courier"]:
+    raise SystemExit("Compose Kratos must serve the rendered runtime configuration without development mode")
+kratos_volumes = kratos_service.get("volumes", [])
+if not isinstance(kratos_volumes, list) or any(
+    isinstance(volume, str) and volume.endswith(":/etc/config/kratos.yaml:ro") for volume in kratos_volumes
+):
+    raise SystemExit("Compose Kratos must not mount the prepared config as its runtime config")
 if edge_service.get("image") != "haproxy:3.2.29-alpine":
     raise SystemExit("Compose must pin the HAProxy edge image")
 edge_source = (root / "scripts/ory-edge.cfg").read_text(encoding="utf-8")
@@ -1068,11 +1192,27 @@ if app_environment.get("KRATOS_ADMIN_URL") != "http://kratos:4434":
     raise SystemExit("Compose must configure the private Kratos admin origin")
 if app_environment.get(POLICY_CALLER_VARIABLE) != "${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}":
     raise SystemExit("Compose must pass the policy token only to the policy host")
+if app_environment.get(REGISTRATION_CALLER_VARIABLE) != "${KRATOS_REGISTRATION_TOKEN:?Set KRATOS_REGISTRATION_TOKEN}":
+    raise SystemExit("Compose must pass the registration token to the application")
 compose_secrets = mapping(mapping(compose_source, "Compose file").get("secrets"), "Compose secrets")
 if mapping(compose_secrets.get("oathkeeper-runtime-config"), "Oathkeeper runtime config secret").get(
     "environment"
 ) != "OATHKEEPER_RUNTIME_CONFIG":
     raise SystemExit("Oathkeeper runtime config must be an environment-backed secret")
+if mapping(compose_secrets.get("kratos-runtime-config"), "Kratos runtime config secret").get(
+    "environment"
+) != "KRATOS_RUNTIME_CONFIG":
+    raise SystemExit("Kratos runtime config must be an environment-backed secret")
+if kratos_service.get("secrets") != [{"source": "kratos-runtime-config", "target": "kratos.yaml"}]:
+    raise SystemExit("Only the Kratos serving container may mount the runtime registration config")
+kratos_migrate_service = mapping(compose_services.get("kratos-migrate"), "Compose Kratos migration service")
+for service in (app_service, oathkeeper_service, kratos_migrate_service, edge_service, ui_service):
+    service_secrets = service.get("secrets", [])
+    if not isinstance(service_secrets, list) or any(
+        isinstance(secret, Mapping) and secret.get("source") == "kratos-runtime-config"
+        for secret in service_secrets
+    ):
+        raise SystemExit("Kratos runtime config secret must be private to the serving Kratos container")
 
 write_output(config_dir / "kratos.yaml", yaml.safe_dump(kratos_config, sort_keys=False))
 write_output(config_dir / "kratos.json", json.dumps(kratos_config, indent=2) + "\n")
@@ -1167,9 +1307,51 @@ if not edge_certificate_usable():
     )
 status_stream = sys.stderr if os.environ.get(LAUNCH_MODE_VARIABLE) == "true" else sys.stdout
 print(f"Prepared validated Ory configs in {config_dir}", file=status_stream)
+if os.environ.get(LAUNCH_MODE_VARIABLE) == "true":
+    runtime_config = copy.deepcopy(kratos_config)
+    runtime_selfservice = dict(mapping(runtime_config.get("selfservice"), "runtime Kratos selfservice"))
+    runtime_flows = dict(mapping(runtime_selfservice.get("flows"), "runtime Kratos flows"))
+    runtime_registration = dict(mapping(runtime_flows.get("registration"), "runtime Kratos registration flow"))
+    runtime_after = dict(mapping(runtime_registration.get("after"), "runtime Kratos registration after hooks"))
+    runtime_password_after = dict(mapping(runtime_after.get("password"), "runtime Kratos password hooks"))
+    runtime_hooks = runtime_password_after.get("hooks")
+    if not isinstance(runtime_hooks, list):
+        raise SystemExit("Runtime Kratos password registration hooks are invalid")
+    runtime_webhooks = [hook for hook in runtime_hooks if isinstance(hook, Mapping) and hook.get("hook") == "web_hook"]
+    if len(runtime_webhooks) != 1:
+        raise SystemExit("Runtime Kratos registration web_hook is missing or duplicated")
+    runtime_hook_index = runtime_hooks.index(runtime_webhooks[0])
+    runtime_hook = dict(mapping(runtime_hooks[runtime_hook_index], "runtime Kratos registration hook"))
+    runtime_webhook = dict(mapping(runtime_hook.get("config"), "runtime Kratos registration web_hook config"))
+    if runtime_webhook.get("url") != webhook_url:
+        raise SystemExit("Runtime Kratos callback destination changed after validation")
+    runtime_auth = dict(mapping(runtime_webhook.get("auth"), "runtime Kratos registration auth"))
+    runtime_auth_config = dict(mapping(runtime_auth.get("config"), "runtime Kratos registration auth config"))
+    runtime_auth_config["value"] = registration_token
+    runtime_auth["config"] = runtime_auth_config
+    runtime_webhook["auth"] = runtime_auth
+    runtime_hook["config"] = runtime_webhook
+    runtime_hooks[runtime_hook_index] = runtime_hook
+    runtime_password_after["hooks"] = runtime_hooks
+    runtime_after["password"] = runtime_password_after
+    runtime_registration["after"] = runtime_after
+    runtime_flows["registration"] = runtime_registration
+    runtime_selfservice["flows"] = runtime_flows
+    runtime_config["selfservice"] = runtime_selfservice
+    rendered_runtime_config = yaml.safe_dump(runtime_config, sort_keys=False)
+    if (
+        REGISTRATION_TOKEN_PLACEHOLDER in rendered_runtime_config
+        or rendered_runtime_config.count(registration_token) != 1
+        or runtime_webhook.get("url") != REFERENCE_WEBHOOK_URL
+    ):
+        raise SystemExit("Kratos runtime config did not render the validated registration callback")
+    print(rendered_runtime_config, end="")
 PY
+}
 
 if [[ "$RUN_COMPOSE" == true ]]; then
+  KRATOS_RUNTIME_CONFIG="$(run_prepare "$@")"
+  export KRATOS_RUNTIME_CONFIG
   export OATHKEEPER_RUNTIME_CONFIG
   OATHKEEPER_RUNTIME_CONFIG="$(uv run --no-project --with pyyaml python - <<'PY'
 import os
@@ -1185,4 +1367,6 @@ print(configuration.replace(placeholder, token), end="")
 PY
 )"
   exec docker compose -f "$PROJECT_ROOT/compose.kratos.yaml" "${COMPOSE_ARGS[@]}"
+else
+  run_prepare "$@"
 fi

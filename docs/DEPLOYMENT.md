@@ -119,6 +119,47 @@ Edit these keys first:
   `smtps://smtp.auth.svc:465` for implicit TLS. Keep relay credentials in the
   runtime secret input; do not disable STARTTLS outside the local Mailpit URI.
 
+#### Registration callback credential and rollout
+
+The registration callback provisions users, organizations, and owner
+memberships. It requires a dedicated `KRATOS_REGISTRATION_TOKEN` of at least
+32 URL-safe random characters and eight distinct characters. Deliver the same
+value to FastAPI through its protected environment or secret mount and to
+Kratos as the `X-Kratos-Registration` API-key header. Never put the value in a
+ConfigMap, checked-in example, command argument, or prepared inspection file.
+
+Keep `/_admin/webhooks/kratos/registration` private. Configure network policy
+so only the serving Kratos workload can reach the callback service, and deny
+the route at public ingress. Use private TLS for this connection and validate
+the service certificate at Kratos or the service mesh. A dedicated header
+alone does not prevent other internal workloads from using owner-provisioning
+authority. Disabling self-service registration does not disable this callback.
+
+For initial deployment, generate the token in the secret manager, validate the
+Kratos callback destination against the intended private FastAPI service and
+verify the exact POST/API-key/header/response structure in one configuration
+snapshot. Render the single `__KRATOS_REGISTRATION_TOKEN__` placeholder from
+that validated snapshot into a protected Kratos runtime config mount; point
+the serving Kratos process at that mounted file. Inject the matching value
+into FastAPI's `KRATOS_REGISTRATION_TOKEN`. Prepared YAML and JSON remain
+placeholder-only. Confirm private callback success and public ingress denial
+before enabling any registration flow.
+
+For the local reference stack, `./scripts/prepare-kratos.sh --reference`
+validates and writes placeholder-only inspection files without the token.
+`./scripts/prepare-kratos.sh --run ...` requires the token and passes Kratos a
+rendered config from the same validated in-memory snapshot through the
+environment-backed Compose secret; it does not write a secret-bearing file.
+
+Rotate the secret as a coordinated change: pause registration, deliver the new
+value to Kratos and FastAPI, restart or roll both workloads, verify private
+callback success and public denial, then resume registration. For upgrades,
+keep the old credential available until both new workloads are healthy. For
+rollback, pause registration again and restore the matching prior Kratos
+config and FastAPI secret together; never roll back only one side of the
+credential pair. Keep registration paused until the private callback test and
+public denial check both pass.
+
 The preparation check rejects malformed URLs, unexpected callback paths,
 missing route coverage, protected rules that reach public, admin or metrics
 paths, and identity-header bypasses. It checks configuration only; it does not prove that private routes, DNS, certificates,

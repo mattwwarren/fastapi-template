@@ -96,8 +96,14 @@ Kratos registration webhook
 
 The Ory Kratos registration workflow provisions linked users through
 ``POST /_admin/webhooks/kratos/registration``. Deployment edge rules must
-restrict access to this internal callback; the FastAPI route does not authorize
-the webhook itself. After verifying and activating an invited subject, run
+restrict access to the serving Kratos workload and deny the route at public
+ingress. The route requires exactly one ``X-Kratos-Registration`` header
+matching the separately configured ``KRATOS_REGISTRATION_TOKEN`` before it
+looks up or provisions a user. Missing or invalid credentials return 403;
+missing app configuration returns 503. Only this exact route is exempt from
+bearer and tenant middleware. Disabling self-service registration does not
+remove the callback's provisioning authority. After verifying and activating
+an invited subject, run
 ``uv run python -m fastapi_template.gateway_operator map-user <subject-uuid>``.
 Without ``--user-id``, this creates a linked user from the verified email.
 Occupied addresses require ownership verification before linking an existing
