@@ -3036,7 +3036,7 @@ def test_ory_runtime_launcher_injects_token_only_into_compose_environment(tmp_pa
     expected_token_length = 32
     expected_unique_character_count = 8
     env[token_name] = "Abcdef12" * 4
-    env[KRATOS_REGISTRATION_ENV_KEY] = "01234567890123456789012345678901"
+    env[KRATOS_REGISTRATION_ENV_KEY] = "12345678901234567890123456789012"
     assert len(env[token_name]) == expected_token_length
     assert len(set(env[token_name])) == expected_unique_character_count
     policy_token = env[token_name]
@@ -3263,7 +3263,7 @@ def test_ory_direct_runtime_renderer_uses_a_validated_snapshot_and_preserves_str
     tmp_path: Path,
 ) -> None:
     destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
-    env[KRATOS_REGISTRATION_ENV_KEY] = "01234567890123456789012345678901"
+    env[KRATOS_REGISTRATION_ENV_KEY] = "12345678901234567890123456789012"
     prepared = _run_ory_prepare(destination, env, "--reference")
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
 
