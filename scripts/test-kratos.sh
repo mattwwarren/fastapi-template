@@ -618,6 +618,7 @@ canaries = [
     os.environ.get("SECRETS_COOKIE", ""),
     os.environ.get("SECRETS_CIPHER", ""),
     os.environ.get("GATEWAY_POLICY_TOKEN", ""),
+    os.environ.get("KRATOS_REGISTRATION_TOKEN", ""),
     os.environ.get("GATEWAY_AUDIT_REFERENCE_KEY", ""),
     os.environ.get("TEST_LOGIN_PASSWORD", ""),
     os.environ.get("OATHKEEPER_JWKS", ""),

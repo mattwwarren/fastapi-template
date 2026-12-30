@@ -2969,6 +2969,38 @@ def test_ory_source_tree_prepares_with_runnable_defaults(tmp_path: Path) -> None
     assert kratos["serve"]["public"]["cors"]["allowed_origins"] == ["https://ory-gateway.test:8443"]
 
 
+@pytest.mark.parametrize("leak", ["generated-file", "helper-output", "none"])
+@pytest.mark.parametrize("name", ["GATEWAY_POLICY_TOKEN", "KRATOS_REGISTRATION_TOKEN"])
+def test_ory_stack_artifact_check_catches_leaked_caller_tokens(name: str, leak: str, tmp_path: Path) -> None:
+    """Run the harness leak check itself, so a dropped canary cannot pass unnoticed."""
+    harness = (Path(__file__).parents[1] / "scripts/test-kratos.sh").read_text(encoding="utf-8")
+    check = re.search(r"(?ms)^assert_no_secret_artifacts\(\) \{\n.*?^\}\n", harness)
+    assert check is not None
+    bash = shutil.which("bash")
+    assert bash is not None
+    project_root = tmp_path / "project"
+    config_dir = tmp_path / "config"
+    project_root.mkdir()
+    config_dir.mkdir()
+    canary = "synthetic-caller-canary-1234567890abcdef"
+    env = os.environ | {"PROJECT_ROOT": str(project_root), "config_dir": str(config_dir), name: canary}
+    if leak == "generated-file":
+        (config_dir / "kratos.yaml").write_text(canary, encoding="utf-8")
+    elif leak == "helper-output":
+        env["registration_result"] = canary
+
+    checked = subprocess.run(
+        [bash, "-c", f"{check.group(0)}assert_no_secret_artifacts"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert (checked.returncode == 0) is (leak == "none"), checked.stderr
+    assert canary not in checked.stdout + checked.stderr
+
+
 def _prepared_artifacts(config_dir: Path) -> bytes:
     """Every file preparation left behind, so a leak cannot hide in an unlisted one."""
     return b"".join(path.read_bytes() for path in sorted(config_dir.iterdir()) if path.is_file())
