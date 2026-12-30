@@ -2778,7 +2778,15 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     launcher = "./scripts/prepare-kratos.sh --run --project-name fastapi-ory"
     section = normalized.split("#### Registration callback credential and rollout", 1)[1]
     section = section.split("The preparation check rejects", 1)[0]
-    first_upgrade = section.split("##### First upgrade from an uncredentialed callback", 1)[1]
+    pause, first_upgrade = section.split("##### First upgrade from an uncredentialed callback", 1)
+    # A restart reruns Kratos on the input it already has: the pause re-renders it or recreates the container.
+    assert "render the edited source into the protected Secret or mount again" in pause
+    assert f"{launcher} \\ up --detach --no-deps --force-recreate kratos" in pause
+    previous_recreate = "docker compose --project-name fastapi-ory --file compose.kratos.yaml \\ "
+    assert f"{previous_recreate}up --detach --no-deps --force-recreate kratos" in pause
+    assert f"{launcher} --file <override-file> \\ up --detach --no-deps --force-recreate kratos" in pause
+    for term in ("/self-service/registration/api", "/self-service/registration/browser", "self_service_flow_disabled"):
+        assert term in pause, term
     first_upgrade, rotation = first_upgrade.split("##### Rotating the registration token", 1)
     rotation, rollback = rotation.split("##### Rolling back the registration credential", 1)
     assert first_upgrade.index("Pause registration") < first_upgrade.index("Switch FastAPI and Kratos together")

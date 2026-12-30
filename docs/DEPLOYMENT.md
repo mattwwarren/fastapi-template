@@ -155,10 +155,61 @@ FastAPI accepts exactly one token, so no change to it has an overlap window. A
 callback gets 503 while the application has no token, and 403 while Kratos
 sends no header or a different one. ``response.ignore: false`` fails the signup
 in each case, so pause registration around every install, upgrade, rotation and
-rollback. To pause, set
-``data.kratos.yaml.selfservice.flows.registration.enabled`` to ``false``, the
-shipped value, leave no ``SELFSERVICE_FLOWS_REGISTRATION_ENABLED`` override
-set to ``true``, restart Kratos and let in-flight signups finish.
+rollback.
+
+##### Pausing and resuming registration
+
+Editing a file that Kratos does not read pauses nothing, and neither does
+restarting a process that keeps its old input.
+``SELFSERVICE_FLOWS_REGISTRATION_ENABLED`` overrides the config file, so remove
+it from the Kratos workload or set it to ``false``. Then change what the serving
+release gives Kratos:
+
+- Kubernetes: if
+  ``data.kratos.yaml.selfservice.flows.registration.enabled`` is ``true``, set
+  it to ``false``, the shipped value. On a release with the credential, render
+  the edited source into the protected Secret or mount again, as in
+  "Kubernetes cut-over" below, because Kratos does not read the ConfigMap. On a
+  release without it, apply the ConfigMap. Restart Kratos and wait until every
+  old pod is gone.
+- Reference stack: preparation rejects ``enabled: true`` in the ConfigMap, so
+  only a Compose override file can have enabled registration. Leave that file
+  out and recreate Kratos. A restart keeps the container environment and the
+  runtime secret. Keep the file out of every later command until you resume.
+
+For the reference stack, run the command for the serving release from its
+checkout, adding any other ``--file`` overrides that the stack runs with. On a
+release with the credential, with the runtime inputs exported:
+
+```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --no-deps --force-recreate kratos
+```
+
+A release without it takes plain Compose. Export ``POSTGRES_USER``,
+``POSTGRES_PASSWORD``, ``SECRETS_COOKIE``, ``SECRETS_CIPHER`` and
+``GATEWAY_POLICY_TOKEN``, and set ``KRATOS_CONFIG_DIR`` as the stack uses it:
+
+```bash
+docker compose --project-name fastapi-ory --file compose.kratos.yaml \
+  up --detach --no-deps --force-recreate kratos
+```
+
+Confirm the pause before you touch either service. Request a new flow from the
+public Kratos URL with ``Accept: application/json``, at both
+``/self-service/registration/api`` and ``/self-service/registration/browser``.
+Each must return HTTP 400 with ``error.id`` ``self_service_flow_disabled``,
+which is what ``scripts/test-kratos.sh`` requires while registration is
+disabled. For the reference stack, take the certificate from
+``KRATOS_CONFIG_DIR`` (``build/kratos`` by default) and use your
+``KRATOS_PORT`` in place of ``8444``:
+
+```bash
+curl --cacert <kratos-config-dir>/ory-edge-ca.pem \
+  --resolve ory-gateway.test:8444:127.0.0.1 \
+  --header 'Accept: application/json' \
+  https://ory-gateway.test:8444/self-service/registration/api
+```
 
 Before you resume registration, verify both directions:
 
@@ -170,6 +221,20 @@ Before you resume registration, verify both directions:
   command argument.
 - Public denial: the same path through public ingress is refused.
 
+To resume, reverse the pause. In Kubernetes, restore the ``enabled`` value or
+the override, render or apply it the same way and restart Kratos. With the
+reference stack, add the override file back and recreate Kratos. On a release
+with the credential:
+
+```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory --file <override-file> \
+  up --detach --no-deps --force-recreate kratos
+```
+
+On a release without it, add ``--file <override-file>`` to the plain Compose
+command above. A deployment that never enabled registration has nothing to
+resume.
+
 After you resume, complete one test signup to confirm that Kratos sends the
 token.
 
@@ -178,7 +243,8 @@ token.
 Earlier releases send no credential and check none, so there is no old token to
 keep. Change both services in one window:
 
-1. Pause registration.
+1. Pause registration on the release that is still serving, and confirm that it
+   is refused.
 2. Generate the token in the secret manager.
 3. Keep the previous FastAPI image and Kratos config for rollback.
 4. Render the new Kratos config into its protected mount and set
