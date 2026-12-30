@@ -181,6 +181,7 @@ export POSTGRES_PASSWORD='<URL-safe local password>'
 export SECRETS_COOKIE='<random local cookie key of at least 32 characters>'
 export SECRETS_CIPHER='<exactly 32 characters>'
 export GATEWAY_POLICY_TOKEN='<random policy caller secret of at least 32 characters>'
+export KRATOS_REGISTRATION_TOKEN="$(openssl rand -hex 32)"
 export OATHKEEPER_JWKS='<private JWK set supplied through a secret manager>'
 ./scripts/prepare-kratos.sh --reference
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --build --detach
@@ -192,6 +193,13 @@ It does not create or overwrite `kratos.env`, `app.env`, or secret files. Keep
 any pre-existing local secret files protected and migrate their values into a
 secret manager or environment before starting this stack. Set `KRATOS_PORT`
 before preparation and startup to choose another loopback port.
+The registration hook uses a separate `KRATOS_REGISTRATION_TOKEN` in the
+`X-Kratos-Registration` header. Preparation can run without it, but starting
+Kratos with the hook requires it. The app checks this credential before
+provisioning an owner; only the exact callback path bypasses bearer and tenant
+middleware. Keep the callback private to the serving Kratos workload and deny
+it at public ingress. Disabling self-service registration does not revoke this
+callback's provisioning authority.
 The browser edge is `https://ory-gateway.test:<ORY_EDGE_PORT>/`; Kratos public
 flows use `https://ory-gateway.test:<KRATOS_PORT>/`. Both origins must match the
 generated Kratos return URLs and CORS allowlist.

@@ -35,6 +35,9 @@ AUTH_PROVIDER_NONE = "none"
 # COPIER:PROFILE-ORY-BEGIN
 MIN_GATEWAY_POLICY_TOKEN_LENGTH = 32
 MIN_GATEWAY_POLICY_TOKEN_DISTINCT_CHARACTERS = 8
+MIN_KRATOS_REGISTRATION_TOKEN_LENGTH = 32
+MIN_KRATOS_REGISTRATION_TOKEN_DISTINCT_CHARACTERS = 8
+KRATOS_REGISTRATION_CREDENTIAL_PLACEHOLDER = "__KRATOS_REGISTRATION_TOKEN__"
 KRATOS_ADMIN_URL_SCHEMES = frozenset({"http", "https"})
 WEAK_GATEWAY_POLICY_TOKENS = {"changeme", "change-me", "replace-me", "secret", "token", "development"}
 # COPIER:PROFILE-ORY-END
@@ -295,6 +298,7 @@ class Settings(
     # COPIER:PROFILE-ORY-BEGIN
     kratos_admin_url: str | None = Field(default=None, alias="KRATOS_ADMIN_URL")
     gateway_policy_token: str | None = Field(default=None, alias="GATEWAY_POLICY_TOKEN")
+    kratos_registration_token: SecretStr | None = Field(default=None, alias="KRATOS_REGISTRATION_TOKEN")
     gateway_audit_reference_key: str | None = Field(
         default=None,
         alias="GATEWAY_AUDIT_REFERENCE_KEY",
@@ -537,6 +541,22 @@ class Settings(
             ):
                 errors.append("GATEWAY_POLICY_TOKEN must contain at least 32 non-placeholder characters")
 
+    def _validate_kratos_registration_token(self, errors: list[str]) -> None:
+        """Validate the independent secret used by Kratos's registration hook."""
+        configured_token = self.kratos_registration_token
+        if configured_token is None:
+            return
+
+        token = configured_token.get_secret_value()
+        if (
+            len(token) < MIN_KRATOS_REGISTRATION_TOKEN_LENGTH
+            or len(set(token)) < MIN_KRATOS_REGISTRATION_TOKEN_DISTINCT_CHARACTERS
+            or not token.isascii()
+            or any(not (character.isalnum() or character in "._~-") for character in token)
+            or token in {KRATOS_REGISTRATION_CREDENTIAL_PLACEHOLDER, self.gateway_policy_token}
+        ):
+            errors.append("KRATOS_REGISTRATION_TOKEN is invalid")
+
     # COPIER:PROFILE-ORY-END
 
     # COPIER:PROFILE-DEMO-END
@@ -615,6 +635,7 @@ class Settings(
         self._validate_gateway_trust_config(errors)
         # COPIER:PROFILE-ORY-BEGIN
         self._validate_gateway_policy_config(errors)
+        self._validate_kratos_registration_token(errors)
         # COPIER:PROFILE-ORY-END
         # COPIER:PROFILE-DEMO-END
         # COPIER:PROFILE-INTEGRATION-BEGIN

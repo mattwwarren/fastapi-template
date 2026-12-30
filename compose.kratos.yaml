@@ -44,6 +44,7 @@ services:
       PROJECT_SLUG: fastapi_template
       KRATOS_ADMIN_URL: http://kratos:4434
       GATEWAY_POLICY_TOKEN: ${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}
+      KRATOS_REGISTRATION_TOKEN: ${KRATOS_REGISTRATION_TOKEN:?Set KRATOS_REGISTRATION_TOKEN}
       TRUST_GATEWAY_IDENTITY_HEADERS: "true"
       OATHKEEPER_JWKS_URL: http://oathkeeper:4456/.well-known/jwks.json
       OATHKEEPER_ISSUER: http://oathkeeper:4456/
@@ -104,9 +105,11 @@ services:
       SECRETS_COOKIE: ${SECRETS_COOKIE:?Set SECRETS_COOKIE}
       SECRETS_CIPHER: ${SECRETS_CIPHER:?Set SECRETS_CIPHER}
     volumes:
-      - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.yaml:/etc/config/kratos.yaml:ro"
       - "${KRATOS_CONFIG_DIR:-./build/kratos}/identity.schema.json:/etc/config/identity.schema.json:ro"
-    command: ["serve", "-c", "/etc/config/kratos.yaml", "--watch-courier"]
+    secrets:
+      - source: kratos-runtime-config
+        target: kratos.yaml
+    command: ["serve", "-c", "/run/secrets/kratos.yaml", "--watch-courier"]
     depends_on:
       kratos-migrate:
         condition: service_completed_successfully
@@ -195,6 +198,8 @@ volumes:
   kratos-postgres-data:
 
 secrets:
+  kratos-runtime-config:
+    environment: KRATOS_RUNTIME_CONFIG
   oathkeeper-runtime-config:
     environment: OATHKEEPER_RUNTIME_CONFIG
   oathkeeper-jwks:

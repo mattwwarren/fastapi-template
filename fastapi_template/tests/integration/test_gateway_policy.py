@@ -412,7 +412,11 @@ async def test_the_exempt_policy_route_still_requires_its_own_credential(
         f"{POLICY_PATH}/extra",
         f"{POLICY_PATH}s",
         "/_admin/internal/check-org-membership",
-        "/_admin/webhooks/kratos/registration",
+        "/_admin/webhooks/kratos",
+        "/_admin/webhooks/kratos/registration/",
+        "/_admin/webhooks/kratos/registration/child",
+        "/_admin/webhooks/kratos/registrations",
+        "/_ADMIN/webhooks/kratos/registration",
     ],
 )
 async def test_neighbouring_admin_paths_still_require_authentication(

@@ -38,7 +38,7 @@ output = sys.stdin.read()
 # Proxy log lines name identities; keep them out of test diagnostics.
 output = re.sub(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", "<uuid>", output)
 output = re.sub(r"[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9.-]+", "<email>", output)
-for name in ("GATEWAY_POLICY_TOKEN", "GATEWAY_AUDIT_REFERENCE_KEY", "OATHKEEPER_JWKS", "POSTGRES_PASSWORD", "SECRETS_COOKIE", "SECRETS_CIPHER"):
+for name in ("GATEWAY_POLICY_TOKEN", "KRATOS_REGISTRATION_TOKEN", "GATEWAY_AUDIT_REFERENCE_KEY", "OATHKEEPER_JWKS", "POSTGRES_PASSWORD", "SECRETS_COOKIE", "SECRETS_CIPHER"):
     secret = os.environ.get(name, "")
     if secret:
         output = output.replace(secret, "<redacted>")
@@ -95,6 +95,7 @@ new_project() {
   export SECRETS_COOKIE="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
   export SECRETS_CIPHER="$(python3 -c 'import secrets; print(secrets.token_hex(16), end="")')"
   export GATEWAY_POLICY_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(36), end="")')"
+  export KRATOS_REGISTRATION_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(36), end="")')"
   export GATEWAY_AUDIT_REFERENCE_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(36), end="")')"
   export TEST_LOGIN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")')"
   export ORY_TEST_PREFIX="$(python3 -c 'import secrets; print(secrets.token_hex(5), end="")')"
@@ -118,6 +119,8 @@ if configuration.count(placeholder) != 1:
 print(configuration.replace(placeholder, token), end="")
 PY
 )"
+  export KRATOS_RUNTIME_CONFIG
+  KRATOS_RUNTIME_CONFIG="$("$PROJECT_ROOT/scripts/prepare-kratos.sh" --render-prepared-runtime)"
   compose=(docker compose -f "$PROJECT_ROOT/compose.kratos.yaml" --project-name "$project")
   compose_started=false
   compose_override=""
@@ -615,6 +618,7 @@ canaries = [
     os.environ.get("SECRETS_COOKIE", ""),
     os.environ.get("SECRETS_CIPHER", ""),
     os.environ.get("GATEWAY_POLICY_TOKEN", ""),
+    os.environ.get("KRATOS_REGISTRATION_TOKEN", ""),
     os.environ.get("GATEWAY_AUDIT_REFERENCE_KEY", ""),
     os.environ.get("TEST_LOGIN_PASSWORD", ""),
     os.environ.get("OATHKEEPER_JWKS", ""),
