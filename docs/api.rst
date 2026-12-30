@@ -142,8 +142,9 @@ In authenticated profiles, ``GET /organizations`` and ``GET /memberships``
 require tenant context with an authenticated user ID. They return HTTP 401 when
 that context is absent. Organization discovery includes enabled organizations
 the user belongs to and disabled organizations the user owns. The membership
-list includes memberships in those organizations, including other members of
-the same organization. Pagination totals count only visible rows.
+list covers memberships in the user's enabled organizations, including other
+members of the same organization. Disabled organizations are excluded from it,
+even for their owners. Pagination totals count only visible rows.
 
 Organization list and detail responses include ``caller_role`` with the
 requesting user's ``owner``, ``admin``, or ``member`` role for that organization.
