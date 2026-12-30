@@ -37,7 +37,7 @@ from fastapi_template.main import _restore_socket_slash
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership, MembershipRole
-from fastapi_template.models.organization import Organization
+from fastapi_template.models.organization import Organization, OrganizationRead
 from fastapi_template.models.shared import CurrentUser
 from fastapi_template.models.user import User
 from fastapi_template.services.identity_service import IdentityResolver
@@ -416,6 +416,9 @@ async def _assert_gateway_initial_discovery(client: AsyncClient, case: _GatewayR
     assert unselected_queries["members"] == 0
     assert unselected.status_code == HTTPStatus.OK, unselected.text
     assert all(item["users"] == [] for item in unselected.json()["items"])
+    unselected_items = {item["id"]: item for item in unselected.json()["items"]}
+    assert unselected_items[str(case.organization_a.id)]["caller_role"] == MembershipRole.OWNER.value
+    assert unselected_items[str(case.organization_b.id)]["caller_role"] == MembershipRole.MEMBER.value
     assert case.peer_a.name not in unselected.text
     assert case.peer_b.name not in unselected.text
     case.expansion.assert_not_awaited()
@@ -429,6 +432,8 @@ async def _assert_gateway_initial_discovery(client: AsyncClient, case: _GatewayR
     assert selected_queries["members"] == 1
     assert selected_enabled.status_code == HTTPStatus.OK, selected_enabled.text
     enabled_items = {item["id"]: item for item in selected_enabled.json()["items"]}
+    assert enabled_items[str(case.organization_a.id)]["caller_role"] == MembershipRole.OWNER.value
+    assert enabled_items[str(case.organization_b.id)]["caller_role"] == MembershipRole.MEMBER.value
     assert any(user["name"] == case.peer_b.name for user in enabled_items[str(case.organization_b.id)]["users"])
     assert enabled_items[str(case.organization_a.id)]["users"] == []
     assert case.peer_a.name not in selected_enabled.text
@@ -570,11 +575,15 @@ async def _assert_gateway_disabled_discovery(client: AsyncClient, case: _Gateway
     assert len(second_page.json()["items"]) == 1
     assert all(item["users"] == [] for item in first_page.json()["items"])
     assert all(item["users"] == [] for item in second_page.json()["items"])
+    paged_items = {item["id"]: item for page in (first_page, second_page) for item in page.json()["items"]}
+    assert paged_items[str(case.organization_a.id)]["caller_role"] == MembershipRole.OWNER.value
+    assert paged_items[str(case.organization_b.id)]["caller_role"] == MembershipRole.MEMBER.value
 
     recovery = await client.get("/organizations", headers=case.owner_two_headers)
     assert recovery.status_code == HTTPStatus.OK, recovery.text
     disabled_item = next(item for item in recovery.json()["items"] if item["id"] == str(case.organization_a.id))
     assert disabled_item["enabled"] is False
+    assert disabled_item["caller_role"] == MembershipRole.OWNER.value
     assert disabled_item["users"] == []
     listed_id = UUID(disabled_item["id"])
 
@@ -608,6 +617,7 @@ async def _assert_gateway_disabled_discovery(client: AsyncClient, case: _Gateway
     )
     assert disabled_get.status_code == HTTPStatus.OK, disabled_get.text
     assert disabled_get.json()["enabled"] is False
+    assert disabled_get.json()["caller_role"] == MembershipRole.OWNER.value
     assert disabled_get.json()["users"] == []
     case.single_expansion.assert_not_awaited()
     return listed_id
@@ -627,6 +637,7 @@ async def _restore_gateway_organization(
     restored_get = await client.get(f"/organizations/{listed_id}", headers=owner_selection)
     assert restored_get.status_code == HTTPStatus.OK, restored_get.text
     assert restored_get.json()["enabled"] is True
+    assert restored_get.json()["caller_role"] == MembershipRole.OWNER.value
     assert any(user["name"] == case.peer_a.name for user in restored_get.json()["users"])
     assert case.single_expansion.await_count == 1
     retained_download = await client.get(
@@ -752,8 +763,36 @@ async def test_access_operations_have_bodyless_openapi_contract(gateway_client: 
 
     schemas = openapi["components"]["schemas"]
     assert schemas["OrganizationRead"]["properties"]["enabled"]["readOnly"] is True
+    assert "OrganizationDiscoveryRead" not in schemas
+    organization_schema = schemas["OrganizationRead"]
+    caller_role_schema = organization_schema["properties"]["caller_role"]
+    assert "caller_role" not in organization_schema["required"]
+    assert OrganizationRead.model_fields["caller_role"].default is None
+    assert caller_role_schema["description"] == (
+        "The signed-in caller's membership role in this organization, regardless of which tenant is selected. "
+        "Create and update responses include the role when known; otherwise this field is null, including for "
+        "anonymous standalone access."
+    )
+    assert caller_role_schema["readOnly"] is True
+    assert {"$ref": "#/components/schemas/MembershipRole"} in caller_role_schema["anyOf"]
+    assert {"type": "null"} in caller_role_schema["anyOf"]
+    assert schemas["MembershipRole"]["enum"] == ["owner", "admin", "member"]
     assert "enabled" not in schemas["OrganizationCreate"]["properties"]
     assert "enabled" not in schemas["OrganizationUpdate"]["properties"]
+    assert "caller_role" not in schemas["OrganizationCreate"]["properties"]
+    assert "caller_role" not in schemas["OrganizationUpdate"]["properties"]
+    organization_path = openapi["paths"]["/organizations"]
+    detail_path = openapi["paths"]["/organizations/{organization_id}"]
+    list_schema_ref = organization_path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+    detail_schema_ref = detail_path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+    assert schemas[list_schema_ref.rsplit("/", 1)[-1]]["properties"]["items"]["items"]["$ref"] == (
+        "#/components/schemas/OrganizationRead"
+    )
+    assert detail_schema_ref == "#/components/schemas/OrganizationRead"
+    create_schema_ref = organization_path["post"]["responses"]["201"]["content"]["application/json"]["schema"]["$ref"]
+    update_schema_ref = detail_path["patch"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+    assert create_schema_ref == "#/components/schemas/OrganizationRead"
+    assert update_schema_ref == "#/components/schemas/OrganizationRead"
     assert "enabled" not in schemas["UserCreate"]["properties"]
     assert "enabled" not in schemas["UserUpdate"]["properties"]
 

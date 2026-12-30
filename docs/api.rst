@@ -144,11 +144,22 @@ off public ingress.
 Tenant-scoped collection endpoints
 ----------------------------------
 
-``GET /organizations`` and ``GET /memberships`` require tenant context with an
-authenticated user ID. They return HTTP 401 when that context is absent. The
-organization list includes every organization the user belongs to. The
-membership list includes memberships in those organizations, including other
-members of the same organization. Pagination totals count only visible rows.
+In authenticated profiles, ``GET /organizations`` and ``GET /memberships``
+require tenant context with an authenticated user ID. They return HTTP 401 when
+that context is absent. Organization discovery includes enabled organizations
+the user belongs to and disabled organizations the user owns. The membership
+list covers memberships in the user's enabled organizations, including other
+members of the same organization. Disabled organizations are excluded from it,
+even for their owners. Pagination totals count only visible rows.
+
+Organization list and detail responses include ``caller_role`` with the
+requesting user's ``owner``, ``admin``, or ``member`` role for that organization.
+The value is based on the caller's membership, even before gateway organization
+selection. A disabled organization remains available to its enabled owners as
+metadata, with an empty ``users`` list and ``caller_role`` set to ``owner``.
+Anonymous standalone organization reads return ``caller_role: null``. Create
+and update responses return the caller's role when known and ``null`` otherwise.
+This field is informational; the server still enforces every authorization check.
 
 With gateway identity trust enabled, ``GET /organizations`` also works before an
 organization is selected. Each ``users`` list is empty except for the selected

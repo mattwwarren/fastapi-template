@@ -2551,6 +2551,14 @@ async def _assert_direct_discovery_and_rejections(
     assert unselected_queries["members"] == 0
     assert unselected.status_code == HTTPStatus.OK, unselected.text
     assert all(item["users"] == [] for item in unselected.json()["items"])
+    unselected_items = {item["id"]: item for item in unselected.json()["items"]}
+    assert {
+        str(case.organization_a.id): unselected_items[str(case.organization_a.id)]["caller_role"],
+        str(case.organization_b.id): unselected_items[str(case.organization_b.id)]["caller_role"],
+    } == {
+        str(case.organization_a.id): MembershipRole.OWNER.value,
+        str(case.organization_b.id): MembershipRole.MEMBER.value,
+    }
     assert case.peer_a.name not in unselected.text
     assert case.peer_b.name not in unselected.text
     mocks.many_expansions.assert_not_awaited()
@@ -2561,7 +2569,15 @@ async def _assert_direct_discovery_and_rejections(
     # Positive control: the counter sees the expansion of a selected, enabled organization.
     assert selected_queries["members"] == 1
     assert claim_selected.status_code == HTTPStatus.OK, claim_selected.text
+    selected_items = {item["id"]: item for item in claim_selected.json()["items"]}
     selected_b = next(item for item in claim_selected.json()["items"] if item["id"] == str(case.organization_b.id))
+    assert {
+        str(case.organization_a.id): selected_items[str(case.organization_a.id)]["caller_role"],
+        str(case.organization_b.id): selected_b["caller_role"],
+    } == {
+        str(case.organization_a.id): MembershipRole.OWNER.value,
+        str(case.organization_b.id): MembershipRole.MEMBER.value,
+    }
     assert any(user["name"] == case.peer_b.name for user in selected_b["users"])
     assert mocks.many_expansions.await_count == 1
 
@@ -2656,13 +2672,24 @@ async def _assert_direct_organization_recovery(
     mocks.one_expansion.assert_not_awaited()
     assert recovery_queries["members"] == 0
     recovered_metadata = next(item for item in recovery_list.json()["items"] if item["id"] == str(organization_a.id))
-    assert recovered_metadata["enabled"] is False
-    assert recovered_metadata["users"] == []
+    assert {
+        "enabled": recovered_metadata["enabled"],
+        "caller_role": recovered_metadata["caller_role"],
+        "users": recovered_metadata["users"],
+    } == {"enabled": False, "caller_role": MembershipRole.OWNER.value, "users": []}
 
     expansion_calls_before_disabled_selection = mocks.many_expansions.await_count
     disabled_selected = await client.get(f"/organizations?org_id={organization_a.id}", headers=plain_headers)
     assert disabled_selected.status_code == HTTPStatus.OK, disabled_selected.text
-    assert all(item["users"] == [] for item in disabled_selected.json()["items"])
+    disabled_items = {item["id"]: item for item in disabled_selected.json()["items"]}
+    assert all(item["users"] == [] for item in disabled_items.values())
+    assert {
+        str(organization_a.id): disabled_items[str(organization_a.id)]["caller_role"],
+        str(case.organization_b.id): disabled_items[str(case.organization_b.id)]["caller_role"],
+    } == {
+        str(organization_a.id): MembershipRole.OWNER.value,
+        str(case.organization_b.id): MembershipRole.MEMBER.value,
+    }
     assert case.peer_a.name not in disabled_selected.text
     assert case.peer_b.name not in disabled_selected.text
     assert mocks.many_expansions.await_count == expansion_calls_before_disabled_selection
@@ -2672,6 +2699,7 @@ async def _assert_direct_organization_recovery(
     )
     assert disabled_get.status_code == HTTPStatus.OK, disabled_get.text
     assert disabled_get.json()["enabled"] is False
+    assert disabled_get.json()["caller_role"] == MembershipRole.OWNER.value
     assert disabled_get.json()["users"] == []
     mocks.one_expansion.assert_not_awaited()
 
@@ -2690,6 +2718,7 @@ async def _assert_direct_organization_recovery(
     )
     assert enabled_get.status_code == HTTPStatus.OK, enabled_get.text
     assert enabled_get.json()["enabled"] is True
+    assert enabled_get.json()["caller_role"] == MembershipRole.OWNER.value
     assert any(user["name"] == case.peer_a.name for user in enabled_get.json()["users"])
     assert mocks.one_expansion.await_count == 1
     restored_memberships = await client.get(f"/memberships?org_id={organization_a.id}", headers=plain_headers)
