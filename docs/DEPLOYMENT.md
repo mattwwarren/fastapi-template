@@ -235,8 +235,9 @@ file again. On a release with the credential:
 
 On a release without it, run ``./scripts/prepare-kratos.sh --reference`` to
 renew the certificate, then the plain Compose command above with ``ory-edge`` in
-place of ``kratos``. Test clients must then trust the ``ory-edge-ca.pem`` in
-that directory.
+place of ``kratos``. Preparation also needs ``OATHKEEPER_JWKS`` exported, and
+any non-default ``ORY_EDGE_PORT`` and ``KRATOS_PORT``. Test clients must then
+trust the ``ory-edge-ca.pem`` in that directory.
 
 Before you resume registration, verify both directions:
 

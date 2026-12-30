@@ -2792,6 +2792,10 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     assert locate < pause.index("curl --cacert <edge-config-dir>/ory-edge-ca.pem")
     assert "<kratos-config-dir>" not in normalized
     assert f"{launcher} \\ up --detach --no-deps --force-recreate ory-edge" in pause
+    # Preparation needs inputs that the plain Compose commands above it do not.
+    renew = pause.split("On a release without it, run", 1)[1].split("Before you resume registration", 1)[0]
+    for name in ("OATHKEEPER_JWKS", "ORY_EDGE_PORT", "KRATOS_PORT"):
+        assert f"``{name}``" in renew, name
     edge = normalized.split("### Gateway edge", 1)[1].split("### Live gateway gates", 1)[0]
     assert "the directory it was created with" in edge
     first_upgrade, rotation = first_upgrade.split("##### Rotating the registration token", 1)
