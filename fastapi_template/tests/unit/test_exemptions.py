@@ -55,6 +55,7 @@ EXEMPTION_CASES = (
     pytest.param("/_admin/internal/check-services", False, False, id="policy-call-prefix-collision"),
     pytest.param("/_admin/internal", False, False, id="admin-internal"),
     pytest.param("/_admin/webhooks/kratos/registration", True, True, id="registration-webhook"),
+    pytest.param("/_admin/webhooks/kratos", False, False, id="registration-webhook-parent"),
     pytest.param("/_admin/webhooks/kratos/registration/", False, False, id="registration-webhook-trailing-slash"),
     pytest.param("/_admin/webhooks/kratos/registration/child", False, False, id="registration-webhook-child"),
     pytest.param("/_admin/webhooks/kratos/registrations", False, False, id="registration-webhook-plural"),
