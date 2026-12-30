@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-# COPIER:PROFILE-ORY-BEGIN
-import re
-
-# COPIER:PROFILE-ORY-END
 # COPIER:PROFILE-INTEGRATION-BEGIN
 # This comment keeps the blank line above in generated projects; do not remove it.
 from enum import StrEnum
@@ -555,7 +551,8 @@ class Settings(
         if (
             len(token) < MIN_KRATOS_REGISTRATION_TOKEN_LENGTH
             or len(set(token)) < MIN_KRATOS_REGISTRATION_TOKEN_DISTINCT_CHARACTERS
-            or re.fullmatch(r"[A-Za-z0-9._~-]+", token) is None
+            or not token.isascii()
+            or any(not (character.isalnum() or character in "._~-") for character in token)
             or token in {KRATOS_REGISTRATION_CREDENTIAL_PLACEHOLDER, self.gateway_policy_token}
         ):
             errors.append("KRATOS_REGISTRATION_TOKEN is invalid")
