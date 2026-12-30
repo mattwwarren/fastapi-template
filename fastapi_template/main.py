@@ -198,14 +198,13 @@ async def _initialize_database(app: FastAPI) -> None:
     )
     app.state.async_session_maker = create_session_maker(app.state.engine)
 
+    safe_url = str(configuration.database_url).split("@")[-1]
     try:
         async with app.state.engine.begin() as connection:
             await connection.execute(text("SELECT 1"))
-        safe_url = str(configuration.database_url).split("@")[-1]
         logger.info("Database connection successful: %s", safe_url)
     except Exception as exc:
-        db_url = configuration.database_url
-        error_msg = f"Failed to connect to database on startup: {exc}. Check DATABASE_URL={db_url}"
+        error_msg = f"Failed to connect to database on startup: {exc}. Check DATABASE_URL={safe_url}"
         raise RuntimeError(error_msg) from exc
 
     # COPIER:PUBLIC-BEGIN

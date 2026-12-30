@@ -3,6 +3,11 @@ Troubleshooting
 
 Common issues and fixes:
 
+Database startup connection fails
+  The startup error's ``DATABASE_URL`` hint omits URL user information. Check
+  the configured database username and password in your deployment settings
+  directly; do not add credentials to logs or shared diagnostics.
+
 Migrations not detecting tables
   Ensure the new model is imported in ``fastapi_template/db/base.py``. Alembic
   uses ``SQLModel.metadata`` and will not see models that are not imported.
