@@ -178,8 +178,16 @@ release gives Kratos:
   runtime secret. Keep the file out of every later command until you resume.
 
 For the reference stack, run the command for the serving release from its
-checkout, adding any other ``--file`` overrides that the stack runs with. On a
-release with the credential, with the runtime inputs exported:
+checkout, adding any other ``--file`` overrides that the stack runs with.
+
+The runtime inputs that every ``--run`` command of a release with the
+credential needs are ``POSTGRES_USER``, ``POSTGRES_PASSWORD``,
+``SECRETS_COOKIE``, ``SECRETS_CIPHER``,
+``OATHKEEPER_JWKS``, ``GATEWAY_POLICY_TOKEN`` and
+``KRATOS_REGISTRATION_TOKEN``. Also export ``KRATOS_CONFIG_DIR``,
+``FASTAPI_IMAGE``, ``ORY_EDGE_PORT``, ``KRATOS_PORT`` and
+``CORS_ALLOWED_ORIGINS`` wherever the stack does not use the default. On a
+release with the credential, with these exported:
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
@@ -188,7 +196,11 @@ release with the credential, with the runtime inputs exported:
 
 A release without it takes plain Compose. Export ``POSTGRES_USER``,
 ``POSTGRES_PASSWORD``, ``SECRETS_COOKIE``, ``SECRETS_CIPHER`` and
-``GATEWAY_POLICY_TOKEN``, and set ``KRATOS_CONFIG_DIR`` as the stack uses it:
+``GATEWAY_POLICY_TOKEN``, and set ``KRATOS_CONFIG_DIR`` as the stack uses it.
+Set any non-default ``KRATOS_PORT`` as the serving release uses it, and leave it
+unset if that release used the default: a release with no ``ory-edge``
+publishes Kratos on it, so recreating without it moves Kratos to 4433. The
+resume step needs the same values.
 
 ```bash
 docker compose --project-name fastapi-ory --file compose.kratos.yaml \
@@ -253,6 +265,36 @@ Before you resume registration, verify both directions:
   command argument.
 - Public denial: the same path through public ingress is refused.
 
+With the reference stack, this job sends both private requests from inside the
+Compose network, with the runtime inputs exported. It prints ``422`` and then
+``403``:
+
+```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  run --rm -T --no-deps -e KRATOS_REGISTRATION_TOKEN \
+  --entrypoint /app/.venv/bin/python gateway-operator - <<'PY'
+import os
+
+import httpx
+
+url = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+headers = {"X-Kratos-Registration": os.environ["KRATOS_REGISTRATION_TOKEN"]}
+print(httpx.post(url, json={}, headers=headers).status_code)
+print(httpx.post(url, json={}).status_code)
+PY
+```
+
+Then check public denial at the edge, with your ``ORY_EDGE_PORT`` in place of
+``8443``. It prints ``403``:
+
+```bash
+curl --cacert <edge-config-dir>/ory-edge-ca.pem \
+  --resolve ory-gateway.test:8443:127.0.0.1 \
+  --silent --show-error --request POST \
+  --output /dev/null --write-out '%{http_code}\n' \
+  https://ory-gateway.test:8443/api/_admin/webhooks/kratos/registration
+```
+
 To resume, reverse the pause. In Kubernetes, restore the ``enabled`` value or
 the override, render or apply it the same way and restart Kratos. With the
 reference stack, add the override file back and recreate Kratos. On a release
@@ -281,27 +323,38 @@ keep. Change both services in one window:
 3. Keep the previous FastAPI image, Kratos config and checkout for rollback.
 4. Render the new Kratos config into its protected mount and set
    ``KRATOS_REGISTRATION_TOKEN`` for FastAPI, without restarting either service.
-5. Switch FastAPI and Kratos together.
-6. Verify private success and public denial, then resume registration.
+5. Build the new image, then apply its migrations.
+6. Switch FastAPI and Kratos together.
+7. Verify private success and public denial, then resume registration.
 
-In Kubernetes, step 5 is a restart of both workloads; see "Kubernetes cut-over"
-below. With the reference stack, export the token with the other runtime inputs,
-and set a new ``FASTAPI_IMAGE`` tag and a new absolute ``KRATOS_CONFIG_DIR`` so
-that the previous image and config remain. Apply any migrations the new release
-adds, then build and recreate the services, checking each command's exit
-status. Which services depends on the serving release's ``compose.kratos.yaml``.
-If it has an ``ory-edge`` service, recreate FastAPI and Kratos:
+In Kubernetes, step 5 includes a one-off Job that runs ``alembic upgrade head``
+from the new image, and step 6 is a restart of both workloads; see "Kubernetes
+cut-over" below. With the reference stack, run these commands from the new
+release's checkout. Export the token with the other runtime inputs, and set a
+new ``FASTAPI_IMAGE`` tag and a new absolute ``KRATOS_CONFIG_DIR`` so that the
+previous image and config remain. Check each command's exit status before the
+next. Build first, because ``app-migrate`` runs that image and cannot build it,
+and migrate before the switch, because ``--no-deps`` skips ``app-migrate``:
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory build fastapi-template
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory run --rm -T --no-deps app-migrate
+```
+
+Which services to switch depends on the serving release's
+``compose.kratos.yaml``. If it has an ``ory-edge`` service, recreate FastAPI and
+Kratos:
+
+```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
   up --detach --no-deps --force-recreate fastapi-template kratos
 ```
 
 If it has ``GATEWAY_POLICY_TOKEN`` but no ``ory-edge`` service, its Kratos
 publishes its own host port and the new Compose file publishes none. The command
-above would leave Kratos unreachable from the host. After the same ``build``,
-switch with this command instead, which also creates the edge and UI:
+above would leave Kratos unreachable from the host. After the same ``build``
+and ``app-migrate``, switch with this command instead, which also creates the
+edge and UI:
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
@@ -330,14 +383,22 @@ containers.
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-  up --detach --force-recreate fastapi-template kratos
+  up --detach --no-deps --force-recreate fastapi-template kratos
 ```
+
+``--no-deps`` keeps Compose from recreating Postgres and the migration jobs.
 
 ##### Rolling back the registration credential
 
 Pause registration first. The FastAPI image, its token and the Kratos config go
 back together; never restore only one side. In Kubernetes, point Kratos back at
 the matching config and restart both workloads.
+
+Leave the database migrations applied. A release from before them cannot run its
+own migration step: ``alembic upgrade head`` fails with
+``Can't locate revision``. The commands below pass ``--no-deps``, so
+``app-migrate`` does not run; keep it on every later ``up`` from that checkout,
+and in Kubernetes leave out that release's migration Job or init container.
 
 - To a release that has the credential: restore its FastAPI image, its Kratos
   config and one token for both. With the reference stack, run this from that
@@ -387,8 +448,9 @@ the matching config and restart both workloads.
 Exported values die with the shell. With the reference stack, for either kind of
 rollback, set ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's
 persistent environment to the restored release's values, or remove them if the
-restored release used the defaults. Otherwise the next Compose command, restart
-or redeploy runs the replaced image and config directory. Under a release
+restored release used the defaults. Do the same for ``KRATOS_PORT`` if the
+upgrade changed it. Otherwise the next Compose command, restart or redeploy runs
+the replaced image and config directory. Under a release
 without the credential, Compose passes that image no
 ``KRATOS_REGISTRATION_TOKEN``, and callbacks get 503. If you retagged the
 replaced image to ``fastapi-kratos-api:local``, removing ``FASTAPI_IMAGE``
@@ -894,6 +956,10 @@ docker compose --project-name fastapi-ory stop oathkeeper fastapi-template
 If the previous release has no ``ory-edge``, also stop ``ory-ui`` and
 ``ory-edge`` before you restore it: its Kratos publishes its own host port, and
 the candidate edge must not keep serving beside it.
+
+```bash
+docker compose --project-name fastapi-ory stop ory-ui ory-edge
+```
 
 First, the mapping review. List every application link the operator job
 created, and decide for each whether the previous release's access rules may

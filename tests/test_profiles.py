@@ -2810,6 +2810,28 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     assert "the directory it was created with" in edge
     first_upgrade, rotation = first_upgrade.split("##### Rotating the registration token", 1)
     rotation, rollback = rotation.split("##### Rolling back the registration credential", 1)
+    _assert_ory_first_upgrade_guide(first_upgrade, launcher)
+    # An edgeless release publishes Kratos on KRATOS_PORT, so the plain pause must carry the same value.
+    plain_pause = pause.split("A release without it takes plain Compose.", 1)[1].split("```bash", 1)[0]
+    assert "non-default ``KRATOS_PORT`` as the serving release uses it" in plain_pause
+    assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos" in rotation
+    _assert_ory_credential_rollback_guide(rollback, launcher)
+    assert "old credential available" not in section
+    # Kratos serves a rendered copy, so an edited ConfigMap alone leaves the old allowlist and return URLs.
+    assert "roll out the updated Kratos ConfigMap" not in normalized
+    origins = normalized.split("For an existing Ory project, changing", 1)[1]
+    origins = origins.split("The isolated Compose reference stack", 1)[0]
+    for term in ("render the edited `kratos.yaml`", "protected Secret or mount", "restart Kratos"):
+        assert term in origins, term
+    # The edge renders the trusted origins and the application reads them, so all three are recreated.
+    assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos ory-edge" in origins
+    kubernetes = normalized.split("#### Kubernetes cut-over", 1)[1].split("#### Compose cut-over", 1)[0]
+    for term in ("KRATOS_REGISTRATION_TOKEN", "__KRATOS_REGISTRATION_TOKEN__", "Kratos's ``--config``"):
+        assert term in kubernetes, term
+
+
+def _assert_ory_first_upgrade_guide(first_upgrade: str, launcher: str) -> None:
+    """The first upgrade builds, migrates, then switches what the serving release needs."""
     assert first_upgrade.index("Pause registration") < first_upgrade.index("Switch FastAPI and Kratos together")
     assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos" in first_upgrade
     # A release with no ory-edge publishes Kratos itself: two services alone would leave it no host port.
@@ -2817,7 +2839,15 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     edgeless_switch = "up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge"
     assert f"{launcher} \\ {edgeless_switch}" in edgeless_upgrade
     assert 'Follow "Compose cut-over" below' in edgeless_upgrade.split("If it has no ``GATEWAY_POLICY_TOKEN``", 1)[1]
-    assert f"{launcher} \\ up --detach --force-recreate fastapi-template kratos" in rotation
+    # The switches pass --no-deps, so the new image is built and migrated by hand before either one.
+    build = first_upgrade.index(f"{launcher} build fastapi-template")
+    migrate = first_upgrade.index(f"{launcher} run --rm -T --no-deps app-migrate")
+    switch = first_upgrade.index(f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos")
+    assert build < migrate < switch < first_upgrade.index(f"{launcher} \\ {edgeless_switch}")
+
+
+def _assert_ory_credential_rollback_guide(rollback: str, launcher: str) -> None:
+    """Each rollback keeps a host path to Kratos and resets the persisted values."""
     assert "docker compose --project-name fastapi-ory --file compose.kratos.yaml" in rollback
     # The candidate edge holds the port an edgeless release's Kratos publishes, so it stops first.
     edgeless_rollback = rollback.split("A release with no ``ory-edge`` publishes Kratos", 1)[1]
@@ -2836,18 +2866,6 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     required = ("POSTGRES_USER", "POSTGRES_PASSWORD", "SECRETS_COOKIE", "SECRETS_CIPHER", "GATEWAY_POLICY_TOKEN")
     for name in required:
         assert f"``{name}``" in without_credential, name
-    assert "old credential available" not in section
-    # Kratos serves a rendered copy, so an edited ConfigMap alone leaves the old allowlist and return URLs.
-    assert "roll out the updated Kratos ConfigMap" not in normalized
-    origins = normalized.split("For an existing Ory project, changing", 1)[1]
-    origins = origins.split("The isolated Compose reference stack", 1)[0]
-    for term in ("render the edited `kratos.yaml`", "protected Secret or mount", "restart Kratos"):
-        assert term in origins, term
-    # The edge renders the trusted origins and the application reads them, so all three are recreated.
-    assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos ory-edge" in origins
-    kubernetes = normalized.split("#### Kubernetes cut-over", 1)[1].split("#### Compose cut-over", 1)[0]
-    for term in ("KRATOS_REGISTRATION_TOKEN", "__KRATOS_REGISTRATION_TOKEN__", "Kratos's ``--config``"):
-        assert term in kubernetes, term
 
 
 def _assert_ory_schema_contract(destination: Path) -> None:
