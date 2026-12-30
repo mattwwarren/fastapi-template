@@ -2812,6 +2812,14 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     for name in required:
         assert f"``{name}``" in without_credential, name
     assert "old credential available" not in section
+    # Kratos serves a rendered copy, so an edited ConfigMap alone leaves the old allowlist and return URLs.
+    assert "roll out the updated Kratos ConfigMap" not in normalized
+    origins = normalized.split("For an existing Ory project, changing", 1)[1]
+    origins = origins.split("The isolated Compose reference stack", 1)[0]
+    for term in ("render the edited `kratos.yaml`", "protected Secret or mount", "restart Kratos"):
+        assert term in origins, term
+    # The edge renders the trusted origins and the application reads them, so all three are recreated.
+    assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos ory-edge" in origins
     kubernetes = normalized.split("#### Kubernetes cut-over", 1)[1].split("#### Compose cut-over", 1)[0]
     for term in ("KRATOS_REGISTRATION_TOKEN", "__KRATOS_REGISTRATION_TOKEN__", "Kratos's ``--config``"):
         assert term in kubernetes, term

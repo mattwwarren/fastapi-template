@@ -369,15 +369,27 @@ not update the Kratos browser allowlist in `k8s/kratos-config.yaml`: keep
 aligned. When the first origin changes, also update
 `selfservice.default_browser_return_url`, the `error`, `settings`, `recovery`,
 `verification`, `login`, and `registration` `ui_url` values, and the logout
-`default_browser_return_url`. Run preparation again and roll out the updated
-Kratos ConfigMap.
+`default_browser_return_url`. Run preparation again. Kratos does not read the
+ConfigMap, so applying it changes nothing: render the edited `kratos.yaml` with
+the registration token into the protected Secret or mount, as "Kubernetes
+cut-over" below describes, and restart Kratos.
+
+To change the browser origins of the local reference stack itself, export the
+runtime inputs and recreate its containers through `--run`. A restart keeps the
+old runtime secret. The application and the edge read the origins too:
+
+```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --no-deps --force-recreate fastapi-template kratos ory-edge
+```
 
 The isolated Compose reference stack reads the same `k8s/` ConfigMaps as your
 deployment. After you edit them in place, `--reference` and
 `./scripts/test-kratos.sh` fail by design, and preparing without the flag would
 start local Compose against your deployed addresses. Keep deployment edits on a
-separate branch or copy, do not start `compose.kratos.yaml` from edited
-ConfigMaps, and never point `scripts/test-kratos.sh` at deployed services.
+separate branch or copy, do not start `compose.kratos.yaml` from ConfigMaps
+edited for a deployment, and never point `scripts/test-kratos.sh` at deployed
+services.
 
 Before an existing deployment migration:
 
