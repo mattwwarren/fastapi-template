@@ -2,8 +2,8 @@
 
 These directories contain package skills, not hand-authored guidance:
 
-- `fastapi/` from FastAPI 0.141.1
-- `sqlmodel/` from SQLModel 0.0.47
+- `fastapi/` from FastAPI 0.170.8
+- `sqlmodel/` from SQLModel 0.0.68
 
 Keep upstream skills directly under `.claude/skills/<name>/` so package names remain visible to `library-skills --check --claude`. Before importing, compare discovered names with existing skill directories. Stop on a collision and resolve ownership before copying; never overwrite a local skill.
 
