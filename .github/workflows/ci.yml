@@ -1,0 +1,216 @@
+# ci.yml - CI workflow for running pre-commit checks and tests
+#
+# This workflow runs on pushes and PRs to main and can be reused by the Copier
+# publisher to require application checks before publishing a template.
+#
+# Tests use pytest-docker which automatically starts Postgres via
+# tests/docker-compose.yml - no k3d/DevSpace needed in CI.
+
+name: CI
+
+on:
+  workflow_call:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  pre-commit:
+    name: Pre-commit checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.19"
+
+      - name: Set up Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Cache mypy
+        uses: actions/cache@v6
+        with:
+          path: .mypy_cache
+          key: mypy-{% raw %}${{ runner.os }}{% endraw %}-{% raw %}${{ hashFiles('pyproject.toml', 'uv.lock') }}{% endraw %}
+          restore-keys: |
+            mypy-{% raw %}${{ runner.os }}{% endraw %}-
+
+      - name: Run pre-commit
+        uses: pre-commit/action@v3.0.1
+
+  ty-check:
+    name: ty Type Check (non-blocking)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.19"
+
+      - name: Set up Python
+        run: uv python install
+
+      - name: Cache uv dependencies
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: uv-{% raw %}${{ runner.os }}{% endraw %}-{% raw %}${{ hashFiles('uv.lock') }}{% endraw %}
+          restore-keys: |
+            uv-{% raw %}${{ runner.os }}{% endraw %}-
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run ty (non-blocking)
+        continue-on-error: true
+        run: |
+          uvx ty@0.0.84 check {{ project_slug }}/ --output-format concise | tee ty-report.txt
+
+      - name: Publish ty report to job summary
+        if: always()
+        run: |
+          {
+            echo "## ty type check report (non-blocking, pinned to ty 0.0.84)"
+            echo
+            echo '```'
+            cat ty-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.19"
+
+      - name: Set up Python
+        run: uv python install
+
+      - name: Cache uv dependencies
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: uv-{% raw %}${{ runner.os }}{% endraw %}-{% raw %}${{ hashFiles('uv.lock') }}{% endraw %}
+          restore-keys: |
+            uv-{% raw %}${{ runner.os }}{% endraw %}-
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run unit tests
+        run: |
+          uv run pytest {{ project_slug }}/tests/unit/ \
+            -v --tb=short -o "addopts=" \
+            --cov={{ project_slug }} --cov-report=term-missing
+
+      - name: Rename coverage data
+        if: always()
+        run: mv .coverage .coverage.unit
+
+      - name: Upload coverage data
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage-unit
+          path: .coverage.unit
+          include-hidden-files: true
+
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.19"
+
+      - name: Set up Python
+        run: uv python install
+
+      - name: Cache uv dependencies
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: uv-{% raw %}${{ runner.os }}{% endraw %}-{% raw %}${{ hashFiles('uv.lock') }}{% endraw %}
+          restore-keys: |
+            uv-{% raw %}${{ runner.os }}{% endraw %}-
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra otel
+
+      - name: Run integration tests
+        run: |
+          uv run pytest {{ project_slug }}/tests/integration/ \
+            -v --tb=short -n auto -o "addopts=" \
+            --cov={{ project_slug }} --cov-report=term-missing
+
+      - name: Rename coverage data
+        if: always()
+        run: mv .coverage .coverage.integration
+
+      - name: Upload coverage data
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage-integration
+          path: .coverage.integration
+          include-hidden-files: true
+
+  coverage:
+    name: Coverage Check
+    needs: [unit-tests, integration-tests]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.19"
+
+      - name: Set up Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Download unit coverage
+        uses: actions/download-artifact@v8
+        with:
+          name: coverage-unit
+
+      - name: Download integration coverage
+        uses: actions/download-artifact@v8
+        with:
+          name: coverage-integration
+
+      - name: Combine coverage and check threshold
+        run: |
+          uv run coverage combine .coverage.unit .coverage.integration
+          uv run coverage report --fail-under=90

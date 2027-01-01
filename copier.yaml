@@ -1,0 +1,197 @@
+_min_copier_version: "9.6.0"
+_templates_suffix: ""
+_envops:
+  keep_trailing_newline: true
+_exclude:
+  # Template-maintainer inputs and generated artifacts, not for project output.
+  - ".github/workflows/validate-template.yml"
+  - ".github/workflows/publish-template.yml"
+  - ".github/workflows/skill-drift.yml"
+  - ".github/README.md"
+  - ".claude/TEMPLATE-TESTING.md"
+  - ".claude/commands/ship-it.md"
+  - ".claude/project-config.yaml"
+  - ".claude/cw-context.json*"
+  - ".claude/review-verdict.*"
+  - ".copierignore"
+  - "copier.yaml"
+  # Copy only: copier update re-renders the previous revision with this list,
+  # and revisions that ran `python3 _tasks.py` need the file in that render.
+  - "{% if _copier_operation == 'copy' %}_tasks.py{% endif %}"
+  - "scripts/templatize.sh"
+  - "scripts/skill_drift.py"
+  - "/tests/conftest.py"
+  - "/tests/test_tasks.py"
+  - "/tests/test_skill_collisions.py"
+  - "/tests/test_skill_drift.py"
+  - "tests/test_profiles.py"
+  - "tests/stack"
+  - "tests/stack/**"
+  - "scripts/template_profiles.py"
+  - "INSTANCES.md"
+  - "docs/type-checker-comparison.md"
+  - ".cw"
+  - ".cw/**"
+  - ".git"
+  - ".git/**"
+  - ".templatized"
+  - ".templatized/**"
+  - "REMEDIATION-STATUS.md"
+  - "REVERSE-SYNC-QUICK-START.md"
+
+project_name:
+  type: str
+  help: "Project name (e.g., 'User Auth Service')"
+  validator: "{% if not project_name %}Required{% endif %}"
+
+project_slug:
+  type: str
+  help: "Python package name (auto-generated, lowercase with underscores)"
+  # copier update drops a recorded answer that fails the validator, then renders
+  # this default. The default context still holds the recorded slug, so return it
+  # and let validation fail instead of silently renaming the package.
+  default: "{{ project_slug if project_slug is defined else project_name | lower | replace(' ', '_') | replace('-', '_') }}"
+  validator: >-
+    {%- set state = namespace(valid=true, has_alnum=false) -%}
+    {%- for character in project_slug -%}{%- if character not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' -%}{%- set state.valid = false -%}{%- endif -%}{%- if character in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' -%}{%- set state.has_alnum = true -%}{%- endif -%}{%- endfor -%}
+    {%- if not project_slug or not state.valid or not state.has_alnum or project_slug | trim('_-') | length > 63 -%}Project slug must use ASCII letters, numbers, underscores, and hyphens and produce a 1-63 character DNS label after trimming edge separators.{%- endif -%}
+
+description:
+  type: str
+  help: "Brief project description"
+  default: "A FastAPI microservice"
+
+profile:
+  type: str
+  help: |
+    Which application profile should Copier generate?
+      - minimal: FastAPI and PostgreSQL essentials without demo data, authentication or tenant isolation. Protect exposed endpoints at the network edge.
+      - standalone (default): One shared workspace without sign-in. Everyone has the same MEMBER access to read shared data and upload documents. Restrict access at the network edge.
+      - external: Demo APIs and realtime with an external identity provider. Tenant isolation is enabled with no anonymous fallback. Configure authentication middleware and provider trust manually before deployment.
+      - ory: The external profile with bundled Ory infrastructure and admin endpoints. Tenant isolation is enabled with no anonymous fallback. Configure authentication middleware and gateway trust manually and block public access to admin endpoints.
+    Generating a project does not secure a deployment.
+  # _copier_operation is not available to questions; only updates set overwrite.
+  default: >-
+    {%- set previous = _external_data.previous if _copier_conf.overwrite else {} -%}
+    {%- if auth_enabled is defined or multi_tenant is defined or (previous and not previous.get('profile')) -%}
+    {%- else -%}
+    standalone
+    {%- endif -%}
+  choices:
+    - minimal
+    - standalone
+    - external
+    - ory
+  validator: >-
+    {%- set previous = _external_data.previous if _copier_conf.overwrite else {} -%}
+    {%- if profile not in ['minimal', 'standalone', 'external', 'ory'] -%}
+    Choose minimal, standalone, external, ory; existing projects must select a compatible profile explicitly.
+    {%- elif previous.get('profile') -%}
+      {%- if profile != previous.get('profile') -%}
+    Profile changes are not supported by in-place updates; generate a separate project and migrate data deliberately.
+      {%- endif -%}
+    {%- elif previous -%}
+      {%- set old_auth = previous.get('auth_enabled') in [true, 'true', 'True', 1] -%}
+      {%- set old_isolated = previous.get('multi_tenant') in [true, 'true', 'True', 1] -%}
+      {%- if old_auth or old_isolated -%}
+        {%- if previous.get('auth_provider') == 'ory' and profile != 'ory' -%}
+    This legacy project used Ory; choose ory to keep its deployment files and admin webhooks.
+        {%- elif profile not in ['external', 'ory'] -%}
+    This legacy project used authentication or tenant isolation; choose external or ory.
+        {%- endif -%}
+      {%- elif 'auth_enabled' in previous or 'multi_tenant' in previous -%}
+        {%- if profile != 'standalone' -%}
+    This legacy public demo project can update only to standalone. Create a new minimal project separately.
+        {%- endif -%}
+      {%- else -%}
+    Legacy profile compatibility cannot be determined from the saved answers; generate a new project or restore the original answers file.
+      {%- endif -%}
+    {%- endif -%}
+
+cors_origins:
+  type: str
+  help: "Browser origins (comma-separated, e.g., 'http://localhost:5173'); the Ory profile uses these for credentialed CORS and allowed returns."
+  default: "http://localhost:5173"
+  validator: >-
+    {%- if profile == 'ory' -%}
+    {%- set host = '(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:[.][A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)' -%}
+    {%- set port = '(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?' -%}
+    {%- for origin in cors_origins.split(',') -%}
+    {%- set value = origin | trim -%}
+    {%- if '\n' in origin or '\r' in origin or '\t' in origin or not value or not (value | regex_search('^https?://' ~ host ~ port ~ '$')) -%}
+    Each Ory trusted origin must be an HTTP(S) origin with a valid host and optional port from 1 to 65535. Wildcards, credentials, paths, queries, fragments, control characters, and empty entries are not allowed.
+    {%- endif -%}
+    {%- endfor -%}
+    {%- endif -%}
+
+_external_data:
+  previous: "{{ _copier_conf.answers_file }}"
+
+_message_before_update: >-
+  Profiles cannot be changed by an update. Keep the recorded profile. If your
+  project was generated before profiles existed, select a compatible profile
+  explicitly with --data profile=NAME. Choose ory if your provider was Ory,
+  external or ory if you otherwise used authentication or tenant isolation,
+  or standalone for a legacy public demo project. Create a new minimal project
+  separately. If you cannot determine the compatible profile, stop and restore
+  the original answers or generate a separate project.
+  Warning: Selecting standalone for a legacy public demo project can delete
+  template-managed files and directories such as core/auth.py, api/users.py and
+  realtime/ if present. Commit or back up your work first. Review the template
+  before using --trust. Preview all changes and deletions from a clean working tree.
+  The published copier ref is a replaceable snapshot. If the previous revision
+  is unavailable or Copier rejects a downgrade, stop the in-place update.
+  Follow Updating from Template in GETTING-STARTED.md to run copier recopy in a
+  separate temporary directory using your committed .copier-answers.yml.
+  Never run forced regeneration in your working project. Verify the candidate
+  source, revision, project slug and compatible profile before adopting changes.
+  Stop if the target lacks profiles. Review removals individually and port only
+  the changes you approve from that candidate. If your project HEAD changes or
+  the working tree becomes dirty, regenerate and review the comparison before
+  adopting anything. Use copier update only with a trusted, versioned source,
+  reachable history and the same pinned target for preview and application.
+
+_tasks:
+  - [python3, "{{ _copier_conf.src_path }}/_tasks.py"]
+
+_message_after_copy: &summary |
+
+  🎉 Project {{ project_name }} generated successfully!
+
+  Quick Start:
+    1. Open a terminal in the generated project directory.
+    2. Edit .env and set DATABASE_URL to your PostgreSQL connection URL.
+  {% if profile != 'minimal' %}
+    3. Run uv run alembic upgrade head before starting the server.
+    4. Start development server:
+       uv run fastapi dev {{ project_slug }}/main.py
+    5. View API docs: http://localhost:8000/docs
+  {% else %}
+    3. Start development server:
+       uv run fastapi dev {{ project_slug }}/main.py
+    4. View API docs: http://localhost:8000/docs
+  {% endif %}
+
+  Configuration Summary:
+    • Profile: {{ profile }}
+    • Development port: 8000
+    • Metrics: Enabled at /metrics by default
+  {% if profile == 'minimal' %}    • Application: FastAPI and PostgreSQL essentials without demo tables or APIs.
+    • Access: No authentication or tenant isolation. Protect exposed endpoints at the network edge.
+  {% elif profile == 'standalone' %}    • Application: Shared workspace (default) with local storage and activity logging enabled by default.
+    • Access: No sign-in. Everyone shares one MEMBER identity and can read shared data and upload documents. Other writes are denied. Restrict access at the network edge.
+  {% elif profile == 'external' %}    • Application: Demo APIs and realtime with an external identity provider. Ory infrastructure is omitted.
+    • Access: Tenant isolation is enabled with no anonymous fallback. Configure authentication middleware and provider trust manually before deployment.
+  {% elif profile == 'ory' %}    • Application: Demo APIs and realtime with bundled Ory infrastructure and admin endpoints.
+    • Access: Tenant isolation is enabled with no anonymous fallback. Configure authentication middleware and gateway trust manually before deployment. Block public access to /_admin.
+  {% endif %}    • Security: Generating a project does not secure a deployment.
+
+  Next Steps:
+    • Review QUICKSTART.md for detailed setup instructions
+    • See CONFIGURATION-GUIDE.md for advanced configuration
+  {% if profile != 'minimal' %}    • Check docs/TENANT_ISOLATION.md for tenant behavior
+  {% endif %}
+
+  Happy coding! 🚀
+
+_message_after_update: *summary

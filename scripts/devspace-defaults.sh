@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+
+DEFAULT_DEPLOYMENT_LABEL="{{ (project_slug | lower | replace('_', '-')).strip('-') }}"
+
+CLUSTER_NAME="${CLUSTER_NAME:-${DEFAULT_DEPLOYMENT_LABEL}}"
+NAMESPACE="${NAMESPACE:-${DEFAULT_DEPLOYMENT_LABEL}}"
+IMAGE_NAME="${IMAGE_NAME:-${DEFAULT_DEPLOYMENT_LABEL}}"

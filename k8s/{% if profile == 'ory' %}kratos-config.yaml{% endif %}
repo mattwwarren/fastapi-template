@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kratos-config
+  # namespace managed by DevSpace
+data:
+  kratos.yaml: |
+    version: v26.2.0
+
+    serve:
+      public:
+        base_url: https://ory-gateway.test:8444/
+        cors:
+          enabled: true
+          allowed_origins: {{ (['https://ory-gateway.test:8443'] if cors_origins == 'http://localhost:5173' else (cors_origins.split(',') | map('trim') | list)) | tojson }}
+          allowed_methods:
+            - GET
+            - POST
+            - PUT
+            - PATCH
+            - DELETE
+          allowed_headers:
+            - Authorization
+            - Content-Type
+            - Cookie
+          exposed_headers:
+            - Content-Type
+            - Set-Cookie
+          allow_credentials: true
+      admin:
+        base_url: http://kratos-admin:4434
+
+    selfservice:
+      default_browser_return_url: "{{ ('https://ory-gateway.test:8443' if cors_origins == 'http://localhost:5173' else cors_origins.split(',')[0] | trim) }}/"
+      allowed_return_urls: {{ (['https://ory-gateway.test:8443'] if cors_origins == 'http://localhost:5173' else (cors_origins.split(',') | map('trim') | list)) | tojson }}
+
+      methods:
+        password:
+          enabled: true
+
+      flows:
+        error:
+          ui_url: "{{ ('https://ory-gateway.test:8443' if cors_origins == 'http://localhost:5173' else cors_origins.split(',')[0] | trim) }}/error"
+        settings:
+          ui_url: "{{ ('https://ory-gateway.test:8443' if cors_origins == 'http://localhost:5173' else cors_origins.split(',')[0] | trim) }}/settings"
+          privileged_session_max_age: 15m
+        recovery:
+          enabled: true
+          ui_url: "{{ ('https://ory-gateway.test:8443' if cors_origins == 'http://localhost:5173' else cors_origins.split(',')[0] | trim) }}/recovery"
+        verification:
+          enabled: true
+          ui_url: "{{ ('https://ory-gateway.test:8443' if cors_origins == 'http://localhost:5173' else cors_origins.split(',')[0] | trim) }}/verification"
+        logout:
+          after:
+            default_browser_return_url: "{{ ('https://ory-gateway.test:8443' if cors_origins == 'http://localhost:5173' else cors_origins.split(',')[0] | trim) }}/login"
+        login:
+          ui_url: "{{ ('https://ory-gateway.test:8443' if cors_origins == 'http://localhost:5173' else cors_origins.split(',')[0] | trim) }}/login"
+          lifespan: 10m
+        registration:
+          enabled: false
+          style: profile_first
+          lifespan: 10m
+          ui_url: "{{ ('https://ory-gateway.test:8443' if cors_origins == 'http://localhost:5173' else cors_origins.split(',')[0] | trim) }}/registration"
+          after:
+            password:
+              hooks:
+                # web_hook must precede session: for API and JSON flows the session
+                # hook ends the chain, so any hook listed after it never runs.
+                - hook: web_hook
+                  config:
+                    url: http://fastapi-template:8000/_admin/webhooks/kratos/registration
+                    method: POST
+                    auth:
+                      type: api_key
+                      config:
+                        in: header
+                        name: X-Kratos-Registration
+                        value: __KRATOS_REGISTRATION_TOKEN__
+                    # Jsonnet source: function(ctx) { identity: { id: ctx.identity.id, traits: ctx.identity.traits } }
+                    body: base64://ZnVuY3Rpb24oY3R4KSB7IGlkZW50aXR5OiB7IGlkOiBjdHguaWRlbnRpdHkuaWQsIHRyYWl0czogY3R4LmlkZW50aXR5LnRyYWl0cyB9IH0=
+                    response:
+                      ignore: false
+                - hook: session
+
+    log:
+      level: info
+      format: json
+
+    ciphers:
+      algorithm: xchacha20-poly1305
+
+    hashers:
+      algorithm: bcrypt
+      bcrypt:
+        cost: 12
+
+    identity:
+      default_schema_id: default
+      schemas:
+        - id: default
+          url: file:///etc/config/identity.schema.json
+
+    session:
+      lifespan: 24h
+      cookie:
+        path: /
+        same_site: Lax
+
+    courier:
+      smtp:
+        # Mailpit speaks plain SMTP; Kratos otherwise requires STARTTLS.
+        connection_uri: smtp://mailpit:1025/?disable_starttls=true
+        from_address: no-reply@example.invalid
+        from_name: Local Ory Stack

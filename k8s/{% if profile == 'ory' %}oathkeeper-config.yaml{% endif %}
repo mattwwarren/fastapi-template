@@ -1,0 +1,107 @@
+{% raw %}apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: oathkeeper-config
+  # namespace managed by DevSpace
+data:
+  config.yaml: |
+    # Info and warning lines carry each request's full URL in http_url, which
+    # redaction does not cover. The edge and application logs record requests.
+    log:
+      level: error
+
+    serve:
+      proxy:
+        port: 4455
+      api:
+        port: 4456
+
+    access_rules:
+      matching_strategy: regexp
+      repositories:
+        - file:///etc/config/access-rules.yaml
+
+    authenticators:
+      cookie_session:
+        enabled: true
+        config:
+          check_session_url: http://kratos:4433/sessions/whoami
+          preserve_path: true
+          preserve_query: true
+          force_method: GET
+          extra_from: "@this"
+          subject_from: "identity.id"
+          only:
+            - ory_kratos_session
+
+      bearer_token:
+        enabled: true
+        config:
+          check_session_url: http://kratos:4433/sessions/whoami
+          token_from:
+            header: Authorization
+          preserve_path: true
+          preserve_query: true
+          force_method: GET
+          extra_from: "@this"
+          subject_from: "identity.id"
+
+      noop:
+        enabled: true
+
+    authorizers:
+      allow:
+        enabled: true
+
+      deny:
+        enabled: true
+
+      remote_json:
+        enabled: true
+        config:
+          remote: http://fastapi-template:8000/_admin/internal/check-service
+          payload: "{}"
+          headers:
+            X-Gateway-Policy: "__GATEWAY_POLICY_TOKEN__"
+          forward_response_headers_to_upstream: []
+          retry:
+            max_delay: 100ms
+            # Not a deadline: in Oathkeeper v26.2.0 this is the longest pause between
+            # four retries of a 5xx answer. A slow policy call is not cut off; the
+            # policy route bounds itself at five seconds. Raising this only delays
+            # the refusal during an outage (6s makes it take 13s).
+            give_up_after: 500ms
+
+    mutators:
+      id_token:
+        enabled: true
+        config:
+          issuer_url: http://oathkeeper:4456/
+          jwks_url: file:///run/secrets/jwks.json
+          ttl: 300s
+          claims: |
+            {
+              "sub": {{ print .Subject | toJson }},
+              "iss": "http://oathkeeper:4456/",
+              "aud": ["api"],
+              "email": {{ print .Extra.identity.traits.email | toJson }},
+              "name": {{ with .Extra.identity.traits.name }}{{ if and .first .last }}{{ printf "%s %s" .first .last | toJson }}{{ else if .first }}{{ .first | toJson }}{{ else }}""{{ end }}{{ else }}""{{ end }}
+            }
+
+      header:
+        enabled: true
+        config:
+          headers: {}
+
+      noop:
+        enabled: true
+
+    errors:
+      fallback:
+        - json
+      handlers:
+        json:
+          enabled: true
+          config:
+            verbose: true
+{% endraw %}

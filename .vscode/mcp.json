@@ -1,0 +1,14 @@
+{
+  "servers": {
+    "devspace": {
+      "command": "bash",
+      "args": [
+        "${workspaceFolder}/../mcp-servers/devspace-mcp/server.sh"
+      ],
+      "env": {
+        "NAMESPACE": "{{ (project_slug | lower | replace('_', '-')).strip('-') }}",
+        "CLUSTER_NAME": "{{ (project_slug | lower | replace('_', '-')).strip('-') }}"
+      }
+    }
+  }
+}
