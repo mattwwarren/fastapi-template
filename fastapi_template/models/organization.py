@@ -68,7 +68,7 @@ class OrganizationRead(OrganizationBase):
     updated_at: datetime
     enabled: bool = Field(
         description="Whether organization access is enabled",
-        schema_extra={"json_schema_extra": {"readOnly": True}},
+        json_schema_extra={"readOnly": True},
     )
     users: list[UserInfo] = Field(default_factory=list)
     caller_role: MembershipRole | None = Field(
@@ -78,7 +78,7 @@ class OrganizationRead(OrganizationBase):
             "Create and update responses include the role when known; otherwise this field is null, including for "
             "anonymous standalone access."
         ),
-        schema_extra={"json_schema_extra": {"readOnly": True}},
+        json_schema_extra={"readOnly": True},
     )
 
     model_config: ClassVar[SQLModelConfig] = {"from_attributes": True}
