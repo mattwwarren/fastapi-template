@@ -446,12 +446,14 @@ async def resource_activity_report(authorized_resource_ids: Collection[UUID], da
 ```python
 async def anonymize_user_activity(
     session: AsyncSession,
+    user_id: UUID,
     authorized_resource_ids: Collection[UUID],
 ) -> None:
-    """Anonymize user activity logs (GDPR compliance)."""
+    """Remove PII only from events attributed to the requested user."""
     stmt = select(ActivityLog).where(
         col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
         col(ActivityLog.resource_id).in_(authorized_resource_ids),
+        ActivityLog.details["user_id"].as_string() == str(user_id),
     )
     result = await session.execute(stmt)
     logs = result.scalars().all()
@@ -497,21 +499,40 @@ queries use tenant-scoped resource IDs plus the positive ordinary resource-type
 allowlist before counting, pagination, export, or `ActivityLogRead` conversion.
 Apply the same predicates to live and archived relations.
 
-The separate security emitter writes fixed messages and exactly these application
-extras: `security_event_kind`, `security_source`, `operation`, `target_kind`,
-`reason_code`, and `outcome`. The kind appears in both the fixed message and the
-`security_event_kind` field. The schema maps event arguments directly:
-`kind` to `security_event_kind`, `source` to `security_source`, and the
-`operation`, `target_kind`, `reason_code`, and `outcome` arguments to fields
-with those same names. Callers must pass each value from its closed enum; the
-emitter does not derive a reason or outcome from event kind or accept free text.
-Inspections and searches are INFO; refusals, authentication failures, and
-emergency actions are WARNING. No ordinary activity setting or database
-transaction controls this emitter.
+The separate security emitter writes fixed messages and a bounded set of
+application extras. Every event has `security_event_kind`, `security_source`,
+and `outcome`; the kind appears in both the fixed message and
+`security_event_kind`. Optional `operation`, `target_kind`, and `reason_code`
+appear only when the event contract provides them:
 
-Deployments own forwarding stdout and job stderr into restricted durable storage,
-monitoring collection, and setting longer retention for these events. This
-release adds no scheduled expiry, immutable archive, or compliance certification.
+- `privileged_inspected`: `operation` is `operator_lookup` or `history_read`;
+  `target_kind` is `operator` only when a lookup identified that target. No
+  reason is recorded. Outcome is `found` or `not_found`.
+- `privileged_searched`: `operation` is `operator_search`; target and reason
+  are omitted. Outcome is `found` or `not_found`.
+- `privileged_refused`: include operation and target kind only when known.
+  `authorization_denied` maps to `denied`; `target_not_found` maps to
+  `not_found`.
+- `privileged_authentication_failed`: omit operation, target, and reason
+  because identification has not succeeded. Outcome is `failed`.
+- `privileged_emergency_action`: include the closed mutation operation,
+  identified target kind, `emergency_action` reason, and `succeeded` or
+  `failed` outcome.
+
+Callers pass closed enum values. The emitter revalidates model instances before
+reading enum values, so copied or constructed inputs cannot bypass the contract.
+Inspections and searches are INFO; refusals, authentication failures, and
+emergency actions are WARNING. The event is independent of the ordinary
+activity setting and database transaction. A successful emergency mutation also
+stages its history row in the caller transaction, then emits success only after
+commit. Emit failure after rollback.
+
+Deployment owners budget storage for both history rows and security log volume,
+monitor growth and ingestion lag, and provision capacity before ordinary
+retention can remove these protected records. They own forwarding stdout and
+job stderr into restricted durable storage, monitoring collection, and setting
+longer retention for these events. This release adds no scheduled expiry,
+immutable archive, or compliance certification.
 Stop writers and preserve existing privileged rows when disabling the feature or
 rolling back application code; do not delete protected rows with ordinary age
 retention.

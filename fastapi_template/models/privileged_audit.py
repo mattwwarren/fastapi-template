@@ -102,8 +102,21 @@ class SecurityEventOutcome(StrEnum):
     FAILED = "failed"
 
 
+class SecurityEventOperation(StrEnum):
+    """Read or authentication actions that are not protected mutations."""
+
+    OPERATOR_LOOKUP = "operator_lookup"
+    HISTORY_READ = "history_read"
+    OPERATOR_SEARCH = "operator_search"
+
+
 class PrivilegedSecurityEvent(SQLModel):
-    """Validated fields for one redacted security event."""
+    """Validated, per-kind fields for one redacted security event.
+
+    Read and search actions use ``SecurityEventOperation``. Mutation operations
+    appear only for an identified refusal or emergency action. Unknown targets
+    and reasons stay absent instead of being inferred from the event kind.
+    """
 
     model_config: ClassVar[SQLModelConfig] = {
         "extra": "forbid",
@@ -114,10 +127,86 @@ class PrivilegedSecurityEvent(SQLModel):
 
     kind: SecurityEventKind
     source: SecurityEventSource
-    operation: PrivilegedOperation
-    target_kind: PrivilegedTargetKind
-    reason_code: PrivilegedReasonCode
+    operation: PrivilegedOperation | SecurityEventOperation | None = None
+    target_kind: PrivilegedTargetKind | None = None
+    reason_code: PrivilegedReasonCode | None = None
     outcome: SecurityEventOutcome
+
+    @model_validator(mode="after")
+    def validate_kind_contract(self) -> Self:
+        """Keep each security kind to its exact bounded fields and outcomes."""
+        if self.kind == SecurityEventKind.INSPECTED:
+            self._validate_inspection()
+        elif self.kind == SecurityEventKind.SEARCHED:
+            self._validate_search()
+        elif self.kind == SecurityEventKind.REFUSED:
+            self._validate_refusal()
+        elif self.kind == SecurityEventKind.AUTHENTICATION_FAILED:
+            self._validate_authentication_failure()
+        else:
+            self._validate_emergency_action()
+        return self
+
+    def _validate_inspection(self) -> None:
+        valid_operation = self.operation in {
+            SecurityEventOperation.OPERATOR_LOOKUP,
+            SecurityEventOperation.HISTORY_READ,
+        }
+        valid_target = (
+            self.target_kind is None
+            if self.operation == SecurityEventOperation.HISTORY_READ
+            else self.target_kind in {None, PrivilegedTargetKind.OPERATOR}
+        )
+        if (
+            not valid_operation
+            or not valid_target
+            or self.reason_code is not None
+            or self.outcome not in {SecurityEventOutcome.FOUND, SecurityEventOutcome.NOT_FOUND}
+        ):
+            msg = "inspection events require a read operation and found outcome"
+            raise ValueError(msg)
+
+    def _validate_search(self) -> None:
+        if (
+            self.operation != SecurityEventOperation.OPERATOR_SEARCH
+            or self.target_kind is not None
+            or self.reason_code is not None
+            or self.outcome not in {SecurityEventOutcome.FOUND, SecurityEventOutcome.NOT_FOUND}
+        ):
+            msg = "search events require only the search operation and result"
+            raise ValueError(msg)
+
+    def _validate_refusal(self) -> None:
+        if self.reason_code is None:
+            msg = "refusal events require a closed reason"
+            raise ValueError(msg)
+        expected_outcome = {
+            PrivilegedReasonCode.AUTHORIZATION_DENIED: SecurityEventOutcome.DENIED,
+            PrivilegedReasonCode.TARGET_NOT_FOUND: SecurityEventOutcome.NOT_FOUND,
+        }.get(self.reason_code)
+        if expected_outcome is None or self.outcome != expected_outcome:
+            msg = "refusal events require a matching closed reason and outcome"
+            raise ValueError(msg)
+
+    def _validate_authentication_failure(self) -> None:
+        if (
+            self.operation is not None
+            or self.target_kind is not None
+            or self.reason_code is not None
+            or self.outcome != SecurityEventOutcome.FAILED
+        ):
+            msg = "pre-identification authentication failures cannot name an operation, target, or reason"
+            raise ValueError(msg)
+
+    def _validate_emergency_action(self) -> None:
+        if (
+            not isinstance(self.operation, PrivilegedOperation)
+            or self.target_kind is None
+            or self.reason_code != PrivilegedReasonCode.EMERGENCY_ACTION
+            or self.outcome not in {SecurityEventOutcome.SUCCEEDED, SecurityEventOutcome.FAILED}
+        ):
+            msg = "emergency events require a mutation, target, emergency reason, and result"
+            raise ValueError(msg)
 
 
 class PrivilegedMutation(SQLModel):

@@ -9,6 +9,7 @@ from uuid import UUID
 from sqlalchemy import and_, false, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.selectable import Select
 from sqlmodel import col
 
 from fastapi_template.models.activity_log import ActivityLog, ActivityLogArchive
@@ -153,14 +154,14 @@ def privileged_activity_predicate(*, archived: bool = False) -> ColumnElement[bo
 
 
 def customer_activity_predicate(
-    authorized_resource_ids: Collection[UUID], *, archived: bool = False
+    authorized_resource_ids: Collection[UUID] | Select[UUID | None], *, archived: bool = False
 ) -> ColumnElement[bool]:
-    """Select ordinary customer events for IDs already authorized in the tenant.
+    """Select ordinary customer events for tenant-authorized resource IDs.
 
-    Callers must obtain ``authorized_resource_ids`` through their tenant-scoped
-    resource query before applying this predicate to paging or aggregates.
+    Callers pass either IDs from a tenant-scoped resource query or that query as
+    a SQL subquery. Apply the predicate before paging, aggregates, or conversion.
     """
-    if not authorized_resource_ids:
+    if not isinstance(authorized_resource_ids, Select) and not authorized_resource_ids:
         return false()
     if archived:
         return and_(
@@ -198,17 +199,22 @@ def log_privileged_security_event(event: PrivilegedSecurityEvent) -> None:
     if not isinstance(event, PrivilegedSecurityEvent):
         msg = "event must be a PrivilegedSecurityEvent"
         raise TypeError(msg)
+    event = PrivilegedSecurityEvent.model_validate(event.__dict__)
 
     level, message = _event_message(event.kind)
+    extra = {
+        "security_event_kind": event.kind.value,
+        "security_source": event.source.value,
+        "outcome": event.outcome.value,
+    }
+    if event.operation is not None:
+        extra["operation"] = event.operation.value
+    if event.target_kind is not None:
+        extra["target_kind"] = event.target_kind.value
+    if event.reason_code is not None:
+        extra["reason_code"] = event.reason_code.value
     LOGGER.log(
         level,
         message,
-        extra={
-            "security_event_kind": event.kind.value,
-            "security_source": event.source.value,
-            "operation": event.operation.value,
-            "target_kind": event.target_kind.value,
-            "reason_code": event.reason_code.value,
-            "outcome": event.outcome.value,
-        },
+        extra=extra,
     )

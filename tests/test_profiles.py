@@ -362,6 +362,16 @@ def _assert_profile_support_files(destination: Path, profile: str) -> None:
     for guide in ("email_service", "log_archival", "reports"):
         path = destination / f"docs/implementing_{guide}.md"
         assert path.is_file() is (profile in INTEGRATION_PROFILES), guide
+    deployment = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    activity_guide_path = destination / "docs/activity_logging.md"
+    activity_guide = activity_guide_path.read_text(encoding="utf-8") if activity_guide_path.is_file() else ""
+    has_privileged_audit = profile in INTEGRATION_PROFILES
+    assert ("### Privileged audit writer" in deployment) is has_privileged_audit
+    assert ("## Privileged mutation history" in activity_guide) is has_privileged_audit
+    if has_privileged_audit:
+        assert "GRANT INSERT (action, resource_type, resource_id, details)" in deployment
+        assert "operator_search" in activity_guide
+        assert "identification has not succeeded" in activity_guide
     assert (destination / "compose.kratos.yaml").is_file() is (profile == "ory")
     for relative_path in (
         "scripts/prepare-kratos.sh",

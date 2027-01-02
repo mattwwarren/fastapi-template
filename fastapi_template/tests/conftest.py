@@ -33,9 +33,9 @@ from collections.abc import (
     # COPIER:PROFILE-DEMO-END
     Callable,
     Generator,
-    # COPIER:PROFILE-INTEGRATION-BEGIN
+    # COPIER:PROFILE-DEMO-BEGIN
     Iterator,
-    # COPIER:PROFILE-INTEGRATION-END
+    # COPIER:PROFILE-DEMO-END
     Sequence,
 )
 

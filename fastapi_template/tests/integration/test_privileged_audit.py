@@ -7,13 +7,13 @@ from uuid import UUID, uuid4
 
 import pytest
 from psycopg import sql
-from sqlalchemy import select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
 from fastapi_template.core.config import settings as app_settings
-from fastapi_template.models.activity_log import ActivityAction, ActivityLog, ActivityLogArchive
+from fastapi_template.models.activity_log import ActivityAction, ActivityLog, ActivityLogArchive, ActivityLogRead
 from fastapi_template.models.document import Document
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.privileged_audit import (
@@ -119,8 +119,24 @@ async def test_privileged_mutation_commits_with_business_change(
     assert row.action == ActivityAction.UPDATE
     assert row.resource_type == "privileged_mutation"
     assert row.resource_id == organization_id
-    assert row.details == event.details_projection()
-    assert row.details["request_id"] == str(event.request_id)
+    expected_details = {
+        "actor_kind": "operator" if login_kind == "service" else "executor",
+        "operation": "organization_suspension",
+        "target_kind": "organization",
+        "organization_id": str(organization_id),
+        "request_id": str(event.request_id),
+        "reason_code": "organization_suspension",
+        "enabled_before": True,
+        "enabled_after": False,
+    }
+    if login_kind == "service":
+        assert event.operator_id is not None
+        expected_details["operator_id"] = str(event.operator_id)
+        assert "executor_name" not in row.details
+    else:
+        expected_details["executor_name"] = login
+        assert "operator_id" not in row.details
+    assert row.details == expected_details
 
 
 @pytest.mark.integration
@@ -177,17 +193,21 @@ async def test_missing_insert_grant_fails_at_postgres_insert_and_rolls_back(
             ).format(sql.Identifier(login))
         )
 
-    async def fail_on_insert() -> None:
-        async with runtime() as session, session.begin():
-            await session.execute(
-                text("UPDATE organization SET enabled = false WHERE id = :organization_id"),
-                {"organization_id": organization_id},
-            )
+    async with runtime() as session, session.begin():
+        await session.execute(
+            text("UPDATE organization SET enabled = false WHERE id = :organization_id"),
+            {"organization_id": organization_id},
+        )
+        assert (
+            await session.scalar(select(col(Organization.enabled)).where(col(Organization.id) == organization_id))
+            is False
+        )
+        with pytest.raises(DBAPIError) as insert_error:
             await record_privileged_mutation(session, event)
-
-    with pytest.raises(DBAPIError) as error:
-        await fail_on_insert()
-    assert getattr(error.value.orig, "sqlstate", None) == "42501"
+        assert getattr(insert_error.value.orig, "sqlstate", None) == "42501"
+        statement = insert_error.value.statement
+        assert statement is not None
+        assert "insert into activity_log" in statement.lower()
     assert await _read_enabled(session_maker, organization_id) is True
     assert await _rows_for_target(session_maker, organization_id) == []
 
@@ -452,12 +472,10 @@ async def _archive_snapshot(
         return [tuple(row) for row in rows.all()]
 
 
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_preserve_retention(
+async def _seed_activity_visibility(
     session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    """Tenant-authorized ordinary reads and retention omit reserved history."""
+) -> tuple[UUID, UUID, datetime]:
+    """Seed authorized, unauthorized, gateway, protected, and archived rows."""
     now = datetime.now(UTC)
     cutoff = now - timedelta(days=30)
     async with session_maker() as session, session.begin():
@@ -510,6 +528,14 @@ async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_pre
                     updated_at=cutoff - timedelta(days=1),
                 ),
                 ActivityLog(
+                    action=ActivityAction.UPDATE,
+                    resource_type="document",
+                    resource_id=authorized_id,
+                    details={"ordinary": "second"},
+                    created_at=now,
+                    updated_at=now,
+                ),
+                ActivityLog(
                     action=ActivityAction.CREATE,
                     resource_type="document",
                     resource_id=unauthorized_id,
@@ -530,57 +556,102 @@ async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_pre
                     resource_type="document",
                     resource_id=authorized_id,
                     details={"ordinary": True},
-                    archived_at=now,
-                    created_at=now,
-                    updated_at=now,
+                    archived_at=cutoff - timedelta(days=1),
+                    created_at=cutoff - timedelta(days=1),
+                    updated_at=cutoff - timedelta(days=1),
                 ),
                 ActivityLogArchive(
                     action=ActivityAction.READ,
                     resource_type="privileged_mutation",
                     resource_id=authorized_id,
                     details={"malformed_privileged_payload": ["hidden"]},
-                    archived_at=now,
-                    created_at=now,
-                    updated_at=now,
+                    archived_at=cutoff - timedelta(days=1),
+                    created_at=cutoff - timedelta(days=1),
+                    updated_at=cutoff - timedelta(days=1),
                 ),
             ]
         )
+    return authorized_org_id, authorized_id, cutoff
 
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_preserve_retention(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Tenant-authorized ordinary reads and retention omit reserved history."""
+    authorized_org_id, authorized_id, cutoff = await _seed_activity_visibility(session_maker)
+
+    authorized_resource_ids = select(col(Document.id)).where(col(Document.organization_id) == authorized_org_id)
+    customer_predicate = customer_activity_predicate(authorized_resource_ids)
+    archived_customer_predicate = customer_activity_predicate(authorized_resource_ids, archived=True)
     async with session_maker() as session:
-        authorized_resource_values = list(
-            await session.scalars(select(col(Document.id)).where(col(Document.organization_id) == authorized_org_id))
-        )
-        authorized_resource_ids = [
-            resource_id for resource_id in authorized_resource_values if resource_id is not None
-        ]
-        customer_rows = list(
-            await session.scalars(select(ActivityLog).where(customer_activity_predicate(authorized_resource_ids)))
-        )
+        customer_rows = list(await session.scalars(select(ActivityLog).where(customer_predicate)))
         archived_customer_rows = list(
+            await session.scalars(select(ActivityLogArchive).where(archived_customer_predicate))
+        )
+        customer_count = await session.scalar(select(func.count()).select_from(ActivityLog).where(customer_predicate))
+        customer_page = list(
             await session.scalars(
-                select(ActivityLogArchive).where(customer_activity_predicate(authorized_resource_ids, archived=True))
+                select(ActivityLog)
+                .where(customer_predicate)
+                .order_by(col(ActivityLog.created_at), col(ActivityLog.id))
+                .limit(1)
             )
+        )
+        serialized_page = [ActivityLogRead.model_validate(row) for row in customer_page]
+        archived_customer_count = await session.scalar(
+            select(func.count()).select_from(ActivityLogArchive).where(archived_customer_predicate)
         )
         private_rows = list(await session.scalars(select(ActivityLog).where(privileged_activity_predicate())))
         archived_private_rows = list(
             await session.scalars(select(ActivityLogArchive).where(privileged_activity_predicate(archived=True)))
         )
-        old_ordinary_rows = list(
+
+    async with session_maker() as session, session.begin():
+        await session.execute(
+            delete(ActivityLog).where(
+                col(ActivityLog.created_at) < cutoff,
+                ordinary_activity_maintenance_predicate(),
+            )
+        )
+        await session.execute(
+            delete(ActivityLogArchive).where(
+                col(ActivityLogArchive.archived_at) < cutoff,
+                ordinary_activity_maintenance_predicate(archived=True),
+            )
+        )
+
+    async with session_maker() as session:
+        old_live_after_retention = list(
             await session.scalars(
                 select(ActivityLog).where(
                     col(ActivityLog.resource_id) == authorized_id,
                     col(ActivityLog.created_at) < cutoff,
-                    ordinary_activity_maintenance_predicate(),
+                )
+            )
+        )
+        old_archive_after_retention = list(
+            await session.scalars(
+                select(ActivityLogArchive).where(
+                    col(ActivityLogArchive.resource_id) == authorized_id,
+                    col(ActivityLogArchive.archived_at) < cutoff,
                 )
             )
         )
 
-    assert [row.resource_id for row in customer_rows] == [authorized_id]
-    assert [row.resource_type for row in customer_rows] == ["document"]
+    assert len(customer_rows) == 2
+    assert {row.resource_id for row in customer_rows} == {authorized_id}
+    assert all(row.resource_type == "document" for row in customer_rows)
     assert [row.resource_type for row in archived_customer_rows] == ["document"]
+    assert customer_count == 2
+    assert len(serialized_page) == 1
+    assert serialized_page[0].resource_type == "document"
+    assert archived_customer_count == 1
     assert [row.resource_type for row in private_rows] == ["privileged_mutation"]
     assert [row.resource_type for row in archived_private_rows] == ["privileged_mutation"]
-    assert [row.resource_type for row in old_ordinary_rows] == ["document"]
+    assert [row.resource_type for row in old_live_after_retention] == ["privileged_mutation"]
+    assert [row.resource_type for row in old_archive_after_retention] == ["privileged_mutation"]
     assert any(row.resource_id == authorized_id and row.resource_type == "privileged_mutation" for row in private_rows)
 
 

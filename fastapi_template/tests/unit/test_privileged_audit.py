@@ -12,6 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 import fastapi_template.core.logging as app_logging
+from fastapi_template.core.config import settings as app_settings
 from fastapi_template.models.activity_log import ActivityAction
 from fastapi_template.models.privileged_audit import (
     MAX_DETAILS_BYTES,
@@ -23,6 +24,7 @@ from fastapi_template.models.privileged_audit import (
     PrivilegedSecurityEvent,
     PrivilegedTargetKind,
     SecurityEventKind,
+    SecurityEventOperation,
     SecurityEventOutcome,
     SecurityEventSource,
 )
@@ -259,23 +261,61 @@ def test_largest_valid_projection_stays_below_one_kibibyte() -> None:
     assert len(encoded) <= MAX_DETAILS_BYTES
 
 
+def _security_event(kind: SecurityEventKind) -> PrivilegedSecurityEvent:
+    """Build the smallest valid closed event for each reported outcome."""
+    common: dict[str, object] = {
+        "kind": kind,
+        "source": SecurityEventSource.PRIVATE_SERVICE,
+    }
+    if kind == SecurityEventKind.INSPECTED:
+        common.update(operation=SecurityEventOperation.HISTORY_READ, outcome=SecurityEventOutcome.FOUND)
+    elif kind == SecurityEventKind.SEARCHED:
+        common.update(operation=SecurityEventOperation.OPERATOR_SEARCH, outcome=SecurityEventOutcome.NOT_FOUND)
+    elif kind == SecurityEventKind.REFUSED:
+        common.update(
+            operation=PrivilegedOperation.USER_SUSPENSION,
+            target_kind=PrivilegedTargetKind.USER,
+            reason_code=PrivilegedReasonCode.AUTHORIZATION_DENIED,
+            outcome=SecurityEventOutcome.DENIED,
+        )
+    elif kind == SecurityEventKind.AUTHENTICATION_FAILED:
+        common["outcome"] = SecurityEventOutcome.FAILED
+    else:
+        common.update(
+            operation=PrivilegedOperation.ORGANIZATION_SUSPENSION,
+            target_kind=PrivilegedTargetKind.ORGANIZATION,
+            reason_code=PrivilegedReasonCode.EMERGENCY_ACTION,
+            outcome=SecurityEventOutcome.SUCCEEDED,
+        )
+    return PrivilegedSecurityEvent.model_validate(common)
+
+
 @pytest.mark.parametrize(
-    ("kind", "level", "message"),
+    "kind",
     [
-        (SecurityEventKind.INSPECTED, logging.INFO, "privileged history inspected"),
-        (SecurityEventKind.SEARCHED, logging.INFO, "privileged history searched"),
-        (SecurityEventKind.REFUSED, logging.WARNING, "privileged operation refused"),
-        (SecurityEventKind.AUTHENTICATION_FAILED, logging.WARNING, "privileged authentication failed"),
-        (SecurityEventKind.EMERGENCY_ACTION, logging.WARNING, "privileged emergency action reported"),
+        SecurityEventKind.INSPECTED,
+        SecurityEventKind.SEARCHED,
+        SecurityEventKind.REFUSED,
+        SecurityEventKind.AUTHENTICATION_FAILED,
+        SecurityEventKind.EMERGENCY_ACTION,
     ],
 )
+@pytest.mark.parametrize("activity_logging_enabled", [False, True])
 def test_security_event_has_fixed_message_level_and_exact_redacted_fields(
     kind: SecurityEventKind,
-    level: int,
-    message: str,
+    activity_logging_enabled: bool,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Each outcome logs only its enum projection, despite hostile ambient context."""
+    """Each outcome logs only its exact fields, despite hostile ambient context."""
+    level, message = {
+        SecurityEventKind.INSPECTED: (logging.INFO, "privileged history inspected"),
+        SecurityEventKind.SEARCHED: (logging.INFO, "privileged history searched"),
+        SecurityEventKind.REFUSED: (logging.WARNING, "privileged operation refused"),
+        SecurityEventKind.AUTHENTICATION_FAILED: (logging.WARNING, "privileged authentication failed"),
+        SecurityEventKind.EMERGENCY_ACTION: (logging.WARNING, "privileged emergency action reported"),
+    }[kind]
+    monkeypatch.setattr(app_settings, "activity_logging_enabled", activity_logging_enabled)
     canaries = (
         str(uuid4()),
         _executor_name(),
@@ -290,14 +330,7 @@ def test_security_event_has_fixed_message_level_and_exact_redacted_fields(
     request_token = app_logging._request_id_var.set(canaries[0])
     user_token = app_logging._user_id_var.set(canaries[1])
     org_token = app_logging._org_id_var.set(canaries[2])
-    event = PrivilegedSecurityEvent(
-        kind=kind,
-        source=SecurityEventSource.PRIVATE_SERVICE,
-        operation=PrivilegedOperation.OPERATOR_RECOVERY,
-        target_kind=PrivilegedTargetKind.OPERATOR,
-        reason_code=PrivilegedReasonCode.AUTHENTICATION_FAILED,
-        outcome=SecurityEventOutcome.FAILED,
-    )
+    event = _security_event(kind)
     try:
         with caplog.at_level(logging.INFO, logger="fastapi_template.services.privileged_audit"):
             log_privileged_security_event(event)
@@ -309,16 +342,22 @@ def test_security_event_has_fixed_message_level_and_exact_redacted_fields(
         assert record.args == ()
         assert record.exc_info is None
         assert record.stack_info is None
-        expected = {
+        expected: dict[str, str] = {
             "security_event_kind": kind.value,
             "security_source": SecurityEventSource.PRIVATE_SERVICE.value,
-            "operation": PrivilegedOperation.OPERATOR_RECOVERY.value,
-            "target_kind": PrivilegedTargetKind.OPERATOR.value,
-            "reason_code": PrivilegedReasonCode.AUTHENTICATION_FAILED.value,
-            "outcome": SecurityEventOutcome.FAILED.value,
+            "outcome": event.outcome.value,
         }
-        actual = {key: record.__dict__[key] for key in expected}
-        assert actual == expected
+        if event.operation is not None:
+            expected["operation"] = event.operation.value
+        if event.target_kind is not None:
+            expected["target_kind"] = event.target_kind.value
+        if event.reason_code is not None:
+            expected["reason_code"] = event.reason_code.value
+        standard_record_fields = set(logging.makeLogRecord({}).__dict__) | {"message"}
+        actual_application_fields = {
+            key: value for key, value in record.__dict__.items() if key not in standard_record_fields
+        }
+        assert actual_application_fields == expected
         serialized = ecs_logging.StdlibFormatter().format(record)
         serialized_record = json.loads(serialized)
         assert serialized_record["message"] == message
@@ -332,18 +371,57 @@ def test_security_event_has_fixed_message_level_and_exact_redacted_fields(
         app_logging._org_id_var.reset(org_token)
 
 
+@pytest.mark.parametrize("activity_logging_enabled", [False, True])
+def test_security_emitter_revalidates_model_copy_and_constructed_events(
+    activity_logging_enabled: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bypass APIs cannot put untrusted enum values into application logs."""
+    monkeypatch.setattr(app_settings, "activity_logging_enabled", activity_logging_enabled)
+    event = _security_event(SecurityEventKind.AUTHENTICATION_FAILED)
+    canaries = (
+        str(uuid4()),
+        _executor_name(),
+        "operator@example.invalid",
+        "search-term-canary",
+        "x-hostile-header: raw-canary",
+        "Bearer token-canary",
+        "invitation-secret-canary",
+        "payload-canary",
+        "exception-canary",
+    )
+
+    for canary in canaries:
+        copied = event.model_copy(update={"reason_code": canary})
+        with pytest.raises(ValidationError) as error:
+            log_privileged_security_event(copied)
+        assert canary not in str(error.value)
+
+        constructed = PrivilegedSecurityEvent.model_construct(
+            kind=SecurityEventKind.AUTHENTICATION_FAILED,
+            source=SecurityEventSource.CLI,
+            reason_code=canary,
+            outcome=SecurityEventOutcome.FAILED,
+        )
+        with pytest.raises(ValidationError) as error:
+            log_privileged_security_event(constructed)
+        assert canary not in str(error.value)
+
+    assert not [record for record in caplog.records if record.name == "fastapi_template.services.privileged_audit"]
+
+
 def test_invalid_security_event_fails_without_logging_input(caplog: pytest.LogCaptureFixture) -> None:
     """Invalid fields and non-event objects cannot emit or echo caller data."""
     canary = "private-payload-canary"
     with pytest.raises(ValidationError) as error:
         PrivilegedSecurityEvent.model_validate(
             {
-                "kind": SecurityEventKind.REFUSED,
+                "kind": SecurityEventKind.SEARCHED,
                 "source": SecurityEventSource.CLI,
                 "operation": canary,
                 "target_kind": PrivilegedTargetKind.OPERATOR,
-                "reason_code": PrivilegedReasonCode.AUTHORIZATION_DENIED,
-                "outcome": SecurityEventOutcome.DENIED,
+                "outcome": SecurityEventOutcome.FOUND,
             }
         )
     with pytest.raises(TypeError, match="event must be a PrivilegedSecurityEvent"):

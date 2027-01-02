@@ -494,7 +494,10 @@ async def _assert_rejected(url: str, *statements: str) -> None:
 async def test_group_member_with_unacceptable_login_is_rejected(
     database_url: str, prefix: str, attributes: LiteralString
 ) -> None:
-    with _login(database_url, f"{prefix}{uuid4().hex}", attributes) as url:
+    login = f"{prefix}{uuid4().hex}"
+    with _login(database_url, login, attributes) as url:
+        with _admin_connection(database_url) as admin:
+            admin.execute(sql.SQL("GRANT gateway_policy_operators TO {}").format(sql.Identifier(login)))
         await _assert_rejected(url)
 
 

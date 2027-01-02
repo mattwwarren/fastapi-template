@@ -49,10 +49,12 @@ async def generate_activity_report_task(org_id: UUID, period: str) -> None:
 
 ```python
 from datetime import datetime, timedelta, UTC
-from sqlalchemy import select, func
+from sqlalchemy import Text, cast, func, select
 from sqlmodel import col
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.document import Document
+from fastapi_template.models.membership import Membership
+from fastapi_template.models.user import User
 from fastapi_template.services.privileged_audit import customer_activity_predicate
 
 async def get_report_data(
@@ -75,20 +77,16 @@ async def get_report_data(
     else:
         raise ValueError(f"Unknown period: {period}")
 
-    # org_id is already authorized. activity_log has no tenant column, so
-    # resolve IDs from documents through this tenant-scoped lookup first.
-    authorized_resource_ids = list(
-        await session.scalars(
-            select(col(Document.id)).where(col(Document.organization_id) == org_id)
-        )
-    )
+    # org_id is already authorized. Keep tenant lookup in SQL so a large
+    # document set never becomes an application-side list or bind expansion.
+    authorized_document_ids = select(col(Document.id)).where(col(Document.organization_id) == org_id)
 
     # Apply the customer predicate before aggregate counts.
     actions_stmt = select(
         ActivityLog.action,
         func.count(ActivityLog.id).label("count")
     ).where(
-        customer_activity_predicate(authorized_resource_ids),
+        customer_activity_predicate(authorized_document_ids),
         col(ActivityLog.created_at) >= start_date,
         col(ActivityLog.created_at) < end_date,
     ).group_by(ActivityLog.action)
@@ -101,7 +99,7 @@ async def get_report_data(
         ActivityLog.resource_type,
         func.count(ActivityLog.id).label("count")
     ).where(
-        customer_activity_predicate(authorized_resource_ids),
+        customer_activity_predicate(authorized_document_ids),
         ActivityLog.action == ActivityAction.CREATE,
         col(ActivityLog.created_at) >= start_date,
         col(ActivityLog.created_at) < end_date,
@@ -110,21 +108,27 @@ async def get_report_data(
     resources_result = await session.execute(resources_stmt)
     resources = {row[0]: row[1] for row in resources_result}
 
-    # ActivityLog has no user_id column. Report authorized resource IDs instead.
-    active_resources_stmt = select(
-        ActivityLog.resource_id,
-        func.count(ActivityLog.id).label("activity_count"),
-    ).where(
-        customer_activity_predicate(authorized_resource_ids),
-        col(ActivityLog.created_at) >= start_date,
-        col(ActivityLog.created_at) < end_date,
-    ).group_by(ActivityLog.resource_id).order_by(func.count(ActivityLog.id).desc()).limit(10)
+    # Preserve the existing top_active_users response consumed by PDF, CSV,
+    # and email renderers. The actor ID is a bounded UUID string in details;
+    # compare it to UUID::text so malformed legacy detail values cannot cast.
+    top_users_stmt = (
+        select(col(User.email), func.count(col(ActivityLog.id)).label("activity_count"))
+        .select_from(ActivityLog)
+        .join(User, col(User.id).cast(Text) == ActivityLog.details["user_id"].as_string())
+        .join(Membership, col(Membership.user_id) == col(User.id))
+        .where(
+            customer_activity_predicate(authorized_document_ids),
+            col(Membership.organization_id) == org_id,
+            col(ActivityLog.created_at) >= start_date,
+            col(ActivityLog.created_at) < end_date,
+        )
+        .group_by(col(User.id), col(User.email))
+        .order_by(func.count(col(ActivityLog.id)).desc())
+        .limit(10)
+    )
 
-    active_resources_result = await session.execute(active_resources_stmt)
-    top_resources = [
-        {"resource_id": row[0], "activity_count": row[1]}
-        for row in active_resources_result
-    ]
+    top_users_result = await session.execute(top_users_stmt)
+    top_users = [{"email": row[0], "activity_count": row[1]} for row in top_users_result]
 
     return {
         "period": period,
@@ -133,7 +137,7 @@ async def get_report_data(
         "total_actions": sum(actions.values()),
         "actions_by_type": actions,
         "resources_created": resources,
-        "top_resources": top_resources,
+        "top_active_users": top_users,
     }
 ```
 

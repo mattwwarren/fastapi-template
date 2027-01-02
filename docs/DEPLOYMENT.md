@@ -634,6 +634,7 @@ IDs can remain. Raw observation records, which name subjects and sessions, stay
 in container memory and go away with the containers. Treat Playwright traces
 and screenshots as private too.
 
+<!-- COPIER:PROFILE-ORY-END -->
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ### Privileged audit writer
 
@@ -728,12 +729,15 @@ The existing gateway logins keep their current SELECT/INSERT activity grants and
 gateway attribution; do not reuse those credentials for privileged mutations.
 
 Forward application stdout and privileged-job stderr to deployment-controlled,
-restricted durable storage. Monitor collection and configure retention longer
-than ordinary application logs. Disabling a writer or rolling back application
-code must preserve existing privileged rows. This release adds no automatic
-expiry, immutable archive, or compliance certification.
+restricted durable storage. Deployment owners budget capacity for committed
+history rows and emitted security events, monitor volume growth and ingestion
+lag, and alert on dropped records. Configure retention longer than ordinary
+application logs. Disabling a writer or rolling back application code must
+preserve existing privileged rows. This release adds no automatic expiry,
+immutable archive, or compliance certification.
 
 <!-- COPIER:PROFILE-INTEGRATION-END -->
+<!-- COPIER:PROFILE-ORY-BEGIN -->
 
 ### Private gateway policy and operator access
 
