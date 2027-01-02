@@ -18,11 +18,12 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from sqlalchemy import select, text, update
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import SQLModel, col
 
 from fastapi_template import gateway_operator
+from fastapi_template.core.auth import IdentityNamespace, _VerifiedIdentity
 from fastapi_template.core.config import Settings, settings
 from fastapi_template.models.activity_log import ActivityLog
 from fastapi_template.models.base import TimestampedTable
@@ -38,9 +39,13 @@ from fastapi_template.models.gateway_policy import (
     GatewaySubjectState,
     GatewaySyncStatus,
 )
+from fastapi_template.models.membership import Membership
+from fastapi_template.models.platform_operator import PlatformRole
 from fastapi_template.models.user import User
 from fastapi_template.services import gateway_provisioning, kratos_admin
-from fastapi_template.tests.conftest import GatewayOperatorSessions, KratosIdentityTransport
+from fastapi_template.services.kratos_admin import KratosIdentityEvidence
+from fastapi_template.services.platform_operator import bind_platform_operator, is_external_identity_claim_conflict
+from fastapi_template.tests.conftest import GatewayOperatorSessions, KratosIdentityTransport, wait_for_session_blocker
 from fastapi_template.tests.integration.test_gateway_lifecycle import _operator_ids
 from fastapi_template.tests.integration.test_gateway_operator import _change_policy_behind_intent, _set_audit_insert
 
@@ -54,6 +59,50 @@ IDENTITY_LOOKUP_FAILURE = "identity lookup failed"
 
 def _url(maker: async_sessionmaker[AsyncSession]) -> str:
     return str(maker.kw["bind"].url.render_as_string(hide_password=False))
+
+
+async def _wait_for_tagged_backend(
+    sessions: async_sessionmaker[AsyncSession],
+    tag: str,
+    holder_pid: int,
+) -> int:
+    """Match one tagged CLI transaction to its actual blocking backend."""
+    async with asyncio.timeout(5):
+        waiter_pid: int | None = None
+        while waiter_pid is None:
+            async with sessions() as observer:
+                pids = list(
+                    (
+                        await observer.scalars(
+                            text(
+                                "SELECT pid FROM pg_stat_activity "
+                                "WHERE datname = current_database() AND application_name = :tag"
+                            ),
+                            {"tag": tag},
+                        )
+                    ).all()
+                )
+            if pids:
+                assert len(pids) == 1, f"expected one backend for tag {tag}, found {pids}"
+                waiter_pid = pids[0]
+            else:
+                await asyncio.sleep(0.01)
+        assert waiter_pid != holder_pid
+        await wait_for_session_blocker(sessions, waiter_pid, holder_pid)
+        async with sessions() as observer:
+            current_pids = list(
+                (
+                    await observer.scalars(
+                        text(
+                            "SELECT pid FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND application_name = :tag"
+                        ),
+                        {"tag": tag},
+                    )
+                ).all()
+            )
+        assert current_pids == [waiter_pid]
+        return waiter_pid
 
 
 @dataclass
@@ -392,6 +441,156 @@ async def test_map_user_refuses_unsafe_application_users(
     assert message in error
     added = [user for user in await operator.rows(User) if user.email != SEEDED_USER_EMAIL]
     assert [user.kratos_identity_id for user in added] == ([linked] if user_email else [])
+
+
+async def _run_tagged_map_user(
+    operator: Operator,
+    subject_id: UUID,
+    identity_id: UUID,
+    target: User | None,
+    operator_commits: bool,
+) -> tuple[int, str, str]:
+    holder = operator.database()
+    transaction = await holder.begin()
+    tag = f"gateway-map-{uuid4().hex}"
+    cli_task: asyncio.Task[tuple[int, str, str]] | None = None
+    original_bind_user = gateway_provisioning.bind_user
+
+    async def tagged_bind_user(
+        session: AsyncSession,
+        mapped_subject_id: UUID,
+        user_id: UUID | None,
+        evidence: KratosIdentityEvidence,
+    ) -> User:
+        if mapped_subject_id == subject_id and (target is None or user_id == target.id):
+            await session.execute(text("SELECT set_config('application_name', :tag, true)"), {"tag": tag})
+            await session.execute(
+                text("SELECT set_config('statement_timeout', :timeout, true)"), {"timeout": "10000ms"}
+            )
+        return await original_bind_user(session, mapped_subject_id, user_id, evidence)
+
+    operator.monkeypatch.setattr(gateway_provisioning, "bind_user", tagged_bind_user)
+    try:
+        await bind_platform_operator(
+            holder,
+            _VerifiedIdentity(
+                subject=str(identity_id),
+                issuer="https://ory.example/",
+                email=None,
+                organization_id=None,
+                namespace=IdentityNamespace.KRATOS,
+                auth_source="gateway-map-race-test",
+            ),
+            PlatformRole.PLATFORM_ADMIN,
+        )
+        holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+        assert holder_pid is not None
+        map_args: tuple[object, ...] = ("--user-id", target.id) if target is not None and target.id is not None else ()
+        cli_task = asyncio.create_task(operator.invoke("map-user", subject_id, *map_args))
+        waiter_pid = await _wait_for_tagged_backend(operator.database, tag, holder_pid)
+        assert waiter_pid != holder_pid
+        assert not cli_task.done()
+        if operator_commits:
+            await transaction.commit()
+        else:
+            await transaction.rollback()
+        return await asyncio.wait_for(asyncio.shield(cli_task), timeout=10)
+    finally:
+        if transaction.is_active:
+            await transaction.rollback()
+        if cli_task is not None and not cli_task.done():
+            await asyncio.shield(cli_task)
+        await holder.close()
+        operator.monkeypatch.setattr(gateway_provisioning, "bind_user", original_bind_user)
+
+
+async def _assert_map_user_refused(
+    operator: Operator,
+    target: User | None,
+    before_snapshot: tuple[list[UUID | None], list[UUID | None]],
+    identity_id: UUID,
+    result: tuple[int, str, str],
+) -> None:
+    code, output, error = result
+    assert code == 1
+    assert output == ""
+    assert "External identity is unavailable." in error
+    assert EMAIL not in error
+    assert str(identity_id) not in error
+    current_users = [user for user in await operator.rows(User) if user.email != SEEDED_USER_EMAIL]
+    assert [user.id for user in current_users] == ([target.id] if target is not None else [])
+    if target is not None:
+        assert target.id is not None
+        persisted = await operator.one(User, id=target.id)
+        assert persisted.kratos_identity_id is None
+    assert [membership.id for membership in await operator.rows(Membership)] == before_snapshot[0]
+    assert [audit.id for audit in await operator.rows(ActivityLog)] == before_snapshot[1]
+
+
+async def _assert_map_user_succeeded(
+    operator: Operator,
+    subject_id: UUID,
+    identity_id: UUID,
+    target: User | None,
+    result: tuple[int, str, str],
+) -> None:
+    code, output, error = result
+    assert code == 0, error
+    first: dict[str, str] = json.loads(output)
+    map_args: tuple[object, ...] = ("--user-id", target.id) if target is not None and target.id is not None else ()
+    retry = await operator.run("map-user", subject_id, *map_args)
+    assert first["user_id"] == retry["user_id"]
+    mapped_user = await operator.one(User, id=UUID(first["user_id"]))
+    assert str(mapped_user.kratos_identity_id) == str(identity_id)
+    async with operator.database() as session:
+        with pytest.raises(IntegrityError) as rejected_operator:
+            async with session.begin_nested():
+                await bind_platform_operator(
+                    session,
+                    _VerifiedIdentity(
+                        subject=str(identity_id),
+                        issuer="https://ory.example/",
+                        email=None,
+                        organization_id=None,
+                        namespace=IdentityNamespace.KRATOS,
+                        auth_source="gateway-map-commit-test",
+                    ),
+                    PlatformRole.PLATFORM_ADMIN,
+                )
+        assert is_external_identity_claim_conflict(rejected_operator.value)
+
+
+@pytest.mark.parametrize("explicit_user", [False, True], ids=["new-user", "existing-user"])
+@pytest.mark.parametrize("operator_commits", [True, False], ids=["operator-commit", "operator-rollback"])
+async def test_map_user_waits_on_the_exact_operator_claim(
+    operator: Operator,
+    explicit_user: bool,
+    operator_commits: bool,
+) -> None:
+    """The real map-user transaction waits on the operator holder before release."""
+    subject_id = await operator.activated()
+    subject = await operator.subject()
+    identity_id = subject.kratos_identity_id
+    assert identity_id is not None
+    target: User | None = None
+    if explicit_user:
+        target = User(id=uuid4(), email=f"explicit-{uuid4()}@example.test", name="Explicit target")
+        await operator.add(target)
+    before_snapshot = (
+        [membership.id for membership in await operator.rows(Membership)],
+        [audit.id for audit in await operator.rows(ActivityLog)],
+    )
+    result = await _run_tagged_map_user(operator, subject_id, identity_id, target, operator_commits)
+    if operator_commits:
+        await _assert_map_user_refused(
+            operator,
+            target,
+            before_snapshot,
+            identity_id,
+            result,
+        )
+    else:
+        await _assert_map_user_succeeded(operator, subject_id, identity_id, target, result)
 
 
 async def test_deactivate_then_reactivate_revokes_sessions_before_restoring(operator: Operator) -> None:

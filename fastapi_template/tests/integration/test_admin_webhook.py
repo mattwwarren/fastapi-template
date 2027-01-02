@@ -1,25 +1,31 @@
 """Integration tests for the private Kratos registration webhook."""
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator, Callable
 from http import HTTPStatus
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
+from fastapi import FastAPI, Request
+from httpx import ASGITransport, AsyncClient, Response
 from pydantic import SecretStr
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
-from fastapi_template.core.auth import AuthMiddleware
+from fastapi_template.core.auth import AuthMiddleware, IdentityNamespace, _VerifiedIdentity
 from fastapi_template.core.config import Settings
 from fastapi_template.core.tenants import TenantIsolationMiddleware
+from fastapi_template.db.session import get_session
 from fastapi_template.main import create_app
 from fastapi_template.models.membership import Membership, MembershipRole
 from fastapi_template.models.organization import Organization
+from fastapi_template.models.platform_operator import PlatformRole
 from fastapi_template.models.user import User
+from fastapi_template.services.platform_operator import bind_platform_operator, is_external_identity_claim_conflict
+from fastapi_template.tests.conftest import wait_for_session_blocker
 
 REGISTRATION_URL = "/_admin/webhooks/kratos/registration"
 REGISTRATION_TOKEN = "Reg1stration.token-0123456789.ABC"
@@ -124,6 +130,75 @@ async def _registration_counts(sessions: async_sessionmaker[AsyncSession]) -> tu
     assert organizations is not None
     assert memberships is not None
     return users, organizations, memberships
+
+
+async def _wait_for_tagged_registration_backend(
+    sessions: async_sessionmaker[AsyncSession],
+    tag: str,
+    holder_pid: int,
+) -> int:
+    """Match the webhook's single tagged backend to the operator lock holder."""
+    async with asyncio.timeout(5):
+        waiter_pid: int | None = None
+        while waiter_pid is None:
+            async with sessions() as observer:
+                pids = list(
+                    (
+                        await observer.scalars(
+                            text(
+                                "SELECT pid FROM pg_stat_activity "
+                                "WHERE datname = current_database() AND application_name = :tag"
+                            ),
+                            {"tag": tag},
+                        )
+                    ).all()
+                )
+            if pids:
+                assert len(pids) == 1
+                waiter_pid = pids[0]
+            else:
+                await asyncio.sleep(0.01)
+        assert waiter_pid != holder_pid
+        await wait_for_session_blocker(sessions, waiter_pid, holder_pid)
+        async with sessions() as observer:
+            current_pids = list(
+                (
+                    await observer.scalars(
+                        text(
+                            "SELECT pid FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND application_name = :tag"
+                        ),
+                        {"tag": tag},
+                    )
+                ).all()
+            )
+        assert current_pids == [waiter_pid]
+        return waiter_pid
+
+
+def _tag_registration_session(
+    application: FastAPI,
+    sessions: async_sessionmaker[AsyncSession],
+    expected_tag: str,
+) -> None:
+    """Tag only the matching request's own session and preserve rollback."""
+
+    async def tagged_session(request: Request) -> AsyncGenerator[AsyncSession]:
+        async with sessions() as request_session:
+            if request.headers.get("X-Test-Request-ID") == expected_tag:
+                await request_session.execute(
+                    text("SELECT set_config('application_name', :tag, true)"), {"tag": expected_tag}
+                )
+                await request_session.execute(
+                    text("SELECT set_config('statement_timeout', :timeout, true)"), {"timeout": "10000ms"}
+                )
+            try:
+                yield request_session
+            except Exception:
+                await request_session.rollback()
+                raise
+
+    application.dependency_overrides[get_session] = tagged_session
 
 
 class TestKratosRegistrationWebhook:
@@ -314,3 +389,115 @@ class TestKratosRegistrationWebhook:
         assert rejected.status_code == HTTPStatus.FORBIDDEN
         assert accepted.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
         assert await _registration_counts(session_maker) == (0, 0, 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operator_commits", [True, False], ids=["operator-commit", "operator-rollback"])
+    async def test_registration_waits_on_the_operator_claim(
+        self,
+        operator_commits: bool,
+        session_maker: async_sessionmaker[AsyncSession],
+        test_settings_factory: Callable[..., Settings],
+    ) -> None:
+        """The real webhook session is the tagged backend blocked by the held claim."""
+        identity_id = uuid4()
+        email = f"claim-race-{identity_id}@example.com"
+        tag = f"registration-{uuid4().hex}"
+        holder = session_maker()
+        transaction = await holder.begin()
+        call: asyncio.Task[Response] | None = None
+        try:
+            await bind_platform_operator(
+                holder,
+                _VerifiedIdentity(
+                    subject=str(identity_id),
+                    issuer="https://ory.example/",
+                    email=None,
+                    organization_id=None,
+                    namespace=IdentityNamespace.KRATOS,
+                    auth_source="registration-race-test",
+                ),
+                PlatformRole.PLATFORM_ADMIN,
+            )
+            holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+            assert holder_pid is not None
+
+            application = _registration_app(
+                test_settings_factory,
+                session_maker,
+                protected=True,
+                registration_token=SecretStr(REGISTRATION_TOKEN),
+            )
+
+            _tag_registration_session(application, session_maker, tag)
+            async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
+                call = asyncio.create_task(
+                    client.post(
+                        REGISTRATION_URL,
+                        headers={
+                            "X-Kratos-Registration": REGISTRATION_TOKEN,
+                            "X-Test-Request-ID": tag,
+                        },
+                        json=_payload(str(identity_id), email),
+                    )
+                )
+                waiter_pid = await _wait_for_tagged_registration_backend(session_maker, tag, holder_pid)
+                assert waiter_pid != holder_pid
+                assert not call.done()
+
+                if operator_commits:
+                    await transaction.commit()
+                else:
+                    await transaction.rollback()
+                response = await asyncio.wait_for(call, timeout=10)
+                if operator_commits:
+                    assert response.status_code == HTTPStatus.CONFLICT
+                    assert response.json() == {"detail": "External identity is unavailable."}
+                    assert await _registration_counts(session_maker) == (0, 0, 0)
+                else:
+                    assert response.status_code == HTTPStatus.OK
+                    assert response.json()["status"] == "created"
+                    replay = await client.post(
+                        REGISTRATION_URL,
+                        headers={"X-Kratos-Registration": REGISTRATION_TOKEN},
+                        json=_payload(str(identity_id), email),
+                    )
+                    assert replay.status_code == HTTPStatus.OK
+                    assert replay.json()["status"] == "already_exists"
+                    assert await _registration_counts(session_maker) == (1, 1, 1)
+        finally:
+            if transaction.is_active:
+                await transaction.rollback()
+            if call is not None and not call.done():
+                await asyncio.shield(call)
+            await holder.close()
+
+    @pytest.mark.asyncio
+    async def test_committed_registration_prevents_operator_binding(
+        self,
+        protected_client: AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        identity_id = uuid4()
+        response = await protected_client.post(
+            REGISTRATION_URL,
+            headers={"X-Kratos-Registration": REGISTRATION_TOKEN},
+            json=_payload(str(identity_id), f"committed-{identity_id}@example.com"),
+        )
+        assert response.status_code == HTTPStatus.OK
+
+        async with session_maker() as session:
+            with pytest.raises(IntegrityError) as rejected:
+                async with session.begin_nested():
+                    await bind_platform_operator(
+                        session,
+                        _VerifiedIdentity(
+                            subject=str(identity_id),
+                            issuer="https://ory.example/",
+                            email=None,
+                            organization_id=None,
+                            namespace=IdentityNamespace.KRATOS,
+                            auth_source="registration-commit-test",
+                        ),
+                        PlatformRole.PLATFORM_ADMIN,
+                    )
+            assert is_external_identity_claim_conflict(rejected.value)

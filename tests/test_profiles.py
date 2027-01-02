@@ -305,6 +305,10 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
     assert (package / "tests/integration/test_public_single_tenant.py").is_file() is (profile == "standalone")
 
     integration_files = (
+        "db/operator_claims.py",
+        "models/platform_operator.py",
+        "services/platform_operator.py",
+        "tests/integration/test_platform_operator.py",
         "api/users.py",
         "api/realtime_schemas.py",
         "core/auth.py",
@@ -344,7 +348,14 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
     """Check profile-specific migrations, docs and bundled infrastructure."""
     revisions = list((destination / "alembic/versions").glob("*.py"))
-    assert len(revisions) == (12 if profile in DEMO_PROFILES else 0)
+    expected_revisions = {"minimal": 0, "standalone": 12, "external": 14, "ory": 14}
+    assert len(revisions) == expected_revisions[profile]
+    operator_revisions = {
+        "249a00000001_add_platform_operators.py",
+        "249a00000002_operator_claim_triggers.py",
+    }
+    found_operator_revisions = {path.name for path in revisions} & operator_revisions
+    assert found_operator_revisions == (operator_revisions if profile in INTEGRATION_PROFILES else set())
     assert (destination / "docs/TENANT_ISOLATION.md").is_file() is (profile in DEMO_PROFILES)
     assert (destination / "docs/copier_auth_configuration.md").is_file() is (profile in INTEGRATION_PROFILES)
     for guide in ("email_service", "log_archival", "reports"):

@@ -5,6 +5,7 @@ from collections.abc import Callable
 from logging.config import fileConfig
 
 from alembic import context
+from alembic_utils.pg_function import PGFunction
 from alembic_utils.pg_trigger import PGTrigger
 from alembic_utils.replaceable_entity import ReplaceableEntity, register_entities, registry
 from sqlalchemy import inspect, pool
@@ -14,6 +15,11 @@ from sqlmodel import SQLModel
 
 from fastapi_template.core.config import settings
 from fastapi_template.db import base  # noqa: F401
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
+from fastapi_template.db.operator_claims import OPERATOR_CLAIM_ENTITIES
+
+# COPIER:PROFILE-INTEGRATION-END
 
 config = context.config
 
@@ -75,7 +81,7 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    trigger_identities: set[str] = set()
+    entity_identities: set[str] = set()
 
     def include_object(
         object_: object,
@@ -85,7 +91,7 @@ def do_run_migrations(connection: Connection) -> None:
         _compare_to: object | None,
     ) -> bool:
         if isinstance(object_, ReplaceableEntity):
-            return object_.identity in trigger_identities
+            return object_.identity in entity_identities
         return True
 
     context.configure(
@@ -96,10 +102,15 @@ def do_run_migrations(connection: Connection) -> None:
 
     with context.begin_transaction():
         triggers = _updated_at_triggers_for_connection(connection)
-        trigger_identities.update(trigger.identity for trigger in triggers)
+        entities: list[ReplaceableEntity] = list(triggers)
+        existing_tables = set(inspect(connection).get_table_names())
+        identity_tables = {"app_user", "identity_claim", "platform_operator", "provider_identity"}
+        if "platform_operator" in target_metadata.tables and identity_tables <= existing_tables:
+            entities.extend(OPERATOR_CLAIM_ENTITIES)
+        entity_identities.update(entity.identity for entity in entities)
         clear_registry: Callable[[], None] = registry.clear
         clear_registry()
-        register_entities(triggers, entity_types=[PGTrigger])
+        register_entities(entities, entity_types=[PGFunction, PGTrigger])
         context.run_migrations()
 
 

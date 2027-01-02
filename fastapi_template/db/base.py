@@ -10,7 +10,12 @@ from fastapi_template.models.document import Document
 from fastapi_template.models.gateway_policy import GatewayDeny, GatewayRemoteIntent, GatewayService, GatewaySubject
 from fastapi_template.models.membership import Membership
 from fastapi_template.models.organization import Organization
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
+from fastapi_template.models.platform_operator import IdentityClaim, PlatformOperator
 from fastapi_template.models.user import ProviderIdentity, User
+
+# COPIER:PROFILE-INTEGRATION-END
 
 __all__ = [
     "ActivityLog",
@@ -20,8 +25,14 @@ __all__ = [
     "GatewayRemoteIntent",
     "GatewayService",
     "GatewaySubject",
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    "IdentityClaim",
+    # COPIER:PROFILE-INTEGRATION-END
     "Membership",
     "Organization",
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    "PlatformOperator",
+    # COPIER:PROFILE-INTEGRATION-END
     "ProviderIdentity",
     "User",
 ]
