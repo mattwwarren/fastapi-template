@@ -21,10 +21,10 @@ import json
 # COPIER:PROFILE-INTEGRATION-END
 import os
 
-# COPIER:PROFILE-ORY-BEGIN
+# COPIER:PROFILE-INTEGRATION-BEGIN
 import secrets
 
-# COPIER:PROFILE-ORY-END
+# COPIER:PROFILE-INTEGRATION-END
 import socket
 from collections.abc import (
     AsyncGenerator,
@@ -33,9 +33,9 @@ from collections.abc import (
     # COPIER:PROFILE-DEMO-END
     Callable,
     Generator,
-    # COPIER:PROFILE-DEMO-BEGIN
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     Iterator,
-    # COPIER:PROFILE-DEMO-END
+    # COPIER:PROFILE-INTEGRATION-END
     Sequence,
 )
 
@@ -56,6 +56,9 @@ from typing import (
     Annotated,
     # COPIER:PROFILE-INTEGRATION-END
     Any,
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    LiteralString,
+    # COPIER:PROFILE-INTEGRATION-END
     # COPIER:PROFILE-ORY-BEGIN
     cast,
     # COPIER:PROFILE-ORY-END
@@ -119,9 +122,9 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import (
     Engine,
-    # COPIER:PROFILE-ORY-BEGIN
+    # COPIER:PROFILE-INTEGRATION-BEGIN
     make_url,
-    # COPIER:PROFILE-ORY-END
+    # COPIER:PROFILE-INTEGRATION-END
 )
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -1275,6 +1278,95 @@ async def default_auth_user_in_org(
 # =============================================================================
 
 
+def _admin_connection(database_url: str) -> psycopg.Connection:
+    """Open an autocommit owner connection to the current xdist worker database."""
+    dsn = make_url(database_url).set(drivername="postgresql").render_as_string(hide_password=False)
+    return psycopg.connect(dsn, autocommit=True)
+
+
+@contextlib.contextmanager
+def _login(database_url: str, name: str, attributes: LiteralString = "") -> Iterator[str]:
+    """Create a disposable SCRAM login with only base database connectivity."""
+    password = secrets.token_urlsafe(32)
+    async_url = make_url(database_url).set(username=name, password=password)
+    database_name = async_url.database
+    if database_name is None:
+        msg = "test database name is unavailable"
+        raise RuntimeError(msg)
+    with _admin_connection(database_url) as admin:
+        admin.execute(
+            sql.SQL("CREATE ROLE {} LOGIN " + attributes + " PASSWORD {}").format(
+                sql.Identifier(name), sql.Literal(password)
+            )
+        )
+        try:
+            admin.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                    sql.Identifier(database_name), sql.Identifier(name)
+                )
+            )
+            admin.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(name)))
+        except BaseException:
+            admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(name)))
+            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
+            raise
+    try:
+        yield async_url.render_as_string(hide_password=False)
+    finally:
+        with _admin_connection(database_url) as admin:
+            admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(name)))
+            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
+
+
+@dataclass(frozen=True)
+class PrivilegedAuditSessions:
+    """Dedicated service and CLI database sessions for append-only audit tests."""
+
+    service: async_sessionmaker[AsyncSession]
+    cli: async_sessionmaker[AsyncSession]
+    service_login: str
+    cli_login: str
+
+
+@pytest.fixture
+async def privileged_audit_sessions(database_url: str) -> AsyncGenerator[PrivilegedAuditSessions]:
+    """Provision two real non-owner logins with event-only INSERT privileges."""
+    service_login = f"audit_service_{uuid4().hex}"
+    cli_login = f"audit_cli_{uuid4().hex}"
+    engines: list[AsyncEngine] = []
+    with contextlib.ExitStack() as login_stack:
+        service_url = login_stack.enter_context(_login(database_url, service_login))
+        cli_url = login_stack.enter_context(_login(database_url, cli_login))
+        with _admin_connection(database_url) as admin:
+            for login in (service_login, cli_login):
+                identifier = sql.Identifier(login)
+                admin.execute(
+                    sql.SQL(
+                        "GRANT INSERT (action, resource_type, resource_id, details) ON TABLE public.activity_log TO {}"
+                    ).format(identifier)
+                )
+                admin.execute(
+                    sql.SQL("GRANT SELECT (id, created_at, updated_at) ON TABLE public.activity_log TO {}").format(
+                        identifier
+                    )
+                )
+                admin.execute(
+                    sql.SQL("GRANT SELECT (id, enabled), UPDATE (enabled) ON TABLE public.organization TO {}").format(
+                        identifier
+                    )
+                )
+        makers: list[async_sessionmaker[AsyncSession]] = []
+        try:
+            for url in (service_url, cli_url):
+                engine = create_async_engine(url, poolclass=NullPool, hide_parameters=True)
+                engines.append(engine)
+                makers.append(async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession))
+            yield PrivilegedAuditSessions(makers[0], makers[1], service_login, cli_login)
+        finally:
+            for engine in engines:
+                await engine.dispose()
+
+
 @pytest.fixture
 def mock_http_client_factory() -> MockHTTPClientFactory:
     """Factory for creating properly configured mock HTTP clients.
@@ -1581,71 +1673,58 @@ class GatewayOperatorSessions:
     logins: tuple[str, str, str]
 
 
+POLICY_GRANTS = sql.SQL("GRANT SELECT, INSERT, UPDATE ON TABLE gateway_service, gateway_subject TO {}")
+
+
 @pytest.fixture
 async def gateway_operator_sessions(
     database_url: str,
 ) -> AsyncGenerator[GatewayOperatorSessions]:
     """Provision worker-owned SCRAM logins for authenticated audit attribution."""
-    async_url = make_url(database_url)
-    admin_url = async_url.set(drivername="postgresql")
-    admin_dsn = admin_url.render_as_string(hide_password=False)
     group_name = "gateway_policy_operators"
     logins: tuple[str, str, str] = (
         f"gateway_op_{uuid4().hex}",
         f"gateway_op_{uuid4().hex}",
         f"gateway_op_{uuid4().hex}",
     )
-    passwords = tuple(secrets.token_urlsafe(32) for _ in logins)
-    database_name = admin_url.database
-    if database_name is None:
-        message = "test database name is unavailable"
-        raise RuntimeError(message)
-    engines = []
+    engines: list[AsyncEngine] = []
     makers: list[async_sessionmaker[AsyncSession]] = []
-    with psycopg.connect(admin_dsn, autocommit=True) as connection:
-        # Every xdist worker creates this cluster-wide role, so the loser of the race must pass.
-        connection.execute(
-            "DO $$ BEGIN CREATE ROLE gateway_policy_operators NOLOGIN; "
-            "EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
-        )
-        for index, (login, password) in enumerate(zip(logins, passwords, strict=True)):
+    with contextlib.ExitStack() as login_stack:
+        urls = [login_stack.enter_context(_login(database_url, login)) for login in logins]
+        with _admin_connection(database_url) as connection:
+            # Every xdist worker shares the cluster-wide group; the loser of this
+            # create race is allowed to keep using the pre-existing group.
             connection.execute(
-                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(sql.Identifier(login), sql.Literal(password))
+                "DO $$ BEGIN CREATE ROLE gateway_policy_operators NOLOGIN; "
+                "EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
             )
-            connection.execute(
-                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
-                    sql.Identifier(database_name), sql.Identifier(login)
-                )
-            )
-            connection.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(login)))
-            connection.execute(sql.SQL("GRANT DELETE ON TABLE gateway_subject TO {}").format(sql.Identifier(login)))
-            connection.execute(
-                sql.SQL(
-                    "GRANT SELECT, INSERT, UPDATE ON TABLE app_user, gateway_subject, "
-                    "gateway_service, gateway_deny, gateway_remote_intent TO {}"
-                ).format(sql.Identifier(login))
-            )
-            connection.execute(
-                sql.SQL("GRANT SELECT, INSERT ON TABLE activity_log TO {}").format(sql.Identifier(login))
-            )
-            if index < 2:
-                connection.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(group_name), sql.Identifier(login)))
-    for login, password in zip(logins, passwords, strict=True):
-        operator_url = async_url.set(username=login, password=password)
-        engine = create_async_engine(operator_url, poolclass=NullPool, hide_parameters=True)
-        engines.append(engine)
-        makers.append(async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession))
-    yield GatewayOperatorSessions(makers[0], makers[1], makers[2], logins)
-    for engine in engines:
-        await engine.dispose()
-    with psycopg.connect(admin_dsn, autocommit=True) as connection:
-        for login in logins:
-            if login in logins[:2]:
+            for index, login in enumerate(logins):
+                identifier = sql.Identifier(login)
+                connection.execute(sql.SQL("GRANT DELETE ON TABLE gateway_subject TO {}").format(identifier))
                 connection.execute(
-                    sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(group_name), sql.Identifier(login))
+                    sql.SQL(
+                        "GRANT SELECT, INSERT, UPDATE ON TABLE app_user, gateway_subject, "
+                        "gateway_service, gateway_deny, gateway_remote_intent TO {}"
+                    ).format(identifier)
                 )
-            connection.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(login)))
-            connection.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(login)))
+                connection.execute(sql.SQL("GRANT SELECT, INSERT ON TABLE activity_log TO {}").format(identifier))
+                connection.execute(POLICY_GRANTS.format(identifier))
+                if index < 2:
+                    connection.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(group_name), identifier))
+        try:
+            for url in urls:
+                engine = create_async_engine(url, poolclass=NullPool, hide_parameters=True)
+                engines.append(engine)
+                makers.append(async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession))
+            yield GatewayOperatorSessions(makers[0], makers[1], makers[2], logins)
+        finally:
+            for engine in engines:
+                await engine.dispose()
+            with _admin_connection(database_url) as connection:
+                for login in logins[:2]:
+                    connection.execute(
+                        sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(group_name), sql.Identifier(login))
+                    )
 
 
 # COPIER:PROFILE-ORY-END

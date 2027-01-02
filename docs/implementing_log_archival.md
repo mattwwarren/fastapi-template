@@ -4,6 +4,17 @@
 
 The `archive_old_activity_logs_task()` in `fastapi_template/core/background_tasks.py` is currently a **placeholder** that logs success but doesn't archive anything. This guide shows how to implement real log archival to manage database growth.
 
+## Protected history boundary
+
+The reserved `privileged_mutation` resource type is excluded from every ordinary
+retention path. Keep `ordinary_activity_maintenance_predicate()` in each live
+and archive scan, copy, retry, and delete. Recheck it in the destructive delete
+after an upload or copy succeeds. Customer retrieval uses the positive resource
+allowlist and tenant-authorized resource IDs through
+`customer_activity_predicate()` before pagination or serialization. The reserved
+rows have separate private-history retention; the placeholder task does not
+expire or archive them.
+
 **Current Placeholder Behavior**:
 ```python
 await asyncio.sleep(0.1)  # Placeholder - no archival happens
@@ -59,6 +70,7 @@ async def get_old_activity_logs(
 
     stmt = select(ActivityLog).where(
         ActivityLog.org_id == org_id,
+        ordinary_activity_maintenance_predicate(),
         ActivityLog.created_at < cutoff_date
     )
 
@@ -87,6 +99,7 @@ async def process_old_logs_in_batches(
     while True:
         stmt = select(ActivityLog).where(
             ActivityLog.org_id == org_id,
+            ordinary_activity_maintenance_predicate(),
             ActivityLog.created_at < cutoff_date
         ).offset(offset).limit(batch_size)
 
@@ -121,6 +134,7 @@ async def process_logs_by_date_range(
 
         stmt = select(ActivityLog).where(
             ActivityLog.org_id == org_id,
+            ordinary_activity_maintenance_predicate(),
             ActivityLog.created_at >= current_date,
             ActivityLog.created_at < next_date
         ).limit(batch_size)
@@ -394,12 +408,14 @@ async def archive_logs_to_s3_with_checkpoint(
                 if checkpoint.last_processed_id:
                     logs_query = select(ActivityLog).where(
                         ActivityLog.org_id == org_id,
+                        ordinary_activity_maintenance_predicate(),
                         ActivityLog.created_at < cutoff_date,
                         ActivityLog.id > checkpoint.last_processed_id  # Resume after last ID
                     ).order_by(ActivityLog.id).limit(batch_size)
                 else:
                     logs_query = select(ActivityLog).where(
                         ActivityLog.org_id == org_id,
+                        ordinary_activity_maintenance_predicate(),
                         ActivityLog.created_at < cutoff_date
                     ).order_by(ActivityLog.id).limit(batch_size)
 
@@ -428,7 +444,10 @@ async def archive_logs_to_s3_with_checkpoint(
                     # Delete batch from database
                     log_ids = [log.id for log in batch]
                     await session.execute(
-                        delete(ActivityLog).where(ActivityLog.id.in_(log_ids))
+                        delete(ActivityLog).where(
+                            ActivityLog.id.in_(log_ids),
+                            ordinary_activity_maintenance_predicate(),
+                        )
                     )
 
                     # Update checkpoint after successful batch
@@ -513,6 +532,7 @@ async def verify_s3_archive_integrity(
         # Count logs in database before archival
         db_count_stmt = select(func.count(ActivityLog.id)).where(
             ActivityLog.org_id == org_id,
+            ordinary_activity_maintenance_predicate(),
             ActivityLog.created_at >= from_date,
             ActivityLog.created_at < to_date
         )
@@ -668,7 +688,9 @@ async def safe_archival_with_transaction():
 
                 # Step 2: Delete from database (only if upload succeeded)
                 await session.execute(
-                    delete(ActivityLog).where(...)
+                    delete(ActivityLog).where(
+                        ..., ordinary_activity_maintenance_predicate()
+                    )
                 )
                 # Commit happens at end of 'async with session.begin()' block
 
@@ -737,6 +759,7 @@ async def archive_logs_to_s3(
             # Step 1: Fetch logs in transaction
             logs_query = select(ActivityLog).where(
                 ActivityLog.org_id == org_id,
+                ordinary_activity_maintenance_predicate(),
                 ActivityLog.created_at < cutoff_date
             ).limit(batch_size)
 
@@ -766,7 +789,10 @@ async def archive_logs_to_s3(
             # Step 5: Delete from database ONLY after S3 upload verified
             log_ids = [log.id for log in logs]
             await session.execute(
-                delete(ActivityLog).where(ActivityLog.id.in_(log_ids))
+                delete(ActivityLog).where(
+                    ActivityLog.id.in_(log_ids),
+                    ordinary_activity_maintenance_predicate(),
+                )
             )
             await session.commit()
 
@@ -880,6 +906,7 @@ async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> 
                 ],
                 select(ActivityLog).where(
                     ActivityLog.org_id == org_id,
+                    ordinary_activity_maintenance_predicate(),
                     ActivityLog.created_at < cutoff_date
                 )
             )
@@ -891,6 +918,7 @@ async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> 
             await session.execute(
                 delete(ActivityLog).where(
                     ActivityLog.org_id == org_id,
+                    ordinary_activity_maintenance_predicate(),
                     ActivityLog.created_at < cutoff_date
                 )
             )
@@ -920,6 +948,7 @@ async def get_archived_logs(org_id: UUID, from_date: date, to_date: date):
     async with AsyncSessionLocal() as session:
         stmt = select(ArchivedActivityLog).where(
             ArchivedActivityLog.org_id == org_id,
+            ArchivedActivityLog.resource_type != "privileged_mutation",
             ArchivedActivityLog.created_at >= from_date,
             ArchivedActivityLog.created_at < to_date,
         )
@@ -959,6 +988,7 @@ async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> 
             result = await session.execute(
                 delete(ActivityLog).where(
                     ActivityLog.org_id == org_id,
+                    ordinary_activity_maintenance_predicate(),
                     ActivityLog.created_at < cutoff_date
                 )
             )
@@ -1002,7 +1032,8 @@ async def handle_gdpr_deletion_request(
         await session.execute(
             delete(ActivityLog).where(
                 ActivityLog.user_id == user_id,
-                ActivityLog.org_id == org_id
+                ActivityLog.org_id == org_id,
+                ordinary_activity_maintenance_predicate(),
             )
         )
 
@@ -1010,7 +1041,8 @@ async def handle_gdpr_deletion_request(
         await session.execute(
             delete(ArchivedActivityLog).where(
                 ArchivedActivityLog.user_id == user_id,
-                ArchivedActivityLog.org_id == org_id
+                ArchivedActivityLog.org_id == org_id,
+                ArchivedActivityLog.resource_type != "privileged_mutation",
             )
         )
 
@@ -1166,6 +1198,7 @@ async def archive_logs_hipaa_compliant(
     # Fetch logs
     logs_query = select(ActivityLog).where(
         ActivityLog.org_id == org_id,
+        ordinary_activity_maintenance_predicate(),
         ActivityLog.created_at < cutoff_date
     ).limit(1000)
 
@@ -1208,7 +1241,10 @@ async def archive_logs_hipaa_compliant(
     # Delete from active table AFTER upload confirmed
     log_ids = [log.id for log in logs]
     await session.execute(
-        delete(ActivityLog).where(ActivityLog.id.in_(log_ids))
+        delete(ActivityLog).where(
+            ActivityLog.id.in_(log_ids),
+            ordinary_activity_maintenance_predicate(),
+        )
     )
     await session.commit()
 
@@ -1310,7 +1346,9 @@ async def safe_archive_with_transaction(org_id: UUID, days_older_than: int):
                 cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
 
                 # Step 1: Insert into archive
-                stmt = insert(ArchivedActivityLog).from_select(..., select(...).where(...))
+                stmt = insert(ArchivedActivityLog).from_select(
+                    ..., select(...).where(..., ordinary_activity_maintenance_predicate())
+                )
                 result = await session.execute(stmt)
                 rows_archived = result.rowcount
 
@@ -1323,7 +1361,7 @@ async def safe_archive_with_transaction(org_id: UUID, days_older_than: int):
                     raise Exception(f"Archive count mismatch: {rows_archived} vs {rows_in_archive}")
 
                 # Step 3: Delete from active table
-                delete_stmt = delete(ActivityLog).where(...)
+                delete_stmt = delete(ActivityLog).where(..., ordinary_activity_maintenance_predicate())
                 await session.execute(delete_stmt)
 
             # If we get here, transaction committed successfully
@@ -1402,6 +1440,7 @@ async def test_archive_cold_storage_integration(test_session):
     # Verify old log exists
     stmt = select(func.count(ActivityLog.id)).where(
         ActivityLog.org_id == org_id,
+        ordinary_activity_maintenance_predicate(),
         ActivityLog.created_at < cutoff_date
     )
     result = await test_session.execute(stmt)
@@ -1412,13 +1451,17 @@ async def test_archive_cold_storage_integration(test_session):
 
     # Verify log moved to archive
     stmt = select(func.count(ArchivedActivityLog.id)).where(
-        ArchivedActivityLog.org_id == org_id
+        ArchivedActivityLog.org_id == org_id,
+        ArchivedActivityLog.resource_type != "privileged_mutation",
     )
     result = await test_session.execute(stmt)
     assert result.scalar() == 1
 
     # Verify log deleted from active table
-    stmt = select(func.count(ActivityLog.id)).where(ActivityLog.org_id == org_id)
+    stmt = select(func.count(ActivityLog.id)).where(
+        ActivityLog.org_id == org_id,
+        ordinary_activity_maintenance_predicate(),
+    )
     result = await test_session.execute(stmt)
     assert result.scalar() == 0
 ```
@@ -1492,7 +1535,9 @@ async for batch in process_logs_in_batches(session, org_id, 90, batch_size=1000)
 # BAD - if S3 upload fails, logs deleted but not archived
 for log in logs:
     archive_to_s3(log)  # Fails halfway
-    session.execute(delete(ActivityLog).where(...))  # Executed anyway
+    session.execute(
+        delete(ActivityLog).where(..., ordinary_activity_maintenance_predicate())
+    )  # Executed anyway
 ```
 
 **Fix**: Use transaction wrapping:
@@ -1664,6 +1709,7 @@ async def archive_logs_with_structured_logging(
         # Fetch logs
         logs_query = select(func.count(ActivityLog.id)).where(
             ActivityLog.org_id == org_id,
+            ordinary_activity_maintenance_predicate(),
             ActivityLog.created_at < cutoff_date
         )
         result = await session.execute(logs_query)
@@ -1692,6 +1738,7 @@ async def archive_logs_with_structured_logging(
             # Archive batch...
             archive_stmt = select(ActivityLog).where(
                 ActivityLog.org_id == org_id,
+                ordinary_activity_maintenance_predicate(),
                 ActivityLog.created_at < cutoff_date
             ).limit(batch_size)
 
@@ -1717,6 +1764,7 @@ async def archive_logs_with_structured_logging(
             await session.execute(
                 delete(ActivityLog).where(
                     ActivityLog.org_id == org_id,
+                    ordinary_activity_maintenance_predicate(),
                     ActivityLog.created_at < cutoff_date
                 ).limit(batch_size)
             )
@@ -1842,7 +1890,10 @@ async def determine_optimal_batch_size(
     # Get average log size
     avg_size_stmt = select(
         func.avg(func.length(ActivityLog.metadata)).label("avg_size")
-    ).where(ActivityLog.org_id == org_id)
+    ).where(
+        ActivityLog.org_id == org_id,
+        ordinary_activity_maintenance_predicate(),
+    )
 
     result = await session.execute(avg_size_stmt)
     avg_size = result.scalar() or 1000  # Default 1KB

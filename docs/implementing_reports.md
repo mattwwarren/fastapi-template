@@ -50,6 +50,10 @@ async def generate_activity_report_task(org_id: UUID, period: str) -> None:
 ```python
 from datetime import datetime, timedelta, UTC
 from sqlalchemy import select, func
+from sqlmodel import col
+from fastapi_template.models.activity_log import ActivityAction, ActivityLog
+from fastapi_template.models.document import Document
+from fastapi_template.services.privileged_audit import customer_activity_predicate
 
 async def get_report_data(
     session: AsyncSession,
@@ -71,14 +75,22 @@ async def get_report_data(
     else:
         raise ValueError(f"Unknown period: {period}")
 
-    # Count actions by type
+    # org_id is already authorized. activity_log has no tenant column, so
+    # resolve IDs from documents through this tenant-scoped lookup first.
+    authorized_resource_ids = list(
+        await session.scalars(
+            select(col(Document.id)).where(col(Document.organization_id) == org_id)
+        )
+    )
+
+    # Apply the customer predicate before aggregate counts.
     actions_stmt = select(
         ActivityLog.action,
         func.count(ActivityLog.id).label("count")
     ).where(
-        ActivityLog.org_id == org_id,
-        ActivityLog.created_at >= start_date,
-        ActivityLog.created_at < end_date
+        customer_activity_predicate(authorized_resource_ids),
+        col(ActivityLog.created_at) >= start_date,
+        col(ActivityLog.created_at) < end_date,
     ).group_by(ActivityLog.action)
 
     actions_result = await session.execute(actions_stmt)
@@ -89,30 +101,29 @@ async def get_report_data(
         ActivityLog.resource_type,
         func.count(ActivityLog.id).label("count")
     ).where(
-        ActivityLog.org_id == org_id,
-        ActivityLog.action == "CREATE",
-        ActivityLog.created_at >= start_date,
-        ActivityLog.created_at < end_date
+        customer_activity_predicate(authorized_resource_ids),
+        ActivityLog.action == ActivityAction.CREATE,
+        col(ActivityLog.created_at) >= start_date,
+        col(ActivityLog.created_at) < end_date,
     ).group_by(ActivityLog.resource_type)
 
     resources_result = await session.execute(resources_stmt)
     resources = {row[0]: row[1] for row in resources_result}
 
-    # Get top active users
-    users_stmt = select(
-        User.id,
-        User.email,
-        func.count(ActivityLog.id).label("activity_count")
-    ).select_from(ActivityLog).join(User).where(
-        ActivityLog.org_id == org_id,
-        ActivityLog.created_at >= start_date,
-        ActivityLog.created_at < end_date
-    ).group_by(User.id).order_by(func.count(ActivityLog.id).desc()).limit(10)
+    # ActivityLog has no user_id column. Report authorized resource IDs instead.
+    active_resources_stmt = select(
+        ActivityLog.resource_id,
+        func.count(ActivityLog.id).label("activity_count"),
+    ).where(
+        customer_activity_predicate(authorized_resource_ids),
+        col(ActivityLog.created_at) >= start_date,
+        col(ActivityLog.created_at) < end_date,
+    ).group_by(ActivityLog.resource_id).order_by(func.count(ActivityLog.id).desc()).limit(10)
 
-    users_result = await session.execute(users_stmt)
-    top_users = [
-        {"email": row[1], "activity_count": row[2]}
-        for row in users_result
+    active_resources_result = await session.execute(active_resources_stmt)
+    top_resources = [
+        {"resource_id": row[0], "activity_count": row[1]}
+        for row in active_resources_result
     ]
 
     return {
@@ -122,7 +133,7 @@ async def get_report_data(
         "total_actions": sum(actions.values()),
         "actions_by_type": actions,
         "resources_created": resources,
-        "top_active_users": top_users,
+        "top_resources": top_resources,
     }
 ```
 
@@ -169,10 +180,10 @@ async def get_report_data(
 
     # Query using UTC date range
     stmt = select(ActivityLog).where(
-        ActivityLog.org_id == org_id,
+        customer_activity_predicate(authorized_resource_ids),
         # Both created_at and dates should be UTC
-        ActivityLog.created_at >= datetime.combine(start_date, time(0, 0, 0), tzinfo=UTC),
-        ActivityLog.created_at < datetime.combine(end_date, time(0, 0, 0), tzinfo=UTC),
+        col(ActivityLog.created_at) >= datetime.combine(start_date, time(0, 0, 0), tzinfo=UTC),
+        col(ActivityLog.created_at) < datetime.combine(end_date, time(0, 0, 0), tzinfo=UTC),
     )
     # ... rest of query
 ```
@@ -306,16 +317,20 @@ report_data = {
 ```python
 # WRONG - relies on implicit timezone handling
 end_date = datetime.now().date()  # Uses local time, not UTC
-logs = select(ActivityLog).where(ActivityLog.created_at < end_date)
+logs = select(ActivityLog).where(
+    customer_activity_predicate(authorized_resource_ids),
+    col(ActivityLog.created_at) < end_date,
+)
 ```
 
 **Fix: Explicit UTC conversion**
 ```python
 # CORRECT - explicit UTC
 end_date = datetime.now(UTC).date()  # Explicitly UTC
-logs = select(ActivityLog).where(ActivityLog.created_at < datetime.combine(
-    end_date, time(0, 0, 0), tzinfo=UTC
-))
+logs = select(ActivityLog).where(
+    customer_activity_predicate(authorized_resource_ids),
+    col(ActivityLog.created_at) < datetime.combine(end_date, time(0, 0, 0), tzinfo=UTC),
+)
 ```
 
 #### Verification Checklist
@@ -1506,9 +1521,9 @@ async def get_report_data_with_timezone(
 
     # Query with UTC times
     stmt = select(ActivityLog).where(
-        ActivityLog.org_id == org_id,
-        ActivityLog.created_at >= start_utc,
-        ActivityLog.created_at < end_utc
+        customer_activity_predicate(authorized_resource_ids),
+        col(ActivityLog.created_at) >= start_utc,
+        col(ActivityLog.created_at) < end_utc,
     )
 
     result = await session.execute(stmt)

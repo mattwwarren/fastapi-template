@@ -319,6 +319,18 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
     for relative_path in integration_files:
         assert (package / relative_path).is_file() is (profile in INTEGRATION_PROFILES), relative_path
 
+    privileged_audit_files = (
+        "models/privileged_audit.py",
+        "services/privileged_audit.py",
+        "tests/integration/test_privileged_audit.py",
+        "tests/unit/test_privileged_audit.py",
+    )
+    for relative_path in privileged_audit_files:
+        assert (package / relative_path).is_file() is (profile in INTEGRATION_PROFILES), relative_path
+    test_conftest = (package / "tests/conftest.py").read_text(encoding="utf-8")
+    assert ("privileged_audit_sessions" in test_conftest) is (profile in INTEGRATION_PROFILES)
+    assert ("gateway_operator_sessions" in test_conftest) is (profile == "ory")
+
     ory_files = (
         "api/admin.py",
         "gateway_operator.py",

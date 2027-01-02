@@ -236,13 +236,21 @@ details = {
 
 ## Query Examples
 
+Customer examples first resolve resource IDs through a tenant-scoped resource
+query, then apply the positive ordinary resource-type allowlist and authorized
+resource IDs before counting, paging, or converting rows. The activity table has
+no tenant or actor columns.
+
 ### Audit Trail for User
 
 ```python
-# All actions by specific user
+# Resolve target_user_id through the authenticated tenant's user query first.
 stmt = select(ActivityLog).where(
-    ActivityLog.user_id == target_user_id
-).order_by(ActivityLog.created_at.desc())
+    ActivityLog.resource_type.in_(("user", "organization", "membership", "document")),
+    ActivityLog.resource_id.in_(authorized_resource_ids),
+    col(ActivityLog.resource_type) == "user",
+    col(ActivityLog.resource_id) == target_user_id,
+).order_by(col(ActivityLog.created_at).desc()).limit(100)
 results = await session.execute(stmt)
 actions = results.scalars().all()
 ```
@@ -252,9 +260,11 @@ actions = results.scalars().all()
 ```python
 # All changes to a document
 stmt = select(ActivityLog).where(
-    (ActivityLog.resource_type == "document")
-    & (ActivityLog.resource_id == document_id)
-).order_by(ActivityLog.created_at)
+    ActivityLog.resource_type.in_(("user", "organization", "membership", "document")),
+    ActivityLog.resource_id.in_(authorized_resource_ids),
+    col(ActivityLog.resource_type) == "document",
+    col(ActivityLog.resource_id) == document_id,
+).order_by(col(ActivityLog.created_at)).limit(100)
 results = await session.execute(stmt)
 changes = results.scalars().all()
 ```
@@ -262,11 +272,12 @@ changes = results.scalars().all()
 ### Recent Activity for Organization
 
 ```python
-# Last 100 actions in organization
+# IDs come from a tenant-scoped organization resource query.
 stmt = select(ActivityLog).where(
-    ActivityLog.organization_id == org_id
+    ActivityLog.resource_type.in_(("user", "organization", "membership", "document")),
+    ActivityLog.resource_id.in_(authorized_resource_ids),
 ).order_by(
-    ActivityLog.created_at.desc()
+    col(ActivityLog.created_at).desc()
 ).limit(100)
 results = await session.execute(stmt)
 recent = results.scalars().all()
@@ -282,7 +293,8 @@ stmt = select(
     ActivityLog.action,
     func.count().label("count")
 ).where(
-    ActivityLog.organization_id == org_id
+    ActivityLog.resource_type.in_(("user", "organization", "membership", "document")),
+    ActivityLog.resource_id.in_(authorized_resource_ids),
 ).group_by(
     ActivityLog.action
 )
@@ -380,10 +392,21 @@ async def get_resource_audit_log(
     tenant: TenantDep,
 ) -> list[ActivityLogRead]:
     """Get audit trail for a resource."""
-    stmt = select(ActivityLog).where(
-        (ActivityLog.resource_id == resource_id)
-        & (ActivityLog.organization_id == tenant.organization_id)
-    ).order_by(ActivityLog.created_at.desc())
+    # Resolve IDs through the same tenant-scoped lookup used for the resource.
+    document_stmt = select(col(Document.id)).where(
+        col(Document.id) == resource_id,
+        col(Document.organization_id) == tenant.organization_id,
+    )
+    authorized_resource_ids = list(await session.scalars(document_stmt))
+    stmt = (
+        select(ActivityLog)
+        .where(
+            col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
+            col(ActivityLog.resource_id).in_(authorized_resource_ids),
+        )
+        .order_by(col(ActivityLog.created_at).desc())
+        .limit(100)
+    )
 
     result = await session.execute(stmt)
     return [ActivityLogRead.model_validate(log) for log in result.scalars().all()]
@@ -392,15 +415,21 @@ async def get_resource_audit_log(
 ### In Reports
 
 ```python
-# User activity report
-async def user_activity_report(user_id: UUID, days: int = 30):
-    """Generate activity report for user."""
+# Resource activity report. IDs must already come from a tenant-scoped query.
+async def resource_activity_report(authorized_resource_ids: Collection[UUID], days: int = 30):
+    """Generate an ordinary activity report for authorized resource IDs."""
     since = datetime.now(UTC) - timedelta(days=days)
 
-    stmt = select(ActivityLog).where(
-        (ActivityLog.user_id == user_id)
-        & (ActivityLog.created_at >= since)
-    ).order_by(ActivityLog.created_at)
+    stmt = (
+        select(ActivityLog)
+        .where(
+            col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
+            col(ActivityLog.resource_id).in_(authorized_resource_ids),
+            col(ActivityLog.created_at) >= since,
+        )
+        .order_by(col(ActivityLog.created_at))
+        .limit(500)
+    )
 
     results = await session.execute(stmt)
     return results.scalars().all()
@@ -415,18 +444,23 @@ async def user_activity_report(user_id: UUID, days: int = 30):
 - Support right-to-be-forgotten (anonymization, not deletion)
 
 ```python
-async def anonymize_user_activity(user_id: UUID, session: AsyncSession) -> None:
+async def anonymize_user_activity(
+    session: AsyncSession,
+    authorized_resource_ids: Collection[UUID],
+) -> None:
     """Anonymize user activity logs (GDPR compliance)."""
-    stmt = select(ActivityLog).where(ActivityLog.user_id == user_id)
+    stmt = select(ActivityLog).where(
+        col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
+        col(ActivityLog.resource_id).in_(authorized_resource_ids),
+    )
     result = await session.execute(stmt)
     logs = result.scalars().all()
 
     for log in logs:
-        log.user_id = None  # Anonymize user reference
-        # Keep activity for compliance, but remove user link
+        log.details = {key: value for key, value in log.details.items() if key not in {"email", "name", "user_id"}}
         session.add(log)
 
-    await session.commit()
+    await session.flush()
 ```
 
 ### Retention Policy
@@ -438,10 +472,53 @@ async def archive_old_activity_logs(session: AsyncSession) -> None:
     retention_days = 365
     cutoff = datetime.now(UTC) - timedelta(days=retention_days)
 
-    stmt = delete(ActivityLog).where(ActivityLog.created_at < cutoff)
+    stmt = delete(ActivityLog).where(
+        col(ActivityLog.created_at) < cutoff,
+        col(ActivityLog.resource_type) != "privileged_mutation",
+    )
     await session.execute(stmt)
     await session.commit()
 ```
+
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+## Privileged mutation history
+
+Protected writes use `record_privileged_mutation()` inside the caller's active
+transaction. Await its flush before leaving that transaction. The insert ignores
+`activity_logging_enabled`; an insert error must roll back the business change.
+The writer maps the internal target UUID to `ActivityLog.resource_id` and stores
+only its closed actor, operation, related IDs, request ID, reason, and changed
+role or enabled values. It never stores request headers, free text, search terms,
+credentials, or payloads.
+
+Private history reads select only `resource_type == "privileged_mutation"`,
+order by timestamp and ID, and cap each page (for example, at 100 rows). Customer
+queries use tenant-scoped resource IDs plus the positive ordinary resource-type
+allowlist before counting, pagination, export, or `ActivityLogRead` conversion.
+Apply the same predicates to live and archived relations.
+
+The separate security emitter writes fixed messages and exactly these application
+extras: `security_event_kind`, `security_source`, `operation`, `target_kind`,
+`reason_code`, and `outcome`. The kind appears in both the fixed message and the
+`security_event_kind` field. The schema maps event arguments directly:
+`kind` to `security_event_kind`, `source` to `security_source`, and the
+`operation`, `target_kind`, `reason_code`, and `outcome` arguments to fields
+with those same names. Callers must pass each value from its closed enum; the
+emitter does not derive a reason or outcome from event kind or accept free text.
+Inspections and searches are INFO; refusals, authentication failures, and
+emergency actions are WARNING. No ordinary activity setting or database
+transaction controls this emitter.
+
+Deployments own forwarding stdout and job stderr into restricted durable storage,
+monitoring collection, and setting longer retention for these events. This
+release adds no scheduled expiry, immutable archive, or compliance certification.
+Stop writers and preserve existing privileged rows when disabling the feature or
+rolling back application code; do not delete protected rows with ordinary age
+retention.
+
+See [deployment grants and verification](DEPLOYMENT.md#privileged-audit-writer).
+
+<!-- COPIER:PROFILE-INTEGRATION-END -->
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Monitoring & Alerts
@@ -459,10 +536,10 @@ async def check_suspicious_activity(
     since = datetime.now(UTC) - timedelta(hours=1)
 
     stmt = select(func.count()).select_from(ActivityLog).where(
-        (ActivityLog.organization_id == organization_id)
-        & (ActivityLog.action == ActivityAction.READ)
-        & (ActivityLog.created_at >= since)
-        & (ActivityLog.details["error"].astext == "Unauthorized")
+        customer_activity_predicate(authorized_resource_ids),
+        col(ActivityLog.action) == ActivityAction.READ,
+        col(ActivityLog.created_at) >= since,
+        ActivityLog.details["error"].astext == "Unauthorized",
     )
 
     result = await session.execute(stmt)

@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-import secrets
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import LiteralString
 from uuid import UUID, uuid4
 
-import psycopg
 import pytest
 from psycopg import sql
 from sqlalchemy import select, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -44,6 +40,8 @@ from fastapi_template.tests.conftest import (
     GatewayPolicyFactory,
     GatewayPolicySeedOptions,
     KratosIdentityTransport,
+    _admin_connection,
+    _login,
 )
 
 
@@ -471,36 +469,6 @@ async def test_a_second_operator_owns_the_retry_attempt_and_its_completion(
         assert details["operator_id"] == operator_b
         assert details["initiated_by"] == operator_a
         assert details["intent_id"] == str(intent_id)
-
-
-POLICY_GRANTS = sql.SQL("GRANT SELECT, INSERT, UPDATE ON TABLE gateway_service, gateway_subject TO {}")
-
-
-def _admin_connection(database_url: str) -> psycopg.Connection:
-    dsn = make_url(database_url).set(drivername="postgresql").render_as_string(hide_password=False)
-    return psycopg.connect(dsn, autocommit=True)
-
-
-@contextlib.contextmanager
-def _login(database_url: str, name: str, attributes: LiteralString = "") -> Iterator[str]:
-    """A real SCRAM login in the operator group; yields its connection URL."""
-    password = secrets.token_urlsafe(32)
-    with _admin_connection(database_url) as admin:
-        admin.execute(
-            sql.SQL("CREATE ROLE {} LOGIN " + attributes + " PASSWORD {}").format(
-                sql.Identifier(name), sql.Literal(password)
-            )
-        )
-        admin.execute(sql.SQL("GRANT gateway_policy_operators TO {}").format(sql.Identifier(name)))
-        admin.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(name)))
-        admin.execute(POLICY_GRANTS.format(sql.Identifier(name)))
-    try:
-        url = make_url(database_url).set(username=name, password=password)
-        yield url.render_as_string(hide_password=False)
-    finally:
-        with _admin_connection(database_url) as admin:
-            admin.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(name)))
-            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(name)))
 
 
 async def _assert_rejected(url: str, *statements: str) -> None:

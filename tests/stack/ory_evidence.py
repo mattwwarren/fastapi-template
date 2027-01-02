@@ -209,7 +209,8 @@ class _Timeline:
         self.replicas: dict[str, str] = {}
 
     def _latest(self, kind: str, before: float | None = None, **match: object) -> dict[str, Any] | None:
-        for record in reversed(self.records):
+        for index in range(len(self.records) - 1, -1, -1):
+            record = self.records[index]
             if record["kind"] != kind or (before is not None and record["at"] > before):
                 continue
             if all(record.get(key) == value for key, value in match.items()):

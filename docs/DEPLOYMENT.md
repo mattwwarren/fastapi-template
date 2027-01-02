@@ -634,6 +634,107 @@ IDs can remain. Raw observation records, which name subjects and sessions, stay
 in container memory and go away with the containers. Treat Playwright traces
 and screenshots as private too.
 
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+### Privileged audit writer
+
+After application migrations have created `public.activity_log` and
+`public.activity_log_archive`, provision separate credentials for the private
+service and each CLI executor. These logins must not be gateway, application,
+maintenance, or migration identities. Do not place a migration credential in
+either runtime pool. The CLI suffix is a random UUID without hyphens and maps to
+one person in deployment-owned access records; do not reassign it to another
+person. Keep the service login separate from every human login.
+
+Run this once as the trusted table owner or database administrator. Replace the
+placeholder psql variables with newly generated names and secret-manager values.
+The logins do not receive `activity_log_archive` access. Their organization
+grants are separate business-operation grants and are not implied by this block.
+
+```text
+\set audit_database app
+\set audit_service audit_service_<32_lowercase_uuid_hex>
+\set audit_service_password <secret-manager-value>
+\set audit_cli audit_cli_<32_lowercase_uuid_hex>
+\set audit_cli_password <secret-manager-value>
+
+CREATE ROLE :"audit_service" LOGIN PASSWORD :'audit_service_password'
+  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE :"audit_cli" LOGIN PASSWORD :'audit_cli_password'
+  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+GRANT CONNECT ON DATABASE :"audit_database" TO :"audit_service", :"audit_cli";
+GRANT USAGE ON SCHEMA public TO :"audit_service", :"audit_cli";
+
+-- Remove any direct grants from these new login roles before granting the exact set.
+REVOKE ALL PRIVILEGES ON TABLE public.activity_log, public.activity_log_archive
+  FROM :"audit_service", :"audit_cli";
+GRANT INSERT (action, resource_type, resource_id, details)
+  ON TABLE public.activity_log TO :"audit_service", :"audit_cli";
+GRANT SELECT (id, created_at, updated_at)
+  ON TABLE public.activity_log TO :"audit_service", :"audit_cli";
+
+-- Confirm effective privileges, column grants, PUBLIC grants, and table owners.
+SELECT role.rolname,
+       pg_get_userbyid(log.relowner) AS activity_log_owner,
+       pg_get_userbyid(archive.relowner) AS archive_owner,
+       has_table_privilege(role.oid, log.oid, 'INSERT') AS table_insert,
+       has_any_column_privilege(role.oid, log.oid, 'INSERT') AS any_column_insert,
+       has_table_privilege(role.oid, log.oid, 'UPDATE') AS table_update,
+       has_any_column_privilege(role.oid, log.oid, 'UPDATE') AS any_column_update,
+       has_table_privilege(role.oid, log.oid, 'DELETE') AS table_delete,
+       has_table_privilege(role.oid, log.oid, 'TRUNCATE') AS table_truncate,
+       has_table_privilege(role.oid, archive.oid, 'SELECT') AS archive_select,
+       has_table_privilege(role.oid, archive.oid, 'INSERT') AS archive_insert,
+       has_table_privilege(role.oid, archive.oid, 'UPDATE') AS archive_update,
+       has_table_privilege(role.oid, archive.oid, 'DELETE') AS archive_delete,
+       has_table_privilege(role.oid, archive.oid, 'TRUNCATE') AS archive_truncate
+FROM pg_catalog.pg_roles AS role
+CROSS JOIN pg_catalog.pg_class AS log
+CROSS JOIN pg_catalog.pg_class AS archive
+WHERE role.rolname IN (:'audit_service', :'audit_cli')
+  AND log.oid = 'public.activity_log'::regclass
+  AND archive.oid = 'public.activity_log_archive'::regclass;
+
+SELECT member_role.rolname AS member, granted_role.rolname AS granted_role,
+       membership.admin_option
+FROM pg_catalog.pg_auth_members AS membership
+JOIN pg_catalog.pg_roles AS member_role ON member_role.oid = membership.member
+JOIN pg_catalog.pg_roles AS granted_role ON granted_role.oid = membership.roleid
+WHERE member_role.rolname IN (:'audit_service', :'audit_cli')
+   OR granted_role.rolname IN (:'audit_service', :'audit_cli');
+
+SELECT defaclrole::regrole AS grantor, defaclnamespace::regnamespace AS schema,
+       defaclobjtype, defaclacl
+FROM pg_catalog.pg_default_acl
+WHERE defaclnamespace = 'public'::regnamespace;
+\dp public.activity_log
+\dp public.activity_log_archive
+```
+
+Expected: no effective UPDATE, DELETE, TRUNCATE, or TRIGGER privileges; no table-
+level INSERT; no INSERT column privilege outside the four event columns; and no
+archive privileges or role memberships. `SELECT` on the live table is limited to
+`id`, `created_at`, and `updated_at` for `INSERT ... RETURNING`. Inspect grants
+to `PUBLIC`, direct grants, inherited memberships, default privileges, and actual
+ownership before enabling writers. Remove a conflicting grant at its source.
+Revoking a table grant does not remove access inherited from another role, and a
+table owner retains control despite revocation. The writer repeats the identity
+and effective-rights proof on every transaction; PostgreSQL itself enforces the
+event INSERT.
+
+The service and CLI logins may receive the minimum business-table permissions
+their operations need, separately from audit grants. Keep the archive table and
+both relations' ownership and maintenance with trusted administration only.
+The existing gateway logins keep their current SELECT/INSERT activity grants and
+gateway attribution; do not reuse those credentials for privileged mutations.
+
+Forward application stdout and privileged-job stderr to deployment-controlled,
+restricted durable storage. Monitor collection and configure retention longer
+than ordinary application logs. Disabling a writer or rolling back application
+code must preserve existing privileged rows. This release adds no automatic
+expiry, immutable archive, or compliance certification.
+
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+
 ### Private gateway policy and operator access
 
 Apply the application migrations before enabling Oathkeeper policy calls. The

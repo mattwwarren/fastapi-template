@@ -175,6 +175,17 @@ def _conditionalize_paths(root: Path) -> None:
     ]
     _extend_directory_paths(package, demo_paths, ["cache", "services", "tests/unit/cache"])
     _extend_directory_paths(package, integration_paths, ["realtime"])
+    # Privileged audit is an authenticated-runtime feature. The broad DEMO
+    # service discovery must not leak it into standalone templates.
+    demo_paths = [path for path in demo_paths if path != "services/privileged_audit.py"]
+    integration_paths.extend(
+        [
+            "models/privileged_audit.py",
+            "services/privileged_audit.py",
+            "tests/integration/test_privileged_audit.py",
+            "tests/unit/test_privileged_audit.py",
+        ]
+    )
     ory_service_paths = {
         "services/gateway_policy.py",
         "services/kratos_admin.py",
