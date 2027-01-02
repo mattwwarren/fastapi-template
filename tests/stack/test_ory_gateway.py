@@ -197,6 +197,11 @@ def test_no_service_log_carries_a_credential_from_a_query(stack: Stack) -> None:
     assert [service for service, log in logs.items() if any(value in log for value in values)] == []
 
 
+def test_opt_in_operator_listener_uses_shared_image_and_deny_only_route(stack: Stack) -> None:
+    """The console profile starts its isolated factory from the same built image."""
+    stack.smoke_operator_listener()
+
+
 def test_an_intervening_operator_transition_voids_the_observed_denial(stack: Stack) -> None:
     """A real restore between a committed denial and its observation is noticed."""
     user = {"email": f"moved-{secrets.token_hex(6)}@example.com", "password": secrets.token_urlsafe(24)}

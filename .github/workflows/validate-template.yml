@@ -1545,21 +1545,28 @@ jobs:
           status, body = call("GET", "/openapi.json")
           assert status == 200, status
           public_spec = json.loads(body)
-          live_source_spec = subprocess.run(
+          exported_spec_output = subprocess.run(
               [
                   "docker",
-                  "exec",
-                  app_id,
-                  "/app/.venv/bin/python",
+                  "run",
+                  "--rm",
+                  "--tmpfs",
+                  "/tmp",
+                  "--tmpfs",
+                  "/specs",
+                  "--entrypoint",
+                  "sh",
+                  "test:latest",
                   "-c",
-                  "import json; from test_project.main import app; print(json.dumps(app.openapi(), sort_keys=True))",
+                  "scripts/export-openapi.sh >/dev/null && /app/.venv/bin/python -c 'import json; from pathlib import Path; print(json.dumps(json.loads(Path(\"/specs/openapi.json\").read_text()), sort_keys=True))'",
               ],
               check=True,
               capture_output=True,
               text=True,
           ).stdout
-          assert public_spec == json.loads(live_source_spec), "Public OpenAPI differs from the live factory export"
+          assert public_spec == json.loads(exported_spec_output), "Public OpenAPI differs from scripts/export-openapi.sh"
           paths = set(public_spec["paths"])
+          assert "/ping" in paths, "Public OpenAPI lost the known public ping operation"
 
           def has(prefix):
               return any(path == prefix or path.startswith(prefix + "/") for path in paths)

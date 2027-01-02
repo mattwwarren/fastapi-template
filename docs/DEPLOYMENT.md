@@ -235,13 +235,23 @@ release with the credential, with these exported:
   up --detach --no-deps --force-recreate kratos
 ```
 
-A release without it takes plain Compose. Export ``POSTGRES_USER``,
-``POSTGRES_PASSWORD``, ``SECRETS_COOKIE``, ``SECRETS_CIPHER`` and
-``GATEWAY_POLICY_TOKEN``, and set ``KRATOS_CONFIG_DIR`` as the stack uses it.
+A policy-era release without registration credentials still uses its launcher
+to render Oathkeeper's runtime secret. Export ``POSTGRES_USER``,
+``POSTGRES_PASSWORD``, ``SECRETS_COOKIE``, ``SECRETS_CIPHER``,
+``OATHKEEPER_JWKS`` and ``GATEWAY_POLICY_TOKEN``, and set
+``KRATOS_CONFIG_DIR`` as the stack uses it. A pre-policy release without
+Oathkeeper has no launcher-rendered runtime secret and can use direct Compose.
 Set any non-default ``KRATOS_PORT`` as the serving release uses it, and leave it
 unset if that release used the default: a release with no ``ory-edge``
 publishes Kratos on it, so recreating without it moves Kratos to 4433. The
 resume step needs the same values.
+
+```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --no-deps --force-recreate kratos
+```
+
+On a pre-policy release without Oathkeeper, use its direct Compose command:
 
 ```bash
 docker compose --project-name fastapi-ory --file compose.kratos.yaml \
@@ -290,11 +300,14 @@ file again. On a release with the credential:
   up --detach --no-deps --force-recreate ory-edge
 ```
 
-On a release without it, run ``./scripts/prepare-kratos.sh --reference`` to
-renew the certificate, then the plain Compose command above with ``ory-edge`` in
-place of ``kratos``. Preparation also needs ``OATHKEEPER_JWKS`` exported, and
-any non-default ``ORY_EDGE_PORT`` and ``KRATOS_PORT``. Test clients must then
-trust the ``ory-edge-ca.pem`` in that directory.
+On a pre-policy release without Oathkeeper, run ``./scripts/prepare-kratos.sh
+--reference`` to renew the certificate, then its direct Compose command with
+``ory-edge`` in place of ``kratos``. A policy-era release without registration
+credentials uses ``./scripts/prepare-kratos.sh --run`` for that service so the
+launcher supplies the Oathkeeper runtime config. Preparation also needs
+``OATHKEEPER_JWKS`` exported, and any non-default ``ORY_EDGE_PORT`` and
+``KRATOS_PORT``. Test clients must then trust the ``ory-edge-ca.pem`` in that
+directory.
 
 Before you resume registration, verify both directions:
 
@@ -445,7 +458,7 @@ containers.
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-  up --detach --no-deps --force-recreate machine-api kratos
+  up --detach --wait --wait-timeout 90 --no-deps --force-recreate machine-api kratos
 ```
 
 ``--no-deps`` keeps Compose from recreating Postgres and the migration jobs.
@@ -462,50 +475,54 @@ own migration step: ``alembic upgrade head`` fails with
 ``app-migrate`` does not run; keep it on every later ``up`` from that checkout,
 and in Kubernetes leave out that release's migration Job or init container.
 
-- To a split release that has the credential: restore its FastAPI image, its Kratos
-  config and one token for both. With the reference stack, run this from that
-  release's checkout, with its ``FASTAPI_IMAGE``, ``KRATOS_CONFIG_DIR``, the
-  token and the other runtime inputs exported:
+- To a split release that has the credential: restore its public and machine
+  listener image, Oathkeeper and Kratos together. The machine verifier and
+  Kratos must receive the same old registration token. With the reference
+  stack, run this from that release's checkout, with its ``FASTAPI_IMAGE``,
+  ``KRATOS_CONFIG_DIR``, old policy and registration tokens, ``OATHKEEPER_JWKS``
+  and the other runtime inputs exported:
 
   ```bash
   ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-    up --detach --no-build --no-deps --force-recreate machine-api kratos
+    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate machine-api fastapi-template oathkeeper kratos
   ```
 
-- To a release without it: restore its FastAPI image together with its Kratos
-  config, which has no ``auth`` block. That release accepts the callback from
-  any caller that reaches it, so check that the route is still private. With
-  the reference stack, run this from that release's checkout, with its
-  ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` exported. Its Compose file mounts
-  the prepared ``kratos.yaml`` from that directory. That file also requires
-  ``POSTGRES_USER``, ``POSTGRES_PASSWORD``, ``SECRETS_COOKIE``,
-  ``SECRETS_CIPHER`` and ``GATEWAY_POLICY_TOKEN``, so export them too, with any
-  non-default ``ORY_EDGE_PORT``, ``KRATOS_PORT`` and ``CORS_ALLOWED_ORIGINS``:
+- To an unsplit release that had registration credentials: restore its public
+  API, Oathkeeper and Kratos from that release's checkout. Its Compose file has
+  no ``machine-api``. Export its ``FASTAPI_IMAGE``, ``KRATOS_CONFIG_DIR``, old
+  policy and registration tokens, ``OATHKEEPER_JWKS`` and other required
+  runtime inputs. Use that release's launcher so it renders the Oathkeeper and
+  Kratos runtime secrets:
+
+  ```bash
+  ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
+  ```
+
+- To an unsplit policy-era release without registration credentials: restore
+  its public API, Oathkeeper and Kratos from that release's checkout. Keep its
+  old policy token, image, Kratos config and ``OATHKEEPER_JWKS``; do not set a
+  registration token. Its launcher still has to render the Oathkeeper runtime
+  config:
+
+  ```bash
+  ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
+  ```
+
+- A pre-policy release without Oathkeeper has no launcher-rendered runtime
+  secret. From that release's checkout, use direct Compose with only its
+  existing public API and Kratos services, the old image and config, and its
+  database and cookie inputs:
 
   ```bash
   docker compose --project-name fastapi-ory --file compose.kratos.yaml \
-    up --detach --no-build --no-deps --force-recreate fastapi-template kratos
+    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template kratos
   ```
 
-  That command is for a release that has ``ory-edge``. A release with no
-  ``ory-edge`` publishes Kratos on its own host port, which the candidate edge
-  holds if ``KRATOS_PORT`` is the same, and its Compose file does not stop the
-  edge. If its ``compose.kratos.yaml`` has no ``GATEWAY_POLICY_TOKEN`` either,
-  follow "Rollback if the candidate fails" below, including its keep-out steps.
-  If it has the token, stop the edge and UI, then recreate the services through
-  that release's launcher. The launcher supplies the Oathkeeper runtime config,
-  which plain Compose does not. Run this from that release's checkout, with the
-  inputs above and ``OATHKEEPER_JWKS`` exported, and with ``KRATOS_PORT`` set as
-  that release used it (unset if it used the default):
-
-  ```bash
-  docker compose --project-name fastapi-ory stop ory-ui ory-edge
-  ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-  up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
-  ```
-
-  Clients reach that Kratos over plain HTTP at
-  ``http://127.0.0.1:<kratos-port>`` again.
+  Stop the candidate edge before restoring a historical release that publishes
+  Kratos directly. Include ``ory-ui`` and ``ory-edge`` only when those services
+  exist in the selected historical Compose file.
 
 Exported values die with the shell. With the reference stack, for either kind of
 rollback, set ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's
@@ -1019,7 +1036,8 @@ Postgres and Kratos running, and stop the candidate public, machine and gateway
 services:
 
 ```bash
-docker compose --project-name fastapi-ory stop machine-api oathkeeper fastapi-template
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  stop machine-api oathkeeper fastapi-template
 ```
 
 If the previous release has no ``ory-edge``, also stop ``ory-ui`` and
@@ -1027,7 +1045,7 @@ If the previous release has no ``ory-edge``, also stop ``ory-ui`` and
 the candidate edge must not keep serving beside it.
 
 ```bash
-docker compose --project-name fastapi-ory stop ory-ui ory-edge
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory stop ory-ui ory-edge
 ```
 
 First, the mapping review. List every application link the operator job
@@ -1156,9 +1174,9 @@ stay in place, and include Kratos so it stops serving the candidate callback.
 ```bash
 export FASTAPI_IMAGE=<preserved-old-image-tag>
 export KRATOS_CONFIG_DIR=<preserved-old-config-directory>
-docker image inspect "$FASTAPI_IMAGE" >/dev/null &&
-  docker compose --project-name fastapi-ory --file compose.kratos.yaml \
-    up --detach --no-build --no-deps --force-recreate machine-api fastapi-template oathkeeper kratos
+docker image inspect "$FASTAPI_IMAGE" >/dev/null
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate machine-api fastapi-template oathkeeper kratos
 ```
 
 - For an unsplit release that had registration credentials, restore its public
@@ -1168,24 +1186,27 @@ docker image inspect "$FASTAPI_IMAGE" >/dev/null &&
 
   ```bash
   ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-    up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
+    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
   ```
 
-- For an unsplit release without registration credentials, use the historical
-  direct Compose command from that release's checkout. It has no
-  ``KRATOS_REGISTRATION_TOKEN`` and no ``machine-api``; keep its previous policy
-  token if it had the gateway callback:
+- For an unsplit policy-era release without registration credentials, use its
+  previous launcher from that release's checkout. It has no
+  ``KRATOS_REGISTRATION_TOKEN`` and no ``machine-api``; keep its old policy
+  token, ``OATHKEEPER_JWKS``, image and Kratos config. The launcher renders the
+  Oathkeeper runtime secret required by that release:
+
+  ```bash
+  ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
+  ```
+
+- A pre-policy release without Oathkeeper has no launcher-rendered runtime
+  secret. Use its historical direct Compose command from that release's
+  checkout and include only services that existed there:
 
   ```bash
   docker compose --project-name fastapi-ory --file compose.kratos.yaml \
-    up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
-  ```
-
-  A pre-policy release without Oathkeeper uses this service list instead:
-
-  ```bash
-  docker compose --project-name fastapi-ory --file compose.kratos.yaml \
-    up --detach --no-build --no-deps --force-recreate fastapi-template kratos
+    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template kratos
   ```
 
   Include ``ory-ui`` and ``ory-edge`` only when those services exist in the

@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -340,7 +341,11 @@ async def machine_client(
     test_settings_factory: Callable[..., Settings],
 ) -> AsyncGenerator[AsyncClient]:
     """A machine listener with its real callback router and test database."""
-    configuration = _configuration(test_settings_factory)
+    configuration = test_settings_factory(
+        kratos_admin_url="http://kratos.test",
+        gateway_policy_token=POLICY_TOKEN,
+        kratos_registration_token=SecretStr(REGISTRATION_TOKEN),
+    )
     application = create_machine_app(configuration)
     application.state.async_session_maker = session_maker
     async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:

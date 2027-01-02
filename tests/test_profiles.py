@@ -2921,16 +2921,24 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
         < restore
     )
     assert rollback.index("--entrypoint /app/.venv/bin/python gateway-operator - <kratos-identity-uuid>") < restore
+    assert "./scripts/prepare-kratos.sh --run --project-name fastapi-ory" in rollback[restore:]
+    split = rollback.split("- For a split release", 1)[1].split(
+        "- For an unsplit release that had registration credentials", 1
+    )[0]
     assert (
-        "up --detach --no-build --no-deps --force-recreate machine-api fastapi-template oathkeeper kratos"
-        in rollback[restore:]
-    )
+        "up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate "
+        "machine-api fastapi-template oathkeeper kratos"
+    ) in split
     unsplit_credentialed = rollback.split("unsplit release that had registration credentials", 1)[1]
     unsplit_credentialed_command = unsplit_credentialed.split("```bash", 1)[1].split("```", 1)[0]
+    assert "./scripts/prepare-kratos.sh --run" in unsplit_credentialed_command
+    assert "--wait --wait-timeout 90 --no-build --no-deps --force-recreate" in unsplit_credentialed_command
     assert "fastapi-template oathkeeper kratos" in unsplit_credentialed_command
     assert "machine-api" not in unsplit_credentialed_command
-    unsplit_uncredentialed = rollback.split("unsplit release without registration credentials", 1)[1]
+    unsplit_uncredentialed = rollback.split("unsplit policy-era release without registration credentials", 1)[1]
     unsplit_uncredentialed_command = unsplit_uncredentialed.split("```bash", 1)[1].split("```", 1)[0]
+    assert "./scripts/prepare-kratos.sh --run" in unsplit_uncredentialed_command
+    assert "--wait --wait-timeout 90 --no-build --no-deps --force-recreate" in unsplit_uncredentialed_command
     assert "fastapi-template oathkeeper kratos" in unsplit_uncredentialed_command
     assert "machine-api" not in unsplit_uncredentialed_command
     assert "Include ``ory-ui`` and ``ory-edge`` only when those services exist" in " ".join(rollback.split())
@@ -2962,6 +2970,7 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     assert f"{launcher} \\ up --detach --no-deps --force-recreate kratos" in pause
     previous_recreate = "docker compose --project-name fastapi-ory --file compose.kratos.yaml \\ "
     assert f"{previous_recreate}up --detach --no-deps --force-recreate kratos" in pause
+    assert f"{launcher} \\ up --detach --no-deps --force-recreate kratos" in pause
     assert f"{launcher} --file <override-file> \\ up --detach --no-deps --force-recreate kratos" in pause
     for term in ("/self-service/registration/api", "/self-service/registration/browser", "self_service_flow_disabled"):
         assert term in pause, term
@@ -2971,7 +2980,7 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     assert "<kratos-config-dir>" not in normalized
     assert f"{launcher} \\ up --detach --no-deps --force-recreate ory-edge" in pause
     # Preparation needs inputs that the plain Compose commands above it do not.
-    renew = pause.split("On a release without it, run", 1)[1].split("Before you resume registration", 1)[0]
+    renew = pause.split("Preparation also needs", 1)[1].split("Before you resume registration", 1)[0]
     for name in ("OATHKEEPER_JWKS", "ORY_EDGE_PORT", "KRATOS_PORT"):
         assert f"``{name}``" in renew, name
     edge = normalized.split("### Gateway edge", 1)[1].split("### Live gateway gates", 1)[0]
@@ -2979,10 +2988,18 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     first_upgrade, rotation = first_upgrade.split("##### Rotating the registration token", 1)
     rotation, rollback = rotation.split("##### Rolling back the registration credential", 1)
     _assert_ory_first_upgrade_guide(first_upgrade, launcher)
-    # An edgeless release publishes Kratos on KRATOS_PORT, so the plain pause must carry the same value.
-    plain_pause = pause.split("A release without it takes plain Compose.", 1)[1].split("```bash", 1)[0]
-    assert "non-default ``KRATOS_PORT`` as the serving release uses it" in plain_pause
-    assert f"{launcher} \\ up --detach --no-deps --force-recreate machine-api kratos" in rotation
+    # Policy-era releases still need the launcher for Oathkeeper's runtime secret.
+    policy_pause = pause.split("A policy-era release without registration credentials", 1)[1].split("```bash", 1)[0]
+    for name in ("OATHKEEPER_JWKS", "GATEWAY_POLICY_TOKEN", "KRATOS_CONFIG_DIR"):
+        assert f"``{name}``" in policy_pause, name
+    assert f"{launcher} \\ up --detach --no-deps --force-recreate kratos" in pause
+    pre_policy_pause = pause.split("On a pre-policy release without Oathkeeper", 1)[1].split("```bash", 1)[0]
+    assert "non-default ``KRATOS_PORT`` as the serving release uses it" in pause
+    assert "direct Compose" in pre_policy_pause
+    rotation_command = (
+        f"{launcher} \\ up --detach --wait --wait-timeout 90 --no-deps --force-recreate machine-api kratos"
+    )
+    assert rotation_command in rotation
     _assert_ory_credential_rollback_guide(rollback, launcher)
     assert "old credential available" not in section
     # Kratos serves a rendered copy, so an edited ConfigMap alone leaves the old allowlist and return URLs.
@@ -3026,25 +3043,59 @@ def _assert_ory_first_upgrade_guide(first_upgrade: str, launcher: str) -> None:
 
 
 def _assert_ory_credential_rollback_guide(rollback: str, launcher: str) -> None:
-    """Each rollback keeps a host path to Kratos and resets the persisted values."""
-    assert "docker compose --project-name fastapi-ory --file compose.kratos.yaml" in rollback
-    # The candidate edge holds the port an edgeless release's Kratos publishes, so it stops first.
-    edgeless_rollback = rollback.split("A release with no ``ory-edge`` publishes Kratos", 1)[1]
-    assert 'follow "Rollback if the candidate fails" below' in edgeless_rollback
-    stop_edge = edgeless_rollback.index("docker compose --project-name fastapi-ory stop ory-ui ory-edge")
-    restore_edgeless = f"{launcher} \\ up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper"
-    assert stop_edge < edgeless_rollback.index(f"{restore_edgeless} kratos")
-    # Exported values die with the shell, so both rollbacks reset the persisted ones before registration resumes.
+    """Restore each historical service inventory through the runtime secret owner."""
+    split = rollback.split("- To a split release that has the credential:", 1)[1].split(
+        "- To an unsplit release that had registration credentials:", 1
+    )[0]
+    split_command = (
+        f"{launcher} \\ up --detach --wait --wait-timeout 90 --no-build --no-deps "
+        "--force-recreate machine-api fastapi-template oathkeeper kratos"
+    )
+    assert split_command in split
+    assert "old policy and registration tokens" in split
+
+    unsplit_credentialed = rollback.split("- To an unsplit release that had registration credentials:", 1)[1].split(
+        "- To an unsplit policy-era release without registration credentials:", 1
+    )[0]
+    unsplit_credentialed_command = (
+        f"{launcher} \\ up --detach --wait --wait-timeout 90 --no-build --no-deps "
+        "--force-recreate fastapi-template oathkeeper kratos"
+    )
+    assert unsplit_credentialed_command in unsplit_credentialed
+    assert "old policy and registration tokens" in unsplit_credentialed
+    assert "machine-api" not in unsplit_credentialed_command
+
+    unsplit_policy = rollback.split("- To an unsplit policy-era release without registration credentials:", 1)[
+        1
+    ].split("- A pre-policy release without Oathkeeper", 1)[0]
+    unsplit_policy_command = (
+        f"{launcher} \\ up --detach --wait --wait-timeout 90 --no-build --no-deps "
+        "--force-recreate fastapi-template oathkeeper kratos"
+    )
+    assert unsplit_policy_command in unsplit_policy
+    assert "old policy token" in unsplit_policy
+    assert "OATHKEEPER_JWKS" in unsplit_policy
+    assert "do not set a registration token" in unsplit_policy
+    assert "machine-api" not in unsplit_policy_command
+
+    pre_policy = rollback.split("- A pre-policy release without Oathkeeper", 1)[1].split(
+        "The ``export`` lines change only this shell.", 1
+    )[0]
+    pre_policy_command = pre_policy.split("```bash", 1)[1].split("```", 1)[0]
+    assert "docker compose --project-name fastapi-ory --file compose.kratos.yaml" in pre_policy_command
+    assert (
+        "--wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template kratos" in pre_policy_command
+    )
+    assert "oathkeeper" not in pre_policy_command
+    assert "machine-api" not in pre_policy_command
+
+    # Exported values die with the shell, so restored persistent values precede traffic resumption.
     persist = rollback.index(
         "set ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's persistent environment"
     )
-    assert rollback.rindex("--force-recreate machine-api kratos") < persist
+    assert rollback.rindex("--force-recreate machine-api fastapi-template oathkeeper kratos") < persist
     assert persist < rollback.rindex("before you resume registration")
     assert "or remove them if the restored release used the defaults" in rollback[persist:]
-    without_credential = rollback.split("- To a release without it:", 1)[1].split("```bash", 1)[0]
-    required = ("POSTGRES_USER", "POSTGRES_PASSWORD", "SECRETS_COOKIE", "SECRETS_CIPHER", "GATEWAY_POLICY_TOKEN")
-    for name in required:
-        assert f"``{name}``" in without_credential, name
 
 
 def _assert_ory_schema_contract(destination: Path) -> None:
@@ -3934,6 +3985,14 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
             "webhook-url",
             "https://api.apps.svc:443/_admin/webhooks/kratos/registration",
         ),
+        "customer-origin-webhook-dns-collision": (
+            "webhook-url",
+            "https://API.APPS.SVC.:443/_admin/webhooks/kratos/registration",
+        ),
+        "customer-origin-webhook-ipv6-collision": (
+            "webhook-url",
+            "https://[2001:db8::1]:443/_admin/webhooks/kratos/registration",
+        ),
         "wrong-session-path": ("session-url", "http://kratos:4433/sessions/other"),
         "malformed-session-url": (
             "session-url",
@@ -3958,6 +4017,14 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
         "customer-origin-policy-collision": (
             "membership-url",
             "https://api.apps.svc:443/_admin/internal/check-service",
+        ),
+        "customer-origin-policy-dns-collision": (
+            "membership-url",
+            "https://api.apps.svc:443/_admin/internal/check-service",
+        ),
+        "customer-origin-policy-ipv6-collision": (
+            "membership-url",
+            "https://[2001:db8::1]:443/_admin/internal/check-service",
         ),
         "reference-courier": ("smtp-uri", "smtp://relay.apps.svc:587"),
         "insecure-remote-smtp": ("smtp-uri", "smtp://relay.apps.svc:25/?disable_starttls=true"),
@@ -4536,6 +4603,10 @@ COMPOSE_NETWORK_CASES = {
     "postgres-missing-operator-network",
     "edge-joins-machine-network",
     "edge-joins-operator-network",
+    "machine-joins-operator-network",
+    "operator-joins-machine-network",
+    "kratos-joins-operator-network",
+    "oathkeeper-joins-operator-network",
     "machine-network-not-internal",
     "operator-network-not-internal",
 }
@@ -4650,6 +4721,25 @@ def _mutate_compose_network(destination: Path, case: str) -> None:
         edge = cast(dict[str, object], services["ory-edge"])
         edge_networks = cast(dict[str, object], edge["networks"])
         edge_networks["machine-internal" if case.endswith("machine-network") else "operator-internal"] = {}
+    elif case in {
+        "machine-joins-operator-network",
+        "operator-joins-machine-network",
+        "kratos-joins-operator-network",
+        "oathkeeper-joins-operator-network",
+    }:
+        service_name = {
+            "machine-joins-operator-network": "machine-api",
+            "operator-joins-machine-network": "operator-api",
+            "kratos-joins-operator-network": "kratos",
+            "oathkeeper-joins-operator-network": "oathkeeper",
+        }[case]
+        service = cast(dict[str, object], services[service_name])
+        service_networks = service["networks"]
+        network_name = "machine-internal" if case == "operator-joins-machine-network" else "operator-internal"
+        if isinstance(service_networks, list):
+            service_networks.append(network_name)
+        else:
+            cast(dict[str, object], service_networks)[network_name] = {}
     elif case in {"machine-network-not-internal", "operator-network-not-internal"}:
         network_name = "machine-internal" if case.startswith("machine-") else "operator-internal"
         network = cast(dict[str, object], networks[network_name])
@@ -4686,6 +4776,9 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "public-webhook-destination",
         "operator-webhook-destination",
         "custom-private-webhook-destination",
+        "customer-origin-webhook-collision",
+        "customer-origin-webhook-dns-collision",
+        "customer-origin-webhook-ipv6-collision",
         "wrong-session-path",
         "malformed-session-url",
         "invalid-session-port",
@@ -4695,6 +4788,9 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "public-policy-destination",
         "operator-policy-destination",
         "custom-private-policy-destination",
+        "customer-origin-policy-collision",
+        "customer-origin-policy-dns-collision",
+        "customer-origin-policy-ipv6-collision",
         "reference-courier",
         "insecure-remote-smtp",
         "reference-public-base",
@@ -5160,6 +5256,10 @@ def test_ory_preparation_rejects_callback_runtime_config_on_unauthorized_service
             "must stay private to the",
         )
     )
+    if case in {"kratos-oathkeeper-short-volume", "oathkeeper-kratos-long-volume"}:
+        _, _, _, config_name = RUNTIME_CONFIG_DELIVERY_CASES[case]
+        allowed_service = "oathkeeper" if config_name == "oathkeeper-runtime-config" else "kratos"
+        assert f"runtime config mount {config_name} may only mount on: {allowed_service}" in normalized_diagnostic
     assert not (config_dir / "kratos.json").exists()
 
 
@@ -5217,9 +5317,20 @@ def test_ory_ordinary_preparation_accepts_custom_private_callback_destinations(
     assert policy_url == "https://machine.apps.svc:8443/_admin/internal/check-service"
 
 
-@pytest.mark.parametrize("case", ["customer-origin-webhook-collision", "customer-origin-policy-collision"])
+@pytest.mark.parametrize(
+    ("case", "customer_origin"),
+    [
+        ("customer-origin-webhook-collision", "https://api.apps.svc"),
+        ("customer-origin-webhook-dns-collision", "https://api.apps.svc"),
+        ("customer-origin-webhook-ipv6-collision", "https://[2001:0db8:0:0:0:0:0:1]"),
+        ("customer-origin-policy-collision", "https://api.apps.svc"),
+        ("customer-origin-policy-dns-collision", "https://API.APPS.SVC."),
+        ("customer-origin-policy-ipv6-collision", "https://[2001:0db8:0:0:0:0:0:1]"),
+    ],
+)
 def test_ory_ordinary_preparation_rejects_callback_origins_matching_custom_customer_upstreams(
     case: str,
+    customer_origin: str,
     template_path: Path,
     tmp_path: Path,
 ) -> None:
@@ -5232,7 +5343,7 @@ def test_ory_ordinary_preparation_rejects_callback_origins_matching_custom_custo
             rule = cast(dict[str, object], raw_rule)
             upstream = rule.get("upstream")
             if isinstance(upstream, dict):
-                upstream["url"] = "https://api.apps.svc"
+                upstream["url"] = customer_origin
 
     _edit_ory_access_rules(destination, set_customer_origin)
     failed = _run_ory_prepare(destination, env)

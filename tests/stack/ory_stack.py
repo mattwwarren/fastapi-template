@@ -34,6 +34,7 @@ OBSERVATION_FILE = f"{OBSERVATION_DIRECTORY}/observations.jsonl"
 APP_SERVICE = "fastapi-template"
 REPLICA_SERVICE = "fastapi-template-b"
 MACHINE_SERVICE = "machine-api"
+OPERATOR_SERVICE = "operator-api"
 COMMAND_TIMEOUT = 900
 READY_ATTEMPTS = 120
 KRATOS_REGISTRATION_CREDENTIAL_PLACEHOLDER = "__KRATOS_REGISTRATION_TOKEN__"
@@ -430,6 +431,62 @@ class Stack:
         self._provision_operator()
         self.control("enroll", {})
 
+    def smoke_operator_listener(self) -> None:
+        """Start the opt-in operator listener and verify its image and deny-only route."""
+        self.compose(
+            "--profile",
+            "console",
+            "up",
+            "--detach",
+            "--wait",
+            "--wait-timeout",
+            "90",
+            "--no-deps",
+            OPERATOR_SERVICE,
+            label="operator-listener-up",
+        )
+        images: list[str] = []
+        for service in (APP_SERVICE, REPLICA_SERVICE, MACHINE_SERVICE, OPERATOR_SERVICE):
+            profile = ("--profile", "console") if service == OPERATOR_SERVICE else ()
+            container_id = self.compose(*profile, "ps", "-q", service, label=f"{service}-container").strip()
+            if not container_id:
+                msg = "A private listener container is missing"
+                raise StackError(msg)
+            images.append(
+                run(
+                    [executable("docker"), "inspect", "--format", "{{.Image}}", container_id],
+                    cwd=self.api,
+                    env=self._environment(),
+                    label="listener-image",
+                ).strip()
+            )
+        if len(set(images)) != 1:
+            msg = "Public replicas and private listeners do not use one image"
+            raise StackError(msg)
+        self.compose(
+            "--profile",
+            "console",
+            "exec",
+            "-T",
+            OPERATOR_SERVICE,
+            "/app/.venv/bin/python",
+            "-c",
+            (
+                "import json\n"
+                "import urllib.error\n"
+                "import urllib.request\n"
+                "request = urllib.request.Request('http://127.0.0.1:8000/_admin/platform/v1/me')\n"
+                "try:\n"
+                "    response = urllib.request.urlopen(request, timeout=5)\n"
+                "except urllib.error.HTTPError as error:\n"
+                "    response = error\n"
+                "body = response.read()\n"
+                "assert response.status == 403 and json.loads(body) == "
+                "{'detail': 'Operator access denied'}\n"
+            ),
+            label="operator-listener-contract",
+        )
+
     def wait_ready(self) -> None:
         for _attempt in range(READY_ATTEMPTS):
             try:
@@ -526,7 +583,7 @@ GRANT gateway_policy_operators TO {login};
         try:
             # A startup that failed before preparation finished has no Compose project to take down.
             if (self.api / "compose.gate.yaml").is_file() and (config / "oathkeeper.yaml").is_file():
-                self.compose("down", "--volumes", "--remove-orphans", label="down")
+                self.compose("--profile", "console", "down", "--volumes", "--remove-orphans", label="down")
                 subprocess.run(
                     [executable("docker"), "image", "rm", self.env["FASTAPI_IMAGE"]],
                     capture_output=True,

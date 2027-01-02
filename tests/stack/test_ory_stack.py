@@ -79,6 +79,29 @@ def test_teardown_after_a_partial_startup_removes_the_private_files(tmp_path: Pa
     assert not (tmp_path / STATE_FILE).exists()
 
 
+def test_teardown_includes_the_opt_in_operator_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    stack = _stack(tmp_path)
+    (tmp_path / "api" / "compose.gate.yaml").write_text("services: {}\n", encoding="utf-8")
+    (tmp_path / "ory-config" / "oathkeeper.yaml").write_text("runtime: true\n", encoding="utf-8")
+    compose_args: list[object] = []
+
+    def capture_compose(*args: str, **_kwargs: object) -> str:
+        compose_args.extend(args)
+        return "compose called"
+
+    def capture_image_rm(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(stack, "compose", capture_compose)
+    monkeypatch.setattr(subprocess, "run", capture_image_rm)
+    stack.down()
+
+    assert compose_args[:4] == ["--profile", "console", "down", "--volumes"]
+
+
 def test_a_failing_compose_down_still_removes_the_private_files(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

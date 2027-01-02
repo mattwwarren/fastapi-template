@@ -200,6 +200,22 @@ def mapping(value: object, description: str) -> Mapping[str, object]:
     return value
 
 
+def compose_environment(value: object, description: str) -> Mapping[str, object]:
+    if isinstance(value, Mapping):
+        return mapping(value, description)
+    if isinstance(value, list) and all(isinstance(entry, str) for entry in value):
+        normalized: dict[str, object] = {}
+        for entry in value:
+            name, separator, setting = entry.partition("=")
+            if not name or name in normalized:
+                raise SystemExit(f"{description} has an invalid or duplicate environment entry")
+            normalized[name] = setting if separator else None
+        return normalized
+    if value is None:
+        return {}
+    raise SystemExit(f"Expected {description} to be a mapping or list of strings")
+
+
 def valid_host(host: str) -> bool:
     if not host or "*" in host:
         return False
@@ -948,6 +964,10 @@ for rule in rule_maps:
 def normalized_http_origin(value: str) -> tuple[str, str, int]:
     parsed = urlsplit(value)
     hostname = (parsed.hostname or "").rstrip(".").casefold()
+    try:
+        hostname = ipaddress.ip_address(hostname).compressed
+    except ValueError:
+        pass
     port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
     return parsed.scheme.casefold(), hostname, port
 
@@ -1167,7 +1187,7 @@ compose_services = mapping(mapping(compose_source, "Compose file").get("services
 app_service = mapping(compose_services.get("fastapi-template"), "Compose application service")
 app_environment = mapping(app_service.get("environment"), "Compose application environment")
 operator_service = mapping(compose_services.get("operator-api"), "Compose operator service")
-operator_environment = mapping(operator_service.get("environment"), "Compose operator environment")
+operator_environment = compose_environment(operator_service.get("environment"), "Compose operator environment")
 machine_service = mapping(compose_services.get("machine-api"), "Compose machine service")
 machine_environment = mapping(machine_service.get("environment"), "Compose machine environment")
 oathkeeper_service = mapping(compose_services.get("oathkeeper"), "Compose Oathkeeper service")
@@ -1258,8 +1278,8 @@ if (
     or network_names(app_service) != {"default"}
     or network_names(postgres_service) != {"default", "operator-internal", "machine-internal"}
     or network_names(edge_service) != {"default"}
-    or not {"default", "machine-internal"}.issubset(network_names(kratos_service))
-    or not {"default", "machine-internal"}.issubset(network_names(oathkeeper_service))
+    or network_names(kratos_service) != {"default", "machine-internal"}
+    or network_names(oathkeeper_service) != {"default", "machine-internal"}
 ):
     raise SystemExit("Compose network membership must isolate listeners and attach Postgres to both private networks")
 if (
@@ -1394,7 +1414,8 @@ for service_name, raw_service in compose_services.items():
             raise SystemExit(f"Compose service {service_name} has invalid volume configuration")
         for marker, allowed_services in runtime_config_mount_services.items():
             if service_name not in allowed_services and any(marker in location.lower() for location in locations):
-                raise SystemExit(f"{marker} must stay private to its intended Ory service")
+                allowed = ", ".join(sorted(allowed_services))
+                raise SystemExit(f"runtime config mount {marker} may only mount on: {allowed}")
 
     service_secrets = service.get("secrets", [])
     if not isinstance(service_secrets, list):

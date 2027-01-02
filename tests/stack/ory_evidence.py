@@ -711,16 +711,27 @@ def provenance(stack: Stack) -> dict[str, Any]:
     compose = stack.compose("config", "--format", "json", label="config")
     services = json.loads(compose)["services"]
     backend_revision = _container(stack, APP_SERVICE, '{{index .Config.Labels "gate.revision"}}')
+    replica_revision = _container(stack, REPLICA_SERVICE, '{{index .Config.Labels "gate.revision"}}')
     policy_revision = _container(stack, MACHINE_SERVICE, '{{index .Config.Labels "gate.revision"}}')
     pinned = dict(build["pinned"])
     observed = dict(build["installed"])
     observed["frontendSourceRevision"] = frontend_revision
     observed["frontendArtifactIdentity"] = f"sha256:{digest.hexdigest()}"
     observed["backendSourceRevision"] = backend_revision
+    observed["replicaSourceRevision"] = replica_revision
     observed["policySourceRevision"] = policy_revision
-    pinned["backendImageDigest"] = pinned["policyImageDigest"] = _image_id(stack.env["FASTAPI_IMAGE"], stack.api)
-    observed["backendImageDigest"] = _container(stack, APP_SERVICE, "{{.Image}}")
-    observed["policyImageDigest"] = _container(stack, MACHINE_SERVICE, "{{.Image}}")
+    expected_listener_image = _image_id(stack.env["FASTAPI_IMAGE"], stack.api)
+    running_listener_images = {
+        APP_SERVICE: _container(stack, APP_SERVICE, "{{.Image}}"),
+        REPLICA_SERVICE: _container(stack, REPLICA_SERVICE, "{{.Image}}"),
+        MACHINE_SERVICE: _container(stack, MACHINE_SERVICE, "{{.Image}}"),
+    }
+    if set(running_listener_images.values()) != {expected_listener_image}:
+        msg = "The public replicas and machine listener do not run the candidate image"
+        raise RuntimeError(msg)
+    for name, service in (("backend", APP_SERVICE), ("replica", REPLICA_SERVICE), ("policy", MACHINE_SERVICE)):
+        pinned[f"{name}ImageDigest"] = expected_listener_image
+        observed[f"{name}ImageDigest"] = running_listener_images[service]
     for service in ("kratos", "oathkeeper"):
         pinned[f"{service}ImageDigest"] = _image_id(services[service]["image"], stack.api)
         observed[f"{service}ImageDigest"] = _container(stack, service, "{{.Image}}")
