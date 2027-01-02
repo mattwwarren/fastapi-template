@@ -2,6 +2,9 @@
 
 from alembic_utils.pg_function import PGFunction
 from alembic_utils.pg_trigger import PGTrigger
+from alembic_utils.replaceable_entity import ReplaceableEntity
+
+OPERATOR_CLAIM_ENTITY_TYPES: tuple[type[ReplaceableEntity], ...] = (PGFunction,)
 
 IDENTITY_CLAIM_FUNCTION = PGFunction(
     schema="public",

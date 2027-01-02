@@ -351,6 +351,22 @@ def _assert_profile_operator_rendering(destination: Path, profile: str) -> None:
     alembic_environment = (destination / "alembic/env.py").read_text(encoding="utf-8")
     customer_model_import = f"from {package.name}.models.user import ProviderIdentity, User"
     operator_model_import = f"from {package.name}.models.platform_operator import IdentityClaim, PlatformOperator"
+    common_alembic_imports = (
+        "from alembic import context",
+        "from alembic_utils.pg_trigger import PGTrigger",
+        "from alembic_utils.replaceable_entity import ReplaceableEntity, register_entities, registry",
+        "from sqlalchemy import inspect, pool",
+        "from sqlalchemy.engine import Connection, Engine",
+        "from sqlalchemy.ext.asyncio import async_engine_from_config",
+        "from sqlmodel import SQLModel",
+        f"from {package.name}.core.config import settings",
+        f"from {package.name}.db import base  # noqa: F401",
+    )
+    for statement in common_alembic_imports:
+        assert statement in alembic_environment, f"{profile}: alembic/env.py lost {statement}"
+    assert "from alembic_utils.pg_function import PGFunction" not in alembic_environment, (
+        f"{profile}: alembic/env.py imports operator-only PGFunction directly"
+    )
     assert (customer_model_import in database_base) is (profile in DEMO_PROFILES), (
         f"{profile}: db/base.py customer models"
     )
@@ -360,6 +376,10 @@ def _assert_profile_operator_rendering(destination: Path, profile: str) -> None:
     expected_operator_references = 2 if profile in INTEGRATION_PROFILES else 0
     assert alembic_environment.count("OPERATOR_CLAIM_ENTITIES") == expected_operator_references, (
         f"{profile}: alembic/env.py has dangling operator entity references"
+    )
+    expected_operator_type_references = 2 if profile in INTEGRATION_PROFILES else 0
+    assert alembic_environment.count("OPERATOR_CLAIM_ENTITY_TYPES") == expected_operator_type_references, (
+        f"{profile}: alembic/env.py has dangling operator entity type references"
     )
     assert ("identity_tables" in alembic_environment) is (profile in INTEGRATION_PROFILES), (
         f"{profile}: alembic/env.py operator table discovery"
