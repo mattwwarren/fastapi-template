@@ -580,6 +580,16 @@ def assert_public_customer_artifacts(public_spec: object, generated_types: Path,
     assert "/users" in paths
 
     assert generated_types.is_file()
+    generated_content = generated_types.read_text(encoding="utf-8")
+    users_path = re.search(r'(?m)^\s*["\']/users["\']\s*:\s*\{', generated_content)
+    assert users_path is not None, "Generated Ory customer types omitted the public /users path"
+    following_paths = re.search(r'(?m)^\s*["\']/[^"\']+["\']\s*:\s*\{', generated_content[users_path.end() :])
+    users_block = (
+        generated_content[users_path.end() : users_path.end() + following_paths.start()]
+        if following_paths
+        else generated_content[users_path.end() :]
+    )
+    assert re.search(r"(?m)^\s*get\s*:", users_block), "Generated Ory customer types omitted GET /users"
     artifacts = [
         generated_types,
         *[path for path in dist.rglob("*") if path.is_file() and path.suffix in {".js", ".mjs", ".map"}],

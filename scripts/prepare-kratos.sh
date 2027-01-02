@@ -232,6 +232,14 @@ def valid_host(host: str) -> bool:
     return all(re.fullmatch(label_pattern, label) is not None for label in dns_host.split("."))
 
 
+def normalized_http_host(host: str) -> str:
+    normalized = host.rstrip(".").casefold()
+    try:
+        return ipaddress.ip_address(normalized).compressed
+    except ValueError:
+        return normalized
+
+
 def parse_url(value: object, description: str, schemes: set[str]) -> SplitResult:
     if not isinstance(value, str) or not value or "*" in value:
         raise SystemExit(f"{description} must be a safe absolute URL")
@@ -642,7 +650,7 @@ policy_url = validate_http_endpoint(
     "/_admin/internal/check-service",
 )
 for description, endpoint in (("Kratos registration callback", webhook_url), ("Oathkeeper policy endpoint", policy_url)):
-    if urlsplit(endpoint).hostname in {"fastapi-template", "operator-api"}:
+    if normalized_http_host(urlsplit(endpoint).hostname or "") in {"fastapi-template", "operator-api"}:
         raise SystemExit(f"{description} must target the private machine listener, not a customer or operator listener")
 if remote_config.get("payload") != "{}":
     raise SystemExit("Oathkeeper remote_json must retain its required empty global payload")
@@ -957,17 +965,13 @@ for rule in rule_maps:
         if upstream.get("preserve_host", False) is not False or upstream.get("strip_path", "") != "":
             raise SystemExit("Oathkeeper upstream must preserve the reference host and path behavior")
         upstream_url = validate_http_origin(upstream.get("url"), "Oathkeeper upstream URL", allow_root_path=True)
-        if urlsplit(upstream_url).hostname in {"machine-api", "operator-api"}:
+        if normalized_http_host(urlsplit(upstream_url).hostname or "") in {"machine-api", "operator-api"}:
             raise SystemExit("Public Oathkeeper proxy rules must not target private machine or operator listeners")
         upstream_urls.append(upstream_url)
 
 def normalized_http_origin(value: str) -> tuple[str, str, int]:
     parsed = urlsplit(value)
-    hostname = (parsed.hostname or "").rstrip(".").casefold()
-    try:
-        hostname = ipaddress.ip_address(hostname).compressed
-    except ValueError:
-        pass
+    hostname = normalized_http_host(parsed.hostname or "")
     port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
     return parsed.scheme.casefold(), hostname, port
 
@@ -1282,6 +1286,20 @@ if (
     or network_names(oathkeeper_service) != {"default", "machine-internal"}
 ):
     raise SystemExit("Compose network membership must isolate listeners and attach Postgres to both private networks")
+expected_private_members = {
+    "operator-internal": {"postgres", "operator-api"},
+    "machine-internal": {"postgres", "machine-api", "kratos", "oathkeeper"},
+}
+actual_private_members = {
+    network_name: {
+        service_name
+        for service_name, raw_service in compose_services.items()
+        if network_name in network_names(mapping(raw_service, f"Compose service {service_name}"))
+    }
+    for network_name in expected_private_members
+}
+if actual_private_members != expected_private_members:
+    raise SystemExit("Compose private network membership must match the isolated listener and caller inventories")
 if (
     mapping(operator_service.get("depends_on"), "Compose operator dependencies").get("app-migrate")
     != {"condition": "service_completed_successfully"}

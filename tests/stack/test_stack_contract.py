@@ -620,6 +620,7 @@ def _prepare_openapi_and_types(projects: StackProjects) -> None:
     _run(["npm", "run", "generate:types"], cwd=projects.react, env=react_env, timeout=300)
     assert generated_types.is_file(), "React did not generate types from the public contract"
     _assert_public_contract_artifact(generated_types.read_text(encoding="utf-8"))
+    _assert_generated_users_get(generated_types.read_text(encoding="utf-8"))
     _run(["npm", "run", "build"], cwd=projects.react, env=_project_env(), timeout=300)
     built_files = [
         path
@@ -662,6 +663,19 @@ def _assert_public_contract_artifact(artifact: object) -> None:
         assert "/users" in paths
 
 
+def _assert_generated_users_get(content: str) -> None:
+    """Require a real GET entry for the known customer operation in generated types."""
+    users_path = re.search(r'(?m)^\s*["\']/users["\']\s*:\s*\{', content)
+    assert users_path is not None, "Generated client types omitted the public /users path"
+    following_paths = re.search(r'(?m)^\s*["\']/[^"\']+["\']\s*:\s*\{', content[users_path.end() :])
+    users_block = (
+        content[users_path.end() : users_path.end() + following_paths.start()]
+        if following_paths
+        else content[users_path.end() :]
+    )
+    assert re.search(r"(?m)^\s*get\s*:", users_block), "Generated client types omitted GET /users"
+
+
 def test_public_contract_guard_rejects_private_operations_and_orphan_components() -> None:
     public: dict[str, object] = {
         "paths": {"/users": {"get": {"operationId": "listUsers"}}},
@@ -685,6 +699,14 @@ def test_public_contract_guard_rejects_private_operations_and_orphan_components(
     ):
         with pytest.raises(AssertionError):
             _assert_public_contract_artifact(f"callback destination: {callback_path}")
+
+
+def test_generated_public_contract_guard_requires_a_surviving_get_operation() -> None:
+    _assert_generated_users_get('export interface paths {\n  "/users": {\n    get: operations["listUsers"]\n  }\n}')
+    with pytest.raises(AssertionError):
+        _assert_generated_users_get(
+            'export interface paths {\n  "/users": {\n    post: operations["createUser"]\n  }\n}'
+        )
 
 
 def _service_environment(docker_ip: str, postgres_port: int, redis_url: str) -> dict[str, str]:

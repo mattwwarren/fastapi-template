@@ -493,6 +493,15 @@ class Stack:
                 self.compose(
                     "exec",
                     "-T",
+                    MACHINE_SERVICE,
+                    "/app/.venv/bin/python",
+                    "-c",
+                    "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+                    label="machine-ready",
+                )
+                self.compose(
+                    "exec",
+                    "-T",
                     APP_SERVICE,
                     "/app/.venv/bin/python",
                     "/app/scripts/ory_flows.py",

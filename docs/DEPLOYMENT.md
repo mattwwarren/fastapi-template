@@ -435,10 +435,12 @@ From a checkout without ``machine-api``, the historical caller switch is:
   up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge
 ```
 
-After the listeners are ready, verify both machine paths: run the policy
-allow/deny check through Oathkeeper with a controlled identity, and run the
-registration credential probe from inside ``machine-api``. Do not give the
-gateway operator job either callback secret.
+This is a historical switch for an unsplit release. Its Compose file has no
+``machine-api``, so do not run a private-listener probe against it. For a
+credentialed unsplit release, run the registration probe inside
+``fastapi-template`` as described below. For the current split, use the
+``machine-api`` readiness and callback checks in the current Compose cut-over
+sequence. Do not give the gateway operator job either callback secret.
 
 Clients then reach Kratos over TLS at
 ``https://ory-gateway.test:<kratos-port>``, no longer over plain HTTP, and the
@@ -465,79 +467,57 @@ containers.
 
 ##### Rolling back the registration credential
 
-Pause registration first. The machine listener image, its token and the Kratos config go
-back together; never restore only one side. In Kubernetes, point Kratos back at
-the matching config and restart both workloads.
+Pause registration and keep ingress closed. Restore the old image, caller
+configuration, Kratos configuration and registration credential as one
+release; never restore only one side. Leave database migrations applied. A
+previous image cannot run migrations it does not contain, so keep
+``--no-build --no-deps`` on Compose restores and omit the previous migration
+Job or init container in Kubernetes.
 
-Leave the database migrations applied. A release from before them cannot run its
-own migration step: ``alembic upgrade head`` fails with
-``Can't locate revision``. The commands below pass ``--no-deps``, so
-``app-migrate`` does not run; keep it on every later ``up`` from that checkout,
-and in Kubernetes leave out that release's migration Job or init container.
+Use the service inventory and restore commands in "Rollback if the candidate
+fails" below as the single rollback procedure. It covers split releases,
+credentialed and uncredentialed unsplit releases, and both pre-policy Compose
+topologies. For every pre-policy target, finish its mapping review and keep-out
+steps there before starting the old application or Oathkeeper. That release
+does not enforce the newer gateway restrictions.
 
-- To a split release that has the credential: restore its public and machine
-  listener image, Oathkeeper and Kratos together. The machine verifier and
-  Kratos must receive the same old registration token. With the reference
-  stack, run this from that release's checkout, with its ``FASTAPI_IMAGE``,
-  ``KRATOS_CONFIG_DIR``, old policy and registration tokens, ``OATHKEEPER_JWKS``
-  and the other runtime inputs exported:
+After restore, verify each credentialed callback on its owning listener. An
+empty JSON body with the configured credential must return 422 without writing
+rows; no header and a wrong header must return 403. Use ``machine-api`` for a
+split release and ``fastapi-template`` for a credentialed unsplit release. Run
+this from the matching release checkout; the token stays in the process
+environment and is never printed:
 
-  ```bash
-  ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate machine-api fastapi-template oathkeeper kratos
-  ```
+```bash
+service=machine-api # use fastapi-template for a credentialed unsplit release
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  exec -T "$service" /app/.venv/bin/python - <<'PY'
+import os
 
-- To an unsplit release that had registration credentials: restore its public
-  API, Oathkeeper and Kratos from that release's checkout. Its Compose file has
-  no ``machine-api``. Export its ``FASTAPI_IMAGE``, ``KRATOS_CONFIG_DIR``, old
-  policy and registration tokens, ``OATHKEEPER_JWKS`` and other required
-  runtime inputs. Use that release's launcher so it renders the Oathkeeper and
-  Kratos runtime secrets:
+import httpx
 
-  ```bash
-  ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
-  ```
+url = "http://127.0.0.1:8000/_admin/webhooks/kratos/registration"
+token = os.environ["KRATOS_REGISTRATION_TOKEN"]
+accepted = httpx.post(url, json={}, headers={"X-Kratos-Registration": token})
+missing = httpx.post(url, json={})
+wrong = httpx.post(url, json={}, headers={"X-Kratos-Registration": "wrong-credential"})
+if (accepted.status_code, missing.status_code, wrong.status_code) != (422, 403, 403):
+    raise SystemExit("The registration callback did not enforce its credential")
+print("registration credential check passed")
+PY
+```
 
-- To an unsplit policy-era release without registration credentials: restore
-  its public API, Oathkeeper and Kratos from that release's checkout. Keep its
-  old policy token, image, Kratos config and ``OATHKEEPER_JWKS``; do not set a
-  registration token. Its launcher still has to render the Oathkeeper runtime
-  config:
+Also verify public ingress denies the callback according to that release's
+access rules. A pre-policy release without a registration credential has no
+credential check; verify its configured caller destination and ingress rule
+instead of sending a token probe.
 
-  ```bash
-  ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
-  ```
-
-- A pre-policy release without Oathkeeper has no launcher-rendered runtime
-  secret. From that release's checkout, use direct Compose with only its
-  existing public API and Kratos services, the old image and config, and its
-  database and cookie inputs:
-
-  ```bash
-  docker compose --project-name fastapi-ory --file compose.kratos.yaml \
-    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template kratos
-  ```
-
-  Stop the candidate edge before restoring a historical release that publishes
-  Kratos directly. Include ``ory-ui`` and ``ory-edge`` only when those services
-  exist in the selected historical Compose file.
-
-Exported values die with the shell. With the reference stack, for either kind of
-rollback, set ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's
-persistent environment to the restored release's values, or remove them if the
-restored release used the defaults. Do the same for ``KRATOS_PORT`` if the
-upgrade changed it. Otherwise the next Compose command, restart or redeploy runs
-the replaced image and config directory. Under a release
-without the credential, Compose passes that image no
-``KRATOS_REGISTRATION_TOKEN``, and callbacks get 503. If you retagged the
-replaced image to ``fastapi-kratos-api:local``, removing ``FASTAPI_IMAGE``
-still selects it; see "Rollback if the candidate fails" below.
-
-For a release with the credential, run the private success and public denial
-checks before you resume registration. A release without it has no token to
-check: verify public denial and that only Kratos can reach the callback.
+Set ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the persistent environment
+to the restored release's values, or remove them if it used defaults. Restore
+``KRATOS_PORT`` too when the upgrade changed it. If you retagged the candidate
+to ``fastapi-kratos-api:local``, removing ``FASTAPI_IMAGE`` still selects the
+candidate; the rollback procedure below restores the old tag before traffic
+reopens.
 
 The preparation check rejects malformed URLs, unexpected callback paths,
 missing route coverage, protected rules that reach public, admin or metrics
@@ -886,9 +866,22 @@ Verify each mapping before switching the application and gateway together.
 
 For Kubernetes, stop traffic in the maintenance window, keep registration
 paused and use the deployment's existing Secret or secret-manager mount. Set
-``KRATOS_ADMIN_URL``, ``GATEWAY_POLICY_TOKEN``,
-``KRATOS_REGISTRATION_TOKEN`` and ``OATHKEEPER_AUDIENCE=api`` on the new
-application. The two tokens must differ.
+process settings on their owning Deployments. The public API receives
+``KRATOS_ADMIN_URL`` for socket policy checks and its complete Oathkeeper JWT
+trust settings (``OATHKEEPER_JWKS_URL``, ``OATHKEEPER_ISSUER`` and
+``OATHKEEPER_AUDIENCE=api``), but receives neither callback token. The optional
+operator API receives its database settings only. The machine API receives its
+database settings, ``KRATOS_ADMIN_URL``, ``GATEWAY_POLICY_TOKEN`` and
+``KRATOS_REGISTRATION_TOKEN``; do not give it partial Oathkeeper JWT settings.
+Keep the two callback tokens distinct. Oathkeeper receives the policy token in
+its rendered private configuration and its signing key through its own Secret.
+Kratos receives the registration token only in its rendered callback config.
+
+Use separate NetworkPolicies for the public, operator and machine Deployments.
+Allow Kratos and Oathkeeper to reach the machine API, allow the machine API to
+reach Postgres and Kratos, and keep operator access separate. The machine
+readiness probe must need only Postgres, so callers can wait for it without a
+Kratos startup cycle.
 Render Oathkeeper's ``config.yaml`` with the same policy token in place of
 ``__GATEWAY_POLICY_TOKEN__``, taking the token from your secret manager. Put
 the rendered file in a Kubernetes Secret, or a secret-manager mount, and point
@@ -907,13 +900,14 @@ a Kubernetes Secret, or a secret-manager mount, and point Kratos's ``--config``
 at that mount. The ``kratos-config`` ConfigMap keeps only the placeholder:
 require exactly one in the source and none in the rendered file.
 
-Use these same rendering steps for fresh Kubernetes installs. Apply the public,
-operator and machine Deployments, NetworkPolicies, Kratos configuration,
-Oathkeeper configuration and access rules together with each process's scoped
-secrets. Start the machine Deployment and wait for DB-only readiness before
-switching Kratos and Oathkeeper. Verify an adopted account is admitted, an
-unadopted account gets 403, public ``/_admin`` access is refused and the
-registration callback checks above pass before reopening traffic.
+Use these same process-scoped settings and rendering steps for fresh
+Kubernetes installs. Apply the public, operator and machine Deployments,
+NetworkPolicies, Kratos configuration, Oathkeeper configuration and access
+rules together with each process's scoped secrets. Start the machine Deployment
+and wait for DB-only readiness before switching Kratos and Oathkeeper. Verify an
+adopted account is admitted, an unadopted account gets 403, public ``/_admin``
+access is refused and the registration callback checks above pass before
+reopening traffic.
 
 #### Compose cut-over
 
@@ -1162,6 +1156,12 @@ previous image either; it cannot resolve the newer revision. Leave the additive
 migrations applied. In Kubernetes, leave out the migration Job or init
 container.
 
+Before restoring either pre-policy Compose topology, complete the mapping
+review and keep-out actions above. This applies to the pre-policy release that
+already ran Oathkeeper too: its ``OATHKEEPER_JWKS`` verifies signed identity,
+but it does not provide the current gateway policy controls. Keep ingress
+closed until those account restrictions are in place.
+
 With Compose, run a restore from the previous release's checkout, which has its
 own Compose file, launcher and service names. Point ``FASTAPI_IMAGE`` at the
 preserved old tag and ``KRATOS_CONFIG_DIR`` at the preserved old config
@@ -1174,46 +1174,112 @@ stay in place, and include Kratos so it stops serving the candidate callback.
 ```bash
 export FASTAPI_IMAGE=<preserved-old-image-tag>
 export KRATOS_CONFIG_DIR=<preserved-old-config-directory>
+: "${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}"
+: "${KRATOS_REGISTRATION_TOKEN:?Set KRATOS_REGISTRATION_TOKEN}"
+: "${OATHKEEPER_JWKS:?Set OATHKEEPER_JWKS}"
+: "${POSTGRES_USER:?Set POSTGRES_USER}"
+: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+: "${SECRETS_COOKIE:?Set SECRETS_COOKIE}"
+: "${SECRETS_CIPHER:?Set SECRETS_CIPHER}"
 docker image inspect "$FASTAPI_IMAGE" >/dev/null
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
   up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate machine-api fastapi-template oathkeeper kratos
 ```
 
+For this ``--run`` restore, also export the old ``GATEWAY_POLICY_TOKEN``,
+``KRATOS_REGISTRATION_TOKEN`` and ``OATHKEEPER_JWKS``, plus
+``POSTGRES_USER``, ``POSTGRES_PASSWORD``, ``SECRETS_COOKIE`` and
+``SECRETS_CIPHER``. Preserve any non-default ``KRATOS_PORT``,
+``ORY_EDGE_PORT`` and ``CORS_ALLOWED_ORIGINS``.
+
 - For an unsplit release that had registration credentials, restore its public
   API, Oathkeeper and Kratos. Its old Compose file has no ``machine-api``. Run
-  this through that release's preparation launcher with that release's old
-  policy token, registration token, image and Kratos config:
+  this through that release's preparation launcher with its old
+  ``GATEWAY_POLICY_TOKEN``, ``KRATOS_REGISTRATION_TOKEN``, ``OATHKEEPER_JWKS``,
+  ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR``. Also provide
+  ``POSTGRES_USER``, ``POSTGRES_PASSWORD``, ``SECRETS_COOKIE`` and
+  ``SECRETS_CIPHER``; preserve non-default ``KRATOS_PORT``, ``ORY_EDGE_PORT``
+  and ``CORS_ALLOWED_ORIGINS`` values:
 
   ```bash
+  : "${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}"
+  : "${KRATOS_REGISTRATION_TOKEN:?Set KRATOS_REGISTRATION_TOKEN}"
+  : "${OATHKEEPER_JWKS:?Set OATHKEEPER_JWKS}"
+  : "${FASTAPI_IMAGE:?Set FASTAPI_IMAGE}"
+  : "${KRATOS_CONFIG_DIR:?Set KRATOS_CONFIG_DIR}"
+  : "${POSTGRES_USER:?Set POSTGRES_USER}"
+  : "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+  : "${SECRETS_COOKIE:?Set SECRETS_COOKIE}"
+  : "${SECRETS_CIPHER:?Set SECRETS_CIPHER}"
   ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
     up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
   ```
 
 - For an unsplit policy-era release without registration credentials, use its
   previous launcher from that release's checkout. It has no
-  ``KRATOS_REGISTRATION_TOKEN`` and no ``machine-api``; keep its old policy
-  token, ``OATHKEEPER_JWKS``, image and Kratos config. The launcher renders the
-  Oathkeeper runtime secret required by that release:
+  ``KRATOS_REGISTRATION_TOKEN`` and no ``machine-api``; keep its old
+  ``GATEWAY_POLICY_TOKEN``, ``OATHKEEPER_JWKS``, ``FASTAPI_IMAGE`` and
+  ``KRATOS_CONFIG_DIR``. Also provide ``POSTGRES_USER``,
+  ``POSTGRES_PASSWORD``, ``SECRETS_COOKIE`` and ``SECRETS_CIPHER``; preserve
+  non-default ``KRATOS_PORT``, ``ORY_EDGE_PORT`` and ``CORS_ALLOWED_ORIGINS``.
+  The launcher renders the Oathkeeper runtime secret required by that release:
 
   ```bash
+  : "${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}"
+  : "${OATHKEEPER_JWKS:?Set OATHKEEPER_JWKS}"
+  : "${FASTAPI_IMAGE:?Set FASTAPI_IMAGE}"
+  : "${KRATOS_CONFIG_DIR:?Set KRATOS_CONFIG_DIR}"
+  : "${POSTGRES_USER:?Set POSTGRES_USER}"
+  : "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+  : "${SECRETS_COOKIE:?Set SECRETS_COOKIE}"
+  : "${SECRETS_CIPHER:?Set SECRETS_CIPHER}"
   ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
     up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
   ```
 
-- A pre-policy release without Oathkeeper has no launcher-rendered runtime
-  secret. Use its historical direct Compose command from that release's
-  checkout and include only services that existed there:
+- For the pre-policy release with Oathkeeper and ``OATHKEEPER_JWKS`` but no
+  ``--run`` launcher (including release ``3231758``), use direct Compose from
+  that release's checkout. Set ``POSTGRES_USER``, ``POSTGRES_PASSWORD``,
+  ``SECRETS_COOKIE``, ``SECRETS_CIPHER``, ``OATHKEEPER_JWKS``,
+  ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR``. Keep any non-default
+  ``KRATOS_PORT``. Do not set ``GATEWAY_POLICY_TOKEN`` or
+  ``KRATOS_REGISTRATION_TOKEN``; that historical Compose file does not use
+  them:
 
   ```bash
+  : "${POSTGRES_USER:?Set POSTGRES_USER}"
+  : "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+  : "${SECRETS_COOKIE:?Set SECRETS_COOKIE}"
+  : "${SECRETS_CIPHER:?Set SECRETS_CIPHER}"
+  : "${OATHKEEPER_JWKS:?Set OATHKEEPER_JWKS}"
+  : "${FASTAPI_IMAGE:?Set FASTAPI_IMAGE}"
+  : "${KRATOS_CONFIG_DIR:?Set KRATOS_CONFIG_DIR}"
+  docker compose --project-name fastapi-ory --file compose.kratos.yaml \
+    up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
+  ```
+
+- A pre-policy release without Oathkeeper has no launcher-rendered runtime
+  secret. Use direct Compose from that release's checkout. Set
+  ``POSTGRES_USER``, ``POSTGRES_PASSWORD``, ``SECRETS_COOKIE``,
+  ``SECRETS_CIPHER``, ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR``; preserve a
+  non-default ``KRATOS_PORT``. It has no Oathkeeper or callback-token settings:
+
+  ```bash
+  : "${POSTGRES_USER:?Set POSTGRES_USER}"
+  : "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+  : "${SECRETS_COOKIE:?Set SECRETS_COOKIE}"
+  : "${SECRETS_CIPHER:?Set SECRETS_CIPHER}"
+  : "${FASTAPI_IMAGE:?Set FASTAPI_IMAGE}"
+  : "${KRATOS_CONFIG_DIR:?Set KRATOS_CONFIG_DIR}"
   docker compose --project-name fastapi-ory --file compose.kratos.yaml \
     up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate fastapi-template kratos
   ```
 
-  Include ``ory-ui`` and ``ory-edge`` only when those services exist in the
-  selected historical Compose file. Stop the candidate edge before restoring a
-  release that publishes Kratos directly. Preserve the old policy and
-  registration credentials when that release used them; keep the existing
-  Postgres volume and do not run the old release's migrations.
+  Stop the candidate edge before restoring a historical release that publishes
+  Kratos directly. Keep the existing Postgres volume and do not run the old
+  release's migrations. Add ``ory-ui`` or ``ory-edge`` only in a separate
+  command when that service exists in the selected historical Compose file;
+  do not pass a service name the old file does not define.
 
 The ``export`` lines change only this shell. If the cut-over added the
 candidate ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` to the deployment's

@@ -2912,6 +2912,7 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
     )
 
     rollback = normalized_upgrade.split("#### Rollback if the candidate fails", 1)[1].split("#### ", 1)[0]
+    rollback_source = upgrade.split("#### Rollback if the candidate fails", 1)[1].split("#### ", 1)[0]
     restore = rollback.index("export FASTAPI_IMAGE=<preserved-old-image-tag>")
     assert (
         rollback.index(
@@ -2922,31 +2923,11 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
     )
     assert rollback.index("--entrypoint /app/.venv/bin/python gateway-operator - <kratos-identity-uuid>") < restore
     assert "./scripts/prepare-kratos.sh --run --project-name fastapi-ory" in rollback[restore:]
-    split = rollback.split("- For a split release", 1)[1].split(
-        "- For an unsplit release that had registration credentials", 1
-    )[0]
     assert (
-        "up --detach --wait --wait-timeout 90 --no-build --no-deps --force-recreate "
-        "machine-api fastapi-template oathkeeper kratos"
-    ) in split
-    unsplit_credentialed = rollback.split("unsplit release that had registration credentials", 1)[1]
-    unsplit_credentialed_command = unsplit_credentialed.split("```bash", 1)[1].split("```", 1)[0]
-    assert "./scripts/prepare-kratos.sh --run" in unsplit_credentialed_command
-    assert "--wait --wait-timeout 90 --no-build --no-deps --force-recreate" in unsplit_credentialed_command
-    assert "fastapi-template oathkeeper kratos" in unsplit_credentialed_command
-    assert "machine-api" not in unsplit_credentialed_command
-    unsplit_uncredentialed = rollback.split("unsplit policy-era release without registration credentials", 1)[1]
-    unsplit_uncredentialed_command = unsplit_uncredentialed.split("```bash", 1)[1].split("```", 1)[0]
-    assert "./scripts/prepare-kratos.sh --run" in unsplit_uncredentialed_command
-    assert "--wait --wait-timeout 90 --no-build --no-deps --force-recreate" in unsplit_uncredentialed_command
-    assert "fastapi-template oathkeeper kratos" in unsplit_uncredentialed_command
-    assert "machine-api" not in unsplit_uncredentialed_command
-    assert "Include ``ory-ui`` and ``ory-edge`` only when those services exist" in " ".join(rollback.split())
-    pre_policy = rollback.split("A pre-policy release without Oathkeeper", 1)[1]
-    pre_policy_command = pre_policy.split("```bash", 1)[1].split("```", 1)[0]
-    assert "fastapi-template kratos" in pre_policy_command
-    assert "oathkeeper" not in pre_policy_command
-    assert "machine-api" not in pre_policy_command
+        "Before restoring either pre-policy Compose topology, complete the mapping review and keep-out actions"
+        in " ".join(rollback.split())
+    )
+    _assert_ory_restore_guide(rollback_source)
     # The exports die with the shell; candidate values persisted after the switch must go before traffic returns.
     persist = rollback.index("change them in the deployment's persistent environment", restore)
     retag_back = rollback.index("docker tag <preserved-old-image-tag> fastapi-kratos-api:local", persist)
@@ -2986,7 +2967,7 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     edge = normalized.split("### Gateway edge", 1)[1].split("### Live gateway gates", 1)[0]
     assert "the directory it was created with" in edge
     first_upgrade, rotation = first_upgrade.split("##### Rotating the registration token", 1)
-    rotation, rollback = rotation.split("##### Rolling back the registration credential", 1)
+    rotation, _ = rotation.split("##### Rolling back the registration credential", 1)
     _assert_ory_first_upgrade_guide(first_upgrade, launcher)
     # Policy-era releases still need the launcher for Oathkeeper's runtime secret.
     policy_pause = pause.split("A policy-era release without registration credentials", 1)[1].split("```bash", 1)[0]
@@ -3000,7 +2981,12 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
         f"{launcher} \\ up --detach --wait --wait-timeout 90 --no-deps --force-recreate machine-api kratos"
     )
     assert rotation_command in rotation
-    _assert_ory_credential_rollback_guide(rollback, launcher)
+    raw_registration = guide.split("#### Registration callback credential and rollout", 1)[1]
+    raw_registration = raw_registration.split("The preparation check rejects", 1)[0]
+    raw_rotation = raw_registration.split("##### First upgrade from an uncredentialed callback", 1)[1]
+    raw_rotation = raw_rotation.split("##### Rotating the registration token", 1)[1]
+    raw_registration_rollback = raw_rotation.split("##### Rolling back the registration credential", 1)[1]
+    _assert_ory_registration_rollback_verification(raw_registration_rollback)
     assert "old credential available" not in section
     # Kratos serves a rendered copy, so an edited ConfigMap alone leaves the old allowlist and return URLs.
     assert "roll out the updated Kratos ConfigMap" not in normalized
@@ -3010,9 +2996,33 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
         assert term in origins, term
     # The edge renders the trusted origins and the application reads them, so all three are recreated.
     assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos ory-edge" in origins
-    kubernetes = normalized.split("#### Kubernetes cut-over", 1)[1].split("#### Compose cut-over", 1)[0]
-    for term in ("KRATOS_REGISTRATION_TOKEN", "__KRATOS_REGISTRATION_TOKEN__", "Kratos's ``--config``"):
+    _assert_ory_kubernetes_process_settings(normalized)
+
+
+def _assert_ory_kubernetes_process_settings(guide: str) -> None:
+    """Keep Kubernetes settings scoped to the listener that needs each value."""
+    kubernetes = guide.split("#### Kubernetes cut-over", 1)[1].split("#### Compose cut-over", 1)[0]
+    for term in (
+        "KRATOS_REGISTRATION_TOKEN",
+        "__KRATOS_REGISTRATION_TOKEN__",
+        "Kratos's ``--config``",
+        "OATHKEEPER_AUDIENCE=api",
+        "receives neither callback token",
+        "do not give it partial Oathkeeper JWT settings",
+    ):
         assert term in kubernetes, term
+    public_settings = kubernetes.split("The public API receives", 1)[1].split("The optional operator API", 1)[0]
+    machine_settings = kubernetes.split("The machine API receives", 1)[1].split("Oathkeeper receives", 1)[0]
+    operator_settings = kubernetes.split("The optional operator API receives", 1)[1].split(
+        "The machine API receives", 1
+    )[0]
+    assert "GATEWAY_POLICY_TOKEN" not in public_settings
+    assert "KRATOS_REGISTRATION_TOKEN" not in public_settings
+    assert "GATEWAY_POLICY_TOKEN" in machine_settings
+    assert "KRATOS_REGISTRATION_TOKEN" in machine_settings
+    assert "OATHKEEPER_AUDIENCE" not in machine_settings
+    assert "GATEWAY_POLICY_TOKEN" not in operator_settings
+    assert "KRATOS_REGISTRATION_TOKEN" not in operator_settings
 
 
 def _assert_ory_first_upgrade_guide(first_upgrade: str, launcher: str) -> None:
@@ -3096,6 +3106,266 @@ def _assert_ory_credential_rollback_guide(rollback: str, launcher: str) -> None:
     assert rollback.rindex("--force-recreate machine-api fastapi-template oathkeeper kratos") < persist
     assert persist < rollback.rindex("before you resume registration")
     assert "or remove them if the restored release used the defaults" in rollback[persist:]
+
+
+def _bash_block_after(source: str, marker: str) -> str:
+    """Read one actual fenced shell command following a guide marker."""
+    after = source.split(marker, 1)[1]
+    fence = chr(96) * 3
+    match = re.search(
+        re.escape(fence) + r"bash\s*\n(.*?)\n\s*" + re.escape(fence),
+        after,
+        flags=re.DOTALL,
+    )
+    assert match is not None, marker
+    return textwrap.dedent(match.group(1))
+
+
+def _restore_service_names(command: str) -> tuple[str, ...]:
+    """Parse service inventory and safety flags from an embedded restore command."""
+    normalized = re.sub(r"\\\s*\n\s*", " ", command)
+    tokens = shlex.split(normalized)
+    up = tokens.index("up")
+    for flag in ("--wait", "--wait-timeout", "90", "--no-build", "--no-deps", "--force-recreate"):
+        assert flag in tokens[up:], (flag, tokens)
+    return tuple(tokens[tokens.index("--force-recreate", up) + 1 :])
+
+
+def _run_restore_command_cases(
+    command: str,
+    required_inputs: tuple[str, ...],
+    available_services: tuple[str, ...],
+) -> None:
+    """Execute the documented shell block against command stubs and fail closed on omissions."""
+    with tempfile.TemporaryDirectory(prefix="restore-guide-") as temporary:
+        root = Path(temporary)
+        bin_dir = root / "bin"
+        scripts_dir = root / "scripts"
+        bin_dir.mkdir()
+        scripts_dir.mkdir()
+        capture = root / "compose-services.txt"
+        (bin_dir / "docker").write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'if [ "${1:-}" = image ]; then exit 0; fi\n'
+            '[ "${1:-}" = compose ] || exit 2\n'
+            "shift\n"
+            'while [ $# -gt 0 ] && [ "$1" != --force-recreate ]; do shift; done\n'
+            "[ $# -gt 1 ] || exit 3\n"
+            "shift\n"
+            'for requested in "$@"; do\n'
+            '  case " ${RESTORE_AVAILABLE_SERVICES:-} " in *" $requested "*) ;; *) exit 4 ;; esac\n'
+            "done\n"
+            'printf \'%s\\n\' "$@" > "$RESTORE_CAPTURE"\n',
+            encoding="utf-8",
+        )
+        (scripts_dir / "prepare-kratos.sh").write_text(
+            '#!/bin/sh\nset -eu\n[ "${1:-}" = --run ] || exit 2\nshift\nexec docker compose "$@"\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "docker").chmod(0o755)
+        (scripts_dir / "prepare-kratos.sh").chmod(0o755)
+        bash = shutil.which("bash")
+        assert bash is not None
+
+        runnable = command.replace(
+            "export FASTAPI_IMAGE=<preserved-old-image-tag>", "export FASTAPI_IMAGE=old-image:fixture"
+        ).replace("export KRATOS_CONFIG_DIR=<preserved-old-config-directory>", "export KRATOS_CONFIG_DIR=/old/config")
+        assigned = set(re.findall(r"(?m)^\s*export\s+([A-Z_][A-Z0-9_]*)=", runnable))
+
+        def environment(services: tuple[str, ...]) -> dict[str, str]:
+            result = os.environ | {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "RESTORE_CAPTURE": str(capture),
+                "RESTORE_AVAILABLE_SERVICES": " ".join(services),
+            }
+            result.update({name: f"fixture-{name.lower()}" for name in required_inputs})
+            return result
+
+        completed = subprocess.run(
+            [bash, "-c", runnable],
+            check=False,
+            cwd=root,
+            env=environment(available_services),
+            capture_output=True,
+            text=True,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert tuple(capture.read_text(encoding="utf-8").splitlines()) == available_services
+
+        for name in required_inputs:
+            if name in assigned:
+                continue
+            missing = environment(available_services)
+            missing.pop(name)
+            rejected = subprocess.run(
+                [bash, "-c", runnable], check=False, cwd=root, env=missing, capture_output=True, text=True
+            )
+            assert rejected.returncode != 0, f"restore command accepted missing {name}"
+
+        missing_service = subprocess.run(
+            [bash, "-c", runnable],
+            check=False,
+            cwd=root,
+            env=environment(available_services[:-1]),
+            capture_output=True,
+            text=True,
+        )
+        assert missing_service.returncode != 0, "restore command accepted a missing service"
+
+
+def _assert_ory_restore_guide(rollback: str) -> None:
+    """Check every historical release's actual restore command and required inputs."""
+    inline = chr(96) * 2
+    cases = (
+        (
+            "- For a split release, restore the API",
+            ("machine-api", "fastapi-template", "oathkeeper", "kratos"),
+            (
+                "GATEWAY_POLICY_TOKEN",
+                "KRATOS_REGISTRATION_TOKEN",
+                "OATHKEEPER_JWKS",
+                "FASTAPI_IMAGE",
+                "KRATOS_CONFIG_DIR",
+                "POSTGRES_USER",
+                "POSTGRES_PASSWORD",
+                "SECRETS_COOKIE",
+                "SECRETS_CIPHER",
+            ),
+            "launcher",
+        ),
+        (
+            "- For an unsplit release that had registration credentials",
+            ("fastapi-template", "oathkeeper", "kratos"),
+            (
+                "GATEWAY_POLICY_TOKEN",
+                "KRATOS_REGISTRATION_TOKEN",
+                "OATHKEEPER_JWKS",
+                "FASTAPI_IMAGE",
+                "KRATOS_CONFIG_DIR",
+                "POSTGRES_USER",
+                "POSTGRES_PASSWORD",
+                "SECRETS_COOKIE",
+                "SECRETS_CIPHER",
+            ),
+            "launcher",
+        ),
+        (
+            "- For an unsplit policy-era release without registration credentials",
+            ("fastapi-template", "oathkeeper", "kratos"),
+            (
+                "GATEWAY_POLICY_TOKEN",
+                "OATHKEEPER_JWKS",
+                "FASTAPI_IMAGE",
+                "KRATOS_CONFIG_DIR",
+                "POSTGRES_USER",
+                "POSTGRES_PASSWORD",
+                "SECRETS_COOKIE",
+                "SECRETS_CIPHER",
+            ),
+            "launcher",
+        ),
+        (
+            "- For the pre-policy release with Oathkeeper and ",
+            ("fastapi-template", "oathkeeper", "kratos"),
+            (
+                "OATHKEEPER_JWKS",
+                "FASTAPI_IMAGE",
+                "KRATOS_CONFIG_DIR",
+                "POSTGRES_USER",
+                "POSTGRES_PASSWORD",
+                "SECRETS_COOKIE",
+                "SECRETS_CIPHER",
+            ),
+            "compose",
+        ),
+        (
+            "- A pre-policy release without Oathkeeper",
+            ("fastapi-template", "kratos"),
+            (
+                "FASTAPI_IMAGE",
+                "KRATOS_CONFIG_DIR",
+                "POSTGRES_USER",
+                "POSTGRES_PASSWORD",
+                "SECRETS_COOKIE",
+                "SECRETS_CIPHER",
+            ),
+            "compose",
+        ),
+    )
+    for index, (marker, expected_services, required_inputs, runner) in enumerate(cases):
+        case_text = rollback.split(marker, 1)[1]
+        if index + 1 < len(cases):
+            case_text = case_text.split(cases[index + 1][0], 1)[0]
+        else:
+            inline = chr(96) * 2
+            case_text = case_text.split(f"The {inline}export{inline} lines change only this shell.", 1)[0]
+        command = _bash_block_after(rollback, marker)
+        services = _restore_service_names(command)
+        assert services == expected_services, (marker, services)
+        assert all(name in case_text for name in required_inputs), (marker, required_inputs)
+        tokens = shlex.split(re.sub(r"\\\s*\n\s*", " ", command))
+        if runner == "launcher":
+            launcher_index = tokens.index("./scripts/prepare-kratos.sh")
+            assert tokens[launcher_index : launcher_index + 4] == [
+                "./scripts/prepare-kratos.sh",
+                "--run",
+                "--project-name",
+                "fastapi-ory",
+            ]
+        else:
+            compose_index = tokens.index("docker")
+            assert tokens[compose_index : compose_index + 6] == [
+                "docker",
+                "compose",
+                "--project-name",
+                "fastapi-ory",
+                "--file",
+                "compose.kratos.yaml",
+            ]
+            assert "--run" not in tokens
+        _run_restore_command_cases(command, required_inputs, expected_services)
+
+    pre_policy_oathkeeper = rollback.split("- For the pre-policy release with Oathkeeper and ", 1)[1].split(
+        "- A pre-policy release without Oathkeeper", 1
+    )[0]
+    normalized_pre_policy_oathkeeper = " ".join(pre_policy_oathkeeper.split())
+    assert (
+        f"Do not set {inline}GATEWAY_POLICY_TOKEN{inline} or {inline}KRATOS_REGISTRATION_TOKEN{inline}"
+        in normalized_pre_policy_oathkeeper
+    )
+    assert f"including release {inline}3231758{inline}" in " ".join(rollback.split())
+    pre_policy_without_oathkeeper = rollback.split("- A pre-policy release without Oathkeeper", 1)[1].split(
+        f"The {inline}export{inline} lines change only this shell.", 1
+    )[0]
+    assert "no Oathkeeper or callback-token settings" in " ".join(pre_policy_without_oathkeeper.split())
+    assert "do not pass a service name the old file does not define" in " ".join(rollback.split())
+    assert (
+        "Before restoring either pre-policy Compose topology, complete the mapping review and keep-out actions"
+        in " ".join(rollback.split())
+    )
+
+    persist = rollback.index("change them in the deployment's persistent environment")
+    assert rollback.rindex("--force-recreate machine-api fastapi-template oathkeeper kratos") < persist
+    assert persist < rollback.index("then reopen traffic")
+    assert "or remove them if the old release used the defaults" in " ".join(rollback[persist:].split())
+
+
+def _assert_ory_registration_rollback_verification(rollback: str) -> None:
+    """Check callback status probes use the listener present in each release."""
+    normalized = " ".join(rollback.split())
+    assert "single rollback procedure" in normalized
+    assert "finish its mapping review and keep-out steps there before starting" in normalized
+    probe = _bash_block_after(rollback, "After restore, verify each credentialed callback")
+    tokens = shlex.split(re.sub(r"\\\s*\n\s*", " ", probe), comments=True)
+    assert tokens[:2] == ["service=machine-api", "./scripts/prepare-kratos.sh"]
+    assert "exec -T $service /app/.venv/bin/python -" in " ".join(tokens)
+    assert "(accepted.status_code, missing.status_code, wrong.status_code) != (422, 403, 403)" in probe
+    assert '"KRATOS_REGISTRATION_TOKEN"' in probe
+    assert "wrong-credential" in probe
+    assert "the token stays in the process environment and is never printed" in normalized.casefold()
+    assert "pre-policy release without a registration credential has no credential check" in normalized
+    assert "up --detach" not in rollback
 
 
 def _assert_ory_schema_contract(destination: Path) -> None:
@@ -3973,9 +4243,17 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
             "webhook-url",
             "http://fastapi-template:8000/_admin/webhooks/kratos/registration",
         ),
+        "public-webhook-trailing-dot": (
+            "webhook-url",
+            "http://FASTAPI-TEMPLATE.:8000/_admin/webhooks/kratos/registration",
+        ),
         "operator-webhook-destination": (
             "webhook-url",
             "http://operator-api:8000/_admin/webhooks/kratos/registration",
+        ),
+        "operator-webhook-trailing-dot": (
+            "webhook-url",
+            "http://operator-api.:8000/_admin/webhooks/kratos/registration",
         ),
         "custom-private-webhook-destination": (
             "webhook-url",
@@ -4006,9 +4284,17 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
             "membership-url",
             "http://fastapi-template:8000/_admin/internal/check-service",
         ),
+        "public-policy-trailing-dot": (
+            "membership-url",
+            "http://FASTAPI-TEMPLATE.:8000/_admin/internal/check-service",
+        ),
         "operator-policy-destination": (
             "membership-url",
             "http://operator-api:8000/_admin/internal/check-service",
+        ),
+        "operator-policy-trailing-dot": (
+            "membership-url",
+            "http://operator-api.:8000/_admin/internal/check-service",
         ),
         "custom-private-policy-destination": (
             "membership-url",
@@ -4064,6 +4350,8 @@ def _edit_ory_rule_upstream(rule: dict[str, object], url: str, case: str) -> Non
         )
     elif case == "upstream-path" and "upstream" in rule and rule["id"] == "authenticated:api":
         cast(dict[str, object], rule["upstream"])["url"] = "http://api.apps.svc:8080/_admin"
+    elif case == "reserved-upstream-trailing-dot" and "upstream" in rule and rule["id"] == "authenticated:api":
+        cast(dict[str, object], rule["upstream"])["url"] = "http://MACHINE-API.:8000"
     elif case == "admin-upstream" and "_admin" in url:
         rule["upstream"] = {"url": "http://api.apps.svc:8080"}
 
@@ -4609,6 +4897,18 @@ COMPOSE_NETWORK_CASES = {
     "oathkeeper-joins-operator-network",
     "machine-network-not-internal",
     "operator-network-not-internal",
+    "ory-ui-joins-machine-network",
+    "ory-ui-joins-operator-network",
+    "mailpit-joins-machine-network",
+    "mailpit-joins-operator-network",
+    "gateway-operator-joins-machine-network",
+    "gateway-operator-joins-operator-network",
+    "app-migrate-joins-machine-network",
+    "app-migrate-joins-operator-network",
+    "kratos-migrate-joins-machine-network",
+    "kratos-migrate-joins-operator-network",
+    "rogue-service-joins-machine-network",
+    "rogue-service-joins-operator-network",
 }
 
 
@@ -4744,6 +5044,15 @@ def _mutate_compose_network(destination: Path, case: str) -> None:
         network_name = "machine-internal" if case.startswith("machine-") else "operator-internal"
         network = cast(dict[str, object], networks[network_name])
         network["internal"] = False
+    elif case.endswith(("-joins-machine-network", "-joins-operator-network")):
+        network_name = "machine-internal" if case.endswith("-joins-machine-network") else "operator-internal"
+        service_name = case.removesuffix("-joins-machine-network").removesuffix("-joins-operator-network")
+        service = cast(dict[str, object], services.setdefault(service_name, {"image": "busybox", "command": ["true"]}))
+        service_networks = service.setdefault("networks", [])
+        if isinstance(service_networks, list):
+            service_networks.append(network_name)
+        else:
+            cast(dict[str, object], service_networks)[network_name] = {}
     else:
         message = f"Unsupported Compose network case: {case}"
         raise AssertionError(message)
@@ -4774,7 +5083,9 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "credentialed-webhook",
         "reference-webhook",
         "public-webhook-destination",
+        "public-webhook-trailing-dot",
         "operator-webhook-destination",
+        "operator-webhook-trailing-dot",
         "custom-private-webhook-destination",
         "customer-origin-webhook-collision",
         "customer-origin-webhook-dns-collision",
@@ -4786,7 +5097,9 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "wrong-policy-path",
         "reference-membership",
         "public-policy-destination",
+        "public-policy-trailing-dot",
         "operator-policy-destination",
+        "operator-policy-trailing-dot",
         "custom-private-policy-destination",
         "customer-origin-policy-collision",
         "customer-origin-policy-dns-collision",
@@ -4805,6 +5118,7 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         _mutate_service_preparation_input(destination, case)
     elif case in {
         "reference-upstream",
+        "reserved-upstream-trailing-dot",
         "bad-upstream",
         "upstream-path",
         "admin-upstream",
@@ -5047,6 +5361,10 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         ("wrong-policy-path", "policy endpoint must use its required callback path"),
         ("invalid-public-base", "Kratos public base URL has an invalid host or port"),
         ("bad-upstream", "upstream URL must not contain whitespace"),
+        (
+            "reserved-upstream-trailing-dot",
+            "Public Oathkeeper proxy rules must not target private machine or operator listeners",
+        ),
         ("upstream-path", "upstream URL must be an origin without a path"),
         ("preserve-host-override", "must preserve the reference host and path behavior"),
         ("strip-path-override", "must preserve the reference host and path behavior"),
@@ -5212,9 +5530,13 @@ def test_ory_reference_preparation_rejects_custom_destinations(
     "case",
     [
         "public-webhook-destination",
+        "public-webhook-trailing-dot",
         "operator-webhook-destination",
+        "operator-webhook-trailing-dot",
         "public-policy-destination",
+        "public-policy-trailing-dot",
         "operator-policy-destination",
+        "operator-policy-trailing-dot",
     ],
 )
 def test_ory_ordinary_preparation_rejects_public_and_operator_callback_destinations(

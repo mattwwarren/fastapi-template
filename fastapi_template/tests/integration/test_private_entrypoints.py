@@ -199,11 +199,14 @@ async def test_public_admin_namespace_is_absent_and_refused_before_cors(
         "X-Gateway-Policy": POLICY_TOKEN,
         "X-Kratos-Registration": REGISTRATION_TOKEN,
     }
-    async with AsyncClient(
-        transport=ASGITransport(app=application),
-        base_url="http://test",
-        follow_redirects=False,
-    ) as client:
+    async with (
+        application.router.lifespan_context(application),
+        AsyncClient(
+            transport=ASGITransport(app=application),
+            base_url="http://test",
+            follow_redirects=False,
+        ) as client,
+    ):
         for path in paths:
             for method in methods:
                 headers = dict(callback_headers)

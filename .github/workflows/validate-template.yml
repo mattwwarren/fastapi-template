@@ -1522,14 +1522,16 @@ jobs:
             auth-auth0) profile=external ;;
             auth-ory) profile=ory ;;
           esac
-          python3 - "http://127.0.0.1:${host_port}" "$profile" "$app_id" <<'PY'
+          python3 - "http://127.0.0.1:${host_port}" "$profile" "$database_url" <<'PY'
           import json
+          import os
           import subprocess
           import sys
           import urllib.error
           import urllib.request
+          from pathlib import Path
 
-          base, profile, app_id = sys.argv[1:]
+          base, profile, database_url = sys.argv[1:]
 
           def call(method, path, body=None, headers=None):
               request = urllib.request.Request(base + path, data=body, headers=headers or {}, method=method)
@@ -1545,26 +1547,18 @@ jobs:
           status, body = call("GET", "/openapi.json")
           assert status == 200, status
           public_spec = json.loads(body)
-          exported_spec_output = subprocess.run(
-              [
-                  "docker",
-                  "run",
-                  "--rm",
-                  "--tmpfs",
-                  "/tmp",
-                  "--tmpfs",
-                  "/specs",
-                  "--entrypoint",
-                  "sh",
-                  "test:latest",
-                  "-c",
-                  "scripts/export-openapi.sh >/dev/null && /app/.venv/bin/python -c 'import json; from pathlib import Path; print(json.dumps(json.loads(Path(\"/specs/openapi.json\").read_text()), sort_keys=True))'",
-              ],
-              check=True,
-              capture_output=True,
-              text=True,
-          ).stdout
-          assert public_spec == json.loads(exported_spec_output), "Public OpenAPI differs from scripts/export-openapi.sh"
+          exporter = Path("scripts/export-openapi.sh")
+          assert exporter.is_file() and os.access(exporter, os.X_OK), "Public OpenAPI exporter is not executable"
+          exporter_env = os.environ | {
+              "DATABASE_URL": database_url,
+              "STORAGE_LOCAL_PATH": "/tmp/uploads",
+              "UV_NO_SYNC": "1",
+          }
+          subprocess.run([str(exporter)], check=True, capture_output=True, text=True, env=exporter_env)
+          exported_spec_path = Path("..") / "specs" / "openapi.json"
+          assert exported_spec_path.is_file(), "Public OpenAPI exporter did not write its expected output"
+          exported_spec = json.loads(exported_spec_path.read_text(encoding="utf-8"))
+          assert public_spec == exported_spec, "Public OpenAPI differs from scripts/export-openapi.sh"
           paths = set(public_spec["paths"])
           assert "/ping" in paths, "Public OpenAPI lost the known public ping operation"
 

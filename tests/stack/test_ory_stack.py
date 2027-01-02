@@ -189,6 +189,26 @@ def test_gate_mounts_public_readiness_inputs_without_callback_credentials(tmp_pa
     assert REGISTRATION_CREDENTIAL not in (tmp_path / "api" / "compose.gate.yaml").read_text(encoding="utf-8")
 
 
+def test_wait_ready_probes_machine_listener_before_fixture_controls(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    stack = _stack(tmp_path)
+    calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def capture(*arguments: str, label: str, **_kwargs: object) -> str:
+        calls.append((label, arguments))
+        return "ready"
+
+    monkeypatch.setattr(stack, "compose", capture)
+    stack.wait_ready()
+
+    assert [label for label, _arguments in calls] == ["machine-ready", "ready"]
+    machine_probe = calls[0][1]
+    assert machine_probe[:3] == ("exec", "-T", MACHINE_SERVICE)
+    assert "http://127.0.0.1:8000/health" in machine_probe[-1]
+
+
 def test_collector_keeps_interleaved_edge_and_machine_refusals_in_observed_order(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
