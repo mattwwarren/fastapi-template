@@ -5,6 +5,8 @@ from collections.abc import Callable
 from logging.config import fileConfig
 
 from alembic import context
+
+# COPIER:PROFILE-INTEGRATION-BEGIN
 from alembic_utils.pg_function import PGFunction
 from alembic_utils.pg_trigger import PGTrigger
 from alembic_utils.replaceable_entity import ReplaceableEntity, register_entities, registry
@@ -15,8 +17,6 @@ from sqlmodel import SQLModel
 
 from fastapi_template.core.config import settings
 from fastapi_template.db import base  # noqa: F401
-
-# COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.db.operator_claims import OPERATOR_CLAIM_ENTITIES
 
 # COPIER:PROFILE-INTEGRATION-END
@@ -112,7 +112,11 @@ def do_run_migrations(connection: Connection) -> None:
         entity_identities.update(entity.identity for entity in entities)
         clear_registry: Callable[[], None] = registry.clear
         clear_registry()
-        register_entities(entities, entity_types=[PGFunction, PGTrigger])
+        entity_types: list[type[ReplaceableEntity]] = [PGTrigger]
+        # COPIER:PROFILE-INTEGRATION-BEGIN
+        entity_types.append(PGFunction)
+        # COPIER:PROFILE-INTEGRATION-END
+        register_entities(entities, entity_types=entity_types)
         context.run_migrations()
 
 

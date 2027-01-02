@@ -386,16 +386,38 @@ def test_operator_migrations_preserve_customers_and_reserve_existing_links(
         assert "identity_claim" not in names
         assert "platform_operator" not in names
         with alembic_engine.connect() as connection:
-            assert (
-                connection.scalar(sa.text("SELECT to_regprocedure('public.maintain_external_identity_claim()')"))
-                is None
-            )
-            assert (
-                connection.scalar(
-                    sa.text("SELECT count(*) FROM pg_trigger WHERE tgname = 'provider_identity_claim_guard'")
+            for function_signature in (
+                "public.maintain_external_identity_claim()",
+                "public.guard_platform_operator_identity()",
+            ):
+                assert (
+                    connection.scalar(
+                        sa.text("SELECT to_regprocedure(:function_signature)"),
+                        {"function_signature": function_signature},
+                    )
+                    is None
+                ), function_signature
+
+            remaining_triggers = connection.execute(
+                sa.text(
+                    """
+                    SELECT namespace.nspname, relation.relname, trigger_row.tgname
+                    FROM pg_trigger AS trigger_row
+                    JOIN pg_class AS relation ON relation.oid = trigger_row.tgrelid
+                    JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+                    WHERE NOT trigger_row.tgisinternal
+                      AND (namespace.nspname, relation.relname, trigger_row.tgname) IN (
+                        ('public', 'identity_claim', 'identity_claim_set_updated_at'),
+                        ('public', 'platform_operator', 'platform_operator_set_updated_at'),
+                        ('public', 'provider_identity', 'provider_identity_claim_guard'),
+                        ('public', 'app_user', 'app_user_identity_claim_guard'),
+                        ('public', 'platform_operator', 'platform_operator_identity_claim_guard'),
+                        ('public', 'platform_operator', 'platform_operator_identity_immutable')
+                      )
+                    """
                 )
-                == 0
-            )
+            ).all()
+            assert not remaining_triggers, remaining_triggers
         _assert_customer_data_survived_downgrade(alembic_engine, users, rows.kratos_user_id)
 
         alembic_runner.migrate_up_to(head)
