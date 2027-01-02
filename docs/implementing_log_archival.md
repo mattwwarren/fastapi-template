@@ -9,9 +9,11 @@ The `archive_old_activity_logs_task()` in `fastapi_template/core/background_task
 The reserved `privileged_mutation` resource type is excluded from every ordinary
 retention path. Keep `ordinary_activity_maintenance_predicate()` in each live
 and archive scan, copy, retry, and delete. Recheck it in the destructive delete
-after an upload or copy succeeds. Customer retrieval uses the positive resource
-allowlist and tenant-authorized resource IDs through
-`customer_activity_predicate()` before pagination or serialization. The reserved
+after an upload or copy succeeds. Customer retrieval passes tenant-authorized
+`(resource_type, resource_id)` pairs through `customer_activity_predicate()` with
+its positive resource allowlist before pagination or serialization. Keeping type
+and ID paired prevents a matching UUID on another resource type from becoming
+visible. The reserved
 rows have separate private-history retention; the placeholder task does not
 expire or archive them.
 

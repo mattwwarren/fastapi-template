@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from psycopg import sql
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, literal, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
@@ -21,6 +21,7 @@ from fastapi_template.models.privileged_audit import (
     PrivilegedMutation,
     PrivilegedOperation,
     PrivilegedReasonCode,
+    PrivilegedRole,
     PrivilegedTargetKind,
 )
 from fastapi_template.services.privileged_audit import (
@@ -50,6 +51,23 @@ def _organization_event(login: str, organization_id: UUID) -> PrivilegedMutation
     else:
         shared.update(actor_kind=PrivilegedActorKind.OPERATOR, operator_id=uuid4())
     return PrivilegedMutation.model_validate(shared)
+
+
+def _operator_recovery_event(login: str, operator_id: UUID) -> PrivilegedMutation:
+    """Build a CLI recovery event for the named executor and target operator."""
+    return PrivilegedMutation.model_validate(
+        {
+            "actor_kind": PrivilegedActorKind.EXECUTOR,
+            "executor_name": login,
+            "operation": PrivilegedOperation.OPERATOR_RECOVERY,
+            "target_kind": PrivilegedTargetKind.OPERATOR,
+            "target_id": operator_id,
+            "request_id": uuid4(),
+            "reason_code": PrivilegedReasonCode.OPERATOR_RECOVERY,
+            "role_before": PrivilegedRole.PLATFORM_ADMIN,
+            "role_after": PrivilegedRole.PLATFORM_SUPERADMIN,
+        }
+    )
 
 
 async def _seed_organization(session_maker: async_sessionmaker[AsyncSession]) -> UUID:
@@ -94,7 +112,12 @@ async def test_privileged_mutation_commits_with_business_change(
     login = privileged_audit_sessions.service_login if login_kind == "service" else privileged_audit_sessions.cli_login
     runtime = privileged_audit_sessions.service if login_kind == "service" else privileged_audit_sessions.cli
     organization_id = await _seed_organization(session_maker)
-    event = _organization_event(login, organization_id)
+    audit_target_id = organization_id if login_kind == "service" else uuid4()
+    event = (
+        _organization_event(login, organization_id)
+        if login_kind == "service"
+        else _operator_recovery_event(login, audit_target_id)
+    )
 
     async with runtime() as session, session.begin():
         await session.execute(
@@ -108,33 +131,42 @@ async def test_privileged_mutation_commits_with_business_change(
         await record_privileged_mutation(session, event)
 
         assert await _read_enabled(session_maker, organization_id) is True
-        assert await _rows_for_target(session_maker, organization_id) == []
+        assert await _rows_for_target(session_maker, audit_target_id) == []
 
     assert await _read_enabled(session_maker, organization_id) is False
-    rows = await _rows_for_target(session_maker, organization_id)
+    rows = await _rows_for_target(session_maker, audit_target_id)
     assert len(rows) == 1
     row = rows[0]
     assert row.id is not None
     assert row.created_at is not None
     assert row.action == ActivityAction.UPDATE
     assert row.resource_type == "privileged_mutation"
-    assert row.resource_id == organization_id
-    expected_details = {
-        "actor_kind": "operator" if login_kind == "service" else "executor",
-        "operation": "organization_suspension",
-        "target_kind": "organization",
-        "organization_id": str(organization_id),
-        "request_id": str(event.request_id),
-        "reason_code": "organization_suspension",
-        "enabled_before": True,
-        "enabled_after": False,
-    }
+    assert row.resource_id == audit_target_id
     if login_kind == "service":
         assert event.operator_id is not None
-        expected_details["operator_id"] = str(event.operator_id)
+        expected_details = {
+            "actor_kind": "operator",
+            "operator_id": str(event.operator_id),
+            "operation": "organization_suspension",
+            "target_kind": "organization",
+            "organization_id": str(organization_id),
+            "request_id": str(event.request_id),
+            "reason_code": "organization_suspension",
+            "enabled_before": True,
+            "enabled_after": False,
+        }
         assert "executor_name" not in row.details
     else:
-        expected_details["executor_name"] = login
+        expected_details = {
+            "actor_kind": "executor",
+            "executor_name": login,
+            "operation": "operator_recovery",
+            "target_kind": "operator",
+            "request_id": str(event.request_id),
+            "reason_code": "operator_recovery",
+            "role_before": "platform_admin",
+            "role_after": "platform_superadmin",
+        }
         assert "operator_id" not in row.details
     assert row.details == expected_details
 
@@ -151,7 +183,12 @@ async def test_failure_after_audit_flush_rolls_back_both_writes(
     login = privileged_audit_sessions.service_login if login_kind == "service" else privileged_audit_sessions.cli_login
     runtime = privileged_audit_sessions.service if login_kind == "service" else privileged_audit_sessions.cli
     organization_id = await _seed_organization(session_maker)
-    event = _organization_event(login, organization_id)
+    audit_target_id = organization_id if login_kind == "service" else uuid4()
+    event = (
+        _organization_event(login, organization_id)
+        if login_kind == "service"
+        else _operator_recovery_event(login, audit_target_id)
+    )
 
     async def fail_after_flush() -> None:
         async with runtime() as session, session.begin():
@@ -167,7 +204,7 @@ async def test_failure_after_audit_flush_rolls_back_both_writes(
         await fail_after_flush()
 
     assert await _read_enabled(session_maker, organization_id) is True
-    assert await _rows_for_target(session_maker, organization_id) == []
+    assert await _rows_for_target(session_maker, audit_target_id) == []
 
 
 @pytest.mark.integration
@@ -193,21 +230,24 @@ async def test_missing_insert_grant_fails_at_postgres_insert_and_rolls_back(
             ).format(sql.Identifier(login))
         )
 
-    async with runtime() as session, session.begin():
-        await session.execute(
-            text("UPDATE organization SET enabled = false WHERE id = :organization_id"),
-            {"organization_id": organization_id},
-        )
-        assert (
-            await session.scalar(select(col(Organization.enabled)).where(col(Organization.id) == organization_id))
-            is False
-        )
-        with pytest.raises(DBAPIError) as insert_error:
+    async def update_and_record() -> None:
+        async with runtime() as session, session.begin():
+            await session.execute(
+                text("UPDATE organization SET enabled = false WHERE id = :organization_id"),
+                {"organization_id": organization_id},
+            )
+            assert (
+                await session.scalar(select(col(Organization.enabled)).where(col(Organization.id) == organization_id))
+                is False
+            )
             await record_privileged_mutation(session, event)
-        assert getattr(insert_error.value.orig, "sqlstate", None) == "42501"
-        statement = insert_error.value.statement
-        assert statement is not None
-        assert "insert into activity_log" in statement.lower()
+
+    with pytest.raises(DBAPIError) as insert_error:
+        await update_and_record()
+    assert getattr(insert_error.value.orig, "sqlstate", None) == "42501"
+    statement = insert_error.value.statement
+    assert statement is not None
+    assert "insert into activity_log" in statement.lower()
     assert await _read_enabled(session_maker, organization_id) is True
     assert await _rows_for_target(session_maker, organization_id) == []
 
@@ -275,11 +315,16 @@ async def test_writer_rejects_switched_and_inherited_role_access(
     service_event = _organization_event(service_login, organization_id)
     with _admin_connection(database_url) as admin:
         admin.execute(sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(inherited_role)))
-        admin.execute(
-            sql.SQL("GRANT UPDATE (details) ON TABLE public.activity_log TO {}").format(sql.Identifier(inherited_role))
-        )
-        admin.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(inherited_role), sql.Identifier(service_login)))
     try:
+        with _admin_connection(database_url) as admin:
+            admin.execute(
+                sql.SQL("GRANT UPDATE (details) ON TABLE public.activity_log TO {}").format(
+                    sql.Identifier(inherited_role)
+                )
+            )
+            admin.execute(
+                sql.SQL("GRANT {} TO {}").format(sql.Identifier(inherited_role), sql.Identifier(service_login))
+            )
         async with privileged_audit_sessions.service() as session, session.begin():
             with pytest.raises(PrivilegedAuditError):
                 await record_privileged_mutation(session, service_event)
@@ -551,6 +596,14 @@ async def _seed_activity_visibility(
                     created_at=now,
                     updated_at=now,
                 ),
+                ActivityLog(
+                    action=ActivityAction.UPDATE,
+                    resource_type="user",
+                    resource_id=authorized_id,
+                    details={"ordinary": "same UUID, different resource type"},
+                    created_at=now,
+                    updated_at=now,
+                ),
                 ActivityLogArchive(
                     action=ActivityAction.READ,
                     resource_type="document",
@@ -569,6 +622,24 @@ async def _seed_activity_visibility(
                     created_at=cutoff - timedelta(days=1),
                     updated_at=cutoff - timedelta(days=1),
                 ),
+                ActivityLogArchive(
+                    action=ActivityAction.UPDATE,
+                    resource_type="user",
+                    resource_id=authorized_id,
+                    details={"ordinary": "same UUID, different resource type"},
+                    archived_at=cutoff - timedelta(days=1),
+                    created_at=cutoff - timedelta(days=1),
+                    updated_at=cutoff - timedelta(days=1),
+                ),
+                ActivityLogArchive(
+                    action=ActivityAction.CREATE,
+                    resource_type="document",
+                    resource_id=unauthorized_id,
+                    details={"ordinary": "different tenant"},
+                    archived_at=cutoff - timedelta(days=1),
+                    created_at=cutoff - timedelta(days=1),
+                    updated_at=cutoff - timedelta(days=1),
+                ),
             ]
         )
     return authorized_org_id, authorized_id, cutoff
@@ -582,9 +653,11 @@ async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_pre
     """Tenant-authorized ordinary reads and retention omit reserved history."""
     authorized_org_id, authorized_id, cutoff = await _seed_activity_visibility(session_maker)
 
-    authorized_resource_ids = select(col(Document.id)).where(col(Document.organization_id) == authorized_org_id)
-    customer_predicate = customer_activity_predicate(authorized_resource_ids)
-    archived_customer_predicate = customer_activity_predicate(authorized_resource_ids, archived=True)
+    authorized_resources = select(literal("document"), col(Document.id)).where(
+        col(Document.organization_id) == authorized_org_id
+    )
+    customer_predicate = customer_activity_predicate(authorized_resources)
+    archived_customer_predicate = customer_activity_predicate(authorized_resources, archived=True)
     async with session_maker() as session:
         customer_rows = list(await session.scalars(select(ActivityLog).where(customer_predicate)))
         archived_customer_rows = list(

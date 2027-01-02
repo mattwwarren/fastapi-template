@@ -6,7 +6,8 @@ import logging
 from collections.abc import Collection
 from uuid import UUID
 
-from sqlalchemy import and_, false, text
+from pydantic import ValidationError
+from sqlalchemy import and_, false, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import Select
@@ -123,7 +124,13 @@ async def record_privileged_mutation(session: AsyncSession, event: PrivilegedMut
     if not isinstance(event, PrivilegedMutation):
         msg = "event must be a PrivilegedMutation"
         raise TypeError(msg)
-    event = PrivilegedMutation.model_validate(event.model_dump(mode="python"))
+    try:
+        # Read raw field values directly. model_dump() can warn with an invalid
+        # model_copy value before validation gets a chance to reject it.
+        event = PrivilegedMutation.model_validate(event.__dict__)
+    except ValidationError:
+        msg = "event must be a valid PrivilegedMutation"
+        raise PrivilegedAuditError(msg) from None
     details = event.details_projection()
     result = await session.execute(
         _IDENTITY_QUERY,
@@ -154,23 +161,28 @@ def privileged_activity_predicate(*, archived: bool = False) -> ColumnElement[bo
 
 
 def customer_activity_predicate(
-    authorized_resource_ids: Collection[UUID] | Select[UUID | None], *, archived: bool = False
+    authorized_resources: Collection[tuple[str, UUID]] | Select[str, UUID | None], *, archived: bool = False
 ) -> ColumnElement[bool]:
-    """Select ordinary customer events for tenant-authorized resource IDs.
+    """Select ordinary customer events for tenant-authorized type and ID pairs.
 
-    Callers pass either IDs from a tenant-scoped resource query or that query as
-    a SQL subquery. Apply the predicate before paging, aggregates, or conversion.
+    Callers pass pairs from a tenant-scoped resource query or that query as a
+    SQL select. Keeping type and ID together prevents a matching UUID on another
+    resource type from becoming visible. Apply before paging, aggregates, or
+    conversion.
     """
-    if not isinstance(authorized_resource_ids, Select) and not authorized_resource_ids:
+    if not isinstance(authorized_resources, Select) and not authorized_resources:
         return false()
     if archived:
         return and_(
             col(ActivityLogArchive.resource_type).in_(CUSTOMER_RESOURCE_TYPES),
-            col(ActivityLogArchive.resource_id).in_(authorized_resource_ids),
+            tuple_(
+                col(ActivityLogArchive.resource_type),
+                col(ActivityLogArchive.resource_id),
+            ).in_(authorized_resources),
         )
     return and_(
         col(ActivityLog.resource_type).in_(CUSTOMER_RESOURCE_TYPES),
-        col(ActivityLog.resource_id).in_(authorized_resource_ids),
+        tuple_(col(ActivityLog.resource_type), col(ActivityLog.resource_id)).in_(authorized_resources),
     )
 
 

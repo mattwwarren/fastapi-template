@@ -49,11 +49,12 @@ async def generate_activity_report_task(org_id: UUID, period: str) -> None:
 
 ```python
 from datetime import datetime, timedelta, UTC
-from sqlalchemy import Text, cast, func, select
+from sqlalchemy import Text, cast, func, literal, select, union_all
 from sqlmodel import col
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog
 from fastapi_template.models.document import Document
 from fastapi_template.models.membership import Membership
+from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 from fastapi_template.services.privileged_audit import customer_activity_predicate
 
@@ -77,16 +78,30 @@ async def get_report_data(
     else:
         raise ValueError(f"Unknown period: {period}")
 
-    # org_id is already authorized. Keep tenant lookup in SQL so a large
-    # document set never becomes an application-side list or bind expansion.
-    authorized_document_ids = select(col(Document.id)).where(col(Document.organization_id) == org_id)
+    # org_id is already authorized. Resolve all ordinary tenant resources in
+    # SQL, keeping every type and ID paired without expanding a large ID list.
+    resource_pairs = union_all(
+        select(literal("document").label("resource_type"), col(Document.id).label("resource_id")).where(
+            col(Document.organization_id) == org_id
+        ),
+        select(literal("user").label("resource_type"), col(Membership.user_id).label("resource_id")).where(
+            col(Membership.organization_id) == org_id
+        ),
+        select(literal("membership").label("resource_type"), col(Membership.id).label("resource_id")).where(
+            col(Membership.organization_id) == org_id
+        ),
+        select(literal("organization").label("resource_type"), col(Organization.id).label("resource_id")).where(
+            col(Organization.id) == org_id
+        ),
+    ).subquery()
+    authorized_resources = select(resource_pairs.c.resource_type, resource_pairs.c.resource_id)
 
     # Apply the customer predicate before aggregate counts.
     actions_stmt = select(
         ActivityLog.action,
         func.count(ActivityLog.id).label("count")
     ).where(
-        customer_activity_predicate(authorized_document_ids),
+        customer_activity_predicate(authorized_resources),
         col(ActivityLog.created_at) >= start_date,
         col(ActivityLog.created_at) < end_date,
     ).group_by(ActivityLog.action)
@@ -99,7 +114,7 @@ async def get_report_data(
         ActivityLog.resource_type,
         func.count(ActivityLog.id).label("count")
     ).where(
-        customer_activity_predicate(authorized_document_ids),
+        customer_activity_predicate(authorized_resources),
         ActivityLog.action == ActivityAction.CREATE,
         col(ActivityLog.created_at) >= start_date,
         col(ActivityLog.created_at) < end_date,
@@ -109,15 +124,16 @@ async def get_report_data(
     resources = {row[0]: row[1] for row in resources_result}
 
     # Preserve the existing top_active_users response consumed by PDF, CSV,
-    # and email renderers. The actor ID is a bounded UUID string in details;
-    # compare it to UUID::text so malformed legacy detail values cannot cast.
+    # and email renderers. Only rows with the producer's actor_user_id enter
+    # this leaderboard. Document decorator rows with empty details still count
+    # above, but they have no actor to attribute and are not assigned one here.
     top_users_stmt = (
         select(col(User.email), func.count(col(ActivityLog.id)).label("activity_count"))
         .select_from(ActivityLog)
-        .join(User, col(User.id).cast(Text) == ActivityLog.details["user_id"].as_string())
+        .join(User, col(User.id).cast(Text) == ActivityLog.details["actor_user_id"].as_string())
         .join(Membership, col(Membership.user_id) == col(User.id))
         .where(
-            customer_activity_predicate(authorized_document_ids),
+            customer_activity_predicate(authorized_resources),
             col(Membership.organization_id) == org_id,
             col(ActivityLog.created_at) >= start_date,
             col(ActivityLog.created_at) < end_date,
@@ -182,9 +198,14 @@ async def get_report_data(
     else:
         raise ValueError(f"Unknown period: {period}")
 
+    # Keep tenant authorization as a type/ID pair query in SQL.
+    authorized_document_resources = select(literal("document"), col(Document.id)).where(
+        col(Document.organization_id) == org_id
+    )
+
     # Query using UTC date range
     stmt = select(ActivityLog).where(
-        customer_activity_predicate(authorized_resource_ids),
+        customer_activity_predicate(authorized_document_resources),
         # Both created_at and dates should be UTC
         col(ActivityLog.created_at) >= datetime.combine(start_date, time(0, 0, 0), tzinfo=UTC),
         col(ActivityLog.created_at) < datetime.combine(end_date, time(0, 0, 0), tzinfo=UTC),
@@ -319,20 +340,30 @@ report_data = {
 
 **Mistake 3: Assuming database handles timezone conversion**
 ```python
+from sqlalchemy import literal
+
 # WRONG - relies on implicit timezone handling
 end_date = datetime.now().date()  # Uses local time, not UTC
+authorized_document_resources = select(literal("document"), col(Document.id)).where(
+    col(Document.organization_id) == org_id
+)
 logs = select(ActivityLog).where(
-    customer_activity_predicate(authorized_resource_ids),
+    customer_activity_predicate(authorized_document_resources),
     col(ActivityLog.created_at) < end_date,
 )
 ```
 
 **Fix: Explicit UTC conversion**
 ```python
+from sqlalchemy import literal
+
 # CORRECT - explicit UTC
 end_date = datetime.now(UTC).date()  # Explicitly UTC
+authorized_document_resources = select(literal("document"), col(Document.id)).where(
+    col(Document.organization_id) == org_id
+)
 logs = select(ActivityLog).where(
-    customer_activity_predicate(authorized_resource_ids),
+    customer_activity_predicate(authorized_document_resources),
     col(ActivityLog.created_at) < datetime.combine(end_date, time(0, 0, 0), tzinfo=UTC),
 )
 ```
@@ -1493,6 +1524,10 @@ Reports must respect organizational timezones:
 ```python
 from datetime import datetime, timezone, timedelta, UTC
 from zoneinfo import ZoneInfo
+from sqlalchemy import literal, select
+from sqlmodel import col
+from fastapi_template.models.document import Document
+from fastapi_template.services.privileged_audit import customer_activity_predicate
 
 async def get_report_data_with_timezone(
     session: AsyncSession,
@@ -1519,13 +1554,18 @@ async def get_report_data_with_timezone(
     else:
         raise ValueError(f"Unknown period: {period}")
 
+    # Resolve documents under this already-authorized organization as typed pairs.
+    authorized_document_resources = select(literal("document"), col(Document.id)).where(
+        col(Document.organization_id) == org_id
+    )
+
     # Convert back to UTC for database query (assuming logs stored in UTC)
     start_utc = datetime.combine(start_date, datetime.min.time()).replace(tzinfo=tz).astimezone(UTC)
     end_utc = datetime.combine(end_date, datetime.max.time()).replace(tzinfo=tz).astimezone(UTC)
 
     # Query with UTC times
     stmt = select(ActivityLog).where(
-        customer_activity_predicate(authorized_resource_ids),
+        customer_activity_predicate(authorized_document_resources),
         col(ActivityLog.created_at) >= start_utc,
         col(ActivityLog.created_at) < end_utc,
     )

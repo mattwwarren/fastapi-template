@@ -236,18 +236,25 @@ details = {
 
 ## Query Examples
 
-Customer examples first resolve resource IDs through a tenant-scoped resource
-query, then apply the positive ordinary resource-type allowlist and authorized
-resource IDs before counting, paging, or converting rows. The activity table has
-no tenant or actor columns.
+Customer examples resolve tenant-authorized `(resource_type, resource_id)` pairs
+from the resource tables, then apply the positive ordinary resource-type
+allowlist and those pairs before counting, paging, or converting rows. Keeping
+the pair together prevents a matching UUID on a different resource type from
+becoming visible. The activity table has no tenant or actor columns.
 
 ### Audit Trail for User
 
 ```python
-# Resolve target_user_id through the authenticated tenant's user query first.
+from sqlalchemy import literal, tuple_
+from fastapi_template.models.membership import Membership
+
+# Resolve users through tenant-scoped memberships before reading activity.
+authorized_user_resources = select(literal("user"), col(Membership.user_id)).where(
+    col(Membership.organization_id) == tenant.organization_id
+)
 stmt = select(ActivityLog).where(
-    ActivityLog.resource_type.in_(("user", "organization", "membership", "document")),
-    ActivityLog.resource_id.in_(authorized_resource_ids),
+    col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
+    tuple_(col(ActivityLog.resource_type), col(ActivityLog.resource_id)).in_(authorized_user_resources),
     col(ActivityLog.resource_type) == "user",
     col(ActivityLog.resource_id) == target_user_id,
 ).order_by(col(ActivityLog.created_at).desc()).limit(100)
@@ -258,10 +265,16 @@ actions = results.scalars().all()
 ### Changes to Resource
 
 ```python
-# All changes to a document
+from sqlalchemy import literal, tuple_
+from fastapi_template.models.document import Document
+
+# Resolve each document with its type in the authenticated tenant.
+authorized_document_resources = select(literal("document"), col(Document.id)).where(
+    col(Document.organization_id) == tenant.organization_id
+)
 stmt = select(ActivityLog).where(
-    ActivityLog.resource_type.in_(("user", "organization", "membership", "document")),
-    ActivityLog.resource_id.in_(authorized_resource_ids),
+    col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
+    tuple_(col(ActivityLog.resource_type), col(ActivityLog.resource_id)).in_(authorized_document_resources),
     col(ActivityLog.resource_type) == "document",
     col(ActivityLog.resource_id) == document_id,
 ).order_by(col(ActivityLog.created_at)).limit(100)
@@ -272,10 +285,16 @@ changes = results.scalars().all()
 ### Recent Activity for Organization
 
 ```python
-# IDs come from a tenant-scoped organization resource query.
+from sqlalchemy import literal, tuple_
+from fastapi_template.models.organization import Organization
+
+# The organization ID and its resource type come from the tenant lookup.
+authorized_organization_resources = select(literal("organization"), col(Organization.id)).where(
+    col(Organization.id) == tenant.organization_id
+)
 stmt = select(ActivityLog).where(
-    ActivityLog.resource_type.in_(("user", "organization", "membership", "document")),
-    ActivityLog.resource_id.in_(authorized_resource_ids),
+    col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
+    tuple_(col(ActivityLog.resource_type), col(ActivityLog.resource_id)).in_(authorized_organization_resources),
 ).order_by(
     col(ActivityLog.created_at).desc()
 ).limit(100)
@@ -286,15 +305,15 @@ recent = results.scalars().all()
 ### Activity Report
 
 ```python
-from sqlalchemy import func
+from sqlalchemy import func, tuple_
 
 # Count actions by type
 stmt = select(
     ActivityLog.action,
     func.count().label("count")
 ).where(
-    ActivityLog.resource_type.in_(("user", "organization", "membership", "document")),
-    ActivityLog.resource_id.in_(authorized_resource_ids),
+    col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
+    tuple_(col(ActivityLog.resource_type), col(ActivityLog.resource_id)).in_(authorized_resources),
 ).group_by(
     ActivityLog.action
 )
@@ -392,17 +411,19 @@ async def get_resource_audit_log(
     tenant: TenantDep,
 ) -> list[ActivityLogRead]:
     """Get audit trail for a resource."""
-    # Resolve IDs through the same tenant-scoped lookup used for the resource.
-    document_stmt = select(col(Document.id)).where(
+    from sqlalchemy import literal, tuple_
+    from fastapi_template.models.document import Document
+
+    # Keep resource type attached to each ID from the tenant-scoped lookup.
+    authorized_resources = select(literal("document"), col(Document.id)).where(
         col(Document.id) == resource_id,
         col(Document.organization_id) == tenant.organization_id,
     )
-    authorized_resource_ids = list(await session.scalars(document_stmt))
     stmt = (
         select(ActivityLog)
         .where(
             col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
-            col(ActivityLog.resource_id).in_(authorized_resource_ids),
+            tuple_(col(ActivityLog.resource_type), col(ActivityLog.resource_id)).in_(authorized_resources),
         )
         .order_by(col(ActivityLog.created_at).desc())
         .limit(100)
@@ -415,16 +436,18 @@ async def get_resource_audit_log(
 ### In Reports
 
 ```python
-# Resource activity report. IDs must already come from a tenant-scoped query.
-async def resource_activity_report(authorized_resource_ids: Collection[UUID], days: int = 30):
-    """Generate an ordinary activity report for authorized resource IDs."""
+# Resource activity report. Pairs must come from a tenant-scoped query.
+from sqlalchemy import tuple_
+
+async def resource_activity_report(authorized_resources: Collection[tuple[str, UUID]], days: int = 30):
+    """Generate an ordinary activity report for authorized resource pairs."""
     since = datetime.now(UTC) - timedelta(days=days)
 
     stmt = (
         select(ActivityLog)
         .where(
             col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
-            col(ActivityLog.resource_id).in_(authorized_resource_ids),
+            tuple_(col(ActivityLog.resource_type), col(ActivityLog.resource_id)).in_(authorized_resources),
             col(ActivityLog.created_at) >= since,
         )
         .order_by(col(ActivityLog.created_at))
@@ -444,22 +467,26 @@ async def resource_activity_report(authorized_resource_ids: Collection[UUID], da
 - Support right-to-be-forgotten (anonymization, not deletion)
 
 ```python
+from sqlalchemy import tuple_
+
 async def anonymize_user_activity(
     session: AsyncSession,
     user_id: UUID,
-    authorized_resource_ids: Collection[UUID],
+    authorized_resources: Collection[tuple[str, UUID]],
 ) -> None:
     """Remove PII only from events attributed to the requested user."""
     stmt = select(ActivityLog).where(
         col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
-        col(ActivityLog.resource_id).in_(authorized_resource_ids),
-        ActivityLog.details["user_id"].as_string() == str(user_id),
+        tuple_(col(ActivityLog.resource_type), col(ActivityLog.resource_id)).in_(authorized_resources),
+        ActivityLog.details["actor_user_id"].as_string() == str(user_id),
     )
     result = await session.execute(stmt)
     logs = result.scalars().all()
 
     for log in logs:
-        log.details = {key: value for key, value in log.details.items() if key not in {"email", "name", "user_id"}}
+        log.details = {
+            key: value for key, value in log.details.items() if key not in {"email", "name", "actor_user_id"}
+        }
         session.add(log)
 
     await session.flush()
@@ -547,6 +574,9 @@ See [deployment grants and verification](DEPLOYMENT.md#privileged-audit-writer).
 ### Suspicious Activity Detection
 
 ```python
+from sqlalchemy import literal, tuple_
+from fastapi_template.models.document import Document
+
 # Alert on multiple failed auth attempts
 async def check_suspicious_activity(
     organization_id: UUID,
@@ -555,9 +585,13 @@ async def check_suspicious_activity(
     """Detect suspicious patterns in activity logs."""
     # Find failed auth attempts in last hour
     since = datetime.now(UTC) - timedelta(hours=1)
+    authorized_resources = select(literal("document"), col(Document.id)).where(
+        col(Document.organization_id) == organization_id
+    )
 
     stmt = select(func.count()).select_from(ActivityLog).where(
-        customer_activity_predicate(authorized_resource_ids),
+        col(ActivityLog.resource_type) == "document",
+        tuple_(col(ActivityLog.resource_type), col(ActivityLog.resource_id)).in_(authorized_resources),
         col(ActivityLog.action) == ActivityAction.READ,
         col(ActivityLog.created_at) >= since,
         ActivityLog.details["error"].astext == "Unauthorized",

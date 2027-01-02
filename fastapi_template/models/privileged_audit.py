@@ -364,11 +364,10 @@ class PrivilegedMutation(SQLModel):
         if self.operation == PrivilegedOperation.OPERATOR_BOOTSTRAP and self.role_before is not None:
             msg = "operator bootstrap has no previous role"
             raise ValueError(msg)
-        if self.operation == PrivilegedOperation.OPERATOR_RECOVERY and self.role_before == self.role_after:
-            msg = "operator recovery must record a new role assignment"
-            raise ValueError(msg)
-        if self.operation == PrivilegedOperation.OPERATOR_RECOVERY and self.role_before not in (None, *platform_roles):
-            msg = "operator recovery must use fixed platform roles"
+        if self.operation == PrivilegedOperation.OPERATOR_RECOVERY and (
+            self.role_before not in platform_roles or self.role_before == self.role_after
+        ):
+            msg = "operator recovery requires distinct fixed previous and new platform roles"
             raise ValueError(msg)
         if self.operation == PrivilegedOperation.OPERATOR_ROLE_CHANGE and (
             self.role_before not in platform_roles or self.role_before == self.role_after

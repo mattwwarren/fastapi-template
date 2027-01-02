@@ -1355,6 +1355,53 @@ async def privileged_audit_sessions(database_url: str) -> AsyncGenerator[Privile
                         identifier
                     )
                 )
+            isolation_row = admin.execute(
+                """
+                WITH RECURSIVE reachable(role_oid) AS (
+                    SELECT role.oid
+                    FROM pg_catalog.pg_roles AS role
+                    WHERE role.rolname = ANY(%s)
+                    UNION
+                    SELECT membership.roleid
+                    FROM pg_catalog.pg_auth_members AS membership
+                    JOIN reachable ON reachable.role_oid = membership.member
+                ), audit_logins AS (
+                    SELECT role.rolname
+                    FROM pg_catalog.pg_roles AS role
+                    WHERE role.rolname = ANY(%s)
+                )
+                SELECT
+                    NOT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_roles AS gateway_group
+                        JOIN reachable ON reachable.role_oid = gateway_group.oid
+                        WHERE gateway_group.rolname = 'gateway_policy_operators'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_class AS relation
+                        JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+                        CROSS JOIN audit_logins AS login
+                        WHERE namespace.nspname = 'public'
+                          AND relation.relname LIKE 'gateway_%%'
+                          AND relation.relkind IN ('r', 'p', 'v', 'm', 'f')
+                          AND (
+                              has_table_privilege(login.rolname, relation.oid, 'SELECT')
+                              OR has_table_privilege(login.rolname, relation.oid, 'INSERT')
+                              OR has_table_privilege(login.rolname, relation.oid, 'UPDATE')
+                              OR has_table_privilege(login.rolname, relation.oid, 'DELETE')
+                              OR has_table_privilege(login.rolname, relation.oid, 'TRUNCATE')
+                              OR has_table_privilege(login.rolname, relation.oid, 'TRIGGER')
+                              OR has_any_column_privilege(login.rolname, relation.oid, 'SELECT')
+                              OR has_any_column_privilege(login.rolname, relation.oid, 'INSERT')
+                              OR has_any_column_privilege(login.rolname, relation.oid, 'UPDATE')
+                          )
+                    ) AS isolated
+                """,
+                ([service_login, cli_login], [service_login, cli_login]),
+            ).fetchone()
+            assert isolation_row is not None
+            assert isolation_row[0] is True
         makers: list[async_sessionmaker[AsyncSession]] = []
         try:
             for url in (service_url, cli_url):

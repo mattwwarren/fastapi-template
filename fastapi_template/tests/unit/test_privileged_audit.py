@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
+import warnings
 from typing import cast
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import ecs_logging
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import fastapi_template.core.logging as app_logging
 from fastapi_template.core.config import settings as app_settings
@@ -28,7 +31,11 @@ from fastapi_template.models.privileged_audit import (
     SecurityEventOutcome,
     SecurityEventSource,
 )
-from fastapi_template.services.privileged_audit import log_privileged_security_event
+from fastapi_template.services.privileged_audit import (
+    PrivilegedAuditError,
+    log_privileged_security_event,
+    record_privileged_mutation,
+)
 
 
 def _executor_name() -> str:
@@ -238,6 +245,23 @@ def test_event_schemas_reject_implicit_python_coercion() -> None:
         )
 
 
+def test_operator_recovery_requires_previous_and_new_platform_roles() -> None:
+    """Recovery is an update, so it records both sides of the role transition."""
+    event_data: dict[str, object] = {
+        "actor_kind": PrivilegedActorKind.EXECUTOR,
+        "executor_name": _executor_name(),
+        "operation": PrivilegedOperation.OPERATOR_RECOVERY,
+        "target_kind": PrivilegedTargetKind.OPERATOR,
+        "target_id": uuid4(),
+        "request_id": uuid4(),
+        "reason_code": PrivilegedReasonCode.OPERATOR_RECOVERY,
+        "role_after": PrivilegedRole.PLATFORM_SUPERADMIN,
+    }
+
+    with pytest.raises(ValidationError):
+        PrivilegedMutation.model_validate(event_data)
+
+
 def test_largest_valid_projection_stays_below_one_kibibyte() -> None:
     """The complete ownership-repair shape fits the documented JSON budget."""
     target_id = uuid4()
@@ -429,3 +453,35 @@ def test_invalid_security_event_fails_without_logging_input(caplog: pytest.LogCa
 
     assert not [record for record in caplog.records if record.name == "fastapi_template.services.privileged_audit"]
     assert canary not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field_name", "invalid_value", "canary"),
+    [
+        ("reason_code", "operator@example.invalid", "operator@example.invalid"),
+        ("target_id", "malformed-uuid-canary", "malformed-uuid-canary"),
+        ("executor_name", f"audit_cli_{'x' * 2048}", "audit_cli_"),
+    ],
+)
+async def test_mutation_writer_rejects_malicious_copies_without_serializing_input(
+    field_name: str,
+    invalid_value: str,
+    canary: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The writer rejects malformed copies without serializer warnings or data leaks."""
+    copied = PrivilegedMutation.model_validate(_operator_event_data()).model_copy(update={field_name: invalid_value})
+    mock_session = Mock()
+    mock_session.in_transaction.return_value = True
+
+    with warnings.catch_warnings(record=True) as observed_warnings:
+        warnings.simplefilter("always")
+        with pytest.raises(PrivilegedAuditError) as error:
+            await record_privileged_mutation(cast(AsyncSession, mock_session), copied)
+
+    assert not observed_warnings
+    assert canary not in str(error.value)
+    assert canary not in caplog.text
+    mock_session.execute.assert_not_called()
+    mock_session.add.assert_not_called()
