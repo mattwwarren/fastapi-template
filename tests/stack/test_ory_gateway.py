@@ -2,8 +2,8 @@
 
 Run explicitly, with the sibling templates checked out::
 
-    REACT_TEMPLATE_PATH=... MOBILE_TEMPLATE_PATH=... \\
-    uv run --with pyyaml pytest tests/stack/test_ory_gateway.py -o addopts= -v -s --timeout=3600
+    REACT_TEMPLATE_PATH=... WORKER_TEMPLATE_PATH=... \\
+    uv run --with pyyaml pytest tests/stack/test_ory_gateway.py -o addopts= -v -s --timeout=3600 -k "not device"
 
 Every gate needs Docker. The browser gates need Node and a Playwright Chromium.
 The device gate needs ANDROID_HOME, JAVA_HOME, KVM and the emulator image named
@@ -126,6 +126,7 @@ def web(stack: Stack) -> tuple[Path, dict[str, str]]:
             "ORY_GATEWAY_HARNESS_MODULE": str(STACK_ROOT / "ory_harness.mjs"),
             "FRONTEND_URL": stack.origin,
             "VITE_ORY_SDK_URL": stack.sdk_url,
+            "PLAYWRIGHT_BROWSERS_PATH": str(stack.workdir / "playwright-browsers"),
         }
     )
     subprocess.run(
@@ -173,18 +174,25 @@ def test_no_service_log_carries_a_credential_from_a_query(stack: Stack) -> None:
     user = {"email": f"logs-{secrets.token_hex(6)}@example.com", "password": secrets.token_urlsafe(24)}
     created = stack.control("user", user)
     link = stack.control("recovery_link", {"identity_id": created["identity_id"]})
+    services = stack.compose("ps", "--all", "--services", label="services").split()
+    before = {
+        service: stack.compose("logs", "--no-color", "--no-log-prefix", service, label="logs-before")
+        for service in services
+    }
 
     values = cast(list[str], stack.control("credential_queries", user | link)["values"])
 
     logs = {
-        service: stack.compose("logs", "--no-color", "--no-log-prefix", service, label="logs")
-        for service in stack.compose("ps", "--all", "--services", label="services").split()
+        service: stack.compose("logs", "--no-color", "--no-log-prefix", service, label="logs") for service in services
     }
-    # The requests did reach the logs that are being searched.
-    assert '"GET /api/users HTTP/' in logs["ory-edge"]
-    assert "GET /users" in logs[APP_SERVICE] + logs[REPLICA_SERVICE]
-    assert "POST /_admin/internal/check-service HTTP/" in logs[MACHINE_SERVICE]
-    assert "POST /_admin/webhooks/kratos/registration HTTP/" in logs[MACHINE_SERVICE]
+    # Prove this test reached each inspected listener, independent of earlier tests.
+    assert logs["ory-edge"].count('"GET /api/users HTTP/') > before["ory-edge"].count('"GET /api/users HTTP/')
+    public_before = before[APP_SERVICE] + before[REPLICA_SERVICE]
+    public_after = logs[APP_SERVICE] + logs[REPLICA_SERVICE]
+    assert public_after.count("GET /users") > public_before.count("GET /users")
+    assert logs[MACHINE_SERVICE].count("POST /_admin/internal/check-service HTTP/") > before[MACHINE_SERVICE].count(
+        "POST /_admin/internal/check-service HTTP/"
+    )
     # Named, not quoted: a failure must not copy a live credential into the test report.
     assert [service for service, log in logs.items() if any(value in log for value in values)] == []
 

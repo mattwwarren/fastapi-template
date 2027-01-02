@@ -81,6 +81,48 @@ async def test_default_member_and_scoped_deny_do_not_require_tenant_mapping(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_in_process_policy_allows_and_revokes_without_machine_callback_secrets(
+    session_maker: async_sessionmaker[AsyncSession],
+    gateway_policy_factory: GatewayPolicyFactory,
+    kratos_identity_transport: KratosIdentityTransport,
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    seed = await gateway_policy_factory()
+    kratos_identity_transport.add_identity(seed.identity_id, seed.email, "active", email_verified=True)
+    configuration = test_settings_factory(
+        kratos_admin_url="http://kratos.test",
+        gateway_policy_token=None,
+        kratos_registration_token=None,
+        oathkeeper_jwks_url="http://oathkeeper.test/.well-known/jwks.json",
+        oathkeeper_issuer="http://oathkeeper.test/",
+        oathkeeper_audience="api",
+    )
+    assert configuration.kratos_registration_token is None
+
+    async with session_maker() as session:
+        allowed = await check_service_access(session, configuration, seed.identity_id, seed.service_id)
+    assert allowed.allowed
+
+    async with session_maker() as session, session.begin():
+        session.add(GatewayDeny(subject_id=seed.subject_id, service_id=seed.service_row_id, denied=True))
+    async with session_maker() as session:
+        revoked = await check_service_access(session, configuration, seed.identity_id, seed.service_id)
+    assert not revoked.allowed
+    assert revoked.reason == "explicit_deny"
+
+    machine = create_machine_app(configuration)
+    machine.state.async_session_maker = session_maker
+    async with AsyncClient(transport=ASGITransport(app=machine), base_url="http://machine") as client:
+        response = await client.post(
+            POLICY_PATH,
+            json={"subject": str(seed.identity_id), "service_id": seed.service_id},
+        )
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Policy authority unavailable"}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_service_role_restriction_and_live_identity_fail_closed(
     session_maker: async_sessionmaker[AsyncSession],
     gateway_policy_factory: GatewayPolicyFactory,

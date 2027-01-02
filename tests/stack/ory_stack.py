@@ -328,9 +328,16 @@ class Stack:
         )
         observed = ["sh", "-c", start]
         mount = f"{Path(__file__).with_name('ory_observer.py')}:{OBSERVER_MOUNT}:ro"
+        config_dir = Path(self.env["KRATOS_CONFIG_DIR"])
+        inspection_mounts = [
+            f"{config_dir / 'ory-edge-ca.pem'}:/etc/ory-config/ory-edge-ca.pem:ro",
+            f"{config_dir / 'kratos.json'}:/etc/ory-config/kratos.json:ro",
+            f"{config_dir / 'identity.schema.json'}:/etc/ory-config/identity.schema.json:ro",
+            f"{config_dir / 'access-rules.json'}:/etc/ory-config/access-rules.json:ro",
+        ]
         application: dict[str, object] = {
             "command": observed,
-            "volumes": [mount],
+            "volumes": [mount, *inspection_mounts],
             "tmpfs": [f"{OBSERVATION_DIRECTORY}:mode=1777"],
             "environment": {
                 "REDIS_URL": "redis://gate-redis:6379/0",

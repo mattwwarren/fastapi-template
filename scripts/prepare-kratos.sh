@@ -1267,21 +1267,97 @@ if mapping(compose_secrets.get("kratos-runtime-config"), "Kratos runtime config 
 if kratos_service.get("secrets") != [{"source": "kratos-runtime-config", "target": "kratos.yaml"}]:
     raise SystemExit("Only the Kratos serving container may mount the runtime registration config")
 kratos_migrate_service = mapping(compose_services.get("kratos-migrate"), "Compose Kratos migration service")
-for service in (
-    app_service,
-    operator_service,
-    machine_service,
-    oathkeeper_service,
-    kratos_migrate_service,
-    edge_service,
-    ui_service,
-):
+runtime_config_owners = {
+    "KRATOS_RUNTIME_CONFIG": "kratos",
+    "OATHKEEPER_RUNTIME_CONFIG": "oathkeeper",
+    POLICY_CALLER_VARIABLE: "machine-api",
+    REGISTRATION_CALLER_VARIABLE: "machine-api",
+}
+runtime_config_mount_services = {
+    "kratos-runtime-config": {"kratos"},
+    "kratos.yaml": {"kratos", "kratos-migrate"},
+    "oathkeeper-runtime-config": {"oathkeeper"},
+    "oathkeeper.yaml": {"oathkeeper"},
+}
+for service_name, raw_service in compose_services.items():
+    service = mapping(raw_service, f"Compose service {service_name}")
+
+    raw_env_files = service.get("env_file", [])
+    if isinstance(raw_env_files, (str, Mapping)):
+        raw_env_files = [raw_env_files]
+    if not isinstance(raw_env_files, list):
+        raise SystemExit(f"Compose service {service_name} has invalid env_file configuration")
+    for raw_env_file in raw_env_files:
+        if isinstance(raw_env_file, str):
+            env_file_path = raw_env_file
+            env_file_required = True
+        elif isinstance(raw_env_file, Mapping):
+            env_file_path = raw_env_file.get("path")
+            env_file_required = raw_env_file.get("required", True)
+        else:
+            raise SystemExit(f"Compose service {service_name} has invalid env_file configuration")
+        if not isinstance(env_file_path, str) or not isinstance(env_file_required, bool):
+            raise SystemExit(f"Compose service {service_name} has invalid env_file configuration")
+        if "$" in env_file_path:
+            raise SystemExit(f"Compose service {service_name} env_file path cannot be inspected safely")
+        env_file = Path(env_file_path)
+        if not env_file.is_absolute():
+            env_file = root / env_file
+        if not env_file.is_file():
+            if env_file_required:
+                raise SystemExit(f"Compose service {service_name} env_file could not be inspected")
+            continue
+        try:
+            env_file_lines = env_file.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            raise SystemExit(f"Compose service {service_name} env_file could not be inspected") from None
+        for line in env_file_lines:
+            entry = line.strip()
+            if not entry or entry.startswith("#"):
+                continue
+            if entry.startswith("export "):
+                entry = entry.removeprefix("export ").lstrip()
+            variable = entry.partition("=")[0].strip()
+            owner = runtime_config_owners.get(variable)
+            if owner is not None and service_name != owner:
+                raise SystemExit(f"{variable} must stay private to the {owner} service")
+
+    environment = service.get("environment", {})
+    if isinstance(environment, Mapping):
+        environment_names = set(environment)
+    elif isinstance(environment, list) and all(isinstance(value, str) for value in environment):
+        environment_names = {str(value).partition("=")[0] for value in environment}
+    elif environment in ({}, None):
+        environment_names = set()
+    else:
+        raise SystemExit(f"Compose service {service_name} has invalid environment configuration")
+    for variable, owner in runtime_config_owners.items():
+        if variable in environment_names and service_name != owner:
+            raise SystemExit(f"{variable} must stay private to the {owner} service")
+
+    volumes = service.get("volumes", [])
+    if not isinstance(volumes, list):
+        raise SystemExit(f"Compose service {service_name} has invalid volume configuration")
+    for volume in volumes:
+        if isinstance(volume, str):
+            parts = volume.rsplit(":", 2)
+            locations = parts[:2] if len(parts) > 1 else parts
+        elif isinstance(volume, Mapping):
+            locations = [str(volume.get("source", "")), str(volume.get("target", ""))]
+        else:
+            raise SystemExit(f"Compose service {service_name} has invalid volume configuration")
+        for marker, allowed_services in runtime_config_mount_services.items():
+            if service_name not in allowed_services and any(marker in location.lower() for location in locations):
+                raise SystemExit(f"{marker} must stay private to its intended Ory service")
+
     service_secrets = service.get("secrets", [])
-    if not isinstance(service_secrets, list) or any(
-        isinstance(secret, Mapping) and secret.get("source") == "kratos-runtime-config"
-        for secret in service_secrets
-    ):
-        raise SystemExit("Kratos runtime config secret must be private to the serving Kratos container")
+    if not isinstance(service_secrets, list):
+        raise SystemExit(f"Compose service {service_name} has invalid secret configuration")
+    for secret in service_secrets:
+        source = secret if isinstance(secret, str) else secret.get("source") if isinstance(secret, Mapping) else None
+        for name, allowed_services in runtime_config_mount_services.items():
+            if source == name and service_name not in allowed_services:
+                raise SystemExit(f"{name} must stay private to its intended Ory service")
 
 write_output(config_dir / "kratos.yaml", yaml.safe_dump(kratos_config, sort_keys=False))
 write_output(config_dir / "kratos.json", json.dumps(kratos_config, indent=2) + "\n")

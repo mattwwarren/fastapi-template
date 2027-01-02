@@ -375,9 +375,9 @@ Otherwise, change both services in one window:
 2. Generate the token in the secret manager.
 3. Keep the previous FastAPI image, Kratos config and checkout for rollback.
 4. Render the new Kratos config into its protected mount and set
-   ``KRATOS_REGISTRATION_TOKEN`` for FastAPI, without restarting either service.
+   ``KRATOS_REGISTRATION_TOKEN`` for ``machine-api``, without restarting either service.
 5. Build the new image, then apply its migrations.
-6. Switch FastAPI and Kratos together.
+6. Switch ``machine-api`` and Kratos together.
 7. Verify private success and public denial, then resume registration.
 
 In Kubernetes, step 5 includes a one-off Job that runs ``alembic upgrade head``
@@ -394,11 +394,18 @@ and migrate before the switch, because ``--no-deps`` skips ``app-migrate``:
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory run --rm -T --no-deps app-migrate
 ```
 
-For the F2 listener split, recreate `machine-api` first. Wait for its DB-only
-health check, then recreate callers and public gateway services. `--no-deps`
+For the F2 listener split, first update Postgres to the current Compose network
+definition. This attaches the existing container to `machine-internal` before
+`machine-api` starts; Compose keeps the named `kratos-postgres-data` volume.
+Check Postgres readiness, then start the machine service and wait for its DB-only
+health check before recreating callers and public gateway services. `--no-deps`
 does not wait on dependencies, so keep the steps separate:
 
 ```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --wait --no-deps postgres
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  exec -T postgres pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d app
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
   up --detach --no-deps --force-recreate machine-api
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
@@ -411,10 +418,17 @@ Older releases without the private machine service keep their historical
 switch commands in their release-specific runbooks. The service list above is
 for the F2 topology and switches the new service before its callers.
 
+From a checkout without ``machine-api``, the historical caller switch is:
+
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
   up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge
 ```
+
+After the listeners are ready, verify both machine paths: run the policy
+allow/deny check through Oathkeeper with a controlled identity, and run the
+registration credential probe from inside ``machine-api``. Do not give the
+gateway operator job either callback secret.
 
 Clients then reach Kratos over TLS at
 ``https://ory-gateway.test:<kratos-port>``, no longer over plain HTTP, and the
@@ -425,7 +439,7 @@ persistent environment, so that later Compose commands use them.
 
 ##### Rotating the registration token
 
-Pause registration, store the new token, deliver it to both services, restart
+Pause registration, store the new token, deliver it to Kratos and ``machine-api``, restart
 them together, verify, then resume. In Kubernetes, update the application secret
 and the rendered Kratos configuration secret. The reference stack hands Kratos
 the token only through an environment-backed secret, so a restart keeps the old
@@ -434,14 +448,14 @@ containers.
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-  up --detach --no-deps --force-recreate fastapi-template kratos
+  up --detach --no-deps --force-recreate machine-api kratos
 ```
 
 ``--no-deps`` keeps Compose from recreating Postgres and the migration jobs.
 
 ##### Rolling back the registration credential
 
-Pause registration first. The FastAPI image, its token and the Kratos config go
+Pause registration first. The machine listener image, its token and the Kratos config go
 back together; never restore only one side. In Kubernetes, point Kratos back at
 the matching config and restart both workloads.
 
@@ -451,14 +465,14 @@ own migration step: ``alembic upgrade head`` fails with
 ``app-migrate`` does not run; keep it on every later ``up`` from that checkout,
 and in Kubernetes leave out that release's migration Job or init container.
 
-- To a release that has the credential: restore its FastAPI image, its Kratos
+- To a split release that has the credential: restore its FastAPI image, its Kratos
   config and one token for both. With the reference stack, run this from that
   release's checkout, with its ``FASTAPI_IMAGE``, ``KRATOS_CONFIG_DIR``, the
   token and the other runtime inputs exported:
 
   ```bash
   ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-    up --detach --no-build --no-deps --force-recreate fastapi-template kratos
+    up --detach --no-build --no-deps --force-recreate machine-api kratos
   ```
 
 - To a release without it: restore its FastAPI image together with its Kratos
@@ -732,7 +746,7 @@ In Kubernetes, update the application secret and the rendered Oathkeeper
 configuration secret (see "Kubernetes cut-over" below), then restart both
 workloads.
 
-``KRATOS_REGISTRATION_TOKEN`` is a separate secret shared by the application and
+``KRATOS_REGISTRATION_TOKEN`` is a separate secret shared by ``machine-api`` and
 Kratos; see "Rotating the registration token" above.
 
 To rotate an operator password, set it with ``\password`` in ``psql``, which
@@ -1135,7 +1149,8 @@ With Compose, run this from a checkout of the previous release, which has the
 old gateway settings and audience, with the stack's runtime inputs exported.
 Point ``FASTAPI_IMAGE`` at the preserved old tag and ``KRATOS_CONFIG_DIR`` at
 the preserved old config directory; the candidate values are still set in the
-shell that ran the cut-over. Recreate only the application, gateway and Kratos,
+shell that ran the cut-over. For a split release, recreate the application,
+gateway, machine listener and Kratos,
 without their dependencies and without building, so that neither release's image
 is overwritten. Kratos is included so that it stops serving the candidate's
 credentialed hook:
@@ -1145,7 +1160,7 @@ export FASTAPI_IMAGE=<preserved-old-image-tag>
 export KRATOS_CONFIG_DIR=<preserved-old-config-directory>
 docker image inspect "$FASTAPI_IMAGE" >/dev/null &&
   docker compose --project-name fastapi-ory --file compose.kratos.yaml \
-    up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
+    up --detach --no-build --no-deps --force-recreate machine-api fastapi-template oathkeeper kratos
 ```
 
 The ``export`` lines change only this shell. If the cut-over added the

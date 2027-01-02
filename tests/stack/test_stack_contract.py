@@ -641,6 +641,8 @@ PRIVATE_CONTRACT_MARKERS = (
     "admin-webhooks",
     "admin-internal",
     "operator-access",
+    "X-Gateway-Policy",
+    "X-Kratos-Registration",
     "x-kratos-registration",
     "x-gateway-policy",
     "KRATOS_REGISTRATION_TOKEN",

@@ -12,6 +12,10 @@ configuration without auth header injection. Snapshot tests reuse ``read_yaml``,
 omits ``.copier-answers.yml`` and ``.env``, so snapshot coverage compares those
 bytes separately. The module-local ``isolated_git`` fixture shadows the opt-in
 fixture in ``tests/conftest.py``.
+Ory preparation checks use ``_ory_prepare_project``,
+``_mutate_preparation_input``, and ``_run_ory_prepare`` to distinguish ordinary
+preparation from ``--reference`` validation while preserving safe custom private
+callback destinations.
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ KRATOS_REGISTRATION_ENV_KEY = "KRATOS_REGISTRATION_TOKEN"
 PROFILES = ("minimal", "standalone", "external", "ory")
 DEMO_PROFILES = {"standalone", "external", "ory"}
 INTEGRATION_PROFILES = {"external", "ory"}
+COMMAND_ERROR_EXIT_CODE = 2
 POSTGRES_SERVICE_PORT = 5432
 APPLICATION_SECRET_CONSUMER_COUNT = 2
 # The in-cluster URL comes from postgres-secret; this placeholder names no real Service or credentials.
@@ -2643,6 +2648,91 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     _assert_profile_summary(result, profile)
 
 
+@pytest.mark.parametrize("profile", PROFILES)
+def test_rendered_start_launcher_accepts_only_shipped_factory_targets(
+    profile: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Every rendered launcher dispatches only to factories shipped by its profile."""
+    destination = tmp_path / f"start-{profile}"
+    result = copy_project(template_path, destination, profile=None if profile == "standalone" else profile)
+    assert_copy_succeeded(result, profile)
+
+    launcher = destination / "scripts" / "start.sh"
+    source = launcher.read_text(encoding="utf-8")
+    image_command = "exec /app/.venv/bin/uvicorn "
+    assert source.count(image_command) == 1
+    stub = tmp_path / f"uvicorn-{profile}"
+    stub.write_text("#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n", encoding="utf-8")
+    stub.chmod(stub.stat().st_mode | 0o100)
+    launcher_copy = tmp_path / f"start-{profile}.sh"
+    launcher_copy.write_text(source.replace(image_command, f"exec {shlex.quote(str(stub))} "), encoding="utf-8")
+    environment = os.environ.copy()
+    environment["PROJECT_SLUG"] = "test_project"
+
+    def run_target(*arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["/bin/sh", str(launcher_copy), *arguments],
+            cwd=destination,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    default = run_target()
+    assert default.returncode == 0, default.stderr
+    assert default.stdout.splitlines()[0] == "<test_project.main:app>"
+
+    available_targets = {"operator"} if profile in INTEGRATION_PROFILES else set()
+    if profile == "ory":
+        available_targets.add("machine")
+    expected_factories = {
+        "operator": "test_project.operator_api:create_operator_app",
+        "machine": "test_project.machine_api:create_machine_app",
+    }
+    for target, factory in expected_factories.items():
+        selected = run_target(target)
+        if target in available_targets:
+            assert selected.returncode == 0, selected.stderr
+            assert selected.stdout.splitlines()[:2] == [f"<{factory}>", "<--factory>"]
+        else:
+            assert selected.returncode == COMMAND_ERROR_EXIT_CODE
+            assert selected.stdout == ""
+            assert f"Unknown application target: {target}" in selected.stderr
+
+    if profile in INTEGRATION_PROFILES:
+        imported = subprocess.run(
+            [sys.executable, "-c", "import test_project.tests.integration.test_private_entrypoints"],
+            cwd=destination,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert imported.returncode == 0, imported.stdout + imported.stderr
+        uv = shutil.which("uv")
+        assert uv is not None, "uv executable is required for generated profile lint checks"
+        linted = subprocess.run(
+            [
+                uv,
+                "run",
+                "--project",
+                str(Path(__file__).resolve().parents[1]),
+                "ruff",
+                "check",
+                "--config",
+                str(destination / "pyproject.toml"),
+                str(destination / "test_project/tests/integration/test_private_entrypoints.py"),
+            ],
+            cwd=destination,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert linted.returncode == 0, linted.stdout + linted.stderr
+
+
 def _generated_kratos_config(destination: Path) -> dict[str, object]:
     manifest = read_yaml(destination / "k8s/kratos-config.yaml")
     data = cast(dict[str, object], manifest["data"])
@@ -2814,7 +2904,10 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
         < restore
     )
     assert rollback.index("--entrypoint /app/.venv/bin/python gateway-operator - <kratos-identity-uuid>") < restore
-    assert "up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos" in rollback[restore:]
+    assert (
+        "up --detach --no-build --no-deps --force-recreate machine-api fastapi-template oathkeeper kratos"
+        in (rollback[restore:])
+    )
     # The exports die with the shell; candidate values persisted after the switch must go before traffic returns.
     persist = rollback.index("change them in the deployment's persistent environment", restore)
     retag_back = rollback.index("docker tag <preserved-old-image-tag> fastapi-kratos-api:local", persist)
@@ -2858,7 +2951,7 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     # An edgeless release publishes Kratos on KRATOS_PORT, so the plain pause must carry the same value.
     plain_pause = pause.split("A release without it takes plain Compose.", 1)[1].split("```bash", 1)[0]
     assert "non-default ``KRATOS_PORT`` as the serving release uses it" in plain_pause
-    assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos" in rotation
+    assert f"{launcher} \\ up --detach --no-deps --force-recreate machine-api kratos" in rotation
     _assert_ory_credential_rollback_guide(rollback, launcher)
     assert "old credential available" not in section
     # Kratos serves a rendered copy, so an edited ConfigMap alone leaves the old allowlist and return URLs.
@@ -2876,13 +2969,17 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
 
 def _assert_ory_first_upgrade_guide(first_upgrade: str, launcher: str) -> None:
     """The first upgrade builds, migrates, then switches what the serving release needs."""
-    assert first_upgrade.index("Pause registration") < first_upgrade.index("Switch FastAPI and Kratos together")
+    pause = first_upgrade.index("Pause registration")
+    switch = first_upgrade.index("Switch ``machine-api`` and Kratos together")
+    assert pause < switch
+    postgres_network = first_upgrade.index(f"{launcher} \\ up --detach --wait --no-deps postgres")
+    postgres_ready = first_upgrade.index(f"{launcher} \\ exec -T postgres pg_isready")
     machine_start = first_upgrade.index(f"{launcher} \\ up --detach --no-deps --force-recreate machine-api")
     machine_health = first_upgrade.index(f"{launcher} \\ exec -T machine-api /app/.venv/bin/python -c")
     caller_switch = first_upgrade.index(
         f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge"
     )
-    assert machine_start < machine_health < caller_switch
+    assert postgres_network < postgres_ready < machine_start < machine_health < caller_switch
     historical_upgrade = first_upgrade.split("Older releases without the private machine service", 1)[1]
     historical_switch = "up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge"
     assert f"{launcher} \\ {historical_switch}" in historical_upgrade
@@ -2894,7 +2991,7 @@ def _assert_ory_first_upgrade_guide(first_upgrade: str, launcher: str) -> None:
     # The switches pass --no-deps, so the new image is built and migrated by hand before either one.
     build = first_upgrade.index(f"{launcher} build fastapi-template")
     migrate = first_upgrade.index(f"{launcher} run --rm -T --no-deps app-migrate")
-    assert build < migrate < machine_start < machine_health < caller_switch
+    assert build < migrate < postgres_network < postgres_ready < machine_start < machine_health < caller_switch
 
 
 def _assert_ory_credential_rollback_guide(rollback: str, launcher: str) -> None:
@@ -2910,7 +3007,7 @@ def _assert_ory_credential_rollback_guide(rollback: str, launcher: str) -> None:
     persist = rollback.index(
         "set ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` in the deployment's persistent environment"
     )
-    assert rollback.rindex("--force-recreate fastapi-template kratos") < persist
+    assert rollback.rindex("--force-recreate machine-api kratos") < persist
     assert persist < rollback.rindex("before you resume registration")
     assert "or remove them if the restored release used the defaults" in rollback[persist:]
     without_credential = rollback.split("- To a release without it:", 1)[1].split("```bash", 1)[0]
@@ -4324,7 +4421,107 @@ def _mutate_handler_preparation_input(destination: Path, case: str) -> None:
     _set_ory_embedded_value(destination, "k8s/oathkeeper-config.yaml", "config.yaml", path, value)
 
 
-ORY_GATEWAY_CONTRACT_CASES = ("gateway-trust-disabled", "organization-claim", "literal-policy-token")
+RUNTIME_CONFIG_DELIVERY_CASES = {
+    "public-kratos-env-file": ("fastapi-template", "env_file", "KRATOS_RUNTIME_CONFIG", "kratos-runtime-config"),
+    "operator-oathkeeper-env-file": (
+        "operator-api",
+        "env_file",
+        "OATHKEEPER_RUNTIME_CONFIG",
+        "oathkeeper-runtime-config",
+    ),
+    "machine-kratos-env-file": ("machine-api", "env_file", "KRATOS_RUNTIME_CONFIG", "kratos-runtime-config"),
+    "public-policy-token-env-file": ("fastapi-template", "env_file", "GATEWAY_POLICY_TOKEN", "gateway-policy-token"),
+    "operator-registration-token-env-file": (
+        "operator-api",
+        "env_file",
+        "KRATOS_REGISTRATION_TOKEN",
+        "kratos-registration-token",
+    ),
+    "public-kratos-short-secret": (
+        "fastapi-template",
+        "short_secret",
+        "KRATOS_RUNTIME_CONFIG",
+        "kratos-runtime-config",
+    ),
+    "operator-oathkeeper-long-secret": (
+        "operator-api",
+        "long_secret",
+        "OATHKEEPER_RUNTIME_CONFIG",
+        "oathkeeper-runtime-config",
+    ),
+    "public-kratos-short-volume": (
+        "fastapi-template",
+        "short_volume",
+        "KRATOS_RUNTIME_CONFIG",
+        "kratos-runtime-config",
+    ),
+    "operator-oathkeeper-long-volume": (
+        "operator-api",
+        "long_volume",
+        "OATHKEEPER_RUNTIME_CONFIG",
+        "oathkeeper-runtime-config",
+    ),
+    "machine-kratos-long-volume": (
+        "machine-api",
+        "long_volume",
+        "KRATOS_RUNTIME_CONFIG",
+        "kratos-runtime-config",
+    ),
+    "kratos-oathkeeper-short-volume": (
+        "kratos",
+        "short_volume",
+        "OATHKEEPER_RUNTIME_CONFIG",
+        "oathkeeper-runtime-config",
+    ),
+    "oathkeeper-kratos-long-volume": (
+        "oathkeeper",
+        "long_volume",
+        "KRATOS_RUNTIME_CONFIG",
+        "kratos-runtime-config",
+    ),
+}
+ORY_GATEWAY_CONTRACT_CASES = (
+    "gateway-trust-disabled",
+    "organization-claim",
+    "literal-policy-token",
+    *RUNTIME_CONFIG_DELIVERY_CASES,
+)
+
+
+def _mutate_runtime_config_delivery(destination: Path, case: str) -> None:
+    service_name, delivery, variable_name, config_name = RUNTIME_CONFIG_DELIVERY_CASES[case]
+    path = destination / "compose.kratos.yaml"
+    compose = read_yaml(path)
+    services = cast(dict[str, object], compose["services"])
+    service = cast(dict[str, object], services[service_name])
+    if delivery == "env_file":
+        service["env_file"] = ["runtime-config.env"]
+        (destination / "runtime-config.env").write_text(
+            f"{variable_name}=redacted-test-value\n",
+            encoding="utf-8",
+        )
+    elif delivery in {"short_secret", "long_secret"}:
+        secrets = cast(list[object], service.setdefault("secrets", []))
+        if delivery == "short_secret":
+            secrets.append(config_name)
+        else:
+            secrets.append({"source": config_name, "target": f"/run/secrets/{config_name}"})
+    else:
+        mount_source = f"./secrets/{config_name}.yaml"
+        mount_target = f"/run/secrets/{config_name}.yaml"
+        volume: object
+        if delivery == "short_volume":
+            volume = f"{mount_source}:{mount_target}:ro"
+        else:
+            volume = {
+                "type": "bind",
+                "source": mount_source,
+                "target": mount_target,
+                "read_only": True,
+            }
+        volumes = cast(list[object], service.setdefault("volumes", []))
+        volumes.append(volume)
+    path.write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
 
 
 def _mutate_gateway_contract_input(destination: Path, case: str) -> None:
@@ -4347,6 +4544,8 @@ def _mutate_gateway_contract_input(destination: Path, case: str) -> None:
         _replace_in_config_map(
             destination / "k8s/oathkeeper-config.yaml", "config.yaml", "__GATEWAY_POLICY_TOKEN__", "a" * 40
         )
+    elif case in RUNTIME_CONFIG_DELIVERY_CASES:
+        _mutate_runtime_config_delivery(destination, case)
 
 
 def _mutate_preparation_input(destination: Path, case: str) -> None:
@@ -4814,6 +5013,32 @@ def test_ory_ordinary_preparation_rejects_public_and_operator_callback_destinati
 
     assert failed.returncode != 0, case
     assert "must target the private machine listener" in failed.stderr
+    assert not (config_dir / "kratos.json").exists()
+
+
+@pytest.mark.parametrize("case", sorted(RUNTIME_CONFIG_DELIVERY_CASES))
+def test_ory_preparation_rejects_callback_runtime_config_on_unauthorized_services(
+    case: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Reject private runtime files smuggled through env_file, volumes, or Compose secrets."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, case)
+
+    failed = _run_ory_prepare(destination, env)
+
+    assert failed.returncode != 0, case
+    diagnostic = failed.stdout + failed.stderr
+    normalized_diagnostic = diagnostic.lower()
+    assert any(
+        expected in normalized_diagnostic
+        for expected in (
+            "runtime config",
+            "runtime configuration",
+            "must stay private to the",
+        )
+    )
     assert not (config_dir / "kratos.json").exists()
 
 

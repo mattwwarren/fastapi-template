@@ -108,6 +108,7 @@ def test_start_script_passes_proxy_options_and_allowlist(
     ]
 
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
 def test_start_script_selects_operator_factory(tmp_path: Path) -> None:
     arguments = _start_script_arguments(tmp_path, None, "operator")
     assert arguments == [
@@ -125,6 +126,7 @@ def test_start_script_selects_operator_factory(tmp_path: Path) -> None:
     ]
 
 
+# COPIER:PROFILE-INTEGRATION-END
 # COPIER:PROFILE-ORY-BEGIN
 def test_start_script_selects_machine_factory(tmp_path: Path) -> None:
     arguments = _start_script_arguments(tmp_path, None, "machine")

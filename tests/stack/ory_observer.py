@@ -135,6 +135,7 @@ class HttpObserver:
         if scope["type"] != "http":
             await self.application(scope, receive, send)
             return
+        request_started_at = time.monotonic()
         body = bytearray()
         status: list[int] = []
         policy = scope["path"] == POLICY_PATH
@@ -156,7 +157,13 @@ class HttpObserver:
         code = status[0] if status else 0
         if policy:
             decision = json.loads(body or b"{}")
-            record("policy", subject=decision.get("subject"), service=decision.get("service_id"), status=code)
+            record(
+                "policy",
+                at=request_started_at,
+                subject=decision.get("subject"),
+                service=decision.get("service_id"),
+                status=code,
+            )
         elif not scope["path"].startswith("/ws/"):
             record(
                 "http",

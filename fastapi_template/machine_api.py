@@ -11,9 +11,9 @@ from fastapi_template.core.config import settings as default_settings
 from fastapi_template.core.logging import LoggingMiddleware
 
 
-def create_machine_app(configuration: Settings | None = None) -> FastAPI:
+def create_machine_app(settings: Settings | None = None) -> FastAPI:
     """Build a private app that mounts only infrastructure and Ory callbacks."""
-    selected = configuration if configuration is not None else default_settings
+    selected = settings if settings is not None else default_settings
     application = FastAPI(
         title="FastAPI Template Machine API",
         lifespan=lifespan,

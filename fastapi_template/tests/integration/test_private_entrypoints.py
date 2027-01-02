@@ -12,10 +12,17 @@ import pytest
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from httpx import ASGITransport, AsyncClient
+
+# COPIER:PROFILE-ORY-BEGIN
 from pydantic import SecretStr
+
+# COPIER:PROFILE-ORY-END
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+# COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.api import admin as admin_api
+
+# COPIER:PROFILE-ORY-END
 from fastapi_template.core.config import Settings
 from fastapi_template.core.logging import LoggingMiddleware
 
@@ -32,7 +39,11 @@ from fastapi_template.operator_api import (
     OPERATOR_ACCESS_RESPONSE_DESCRIPTION,
     create_operator_app,
 )
+
+# COPIER:PROFILE-ORY-BEGIN
 from fastapi_template.services.gateway_policy import GatewayDecisionReason, GatewayPolicyDecision
+
+# COPIER:PROFILE-ORY-END
 from fastapi_template.tests.conftest import snapshot_tenant_state
 
 POLICY_TOKEN = "Policy-token_0123456789.ABCDEFGH"
@@ -420,12 +431,12 @@ async def test_machine_lifespan_success_and_authority_failure_omit_spoofed_ident
 
 
 @pytest.mark.asyncio
-async def test_machine_and_operator_apps_do_not_publish_each_others_routes(
+async def test_machine_and_operator_apps_do_not_publish_or_serve_each_others_routes(
     test_settings_factory: Callable[..., Settings],
 ) -> None:
-    operator = create_operator_app(test_settings_factory())
+    operator = create_operator_app(settings=test_settings_factory())
     machine = create_machine_app(
-        test_settings_factory(
+        settings=test_settings_factory(
             kratos_admin_url="http://kratos.test",
             gateway_policy_token=POLICY_TOKEN,
             kratos_registration_token=SecretStr(REGISTRATION_TOKEN),
@@ -440,6 +451,34 @@ async def test_machine_and_operator_apps_do_not_publish_each_others_routes(
     assert ("POST", "/_admin/internal/check-service") in machine_paths
     assert ("POST", "/_admin/webhooks/kratos/registration") in machine_paths
     assert machine.openapi()["paths"] == {}
+    async with (
+        AsyncClient(transport=ASGITransport(app=operator), base_url="http://operator") as operator_client,
+        AsyncClient(transport=ASGITransport(app=machine), base_url="http://machine") as machine_client,
+    ):
+        for callback_path in (
+            "/_admin/internal/check-service",
+            "/_admin/webhooks/kratos/registration",
+        ):
+            for header_name, token in (
+                ("X-Gateway-Policy", POLICY_TOKEN),
+                ("X-Kratos-Registration", REGISTRATION_TOKEN),
+            ):
+                response = await operator_client.post(
+                    callback_path,
+                    headers={header_name: token},
+                    json={"subject": str(uuid4()), "service_id": "api"},
+                )
+                assert response.status_code == HTTPStatus.NOT_FOUND
+
+        machine_response = await machine_client.get(
+            "/_admin/platform/v1/me",
+            headers={
+                "X-Gateway-Policy": POLICY_TOKEN,
+                "X-Kratos-Registration": REGISTRATION_TOKEN,
+            },
+        )
+        assert machine_response.status_code == HTTPStatus.NOT_FOUND
+
     for application in (operator, machine):
         assert application.docs_url is None
         assert application.redoc_url is None
@@ -447,6 +486,32 @@ async def test_machine_and_operator_apps_do_not_publish_each_others_routes(
         assert application.router.redirect_slashes is False
         assert len(application.user_middleware) == 1
         assert str(application.user_middleware[0].cls) == str(LoggingMiddleware)
+
+
+@pytest.mark.asyncio
+async def test_machine_http_policy_still_requires_its_caller_token_when_gateway_trust_is_configured(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    configuration = test_settings_factory(
+        kratos_admin_url="http://kratos.test",
+        gateway_policy_token=None,
+        kratos_registration_token=None,
+        oathkeeper_jwks_url="http://oathkeeper.test/.well-known/jwks.json",
+        oathkeeper_issuer="http://oathkeeper.test/",
+        oathkeeper_audience="api",
+    )
+    application = create_machine_app(configuration)
+    application.state.async_session_maker = session_maker
+
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://machine") as client:
+        response = await client.post(
+            "/_admin/internal/check-service",
+            json={"subject": str(uuid4()), "service_id": "api"},
+        )
+
+    assert response.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+    assert response.json() == {"detail": "Policy authority unavailable"}
 
 
 # COPIER:PROFILE-ORY-END

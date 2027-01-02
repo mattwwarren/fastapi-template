@@ -18,6 +18,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +64,25 @@ SERVER_DISCONNECT = "server disconnect"
 # The watcher disconnects the same way for an outage or a stale renewal; only this reason read the deny.
 REVOKED_REASON = "policy_changed"
 ORGANIZATION_ALIASES = ("org-a", "org-b", "nonmember")
+PRIVATE_CLIENT_MARKERS = (
+    "/_admin/platform/v1/me",
+    "/_admin/internal/check-service",
+    "/_admin/webhooks/kratos/registration",
+    "checkOperatorAccess",
+    "GatewayServiceCheck",
+    "KratosRegistrationPayload",
+    "KratosIdentity",
+    "KratosIdentityTraits",
+    "admin-internal",
+    "admin-webhooks",
+    "operator-access",
+    "X-Gateway-Policy",
+    "X-Kratos-Registration",
+    "x-gateway-policy",
+    "x-kratos-registration",
+    "GATEWAY_POLICY_TOKEN",
+    "KRATOS_REGISTRATION_TOKEN",
+)
 PROBES = {
     "http": "/api/memberships",
     "service": "/api/users",
@@ -71,6 +91,7 @@ PROBES = {
 }
 # The edge logs the path alone, so HTTP/2's absolute request URL never reaches this line.
 EDGE_STATUS = re.compile(r'(?:\+?-?\d+/){4}\+?-?\d+ (\d{3}) .*"(?:GET|POST|PATCH|DELETE) (/api\S*) ')
+EDGE_TIMESTAMP = re.compile(r"\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}\.\d{3})\]")
 
 
 def _scenario(stack: Stack) -> dict[str, Any]:
@@ -100,6 +121,11 @@ def observations(
 
 def _edge_log(stack: Stack) -> list[str]:
     return stack.compose("logs", "--no-color", "--no-log-prefix", "ory-edge", label="edge-log").splitlines()
+
+
+def _wall_to_monotonic_offset() -> float:
+    """Map HAProxy's UTC wall timestamps to the observer's shared host monotonic clock."""
+    return time.monotonic() - time.time()
 
 
 def _user(
@@ -299,14 +325,28 @@ class _Timeline:
         return built
 
 
-def _signed_out(stack: Stack, skip: int) -> dict[str, dict[str, Any]]:
+def _signed_out(stack: Stack, skip: int) -> dict[str, tuple[float, dict[str, Any]]]:
     """The edge is the only witness of a request refused before it reached the application."""
-    built: dict[str, dict[str, Any]] = {}
-    refused = [match for line in _edge_log(stack)[skip:] if (match := EDGE_STATUS.search(line))]
-    for index, match in enumerate(item for item in refused if int(item.group(1)) == HTTP_UNAUTHORIZED):
-        built[f"edge:{index}"] = _Timeline([], {"organizations": {}, "published": {}})._event(
+    built: dict[str, tuple[float, dict[str, Any]]] = {}
+    wall_to_monotonic_offset = _wall_to_monotonic_offset()
+    for line in _edge_log(stack)[skip:]:
+        match = EDGE_STATUS.search(line)
+        if match is None or int(match.group(1)) != HTTP_UNAUTHORIZED:
+            continue
+        timestamp_match = EDGE_TIMESTAMP.search(line)
+        if timestamp_match is None:
+            observed_at = time.monotonic()
+        else:
+            try:
+                wall_time = datetime.strptime(timestamp_match.group(1), "%d/%b/%Y:%H:%M:%S.%f").replace(tzinfo=UTC)
+            except ValueError as error:
+                msg = "An edge refusal has an invalid observed timestamp"
+                raise RuntimeError(msg) from error
+            observed_at = wall_time.timestamp() + wall_to_monotonic_offset
+        event = _Timeline([], {"organizations": {}, "published": {}})._event(
             httpStatus=int(match.group(1)), policyDecisionClass="signed_out"
         )
+        built[f"edge:{len(built)}"] = (observed_at, event)
     return built
 
 
@@ -365,10 +405,20 @@ def _collect(stack: Stack) -> list[dict[str, Any]]:
     records = observations(stack, scenario["since"])
     _require_isolated(records, scenario)
     require_signed(records)
-    current = _Timeline(records, scenario).events() | _signed_out(stack, scenario["edge_lines"])
+    timeline_events = _Timeline(records, scenario).events()
+    current = [(float(key.rsplit(":", 1)[1]), key, event) for key, event in timeline_events.items()]
+    current.extend(
+        (observed_at, key, event) for key, (observed_at, event) in _signed_out(stack, scenario["edge_lines"]).items()
+    )
+    current.sort(key=lambda item: item[0])
     stored: dict[str, Any] = scenario["events"]
-    for key, event in current.items():
-        sequence = stored[key]["sequence"] if key in stored else len(stored) + 1
+    next_sequence = len(stored) + 1
+    for _observed_at, key, event in current:
+        if key in stored:
+            sequence = stored[key]["sequence"]
+        else:
+            sequence = next_sequence
+            next_sequence += 1
         stored[key] = {**event, "sequence": sequence}
     write_scenario(stack, scenario)
     return sorted(stored.values(), key=lambda event: event["sequence"])
@@ -519,6 +569,27 @@ def _lock_integrity(lockfile: Path) -> str:
     return str(packages[f"node_modules/{SDK_PACKAGE}"]["integrity"])
 
 
+def assert_public_customer_artifacts(public_spec: object, generated_types: Path, dist: Path) -> None:
+    """Reject private operations and components from Ory's generated customer artifacts."""
+    encoded_spec = json.dumps(public_spec, sort_keys=True)
+    assert all(marker not in encoded_spec for marker in PRIVATE_CLIENT_MARKERS)
+    assert isinstance(public_spec, dict)
+    paths = public_spec.get("paths")
+    assert isinstance(paths, dict)
+    assert all(not str(path).startswith("/_admin") for path in paths)
+    assert "/users" in paths
+
+    assert generated_types.is_file()
+    artifacts = [
+        generated_types,
+        *[path for path in dist.rglob("*") if path.is_file() and path.suffix in {".js", ".mjs", ".map"}],
+    ]
+    assert len(artifacts) > 1, "React build emitted no inspectable JavaScript assets"
+    for path in artifacts:
+        content = path.read_text(encoding="utf-8")
+        assert all(marker not in content for marker in PRIVATE_CLIENT_MARKERS), path
+
+
 def build_ui(stack: Stack, react_source: Path) -> Path:
     """Generate the companion, build it invite-only against this stack and serve it.
 
@@ -555,6 +626,7 @@ def build_ui(stack: Stack, react_source: Path) -> Path:
     assert isinstance(paths, dict)
     assert all(not str(path).startswith("/_admin") for path in paths)
     assert "/users" in paths
+    generated_types = project / "src" / "api" / "generated" / "types.ts"
     run(
         ["npm", "run", "generate:types"],
         cwd=project,
@@ -562,6 +634,7 @@ def build_ui(stack: Stack, react_source: Path) -> Path:
         label="generate-public-api-types",
     )
     run(["npm", "run", "build"], cwd=project, env=clean_environment(settings), label="build-react")
+    assert_public_customer_artifacts(public_spec, generated_types, project / "dist")
     built = run(["git", "rev-parse", "HEAD"], cwd=clone, label="react-revision")
     (project / "dist" / REVISION_STAMP).write_text(built, encoding="utf-8")
     served = Path(stack.env["ORY_UI_ROOT"])

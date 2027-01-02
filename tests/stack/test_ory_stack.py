@@ -4,15 +4,30 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from datetime import UTC, datetime
 from http.cookiejar import CookieJar
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType
 
 import httpx
+import ory_evidence
 import pytest
 import yaml
-from ory_stack import KRATOS_REGISTRATION_CALLBACK, STATE_FILE, TEMPLATE_ROOT, Stack, StackError, run
+from ory_stack import (
+    APP_SERVICE,
+    KRATOS_REGISTRATION_CALLBACK,
+    MACHINE_SERVICE,
+    STATE_FILE,
+    TEMPLATE_ROOT,
+    Stack,
+    StackError,
+    run,
+)
+from test_ory_collector import CAPTURED, StubStack
+from test_ory_collector import _record as _observation_record
+from test_ory_collector import _scenario as _evidence_scenario
+from test_ory_collector import _stack as _collector_stack
 
 REGISTRATION_CREDENTIAL = "registration-test-token-0123456789.ABC"
 REGISTRATION_CREDENTIAL_PLACEHOLDER = "__KRATOS_REGISTRATION_TOKEN__"
@@ -119,6 +134,78 @@ def test_compose_renders_the_current_kratos_snapshot_without_persisting_it(
     state = (tmp_path / STATE_FILE).read_text(encoding="utf-8")
     assert "KRATOS_RUNTIME_CONFIG" not in state
     assert captured_environment["KRATOS_REGISTRATION_TOKEN"] == REGISTRATION_CREDENTIAL
+
+
+def test_gate_mounts_public_readiness_inputs_without_callback_credentials(tmp_path: Path) -> None:
+    stack = _stack(tmp_path)
+    compose = {
+        "services": {
+            APP_SERVICE: {
+                "environment": {"PROJECT_SLUG": "ory_gate"},
+                "volumes": [],
+            }
+        }
+    }
+    (tmp_path / "api" / "compose.kratos.yaml").write_text(yaml.safe_dump(compose), encoding="utf-8")
+
+    stack._write_override()
+
+    override = yaml.safe_load((tmp_path / "api" / "compose.gate.yaml").read_text(encoding="utf-8"))
+    services = override["services"]
+    public = services[APP_SERVICE]
+    machine = services[MACHINE_SERVICE]
+    mounts = public["volumes"]
+    assert any(str(mount).endswith(":/etc/ory-config/ory-edge-ca.pem:ro") for mount in mounts)
+    assert any(str(mount).endswith(":/etc/ory-config/kratos.json:ro") for mount in mounts)
+    assert any(str(mount).endswith(":/etc/ory-config/identity.schema.json:ro") for mount in mounts)
+    assert any(str(mount).endswith(":/etc/ory-config/access-rules.json:ro") for mount in mounts)
+    assert "KRATOS_REGISTRATION_TOKEN" not in public["environment"]
+    assert "GATEWAY_POLICY_TOKEN" not in public["environment"]
+    assert "KRATOS_REGISTRATION_TOKEN" not in machine["environment"]
+    assert "GATEWAY_POLICY_TOKEN" not in machine["environment"]
+    assert REGISTRATION_CREDENTIAL not in (tmp_path / "api" / "compose.gate.yaml").read_text(encoding="utf-8")
+
+
+def test_collector_keeps_interleaved_edge_and_machine_refusals_in_observed_order(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Keep a captured edge 401 between machine 403s by their observed timestamps."""
+    edge_line = CAPTURED["http1"]
+    edge_wall_time = (
+        datetime.strptime(edge_line.split("[", 1)[1].split("]", 1)[0], "%d/%b/%Y:%H:%M:%S.%f")
+        .replace(tzinfo=UTC)
+        .timestamp()
+    )
+    now_wall_time = edge_wall_time + 30
+    now_monotonic = 5000.0
+    monkeypatch.setattr(
+        ory_evidence,
+        "_wall_to_monotonic_offset",
+        lambda: now_monotonic - now_wall_time,
+    )
+    edge_monotonic = now_monotonic - (now_wall_time - edge_wall_time)
+    before_edge_at = edge_monotonic + 0.25
+    after_edge_at = edge_monotonic + 1.25
+    records = [
+        _observation_record(
+            "policy", before_edge_at, replica="machine-api", subject="subject-before", service="api", status=403
+        ),
+        _observation_record(
+            "policy", after_edge_at, replica="machine-api", subject="subject-after", service="api", status=403
+        ),
+    ]
+    scenario = _evidence_scenario(
+        events={f"policy:machine-api:{before_edge_at}": {"sequence": 1}},
+    )
+    events = ory_evidence._collect(_collector_stack(StubStack(tmp_path, records, edge=[edge_line]), scenario))
+
+    assert [event["sequence"] for event in events] == [1, 2, 3]
+    assert [(event["policyDecisionClass"], event["httpStatus"]) for event in events] == [
+        ("service_denied", 403),
+        ("signed_out", 401),
+        ("service_denied", 403),
+    ]
 
 
 @pytest.mark.parametrize(
