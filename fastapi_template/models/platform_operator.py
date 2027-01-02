@@ -49,9 +49,9 @@ class PlatformOperator(TimestampedTable, table=True):
     )
 
     __table_args__ = (
-        sa.CheckConstraint("length(btrim(issuer)) > 0", name="ck_platform_operator_issuer_nonblank"),
+        sa.CheckConstraint("issuer ~ '[^[:space:]]'", name="ck_platform_operator_issuer_nonblank"),
         sa.CheckConstraint(
-            "(subject IS NOT NULL AND length(btrim(subject)) > 0 AND kratos_identity_id IS NULL) "
+            "(subject IS NOT NULL AND subject ~ '[^[:space:]]' AND kratos_identity_id IS NULL) "
             "OR (subject IS NULL AND kratos_identity_id IS NOT NULL)",
             name="ck_platform_operator_identity_shape",
         ),
@@ -104,8 +104,8 @@ class IdentityClaim(TimestampedTable, table=True):
 
     __table_args__ = (
         sa.CheckConstraint(
-            "(issuer IS NOT NULL AND length(btrim(issuer)) > 0 "
-            "AND subject IS NOT NULL AND length(btrim(subject)) > 0 AND kratos_identity_id IS NULL) "
+            "(issuer IS NOT NULL AND issuer ~ '[^[:space:]]' "
+            "AND subject IS NOT NULL AND subject ~ '[^[:space:]]' AND kratos_identity_id IS NULL) "
             "OR (issuer IS NULL AND subject IS NULL AND kratos_identity_id IS NOT NULL)",
             name="ck_identity_claim_key_shape",
         ),

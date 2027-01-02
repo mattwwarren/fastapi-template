@@ -10,6 +10,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -106,11 +107,20 @@ async def _wait_for_tagged_backend(
 
 
 async def _finish_gateway_cli_task(task: asyncio.Task[tuple[int, str, str]]) -> tuple[int, str, str]:
-    """Join the CLI worker after holder release, with bounded failure cleanup."""
+    """Fail on the first deadline instead of accepting a late CLI result."""
+    return await asyncio.wait_for(asyncio.shield(task), timeout=10)
+
+
+async def _drain_gateway_cli_task(task: asyncio.Task[tuple[int, str, str]]) -> None:
+    """Join a CLI worker after releasing its claim holder, with one bounded wait."""
+    if task.done():
+        await task
+        return
     try:
-        return await asyncio.wait_for(asyncio.shield(task), timeout=10)
-    except TimeoutError:
-        return await asyncio.wait_for(asyncio.shield(task), timeout=10)
+        await asyncio.wait_for(asyncio.shield(task), timeout=10)
+    except TimeoutError as error:
+        msg = "Gateway CLI worker did not stop after releasing the claim holder"
+        raise AssertionError(msg) from error
 
 
 @dataclass
@@ -127,7 +137,8 @@ class Operator:
         self.monkeypatch.setattr(sys, "argv", ["gateway_operator", *map(str, argv)])
         self.capsys.readouterr()
         # main() owns an event loop, so give it a thread without one.
-        code = await asyncio.to_thread(gateway_operator.main)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="gateway-operator-test") as executor:
+            code = await asyncio.get_running_loop().run_in_executor(executor, gateway_operator.main)
         captured = self.capsys.readouterr()
         return code, captured.out, captured.err
 
@@ -509,10 +520,8 @@ async def _run_tagged_map_user(
                 await transaction.rollback()
         finally:
             try:
-                if cli_task is not None and not cli_task.done():
-                    await _finish_gateway_cli_task(cli_task)
-                elif cli_task is not None and not cli_task.cancelled():
-                    cli_task.result()
+                if cli_task is not None:
+                    await _drain_gateway_cli_task(cli_task)
             finally:
                 try:
                     await holder.close()

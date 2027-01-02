@@ -10,10 +10,10 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlmodel import col
+from sqlmodel import SQLModel, col
 
 from fastapi_template.core.auth import IdentityNamespace, _VerifiedIdentity
 from fastapi_template.models.membership import Membership, MembershipRole
@@ -347,6 +347,98 @@ async def test_binding_rejects_unverified_or_invalid_identity_inputs(session: As
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("issuer", "subject", "constraint"),
+    [
+        (" \t\n\r\f\v", "valid-subject", "ck_platform_operator_issuer_nonblank"),
+        ("https://issuer.example/", "\t\n\r\f\v", "ck_platform_operator_identity_shape"),
+    ],
+    ids=["whitespace-issuer", "whitespace-subject"],
+)
+async def test_operator_database_rejects_whitespace_only_keys(
+    session: AsyncSession,
+    issuer: str,
+    subject: str,
+    constraint: str,
+) -> None:
+    operator_table = SQLModel.metadata.tables["platform_operator"]
+    with pytest.raises(IntegrityError) as rejected:
+        async with session.begin_nested():
+            await session.execute(
+                insert(operator_table).values(
+                    id=uuid4(),
+                    issuer=issuer,
+                    subject=subject,
+                    role=PlatformRole.PLATFORM_ADMIN.value,
+                )
+            )
+
+    diagnostic = getattr(getattr(rejected.value.orig, "diag", None), "constraint_name", None)
+    assert diagnostic == constraint
+
+
+@pytest.mark.parametrize(
+    ("issuer", "subject"),
+    [
+        (" \t\n\r\f\v", "valid-subject"),
+        ("https://issuer.example/", "\t\n\r\f\v"),
+    ],
+    ids=["whitespace-issuer", "whitespace-subject"],
+)
+async def test_identity_claim_database_rejects_whitespace_only_keys(
+    session: AsyncSession,
+    issuer: str,
+    subject: str,
+) -> None:
+    operator = await bind_platform_operator(
+        session,
+        _identity(IdentityNamespace.DIRECT, f"claim-owner-{uuid4()}"),
+        PlatformRole.PLATFORM_ADMIN,
+    )
+    assert operator.id is not None
+    claim_table = SQLModel.metadata.tables["identity_claim"]
+    await session.execute(delete(claim_table).where(claim_table.c.platform_operator_id == operator.id))
+
+    with pytest.raises(IntegrityError) as rejected:
+        async with session.begin_nested():
+            await session.execute(
+                insert(claim_table).values(
+                    issuer=issuer,
+                    subject=subject,
+                    platform_operator_id=operator.id,
+                )
+            )
+
+    diagnostic = getattr(getattr(rejected.value.orig, "diag", None), "constraint_name", None)
+    assert diagnostic == "ck_identity_claim_key_shape"
+
+
+async def test_operator_database_preserves_nonblank_opaque_key_whitespace(session: AsyncSession) -> None:
+    issuer = " \tissuer.example/\n"
+    subject = "\nopaque/Case\t"
+    operator_id = uuid4()
+    operator_table = SQLModel.metadata.tables["platform_operator"]
+    await session.execute(
+        insert(operator_table).values(
+            id=operator_id,
+            issuer=issuer,
+            subject=subject,
+            role=PlatformRole.PLATFORM_ADMIN.value,
+        )
+    )
+
+    operator = await session.get(PlatformOperator, operator_id)
+    assert operator is not None
+    assert (operator.issuer, operator.subject) == (issuer, subject)
+    claim = await session.scalar(
+        select(IdentityClaim).where(
+            col(IdentityClaim.platform_operator_id) == operator_id,
+        )
+    )
+    assert claim is not None
+    assert (claim.issuer, claim.subject) == (issuer, subject)
 
 
 async def test_identity_namespaces_preserve_exact_direct_keys_and_canonicalize_kratos_uuid(

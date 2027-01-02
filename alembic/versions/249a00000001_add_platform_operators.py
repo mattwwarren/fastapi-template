@@ -34,11 +34,11 @@ def upgrade() -> None:
         sa.Column("revoked_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint("role IN ('PLATFORM_ADMIN', 'PLATFORM_SUPERADMIN')", name="ck_platform_operator_role"),
         sa.CheckConstraint(
-            "(subject IS NOT NULL AND length(btrim(subject)) > 0 AND kratos_identity_id IS NULL) "
+            "(subject IS NOT NULL AND subject ~ '[^[:space:]]' AND kratos_identity_id IS NULL) "
             "OR (subject IS NULL AND kratos_identity_id IS NOT NULL)",
             name="ck_platform_operator_identity_shape",
         ),
-        sa.CheckConstraint("length(btrim(issuer)) > 0", name="ck_platform_operator_issuer_nonblank"),
+        sa.CheckConstraint("issuer ~ '[^[:space:]]'", name="ck_platform_operator_issuer_nonblank"),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("issuer", "subject", name="uq_platform_operator_issuer_subject"),
         sa.UniqueConstraint("kratos_identity_id", name="uq_platform_operator_kratos_identity_id"),
@@ -56,8 +56,8 @@ def upgrade() -> None:
         sa.Column("app_user_id", sa.UUID(), nullable=True),
         sa.Column("platform_operator_id", sa.UUID(), nullable=True),
         sa.CheckConstraint(
-            "(issuer IS NOT NULL AND length(btrim(issuer)) > 0 "
-            "AND subject IS NOT NULL AND length(btrim(subject)) > 0 AND kratos_identity_id IS NULL) "
+            "(issuer IS NOT NULL AND issuer ~ '[^[:space:]]' "
+            "AND subject IS NOT NULL AND subject ~ '[^[:space:]]' AND kratos_identity_id IS NULL) "
             "OR (issuer IS NULL AND subject IS NULL AND kratos_identity_id IS NOT NULL)",
             name="ck_identity_claim_key_shape",
         ),
