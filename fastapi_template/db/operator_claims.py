@@ -11,6 +11,8 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $$
+DECLARE
+    failed_constraint text;
 BEGIN
     IF TG_RELID <> 'public.provider_identity'::regclass
        AND TG_RELID <> 'public.app_user'::regclass
@@ -34,10 +36,17 @@ BEGIN
             INSERT INTO public.identity_claim (issuer, subject, provider_identity_id)
             VALUES (NEW.issuer, NEW.subject, NEW.id);
         EXCEPTION WHEN unique_violation THEN
-            RAISE EXCEPTION USING
-                ERRCODE = '23505',
-                CONSTRAINT = 'uq_external_identity_claim',
-                MESSAGE = 'External identity is unavailable.';
+            GET STACKED DIAGNOSTICS failed_constraint = CONSTRAINT_NAME;
+            IF failed_constraint IN (
+                'uq_identity_claim_issuer_subject',
+                'uq_identity_claim_kratos_identity_id'
+            ) THEN
+                RAISE EXCEPTION USING
+                    ERRCODE = '23505',
+                    CONSTRAINT = 'uq_external_identity_claim',
+                    MESSAGE = 'External identity is unavailable.';
+            END IF;
+            RAISE;
         END;
         RETURN NEW;
     ELSIF TG_RELID = 'public.app_user'::regclass THEN
@@ -53,10 +62,17 @@ BEGIN
                 INSERT INTO public.identity_claim (kratos_identity_id, app_user_id)
                 VALUES (NEW.kratos_identity_id, NEW.id);
             EXCEPTION WHEN unique_violation THEN
-                RAISE EXCEPTION USING
-                    ERRCODE = '23505',
-                    CONSTRAINT = 'uq_external_identity_claim',
-                    MESSAGE = 'External identity is unavailable.';
+                GET STACKED DIAGNOSTICS failed_constraint = CONSTRAINT_NAME;
+                IF failed_constraint IN (
+                    'uq_identity_claim_issuer_subject',
+                    'uq_identity_claim_kratos_identity_id'
+                ) THEN
+                    RAISE EXCEPTION USING
+                        ERRCODE = '23505',
+                        CONSTRAINT = 'uq_external_identity_claim',
+                        MESSAGE = 'External identity is unavailable.';
+                END IF;
+                RAISE;
             END;
         END IF;
         RETURN NEW;
@@ -109,10 +125,17 @@ BEGIN
                 NEW.id
             );
         EXCEPTION WHEN unique_violation THEN
-            RAISE EXCEPTION USING
-                ERRCODE = '23505',
-                CONSTRAINT = 'uq_external_identity_claim',
-                MESSAGE = 'External identity is unavailable.';
+            GET STACKED DIAGNOSTICS failed_constraint = CONSTRAINT_NAME;
+            IF failed_constraint IN (
+                'uq_identity_claim_issuer_subject',
+                'uq_identity_claim_kratos_identity_id'
+            ) THEN
+                RAISE EXCEPTION USING
+                    ERRCODE = '23505',
+                    CONSTRAINT = 'uq_external_identity_claim',
+                    MESSAGE = 'External identity is unavailable.';
+            END IF;
+            RAISE;
         END;
         RETURN NEW;
     END IF;

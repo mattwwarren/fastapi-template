@@ -384,6 +384,25 @@ async def test_identity_namespaces_preserve_exact_direct_keys_and_canonicalize_k
             )
 
 
+async def test_unrelated_claim_owner_uniqueness_violation_propagates(session: AsyncSession) -> None:
+    customer = User(email=f"unrelated-claim-{uuid4()}@example.test", name="Unlinked customer")
+    session.add(customer)
+    await session.flush()
+    assert customer.id is not None
+
+    session.add(IdentityClaim(kratos_identity_id=uuid4(), app_user_id=customer.id))
+    await session.flush()
+    customer.kratos_identity_id = uuid4()
+
+    with pytest.raises(IntegrityError) as duplicate_owner:
+        await session.flush()
+
+    diagnostic = getattr(getattr(duplicate_owner.value.orig, "diag", None), "constraint_name", None)
+    assert diagnostic == "uq_identity_claim_app_user_id"
+    assert not is_external_identity_claim_conflict(duplicate_owner.value)
+    await session.rollback()
+
+
 async def test_claims_reject_customers_and_operators_in_either_order(
     session: AsyncSession,
     tenant_factory: Callable[..., Awaitable[tuple[Organization, User]]],

@@ -180,7 +180,7 @@ def _tag_registration_session(
     application: FastAPI,
     sessions: async_sessionmaker[AsyncSession],
     expected_tag: str,
-) -> None:
+) -> Callable[[], None]:
     """Tag only the matching request's own session and preserve rollback."""
 
     async def tagged_session(request: Request) -> AsyncGenerator[AsyncSession]:
@@ -190,7 +190,7 @@ def _tag_registration_session(
                     text("SELECT set_config('application_name', :tag, true)"), {"tag": expected_tag}
                 )
                 await request_session.execute(
-                    text("SELECT set_config('statement_timeout', :timeout, true)"), {"timeout": "10000ms"}
+                    text("SELECT set_config('statement_timeout', :timeout, true)"), {"timeout": "8000ms"}
                 )
             try:
                 yield request_session
@@ -198,7 +198,50 @@ def _tag_registration_session(
                 await request_session.rollback()
                 raise
 
+    previous_override = application.dependency_overrides.get(get_session)
     application.dependency_overrides[get_session] = tagged_session
+
+    def restore_override() -> None:
+        if previous_override is None:
+            application.dependency_overrides.pop(get_session, None)
+        else:
+            application.dependency_overrides[get_session] = previous_override
+
+    return restore_override
+
+
+async def _finish_registration_call(call: asyncio.Task[Response]) -> Response:
+    """Join a request after releasing its holder, and bound failure cleanup."""
+    try:
+        return await asyncio.wait_for(asyncio.shield(call), timeout=10)
+    except TimeoutError:
+        call.cancel()
+        await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), timeout=1)
+        if call.done() and not call.cancelled():
+            call.result()
+        raise
+
+
+async def _cleanup_registration_race(
+    holder: AsyncSession,
+    call: asyncio.Task[Response] | None,
+    restore_override: Callable[[], None] | None,
+) -> None:
+    try:
+        if holder.in_transaction():
+            await holder.rollback()
+    finally:
+        try:
+            if call is not None and not call.done():
+                await _finish_registration_call(call)
+            elif call is not None and not call.cancelled():
+                call.result()
+        finally:
+            try:
+                await holder.close()
+            finally:
+                if restore_override is not None:
+                    restore_override()
 
 
 class TestKratosRegistrationWebhook:
@@ -405,6 +448,7 @@ class TestKratosRegistrationWebhook:
         holder = session_maker()
         transaction = await holder.begin()
         call: asyncio.Task[Response] | None = None
+        restore_override: Callable[[], None] | None = None
         try:
             await bind_platform_operator(
                 holder,
@@ -428,7 +472,7 @@ class TestKratosRegistrationWebhook:
                 registration_token=SecretStr(REGISTRATION_TOKEN),
             )
 
-            _tag_registration_session(application, session_maker, tag)
+            restore_override = _tag_registration_session(application, session_maker, tag)
             async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
                 call = asyncio.create_task(
                     client.post(
@@ -448,7 +492,7 @@ class TestKratosRegistrationWebhook:
                     await transaction.commit()
                 else:
                     await transaction.rollback()
-                response = await asyncio.wait_for(call, timeout=10)
+                response = await _finish_registration_call(call)
                 if operator_commits:
                     assert response.status_code == HTTPStatus.CONFLICT
                     assert response.json() == {"detail": "External identity is unavailable."}
@@ -465,11 +509,7 @@ class TestKratosRegistrationWebhook:
                     assert replay.json()["status"] == "already_exists"
                     assert await _registration_counts(session_maker) == (1, 1, 1)
         finally:
-            if transaction.is_active:
-                await transaction.rollback()
-            if call is not None and not call.done():
-                await asyncio.shield(call)
-            await holder.close()
+            await _cleanup_registration_race(holder, call, restore_override)
 
     @pytest.mark.asyncio
     async def test_committed_registration_prevents_operator_binding(

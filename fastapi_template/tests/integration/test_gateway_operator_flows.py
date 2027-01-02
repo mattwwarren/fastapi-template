@@ -105,6 +105,14 @@ async def _wait_for_tagged_backend(
         return waiter_pid
 
 
+async def _finish_gateway_cli_task(task: asyncio.Task[tuple[int, str, str]]) -> tuple[int, str, str]:
+    """Join the CLI worker after holder release, with bounded failure cleanup."""
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=10)
+    except TimeoutError:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=10)
+
+
 @dataclass
 class Operator:
     """The CLI under one operator login, plus the arrangements its tests repeat."""
@@ -465,7 +473,7 @@ async def _run_tagged_map_user(
         if mapped_subject_id == subject_id and (target is None or user_id == target.id):
             await session.execute(text("SELECT set_config('application_name', :tag, true)"), {"tag": tag})
             await session.execute(
-                text("SELECT set_config('statement_timeout', :timeout, true)"), {"timeout": "10000ms"}
+                text("SELECT set_config('statement_timeout', :timeout, true)"), {"timeout": "8000ms"}
             )
         return await original_bind_user(session, mapped_subject_id, user_id, evidence)
 
@@ -494,14 +502,22 @@ async def _run_tagged_map_user(
             await transaction.commit()
         else:
             await transaction.rollback()
-        return await asyncio.wait_for(asyncio.shield(cli_task), timeout=10)
+        return await _finish_gateway_cli_task(cli_task)
     finally:
-        if transaction.is_active:
-            await transaction.rollback()
-        if cli_task is not None and not cli_task.done():
-            await asyncio.shield(cli_task)
-        await holder.close()
-        operator.monkeypatch.setattr(gateway_provisioning, "bind_user", original_bind_user)
+        try:
+            if transaction.is_active:
+                await transaction.rollback()
+        finally:
+            try:
+                if cli_task is not None and not cli_task.done():
+                    await _finish_gateway_cli_task(cli_task)
+                elif cli_task is not None and not cli_task.cancelled():
+                    cli_task.result()
+            finally:
+                try:
+                    await holder.close()
+                finally:
+                    operator.monkeypatch.setattr(gateway_provisioning, "bind_user", original_bind_user)
 
 
 async def _assert_map_user_refused(
@@ -514,7 +530,7 @@ async def _assert_map_user_refused(
     code, output, error = result
     assert code == 1
     assert output == ""
-    assert "External identity is unavailable." in error
+    assert error == "External identity is unavailable.\n"
     assert EMAIL not in error
     assert str(identity_id) not in error
     current_users = [user for user in await operator.rows(User) if user.email != SEEDED_USER_EMAIL]
@@ -1253,6 +1269,21 @@ async def test_unexpected_failures_do_not_leak_their_detail(operator: Operator) 
 
     assert error.splitlines()[-1] == "gateway operator operation failed"
     assert "connection-detail-canary" not in error
+
+
+@pytest.mark.parametrize("table", ["platform_operator", "identity_claim"])
+async def test_gateway_login_cannot_read_or_write_private_operator_tables(operator: Operator, table: str) -> None:
+    statements = (
+        f"SELECT * FROM {table}",
+        f"INSERT INTO {table} DEFAULT VALUES",
+        f"UPDATE {table} SET updated_at = updated_at",
+        f"DELETE FROM {table}",
+    )
+    for statement in statements:
+        async with operator.logins.operator_a() as session:
+            with pytest.raises(ProgrammingError) as denied:
+                await session.execute(text(statement))
+        assert getattr(denied.value.orig, "sqlstate", None) == "42501"
 
 
 @pytest.mark.parametrize(

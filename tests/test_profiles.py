@@ -345,8 +345,35 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         assert (package / relative_path).is_file() is (profile == "ory"), relative_path
 
 
+def _assert_profile_operator_rendering(destination: Path, profile: str) -> None:
+    package = destination / "test_project"
+    database_base = (package / "db/base.py").read_text(encoding="utf-8")
+    alembic_environment = (destination / "alembic/env.py").read_text(encoding="utf-8")
+    customer_model_import = f"from {package.name}.models.user import ProviderIdentity, User"
+    operator_model_import = f"from {package.name}.models.platform_operator import IdentityClaim, PlatformOperator"
+    assert (customer_model_import in database_base) is (profile in DEMO_PROFILES), (
+        f"{profile}: db/base.py customer models"
+    )
+    assert (operator_model_import in database_base) is (profile in INTEGRATION_PROFILES), (
+        f"{profile}: db/base.py operator models"
+    )
+    expected_operator_references = 2 if profile in INTEGRATION_PROFILES else 0
+    assert alembic_environment.count("OPERATOR_CLAIM_ENTITIES") == expected_operator_references, (
+        f"{profile}: alembic/env.py has dangling operator entity references"
+    )
+    assert ("identity_tables" in alembic_environment) is (profile in INTEGRATION_PROFILES), (
+        f"{profile}: alembic/env.py operator table discovery"
+    )
+    if profile in DEMO_PROFILES:
+        migration_tests = (package / "tests/integration/test_migrations.py").read_text(encoding="utf-8")
+        assert ("from dataclasses import dataclass" in migration_tests) is (profile in INTEGRATION_PROFILES), (
+            f"{profile}: test_migrations.py authenticated imports"
+        )
+
+
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
     """Check profile-specific migrations, docs and bundled infrastructure."""
+    _assert_profile_operator_rendering(destination, profile)
     revisions = list((destination / "alembic/versions").glob("*.py"))
     expected_revisions = {"minimal": 0, "standalone": 12, "external": 14, "ory": 14}
     assert len(revisions) == expected_revisions[profile]

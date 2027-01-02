@@ -103,10 +103,12 @@ def do_run_migrations(connection: Connection) -> None:
     with context.begin_transaction():
         triggers = _updated_at_triggers_for_connection(connection)
         entities: list[ReplaceableEntity] = list(triggers)
+        # COPIER:PROFILE-INTEGRATION-BEGIN
         existing_tables = set(inspect(connection).get_table_names())
         identity_tables = {"app_user", "identity_claim", "platform_operator", "provider_identity"}
         if "platform_operator" in target_metadata.tables and identity_tables <= existing_tables:
             entities.extend(OPERATOR_CLAIM_ENTITIES)
+        # COPIER:PROFILE-INTEGRATION-END
         entity_identities.update(entity.identity for entity in entities)
         clear_registry: Callable[[], None] = registry.clear
         clear_registry()

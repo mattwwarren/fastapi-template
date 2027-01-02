@@ -13,9 +13,9 @@ from fastapi_template.models.organization import Organization
 
 # COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.models.platform_operator import IdentityClaim, PlatformOperator
-from fastapi_template.models.user import ProviderIdentity, User
 
 # COPIER:PROFILE-INTEGRATION-END
+from fastapi_template.models.user import ProviderIdentity, User
 
 __all__ = [
     "ActivityLog",
