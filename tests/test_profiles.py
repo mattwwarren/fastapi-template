@@ -2774,6 +2774,9 @@ def _assert_ory_browser_contract(destination: Path, origins: list[str]) -> None:
 def _assert_ory_compose_contract(destination: Path) -> None:
     compose = read_yaml(destination / "compose.kratos.yaml")
     services = cast(dict[str, object], compose["services"])
+    networks = cast(dict[str, object], compose["networks"])
+    assert cast(dict[str, object], networks["operator-internal"])["internal"] is True
+    assert cast(dict[str, object], networks["machine-internal"])["internal"] is True
     for service in ("kratos", "kratos-migrate"):
         assert cast(dict[str, object], services[service])["image"] == "oryd/kratos:v26.2.0"
     assert cast(dict[str, object], services["oathkeeper"])["image"] == "oryd/oathkeeper:v26.2.0"
@@ -2810,6 +2813,8 @@ def _assert_ory_compose_app_services(services: dict[str, object]) -> None:
     operator_environment = cast(dict[str, object], gateway_operator["environment"])
     console_service = cast(dict[str, object], services["operator-api"])
     machine_service = cast(dict[str, object], services["machine-api"])
+    postgres_service = cast(dict[str, object], services["postgres"])
+    edge_service = cast(dict[str, object], services["ory-edge"])
     console_environment = cast(dict[str, object], console_service["environment"])
     machine_environment = cast(dict[str, object], machine_service["environment"])
     assert "ports" not in app_service
@@ -2828,6 +2833,14 @@ def _assert_ory_compose_app_services(services: dict[str, object]) -> None:
     assert not {"depends_on", "ports", "volumes", "secrets"} & set(gateway_operator)
     assert "ports" not in console_service
     assert "ports" not in machine_service
+    assert set(cast(list[str], postgres_service["networks"])) == {
+        "default",
+        "operator-internal",
+        "machine-internal",
+    }
+    assert set(cast(list[str], console_service["networks"])) == {"operator-internal"}
+    assert set(cast(list[str], machine_service["networks"])) == {"machine-internal"}
+    assert set(cast(dict[str, object], edge_service["networks"])) == {"default"}
     assert "volumes" not in app_service
     assert "volumes" not in console_service
     assert "volumes" not in machine_service
@@ -2879,14 +2892,18 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
         "gateway-operator adopt <kratos-identity-uuid>",
         f"{launcher} run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL "
         "gateway-operator map-user <subject-uuid> --user-id <application-user-uuid>",
+        f"{launcher} up --detach --wait --wait-timeout 90 --no-deps postgres",
+        f"{launcher} up --detach --wait --wait-timeout 90 --no-deps --force-recreate machine-api",
         f"{launcher} up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge",
     )
     assert all(command in normalized_upgrade for command in ordered_commands)
-    build, migrate, enroll, adopt, mapping, switch = map(normalized_upgrade.index, ordered_commands)
+    build, migrate, enroll, adopt, mapping, postgres_ready, machine_ready, switch = map(
+        normalized_upgrade.index, ordered_commands
+    )
     stop = normalized_upgrade.index("stop oathkeeper fastapi-template")
     reopen = normalized_upgrade.index("Reopen traffic")
     # Enrollment and adoption are staged while the old release serves, so they precede the stop.
-    assert build < migrate < enroll < adopt < stop < mapping < switch < reopen
+    assert build < migrate < enroll < adopt < stop < mapping < postgres_ready < machine_ready < switch < reopen
     assert normalized_upgrade.index("keep-out steps") < normalized_upgrade.index(
         "restore the previous application image"
     )
@@ -2906,8 +2923,22 @@ def _assert_ory_cutover_guide(destination: Path) -> None:
     assert rollback.index("--entrypoint /app/.venv/bin/python gateway-operator - <kratos-identity-uuid>") < restore
     assert (
         "up --detach --no-build --no-deps --force-recreate machine-api fastapi-template oathkeeper kratos"
-        in (rollback[restore:])
+        in rollback[restore:]
     )
+    unsplit_credentialed = rollback.split("unsplit release that had registration credentials", 1)[1]
+    unsplit_credentialed_command = unsplit_credentialed.split("```bash", 1)[1].split("```", 1)[0]
+    assert "fastapi-template oathkeeper kratos" in unsplit_credentialed_command
+    assert "machine-api" not in unsplit_credentialed_command
+    unsplit_uncredentialed = rollback.split("unsplit release without registration credentials", 1)[1]
+    unsplit_uncredentialed_command = unsplit_uncredentialed.split("```bash", 1)[1].split("```", 1)[0]
+    assert "fastapi-template oathkeeper kratos" in unsplit_uncredentialed_command
+    assert "machine-api" not in unsplit_uncredentialed_command
+    assert "Include ``ory-ui`` and ``ory-edge`` only when those services exist" in " ".join(rollback.split())
+    pre_policy = rollback.split("A pre-policy release without Oathkeeper", 1)[1]
+    pre_policy_command = pre_policy.split("```bash", 1)[1].split("```", 1)[0]
+    assert "fastapi-template kratos" in pre_policy_command
+    assert "oathkeeper" not in pre_policy_command
+    assert "machine-api" not in pre_policy_command
     # The exports die with the shell; candidate values persisted after the switch must go before traffic returns.
     persist = rollback.index("change them in the deployment's persistent environment", restore)
     retag_back = rollback.index("docker tag <preserved-old-image-tag> fastapi-kratos-api:local", persist)
@@ -2972,14 +3003,14 @@ def _assert_ory_first_upgrade_guide(first_upgrade: str, launcher: str) -> None:
     pause = first_upgrade.index("Pause registration")
     switch = first_upgrade.index("Switch ``machine-api`` and Kratos together")
     assert pause < switch
-    postgres_network = first_upgrade.index(f"{launcher} \\ up --detach --wait --no-deps postgres")
-    postgres_ready = first_upgrade.index(f"{launcher} \\ exec -T postgres pg_isready")
-    machine_start = first_upgrade.index(f"{launcher} \\ up --detach --no-deps --force-recreate machine-api")
-    machine_health = first_upgrade.index(f"{launcher} \\ exec -T machine-api /app/.venv/bin/python -c")
+    postgres_network = first_upgrade.index(f"{launcher} \\ up --detach --wait --wait-timeout 90 --no-deps postgres")
+    machine_start = first_upgrade.index(
+        f"{launcher} \\ up --detach --wait --wait-timeout 90 --no-deps --force-recreate machine-api"
+    )
     caller_switch = first_upgrade.index(
         f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge"
     )
-    assert postgres_network < postgres_ready < machine_start < machine_health < caller_switch
+    assert postgres_network < machine_start < caller_switch
     historical_upgrade = first_upgrade.split("Older releases without the private machine service", 1)[1]
     historical_switch = "up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge"
     assert f"{launcher} \\ {historical_switch}" in historical_upgrade
@@ -2991,7 +3022,7 @@ def _assert_ory_first_upgrade_guide(first_upgrade: str, launcher: str) -> None:
     # The switches pass --no-deps, so the new image is built and migrated by hand before either one.
     build = first_upgrade.index(f"{launcher} build fastapi-template")
     migrate = first_upgrade.index(f"{launcher} run --rm -T --no-deps app-migrate")
-    assert build < migrate < postgres_network < postgres_ready < machine_start < machine_health < caller_switch
+    assert build < migrate < postgres_network < machine_start < caller_switch
 
 
 def _assert_ory_credential_rollback_guide(rollback: str, launcher: str) -> None:
@@ -3899,6 +3930,10 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
             "webhook-url",
             "https://machine.apps.svc:8443/_admin/webhooks/kratos/registration",
         ),
+        "customer-origin-webhook-collision": (
+            "webhook-url",
+            "https://api.apps.svc:443/_admin/webhooks/kratos/registration",
+        ),
         "wrong-session-path": ("session-url", "http://kratos:4433/sessions/other"),
         "malformed-session-url": (
             "session-url",
@@ -3919,6 +3954,10 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
         "custom-private-policy-destination": (
             "membership-url",
             "https://machine.apps.svc:8443/_admin/internal/check-service",
+        ),
+        "customer-origin-policy-collision": (
+            "membership-url",
+            "https://api.apps.svc:443/_admin/internal/check-service",
         ),
         "reference-courier": ("smtp-uri", "smtp://relay.apps.svc:587"),
         "insecure-remote-smtp": ("smtp-uri", "smtp://relay.apps.svc:25/?disable_starttls=true"),
@@ -4486,6 +4525,20 @@ ORY_GATEWAY_CONTRACT_CASES = (
     "literal-policy-token",
     *RUNTIME_CONFIG_DELIVERY_CASES,
 )
+CALLBACK_CREDENTIAL_ALIAS_CASES = {
+    "public-environment-token-alias",
+    "operator-environment-list-token-alias",
+    "public-env-file-token-alias",
+    "operator-environment-secret-alias",
+}
+COMPOSE_NETWORK_CASES = {
+    "postgres-missing-machine-network",
+    "postgres-missing-operator-network",
+    "edge-joins-machine-network",
+    "edge-joins-operator-network",
+    "machine-network-not-internal",
+    "operator-network-not-internal",
+}
 
 
 def _mutate_runtime_config_delivery(destination: Path, case: str) -> None:
@@ -4546,6 +4599,72 @@ def _mutate_gateway_contract_input(destination: Path, case: str) -> None:
         )
     elif case in RUNTIME_CONFIG_DELIVERY_CASES:
         _mutate_runtime_config_delivery(destination, case)
+
+
+def _mutate_callback_credential_alias(destination: Path, case: str) -> None:
+    compose_path = destination / "compose.kratos.yaml"
+    compose = read_yaml(compose_path)
+    services = cast(dict[str, object], compose["services"])
+    if case == "public-environment-token-alias":
+        service = cast(dict[str, object], services["fastapi-template"])
+        environment = cast(dict[str, object], service["environment"])
+        environment["CALLBACK_TOKEN_ALIAS"] = "$" + "{GATEWAY_POLICY_TOKEN}"
+    elif case == "operator-environment-list-token-alias":
+        service = cast(dict[str, object], services["operator-api"])
+        environment = cast(dict[str, object], service["environment"])
+        service["environment"] = [f"{key}={value}" for key, value in environment.items()] + [
+            "CALLBACK_TOKEN_ALIAS=$KRATOS_REGISTRATION_TOKEN"
+        ]
+    elif case == "public-env-file-token-alias":
+        service = cast(dict[str, object], services["fastapi-template"])
+        service["env_file"] = ["callback-alias.env"]
+        (destination / "callback-alias.env").write_text(
+            "CALLBACK_TOKEN_ALIAS=${KRATOS_REGISTRATION_TOKEN}\n",
+            encoding="utf-8",
+        )
+    elif case == "operator-environment-secret-alias":
+        service = cast(dict[str, object], services["operator-api"])
+        secrets = cast(dict[str, object], compose.setdefault("secrets", {}))
+        secrets["callback-policy-alias"] = {"environment": "GATEWAY_POLICY_TOKEN"}
+        service["secrets"] = [{"source": "callback-policy-alias", "target": "policy-token"}]
+    else:
+        message = f"Unsupported callback credential alias case: {case}"
+        raise AssertionError(message)
+    compose_path.write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
+
+
+def _mutate_compose_network(destination: Path, case: str) -> None:
+    compose_path = destination / "compose.kratos.yaml"
+    compose = read_yaml(compose_path)
+    services = cast(dict[str, object], compose["services"])
+    networks = cast(dict[str, object], compose["networks"])
+    if case == "postgres-missing-machine-network":
+        postgres = cast(dict[str, object], services["postgres"])
+        postgres_networks = cast(list[str], postgres["networks"])
+        postgres_networks.remove("machine-internal")
+    elif case == "postgres-missing-operator-network":
+        postgres = cast(dict[str, object], services["postgres"])
+        postgres_networks = cast(list[str], postgres["networks"])
+        postgres_networks.remove("operator-internal")
+    elif case in {"edge-joins-machine-network", "edge-joins-operator-network"}:
+        edge = cast(dict[str, object], services["ory-edge"])
+        edge_networks = cast(dict[str, object], edge["networks"])
+        edge_networks["machine-internal" if case.endswith("machine-network") else "operator-internal"] = {}
+    elif case in {"machine-network-not-internal", "operator-network-not-internal"}:
+        network_name = "machine-internal" if case.startswith("machine-") else "operator-internal"
+        network = cast(dict[str, object], networks[network_name])
+        network["internal"] = False
+    else:
+        message = f"Unsupported Compose network case: {case}"
+        raise AssertionError(message)
+    compose_path.write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
+
+
+def _mutate_private_listener_contract(destination: Path, case: str) -> None:
+    if case in CALLBACK_CREDENTIAL_ALIAS_CASES:
+        _mutate_callback_credential_alias(destination, case)
+    else:
+        _mutate_compose_network(destination, case)
 
 
 def _mutate_preparation_input(destination: Path, case: str) -> None:
@@ -4627,6 +4746,8 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         _mutate_handler_preparation_input(destination, case)
     elif case in ORY_GATEWAY_CONTRACT_CASES:
         _mutate_gateway_contract_input(destination, case)
+    elif case in CALLBACK_CREDENTIAL_ALIAS_CASES | COMPOSE_NETWORK_CASES:
+        _mutate_private_listener_contract(destination, case)
     elif case in ORY_RULE_EDITS:
         old, new = ORY_RULE_EDITS[case]
         _replace_in_config_map(destination / "k8s/oathkeeper-rules.yaml", "access-rules.yaml", old, new)
@@ -4725,7 +4846,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
                 0,
                 "config",
                 "url",
-            ): "https://api.apps.svc:8443/_admin/webhooks/kratos/registration",
+            ): "https://machine.apps.svc:8443/_admin/webhooks/kratos/registration",
             ("session", "cookie", "same_site"): "Strict",
             ("courier", "smtp", "connection_uri"): "smtp://relay.example.net:587",
         }
@@ -4750,7 +4871,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         _set_nested_value(
             config,
             ("authorizers", "remote_json", "config", "remote"),
-            "http://api.apps.svc:8080/_admin/internal/check-service",
+            "https://machine.apps.svc:8443/_admin/internal/check-service",
         )
 
     _edit_ory_embedded_yaml(destination, "k8s/oathkeeper-config.yaml", "config.yaml", edit_oathkeeper)
@@ -4785,7 +4906,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
             kratos,
             ("selfservice", "flows", "registration", "after", "password", "hooks", 0, "config", "url"),
         )
-        == "https://api.apps.svc:8443/_admin/webhooks/kratos/registration"
+        == "https://machine.apps.svc:8443/_admin/webhooks/kratos/registration"
     )
     assert _nested_value(kratos, ("session", "cookie", "same_site")) == "Strict"
     assert _nested_value(kratos, ("courier", "smtp", "connection_uri")) == "smtp://relay.example.net:587"
@@ -4795,7 +4916,7 @@ def test_ory_preparation_accepts_custom_services_and_split_protected_rules(
         "http://identity.auth.svc:8443/sessions/whoami"
     )
     assert _nested_value(oathkeeper, ("authorizers", "remote_json", "config", "remote")) == (
-        "http://api.apps.svc:8080/_admin/internal/check-service"
+        "https://machine.apps.svc:8443/_admin/internal/check-service"
     )
     rules = yaml.safe_load(artifacts["access-rules.yaml"])
     assert rules == json.loads(artifacts["access-rules.json"])
@@ -5042,6 +5163,40 @@ def test_ory_preparation_rejects_callback_runtime_config_on_unauthorized_service
     assert not (config_dir / "kratos.json").exists()
 
 
+@pytest.mark.parametrize("case", sorted(CALLBACK_CREDENTIAL_ALIAS_CASES))
+def test_ory_preparation_rejects_callback_credential_aliases_on_unauthorized_services(
+    case: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Reject callback credentials passed by aliases through environment files or secrets."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, case)
+
+    failed = _run_ory_prepare(destination, env)
+
+    assert failed.returncode != 0, case
+    assert "callback credential" in (failed.stdout + failed.stderr).lower()
+    assert not (config_dir / "kratos.json").exists()
+
+
+@pytest.mark.parametrize("case", sorted(COMPOSE_NETWORK_CASES))
+def test_ory_preparation_rejects_database_and_edge_network_isolation_regressions(
+    case: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Keep Postgres reachable from both private listeners and keep edge networks public-only."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, case)
+
+    failed = _run_ory_prepare(destination, env)
+
+    assert failed.returncode != 0, case
+    assert "network" in (failed.stdout + failed.stderr).lower()
+    assert not (config_dir / "kratos.json").exists()
+
+
 def test_ory_ordinary_preparation_accepts_custom_private_callback_destinations(
     template_path: Path,
     tmp_path: Path,
@@ -5060,6 +5215,31 @@ def test_ory_ordinary_preparation_accepts_custom_private_callback_destinations(
     oathkeeper = yaml.safe_load((config_dir / "oathkeeper.yaml").read_text(encoding="utf-8"))
     policy_url = oathkeeper["authorizers"]["remote_json"]["config"]["remote"]
     assert policy_url == "https://machine.apps.svc:8443/_admin/internal/check-service"
+
+
+@pytest.mark.parametrize("case", ["customer-origin-webhook-collision", "customer-origin-policy-collision"])
+def test_ory_ordinary_preparation_rejects_callback_origins_matching_custom_customer_upstreams(
+    case: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Reject a callback sharing a customer upstream origin after URL normalization."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, case)
+
+    def set_customer_origin(rules: list[object]) -> None:
+        for raw_rule in rules:
+            rule = cast(dict[str, object], raw_rule)
+            upstream = rule.get("upstream")
+            if isinstance(upstream, dict):
+                upstream["url"] = "https://api.apps.svc"
+
+    _edit_ory_access_rules(destination, set_customer_origin)
+    failed = _run_ory_prepare(destination, env)
+
+    assert failed.returncode != 0, case
+    assert "must not share a customer upstream origin" in failed.stderr
+    assert not (config_dir / "kratos.json").exists()
 
 
 def test_ory_password_check_override_tracks_reference_inputs_only(

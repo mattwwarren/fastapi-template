@@ -431,6 +431,7 @@ async def test_missing_kratos_identity_is_forbidden_through_the_policy_route(
     [
         pytest.param({}, id="missing"),
         pytest.param({"X-Gateway-Policy": "wrong-policy-token-0123456789abcdefgh"}, id="wrong"),
+        pytest.param({"X-Gateway-Policy": REGISTRATION_TOKEN}, id="registration-secret-as-policy"),
         pytest.param({"Authorization": "Bearer not-the-policy-credential"}, id="bearer-only"),
         pytest.param({"X-Kratos-Registration": REGISTRATION_TOKEN}, id="registration-secret-only"),
     ],

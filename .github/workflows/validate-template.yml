@@ -1522,13 +1522,14 @@ jobs:
             auth-auth0) profile=external ;;
             auth-ory) profile=ory ;;
           esac
-          python3 - "http://127.0.0.1:${host_port}" "$profile" <<'PY'
+          python3 - "http://127.0.0.1:${host_port}" "$profile" "$app_id" <<'PY'
           import json
+          import subprocess
           import sys
           import urllib.error
           import urllib.request
 
-          base, profile = sys.argv[1:]
+          base, profile, app_id = sys.argv[1:]
 
           def call(method, path, body=None, headers=None):
               request = urllib.request.Request(base + path, data=body, headers=headers or {}, method=method)
@@ -1544,6 +1545,20 @@ jobs:
           status, body = call("GET", "/openapi.json")
           assert status == 200, status
           public_spec = json.loads(body)
+          live_source_spec = subprocess.run(
+              [
+                  "docker",
+                  "exec",
+                  app_id,
+                  "/app/.venv/bin/python",
+                  "-c",
+                  "import json; from test_project.main import app; print(json.dumps(app.openapi(), sort_keys=True))",
+              ],
+              check=True,
+              capture_output=True,
+              text=True,
+          ).stdout
+          assert public_spec == json.loads(live_source_spec), "Public OpenAPI differs from the live factory export"
           paths = set(public_spec["paths"])
 
           def has(prefix):

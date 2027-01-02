@@ -185,9 +185,13 @@ def test_collector_keeps_interleaved_edge_and_machine_refusals_in_observed_order
         lambda: now_monotonic - now_wall_time,
     )
     edge_monotonic = now_monotonic - (now_wall_time - edge_wall_time)
-    before_edge_at = edge_monotonic + 0.25
-    after_edge_at = edge_monotonic + 1.25
+    saved_before_at = edge_monotonic - 0.75
+    before_edge_at = edge_monotonic - 0.25
+    after_edge_at = edge_monotonic + 0.25
     records = [
+        _observation_record(
+            "policy", saved_before_at, replica="machine-api", subject="subject-saved", service="api", status=403
+        ),
         _observation_record(
             "policy", before_edge_at, replica="machine-api", subject="subject-before", service="api", status=403
         ),
@@ -196,12 +200,13 @@ def test_collector_keeps_interleaved_edge_and_machine_refusals_in_observed_order
         ),
     ]
     scenario = _evidence_scenario(
-        events={f"policy:machine-api:{before_edge_at}": {"sequence": 1}},
+        events={f"policy:machine-api:{saved_before_at}": {"sequence": 1}},
     )
     events = ory_evidence._collect(_collector_stack(StubStack(tmp_path, records, edge=[edge_line]), scenario))
 
-    assert [event["sequence"] for event in events] == [1, 2, 3]
+    assert [event["sequence"] for event in events] == [1, 2, 3, 4]
     assert [(event["policyDecisionClass"], event["httpStatus"]) for event in events] == [
+        ("service_denied", 403),
         ("service_denied", 403),
         ("signed_out", 401),
         ("service_denied", 403),

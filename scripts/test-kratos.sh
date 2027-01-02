@@ -293,6 +293,7 @@ run_helper() {
 }
 
 assert_private_listeners() {
+  local public_container machine_container operator_container public_image machine_image operator_image
   local forbidden_env='import os,sys; sys.exit(1 if any(key in os.environ for key in ("GATEWAY_POLICY_TOKEN", "KRATOS_REGISTRATION_TOKEN")) else 0)'
   local exact_operator_refusal='import httpx,sys; r=httpx.get("http://127.0.0.1:8000/_admin/platform/v1/me"); sys.exit(0 if r.status_code == 403 and r.content == b"{\"detail\":\"Operator access denied\"}" else 1)'
   local listener_env='import os,sys; sys.exit(0 if all(os.environ.get(key) for key in ("KRATOS_ADMIN_URL", "GATEWAY_POLICY_TOKEN", "KRATOS_REGISTRATION_TOKEN")) else 1)'
@@ -318,6 +319,20 @@ assert_private_listeners() {
   fi
   if ! run_candidate_compose --profile console exec -T operator-api /app/.venv/bin/python -c "$exact_operator_refusal"; then
     echo "The operator loopback probe did not return its exact F2 refusal" >&2
+    return 1
+  fi
+  public_container="$("${compose[@]}" ps -q fastapi-template)"
+  machine_container="$("${compose[@]}" ps -q machine-api)"
+  operator_container="$(run_candidate_compose --profile console ps -q operator-api)"
+  if [[ -z "$public_container" || -z "$machine_container" || -z "$operator_container" ]]; then
+    echo "Could not resolve all running API listener containers" >&2
+    return 1
+  fi
+  public_image="$(docker inspect --format '{% raw %}{{.Image}}{% endraw %}' "$public_container")"
+  machine_image="$(docker inspect --format '{% raw %}{{.Image}}{% endraw %}' "$machine_container")"
+  operator_image="$(docker inspect --format '{% raw %}{{.Image}}{% endraw %}' "$operator_container")"
+  if [[ "$public_image" != "$machine_image" || "$public_image" != "$operator_image" ]]; then
+    echo "Public, machine and operator listeners do not run the same image" >&2
     return 1
   fi
 }

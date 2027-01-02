@@ -633,6 +633,8 @@ def _prepare_openapi_and_types(projects: StackProjects) -> None:
 
 PRIVATE_CONTRACT_MARKERS = (
     "/_admin/platform/v1/me",
+    "/_admin/internal/check-service",
+    "/_admin/webhooks/kratos/registration",
     "checkOperatorAccess",
     "KratosRegistrationPayload",
     "KratosIdentity",
@@ -676,6 +678,13 @@ def test_public_contract_guard_rejects_private_operations_and_orphan_components(
     orphan_component["components"]["schemas"]["KratosIdentity"] = {"type": "object"}
     with pytest.raises(AssertionError):
         _assert_public_contract_artifact(orphan_component)
+
+    for callback_path in (
+        "/_admin/internal/check-service",
+        "/_admin/webhooks/kratos/registration",
+    ):
+        with pytest.raises(AssertionError):
+            _assert_public_contract_artifact(f"callback destination: {callback_path}")
 
 
 def _service_environment(docker_ip: str, postgres_port: int, redis_url: str) -> dict[str, str]:

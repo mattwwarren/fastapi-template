@@ -945,6 +945,18 @@ for rule in rule_maps:
             raise SystemExit("Public Oathkeeper proxy rules must not target private machine or operator listeners")
         upstream_urls.append(upstream_url)
 
+def normalized_http_origin(value: str) -> tuple[str, str, int]:
+    parsed = urlsplit(value)
+    hostname = (parsed.hostname or "").rstrip(".").casefold()
+    port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
+    return parsed.scheme.casefold(), hostname, port
+
+
+customer_origins = {normalized_http_origin(url) for url in upstream_urls}
+for description, endpoint in (("Kratos registration callback", webhook_url), ("Oathkeeper policy endpoint", policy_url)):
+    if normalized_http_origin(endpoint) in customer_origins:
+        raise SystemExit(f"{description} must not share a customer upstream origin")
+
 if shared := sorted(set(rule_services.values()) & (protected_seen | route_prefixes)):
     raise SystemExit(f"Oathkeeper upstream rules must not overlap an application prefix: {', '.join(shared)}")
 if public_seen != PUBLIC_RULE_URLS or len(admin_rules) != 1 or not protected_rules:
@@ -1236,14 +1248,20 @@ def network_names(service: Mapping[str, object]) -> set[str]:
     raise SystemExit("Compose service network membership is invalid")
 
 
+postgres_service = mapping(compose_services.get("postgres"), "Compose Postgres service")
+network_config = mapping(mapping(compose_source, "Compose file").get("networks"), "Compose networks")
+if any(mapping(network_config.get(name), f"Compose {name} network").get("internal") is not True for name in ("operator-internal", "machine-internal")):
+    raise SystemExit("Compose private listener networks must be internal")
 if (
     network_names(operator_service) != {"operator-internal"}
     or network_names(machine_service) != {"machine-internal"}
     or network_names(app_service) != {"default"}
+    or network_names(postgres_service) != {"default", "operator-internal", "machine-internal"}
+    or network_names(edge_service) != {"default"}
     or not {"default", "machine-internal"}.issubset(network_names(kratos_service))
     or not {"default", "machine-internal"}.issubset(network_names(oathkeeper_service))
 ):
-    raise SystemExit("Compose API listeners must remain on their separate private networks")
+    raise SystemExit("Compose network membership must isolate listeners and attach Postgres to both private networks")
 if (
     mapping(operator_service.get("depends_on"), "Compose operator dependencies").get("app-migrate")
     != {"condition": "service_completed_successfully"}
@@ -1279,6 +1297,29 @@ runtime_config_mount_services = {
     "oathkeeper-runtime-config": {"oathkeeper"},
     "oathkeeper.yaml": {"oathkeeper"},
 }
+secret_environment_owners: dict[str, str] = {}
+for secret_name, raw_secret in compose_secrets.items():
+    secret = mapping(raw_secret, f"Compose secret {secret_name}")
+    source_variable = secret.get("environment")
+    owner = runtime_config_owners.get(source_variable) if isinstance(source_variable, str) else None
+    if owner is not None:
+        secret_environment_owners[secret_name] = owner
+
+
+def reject_private_reference(service_name: str, variable: str) -> None:
+    owner = runtime_config_owners.get(variable)
+    if owner is not None and service_name != owner:
+        raise SystemExit(f"{variable} callback credential or runtime config must stay private to the {owner} service")
+
+
+def private_references(value: str) -> set[str]:
+    return {
+        match
+        for match in re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", value)
+        if match in runtime_config_owners
+    }
+
+
 for service_name, raw_service in compose_services.items():
     service = mapping(raw_service, f"Compose service {service_name}")
 
@@ -1318,22 +1359,27 @@ for service_name, raw_service in compose_services.items():
             if entry.startswith("export "):
                 entry = entry.removeprefix("export ").lstrip()
             variable = entry.partition("=")[0].strip()
-            owner = runtime_config_owners.get(variable)
-            if owner is not None and service_name != owner:
-                raise SystemExit(f"{variable} must stay private to the {owner} service")
+            _, separator, value = entry.partition("=")
+            reject_private_reference(service_name, variable)
+            if separator:
+                for referenced_variable in private_references(value):
+                    reject_private_reference(service_name, referenced_variable)
 
     environment = service.get("environment", {})
     if isinstance(environment, Mapping):
-        environment_names = set(environment)
+        environment_items = [(str(name), value if isinstance(value, str) else "") for name, value in environment.items()]
     elif isinstance(environment, list) and all(isinstance(value, str) for value in environment):
-        environment_names = {str(value).partition("=")[0] for value in environment}
+        environment_items = [
+            (entry.partition("=")[0], entry.partition("=")[2]) for entry in environment
+        ]
     elif environment in ({}, None):
-        environment_names = set()
+        environment_items = []
     else:
         raise SystemExit(f"Compose service {service_name} has invalid environment configuration")
-    for variable, owner in runtime_config_owners.items():
-        if variable in environment_names and service_name != owner:
-            raise SystemExit(f"{variable} must stay private to the {owner} service")
+    for variable, value in environment_items:
+        reject_private_reference(service_name, variable)
+        for referenced_variable in private_references(value):
+            reject_private_reference(service_name, referenced_variable)
 
     volumes = service.get("volumes", [])
     if not isinstance(volumes, list):
@@ -1355,6 +1401,9 @@ for service_name, raw_service in compose_services.items():
         raise SystemExit(f"Compose service {service_name} has invalid secret configuration")
     for secret in service_secrets:
         source = secret if isinstance(secret, str) else secret.get("source") if isinstance(secret, Mapping) else None
+        secret_owner = secret_environment_owners.get(source) if isinstance(source, str) else None
+        if secret_owner is not None and service_name != secret_owner:
+            raise SystemExit(f"Callback credential secret must stay private to the {secret_owner} service")
         for name, allowed_services in runtime_config_mount_services.items():
             if source == name and service_name not in allowed_services:
                 raise SystemExit(f"{name} must stay private to its intended Ory service")

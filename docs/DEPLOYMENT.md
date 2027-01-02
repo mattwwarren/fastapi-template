@@ -394,22 +394,19 @@ and migrate before the switch, because ``--no-deps`` skips ``app-migrate``:
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory run --rm -T --no-deps app-migrate
 ```
 
-For the F2 listener split, first update Postgres to the current Compose network
-definition. This attaches the existing container to `machine-internal` before
-`machine-api` starts; Compose keeps the named `kratos-postgres-data` volume.
-Check Postgres readiness, then start the machine service and wait for its DB-only
-health check before recreating callers and public gateway services. `--no-deps`
-does not wait on dependencies, so keep the steps separate:
+For the F2 listener split, update Postgres to the current Compose network
+definition before starting `machine-api`. This attaches the existing database
+to `machine-internal` and `operator-internal`; Compose keeps the named
+`kratos-postgres-data` volume. Wait for Postgres health, then wait for the
+machine service's DB-only health check before recreating callers and public
+gateway services. The bounded `--wait` commands cover startup; do not replace
+them with one-shot probes that can race the listener:
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-  up --detach --wait --no-deps postgres
+  up --detach --wait --wait-timeout 90 --no-deps postgres
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-  exec -T postgres pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d app
-./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-  up --detach --no-deps --force-recreate machine-api
-./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-  exec -T machine-api /app/.venv/bin/python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
+  up --detach --wait --wait-timeout 90 --no-deps --force-recreate machine-api
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
   up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge
 ```
@@ -959,13 +956,15 @@ fails.
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL gateway-operator map-user <subject-uuid> --user-id <application-user-uuid>
 ```
 
-With traffic still stopped, recreate the machine listener first and confirm its
-DB-only health check succeeds. Then switch the application, gateway and Kratos
-together. Kratos must be recreated to receive the registration token:
+With traffic still stopped, first attach the existing Postgres container to the
+new private networks and wait for its health check. Its named data volume stays
+mounted. Then recreate the machine listener and wait for its DB-only health
+check before switching the application, gateway and Kratos together. Kratos
+must be recreated to receive the registration token:
 
 ```bash
-./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --detach --no-deps --force-recreate machine-api
-./scripts/prepare-kratos.sh --run --project-name fastapi-ory exec -T machine-api /app/.venv/bin/python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --detach --wait --wait-timeout 90 --no-deps postgres
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --detach --wait --wait-timeout 90 --no-deps --force-recreate machine-api
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge
 ```
 
@@ -1145,15 +1144,14 @@ previous image either; it cannot resolve the newer revision. Leave the additive
 migrations applied. In Kubernetes, leave out the migration Job or init
 container.
 
-With Compose, run this from a checkout of the previous release, which has the
-old gateway settings and audience, with the stack's runtime inputs exported.
-Point ``FASTAPI_IMAGE`` at the preserved old tag and ``KRATOS_CONFIG_DIR`` at
-the preserved old config directory; the candidate values are still set in the
-shell that ran the cut-over. For a split release, recreate the application,
-gateway, machine listener and Kratos,
-without their dependencies and without building, so that neither release's image
-is overwritten. Kratos is included so that it stops serving the candidate's
-credentialed hook:
+With Compose, run a restore from the previous release's checkout, which has its
+own Compose file, launcher and service names. Point ``FASTAPI_IMAGE`` at the
+preserved old tag and ``KRATOS_CONFIG_DIR`` at the preserved old config
+directory; keep the old callback and policy credentials from that release. Use
+``--no-build`` and ``--no-deps`` so the existing database and preserved images
+stay in place, and include Kratos so it stops serving the candidate callback.
+
+- For a split release, restore the API, gateway, machine listener and Kratos:
 
 ```bash
 export FASTAPI_IMAGE=<preserved-old-image-tag>
@@ -1162,6 +1160,39 @@ docker image inspect "$FASTAPI_IMAGE" >/dev/null &&
   docker compose --project-name fastapi-ory --file compose.kratos.yaml \
     up --detach --no-build --no-deps --force-recreate machine-api fastapi-template oathkeeper kratos
 ```
+
+- For an unsplit release that had registration credentials, restore its public
+  API, Oathkeeper and Kratos. Its old Compose file has no ``machine-api``. Run
+  this through that release's preparation launcher with that release's old
+  policy token, registration token, image and Kratos config:
+
+  ```bash
+  ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+    up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
+  ```
+
+- For an unsplit release without registration credentials, use the historical
+  direct Compose command from that release's checkout. It has no
+  ``KRATOS_REGISTRATION_TOKEN`` and no ``machine-api``; keep its previous policy
+  token if it had the gateway callback:
+
+  ```bash
+  docker compose --project-name fastapi-ory --file compose.kratos.yaml \
+    up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
+  ```
+
+  A pre-policy release without Oathkeeper uses this service list instead:
+
+  ```bash
+  docker compose --project-name fastapi-ory --file compose.kratos.yaml \
+    up --detach --no-build --no-deps --force-recreate fastapi-template kratos
+  ```
+
+  Include ``ory-ui`` and ``ory-edge`` only when those services exist in the
+  selected historical Compose file. Stop the candidate edge before restoring a
+  release that publishes Kratos directly. Preserve the old policy and
+  registration credentials when that release used them; keep the existing
+  Postgres volume and do not run the old release's migrations.
 
 The ``export`` lines change only this shell. If the cut-over added the
 candidate ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` to the deployment's

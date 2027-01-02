@@ -799,6 +799,30 @@ def test_gateway_policy_configuration_is_optional_but_must_be_complete(
             "kratos_admin_url": "http://user:password@kratos:4434",
             "gateway_policy_token": "a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1",
         },
+        {
+            "kratos_admin_url": "http://kratos:bad-port",
+            "gateway_policy_token": "a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1",
+        },
+        {
+            "kratos_admin_url": "http://kratos:65536",
+            "gateway_policy_token": "a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1",
+        },
+        {
+            "kratos_admin_url": "http://kratos:4434/admin",
+            "gateway_policy_token": "a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1",
+        },
+        {
+            "kratos_admin_url": "http://kratos:4434?debug=true",
+            "gateway_policy_token": "a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1",
+        },
+        {
+            "kratos_admin_url": "http://kratos:4434#fragment",
+            "gateway_policy_token": "a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1",
+        },
+        {
+            "kratos_admin_url": "http://bad_host:4434",
+            "gateway_policy_token": "a3f8c7e2d9b4f1a6c0e5d8b2a7f4c9e1",
+        },
         {"kratos_admin_url": "http://kratos:4434", "gateway_policy_token": "replace-me"},
     )
     for overrides in invalid:

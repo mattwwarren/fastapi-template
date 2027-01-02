@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+# COPIER:PROFILE-ORY-BEGIN
+import ipaddress
+import re
+
+# COPIER:PROFILE-ORY-END
 # COPIER:PROFILE-INTEGRATION-BEGIN
 # This comment keeps the blank line above in generated projects; do not remove it.
 from enum import StrEnum
@@ -40,6 +45,26 @@ MIN_KRATOS_REGISTRATION_TOKEN_DISTINCT_CHARACTERS = 8
 KRATOS_REGISTRATION_CREDENTIAL_PLACEHOLDER = "__KRATOS_REGISTRATION_TOKEN__"
 KRATOS_ADMIN_URL_SCHEMES = frozenset({"http", "https"})
 WEAK_GATEWAY_POLICY_TOKENS = {"changeme", "change-me", "replace-me", "secret", "token", "development"}
+MAX_KRATOS_HOSTNAME_LENGTH = 253
+MAX_KRATOS_URL_PORT = 65535
+MAX_CONTROL_CHARACTER_CODEPOINT = 32
+DELETE_CHARACTER_CODEPOINT = 127
+
+
+def _valid_kratos_hostname(hostname: str) -> bool:
+    """Accept DNS names and IP literals without accepting malformed origins."""
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        dns_host = hostname[:-1] if hostname.endswith(".") else hostname
+        if not dns_host or len(dns_host) > MAX_KRATOS_HOSTNAME_LENGTH:
+            return False
+        label_pattern = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+        return all(re.fullmatch(label_pattern, label) is not None for label in dns_host.split("."))
+    else:
+        return True
+
+
 # COPIER:PROFILE-ORY-END
 
 
@@ -528,14 +553,36 @@ class Settings(
             errors.append("KRATOS_ADMIN_URL requires GATEWAY_POLICY_TOKEN or complete gateway trust settings")
         if self.kratos_admin_url is not None:
             origin = self.kratos_admin_url
-            parsed = urlsplit(origin)
-            if (
-                not origin.strip()
-                or parsed.scheme not in KRATOS_ADMIN_URL_SCHEMES
-                or not parsed.netloc
-                or parsed.username
-                or parsed.password
-            ):
+            try:
+                parsed = urlsplit(origin)
+                port = parsed.port
+            except ValueError:
+                parsed = None
+                port = None
+            invalid_origin = parsed is None
+            if parsed is not None:
+                invalid_origin = (
+                    not origin
+                    or any(
+                        ord(character) <= MAX_CONTROL_CHARACTER_CODEPOINT
+                        or ord(character) == DELETE_CHARACTER_CODEPOINT
+                        for character in origin
+                    )
+                    or parsed.scheme not in KRATOS_ADMIN_URL_SCHEMES
+                    or not parsed.netloc
+                    or parsed.netloc.endswith(":")
+                    or parsed.username is not None
+                    or parsed.password is not None
+                    or not parsed.hostname
+                    or not _valid_kratos_hostname(parsed.hostname)
+                    or parsed.path not in {"", "/"}
+                    or parsed.query != ""
+                    or parsed.fragment != ""
+                    or "?" in origin
+                    or "#" in origin
+                    or (port is not None and not 1 <= port <= MAX_KRATOS_URL_PORT)
+                )
+            if invalid_origin:
                 errors.append("KRATOS_ADMIN_URL must be a private HTTP(S) origin without embedded credentials")
         if self.gateway_policy_token is not None:
             token = self.gateway_policy_token

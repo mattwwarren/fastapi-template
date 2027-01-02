@@ -444,12 +444,17 @@ async def test_machine_and_operator_apps_do_not_publish_or_serve_each_others_rou
     )
     operator_paths = _method_paths(operator)
     machine_paths = _method_paths(machine)
-    assert ("GET", "/_admin/platform/v1/me") in operator_paths
-    assert ("POST", "/_admin/internal/check-service") not in operator_paths
-    assert ("POST", "/_admin/webhooks/kratos/registration") not in operator_paths
-    assert ("GET", "/_admin/platform/v1/me") not in machine_paths
-    assert ("POST", "/_admin/internal/check-service") in machine_paths
-    assert ("POST", "/_admin/webhooks/kratos/registration") in machine_paths
+    assert operator_paths == {
+        ("GET", "/health"),
+        ("GET", "/healthz"),
+        ("GET", "/_admin/platform/v1/me"),
+    }
+    assert machine_paths == {
+        ("GET", "/health"),
+        ("GET", "/healthz"),
+        ("POST", "/_admin/internal/check-service"),
+        ("POST", "/_admin/webhooks/kratos/registration"),
+    }
     assert machine.openapi()["paths"] == {}
     async with (
         AsyncClient(transport=ASGITransport(app=operator), base_url="http://operator") as operator_client,
