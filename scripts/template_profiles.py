@@ -15,6 +15,10 @@ PROFILE_CONDITIONS = {
     "STANDALONE": "profile == 'standalone'",
 }
 DATABASE_QUERY_PANEL_ID = 13
+INTEGRATION_MIGRATIONS = {
+    "249a00000001_add_platform_operators.py",
+    "249a00000002_operator_claim_triggers.py",
+}
 MARKER = re.compile(
     r"^\s*(?:#|<!--|\.\.)\s*COPIER:(?:PROFILE-(?P<group>[A-Z]+)|(?P<public>PUBLIC)(?:-IMPORT)?)"
     r"-(?P<edge>BEGIN|END)(?:\s*-->)?\s*$"
@@ -58,7 +62,10 @@ def _conditionalize_migrations(root: Path) -> None:
         msg = f"Expected migration revisions in alembic/versions are missing: {versions}"
         raise ValueError(msg)
     for path in revisions:
-        _conditional_name(path, PROFILE_CONDITIONS["DEMO"])
+        condition = (
+            PROFILE_CONDITIONS["INTEGRATION"] if path.name in INTEGRATION_MIGRATIONS else PROFILE_CONDITIONS["DEMO"]
+        )
+        _conditional_name(path, condition)
     placeholder = versions / ".keep"
     placeholder.write_text("", encoding="utf-8")
     _conditional_name(placeholder, PROFILE_CONDITIONS["MINIMAL"])
@@ -149,6 +156,10 @@ def _conditionalize_paths(root: Path) -> None:
     ]
     minimal_paths = ["tests/integration/test_migration_scaffold.py"]
     integration_paths = [
+        "db/operator_claims.py",
+        "models/platform_operator.py",
+        "services/platform_operator.py",
+        "tests/integration/test_platform_operator.py",
         "api/realtime_schemas.py",
         "api/users.py",
         "core/background_tasks.py",
@@ -180,7 +191,9 @@ def _conditionalize_paths(root: Path) -> None:
         "services/kratos_admin.py",
         "services/gateway_provisioning.py",
     }
+    integration_service_paths = {"services/platform_operator.py"}
     demo_paths = [path for path in demo_paths if path not in ory_service_paths]
+    demo_paths = [path for path in demo_paths if path not in integration_service_paths]
     # The policy models travel with the shared migration chain, not with the Ory runtime.
     demo_paths.append("models/gateway_policy.py")
     ory_paths.extend(

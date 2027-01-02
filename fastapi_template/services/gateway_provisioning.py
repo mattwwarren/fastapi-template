@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import and_, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
 
@@ -47,12 +48,28 @@ from fastapi_template.services.kratos_admin import (
     RECOVERY_CODE_LIFETIME,
     KratosIdentityEvidence,
 )
+from fastapi_template.services.platform_operator import (
+    IDENTITY_UNAVAILABLE_MESSAGE,
+    is_external_identity_claim_conflict,
+)
 
 LOGGER = logging.getLogger(__name__)
 OPERATOR_LOGIN_PATTERN = re.compile(r"^gateway_op_([0-9a-f]{32})$")
 OPERATOR_GROUP = "gateway_policy_operators"
 REMOTE_CLAIM_SECONDS = 60
 INVITATION_LIFETIME = timedelta(hours=24)
+
+
+async def _flush_identity_mapping(session: AsyncSession) -> None:
+    """Translate only the named cross-domain identity claim conflict."""
+    try:
+        await session.flush()
+    except IntegrityError as error:
+        if is_external_identity_claim_conflict(error):
+            raise GatewayOperationRejected(IDENTITY_UNAVAILABLE_MESSAGE) from None
+        raise
+
+
 # Added to a code's lifetime for the claim window and clock skew between hosts.
 RECOVERY_CODE_MARGIN = timedelta(seconds=REMOTE_CLAIM_SECONDS)
 CODE_REDEEMABLE_UNTIL = "code_redeemable_until"
@@ -1326,7 +1343,7 @@ async def bind_user(
         raise GatewayOperationRejected(msg)
     if user.kratos_identity_id is None:
         user.kratos_identity_id = subject.kratos_identity_id
-        await session.flush()
+        await _flush_identity_mapping(session)
         _audit(
             session,
             AuditEvent(

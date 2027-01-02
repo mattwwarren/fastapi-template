@@ -305,6 +305,10 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
     assert (package / "tests/integration/test_public_single_tenant.py").is_file() is (profile == "standalone")
 
     integration_files = (
+        "db/operator_claims.py",
+        "models/platform_operator.py",
+        "services/platform_operator.py",
+        "tests/integration/test_platform_operator.py",
         "api/users.py",
         "api/realtime_schemas.py",
         "core/auth.py",
@@ -341,10 +345,112 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         assert (package / relative_path).is_file() is (profile == "ory"), relative_path
 
 
+def _assert_profile_operator_rendering(destination: Path, profile: str) -> None:
+    package = destination / "test_project"
+    database_base = (package / "db/base.py").read_text(encoding="utf-8")
+    alembic_environment = (destination / "alembic/env.py").read_text(encoding="utf-8")
+    customer_model_import = f"from {package.name}.models.user import ProviderIdentity, User"
+    operator_model_import = f"from {package.name}.models.platform_operator import IdentityClaim, PlatformOperator"
+    common_alembic_imports = (
+        "from alembic import context",
+        "from alembic_utils.pg_trigger import PGTrigger",
+        "from alembic_utils.replaceable_entity import ReplaceableEntity, register_entities, registry",
+        "from sqlalchemy import inspect, pool",
+        "from sqlalchemy.engine import Connection, Engine",
+        "from sqlalchemy.ext.asyncio import async_engine_from_config",
+        "from sqlmodel import SQLModel",
+        f"from {package.name}.core.config import settings",
+        f"from {package.name}.db import base  # noqa: F401",
+    )
+    for statement in common_alembic_imports:
+        assert statement in alembic_environment, f"{profile}: alembic/env.py lost {statement}"
+    assert "from alembic_utils.pg_function import PGFunction" not in alembic_environment, (
+        f"{profile}: alembic/env.py imports operator-only PGFunction directly"
+    )
+    assert (customer_model_import in database_base) is (profile in DEMO_PROFILES), (
+        f"{profile}: db/base.py customer models"
+    )
+    assert (operator_model_import in database_base) is (profile in INTEGRATION_PROFILES), (
+        f"{profile}: db/base.py operator models"
+    )
+    expected_operator_references = 2 if profile in INTEGRATION_PROFILES else 0
+    assert alembic_environment.count("OPERATOR_CLAIM_ENTITIES") == expected_operator_references, (
+        f"{profile}: alembic/env.py has dangling operator entity references"
+    )
+    expected_operator_type_references = 2 if profile in INTEGRATION_PROFILES else 0
+    assert alembic_environment.count("OPERATOR_CLAIM_ENTITY_TYPES") == expected_operator_type_references, (
+        f"{profile}: alembic/env.py has dangling operator entity type references"
+    )
+    assert ("identity_tables" in alembic_environment) is (profile in INTEGRATION_PROFILES), (
+        f"{profile}: alembic/env.py operator table discovery"
+    )
+    if profile in DEMO_PROFILES:
+        migration_tests = (package / "tests/integration/test_migrations.py").read_text(encoding="utf-8")
+        assert ("from dataclasses import dataclass" in migration_tests) is (profile in INTEGRATION_PROFILES), (
+            f"{profile}: test_migrations.py authenticated imports"
+        )
+
+
+def _assert_single_migration_chain(revisions: list[Path], profile: str) -> None:
+    """Require every rendered revision to belong to one connected linear chain."""
+    if not revisions:
+        return
+
+    revision_links: dict[str, str | None] = {}
+    for path in revisions:
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        assignments: dict[str, object] = {}
+        for statement in module.body:
+            if not isinstance(statement, ast.Assign):
+                continue
+            for target in statement.targets:
+                if isinstance(target, ast.Name) and target.id in {"revision", "down_revision"}:
+                    assignments[target.id] = ast.literal_eval(statement.value)
+        revision = assignments.get("revision")
+        predecessor = assignments.get("down_revision")
+        assert isinstance(revision, str), f"{profile}: {path.name} has no literal revision id"
+        assert "down_revision" in assignments, f"{profile}: {path.name} has no literal predecessor"
+        assert predecessor is None or isinstance(predecessor, str), (
+            f"{profile}: {path.name} is not part of a linear migration chain"
+        )
+        assert revision not in revision_links, f"{profile}: duplicate revision id {revision}"
+        revision_links[revision] = predecessor
+
+    roots = {revision for revision, predecessor in revision_links.items() if predecessor is None}
+    assert len(roots) == 1, f"{profile}: expected one migration root, found {roots}"
+    predecessors = {predecessor for predecessor in revision_links.values() if predecessor is not None}
+    heads = set(revision_links) - predecessors
+    assert len(heads) == 1, f"{profile}: expected one migration head, found {heads}"
+
+    visited: set[str] = set()
+    revision = next(iter(heads))
+    while revision not in visited:
+        visited.add(revision)
+        predecessor = revision_links[revision]
+        if predecessor is None:
+            break
+        assert predecessor in revision_links, f"{profile}: {revision} has missing predecessor {predecessor}"
+        revision = predecessor
+    assert visited == set(revision_links), f"{profile}: migration revisions are disconnected or cyclic"
+
+
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
     """Check profile-specific migrations, docs and bundled infrastructure."""
-    revisions = list((destination / "alembic/versions").glob("*.py"))
-    assert len(revisions) == (12 if profile in DEMO_PROFILES else 0)
+    _assert_profile_operator_rendering(destination, profile)
+    revisions = sorted((destination / "alembic/versions").glob("*.py"))
+    expected_revisions = {"minimal": 0, "standalone": 12, "external": 14, "ory": 14}
+    assert len(revisions) == expected_revisions[profile]
+    _assert_single_migration_chain(revisions, profile)
+    operator_revisions = {
+        "249a00000001_add_platform_operators.py",
+        "249a00000002_operator_claim_triggers.py",
+    }
+    found_operator_revisions = {path.name for path in revisions} & operator_revisions
+    assert found_operator_revisions == (operator_revisions if profile in INTEGRATION_PROFILES else set())
+    api_documentation = (destination / "docs/api.rst").read_text(encoding="utf-8")
+    assert ("Platform operators\n------------------" in api_documentation) is (profile in INTEGRATION_PROFILES), (
+        f"{profile}: platform operator documentation"
+    )
     assert (destination / "docs/TENANT_ISOLATION.md").is_file() is (profile in DEMO_PROFILES)
     assert (destination / "docs/copier_auth_configuration.md").is_file() is (profile in INTEGRATION_PROFILES)
     for guide in ("email_service", "log_archival", "reports"):

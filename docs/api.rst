@@ -58,6 +58,28 @@ Direct provider tokens do not use that column. Insert one
 slash, and ``<verified-subject>`` is the token's ``sub`` claim unchanged. The
 pair is unique, so a subject that is already linked cannot be linked again.
 
+Platform operators
+------------------
+
+External and Ory profiles also include private ``platform_operator`` and
+``identity_claim`` storage. Deploy the authenticated service and apply all
+migrations before provisioning operators. Each operator has one exact issuer
+and opaque subject, or one Kratos UUID under the recorded issuer. Direct
+identity matching preserves issuer and subject text exactly, including case
+and trailing slashes. A database claim constraint rejects customer and operator
+reuse in either direction, including concurrent provisioning. The same
+refusal applies to direct SQL, the registration webhook and Ory ``map-user``;
+the public response is the fixed message ``External identity is unavailable.``
+
+Only ``PLATFORM_ADMIN`` and ``PLATFORM_SUPERADMIN`` are valid platform roles.
+Both roles can manage customer access and read admin history. Only
+``PLATFORM_SUPERADMIN`` can manage operators. Tenant membership roles do not
+grant platform authority. Revoking an operator removes authority while keeping
+the identity reserved. Stop operator writers before rollback; retain any needed
+operator data securely, then downgrade both operator revisions to the prior
+head. Re-upgrade starts with no operator grants. Minimal and standalone
+profiles do not include operator storage or migrations.
+
 Neither statement creates a user. Bootstrap the first application user in the
 database because gateway callers cannot use ``POST /users``, then link the
 verified identity with the appropriate method above:

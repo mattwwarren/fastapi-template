@@ -7,22 +7,28 @@ operator login. Only Kratos is replaced, at its HTTP boundary.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import multiprocessing
 import sys
 from collections.abc import Awaitable, Callable
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from multiprocessing.connection import Connection
+from multiprocessing.process import BaseProcess
 from typing import cast
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from sqlalchemy import select, text, update
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import SQLModel, col
 
 from fastapi_template import gateway_operator
+from fastapi_template.core.auth import IdentityNamespace, _VerifiedIdentity
 from fastapi_template.core.config import Settings, settings
 from fastapi_template.models.activity_log import ActivityLog
 from fastapi_template.models.base import TimestampedTable
@@ -38,9 +44,13 @@ from fastapi_template.models.gateway_policy import (
     GatewaySubjectState,
     GatewaySyncStatus,
 )
+from fastapi_template.models.membership import Membership
+from fastapi_template.models.platform_operator import IdentityClaim, PlatformRole
 from fastapi_template.models.user import User
 from fastapi_template.services import gateway_provisioning, kratos_admin
-from fastapi_template.tests.conftest import GatewayOperatorSessions, KratosIdentityTransport
+from fastapi_template.services.kratos_admin import KratosIdentityEvidence
+from fastapi_template.services.platform_operator import bind_platform_operator, is_external_identity_claim_conflict
+from fastapi_template.tests.conftest import GatewayOperatorSessions, KratosIdentityTransport, wait_for_session_blocker
 from fastapi_template.tests.integration.test_gateway_lifecycle import _operator_ids
 from fastapi_template.tests.integration.test_gateway_operator import _change_policy_behind_intent, _set_audit_insert
 
@@ -56,6 +66,110 @@ def _url(maker: async_sessionmaker[AsyncSession]) -> str:
     return str(maker.kw["bind"].url.render_as_string(hide_password=False))
 
 
+async def _wait_for_tagged_backend(
+    sessions: async_sessionmaker[AsyncSession],
+    tag: str,
+    holder_pid: int,
+) -> int:
+    """Match one tagged CLI transaction to its actual blocking backend."""
+    async with asyncio.timeout(5):
+        waiter_pid: int | None = None
+        while waiter_pid is None:
+            async with sessions() as observer:
+                pids = list(
+                    (
+                        await observer.scalars(
+                            text(
+                                "SELECT pid FROM pg_stat_activity "
+                                "WHERE datname = current_database() AND application_name = :tag"
+                            ),
+                            {"tag": tag},
+                        )
+                    ).all()
+                )
+            if pids:
+                assert len(pids) == 1, f"expected one backend for tag {tag}, found {pids}"
+                waiter_pid = pids[0]
+            else:
+                await asyncio.sleep(0.01)
+        assert waiter_pid != holder_pid
+        await wait_for_session_blocker(sessions, waiter_pid, holder_pid)
+        async with sessions() as observer:
+            current_pids = list(
+                (
+                    await observer.scalars(
+                        text(
+                            "SELECT pid FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND application_name = :tag"
+                        ),
+                        {"tag": tag},
+                    )
+                ).all()
+            )
+        assert current_pids == [waiter_pid]
+        return waiter_pid
+
+
+async def _finish_gateway_cli_task(task: asyncio.Task[tuple[int, str, str]]) -> tuple[int, str, str]:
+    """Fail at the first deadline; cancellation terminates and joins the CLI process."""
+    return await asyncio.wait_for(task, timeout=10)
+
+
+async def _wait_for_gateway_cli_process(process: BaseProcess, timeout: float) -> bool:
+    """Wait for this child process without leaving an executor thread behind."""
+    loop = asyncio.get_running_loop()
+    exited: asyncio.Future[None] = loop.create_future()
+
+    def mark_exited() -> None:
+        if not exited.done():
+            exited.set_result(None)
+
+    loop.add_reader(process.sentinel, mark_exited)
+    try:
+        await asyncio.wait_for(exited, timeout=timeout)
+    except TimeoutError:
+        return False
+    finally:
+        loop.remove_reader(process.sentinel)
+    process.join(timeout=0)
+    return True
+
+
+async def _stop_gateway_cli_process(process: BaseProcess) -> None:
+    """Terminate a cancelled CLI child and require bounded process shutdown."""
+    if not process.is_alive():
+        process.join(timeout=0)
+        return
+    process.terminate()
+    if not await _wait_for_gateway_cli_process(process, timeout=1):
+        process.kill()
+        if not await _wait_for_gateway_cli_process(process, timeout=1):
+            message = "gateway CLI child did not stop after termination"
+            raise TimeoutError(message)
+
+
+def _run_gateway_cli(argv: tuple[str, ...]) -> tuple[int, str, str]:
+    """Run the real CLI and return its captured streams."""
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    previous_argv = sys.argv
+    sys.argv = ["gateway_operator", *argv]
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = gateway_operator.main()
+        return code, stdout.getvalue(), stderr.getvalue()
+    finally:
+        sys.argv = previous_argv
+
+
+def _run_gateway_cli_process(argv: tuple[str, ...], output: Connection) -> None:
+    """Run the real CLI in a killable child and return its captured streams."""
+    try:
+        output.send(_run_gateway_cli(argv))
+    finally:
+        output.close()
+
+
 @dataclass
 class Operator:
     """The CLI under one operator login, plus the arrangements its tests repeat."""
@@ -63,16 +177,51 @@ class Operator:
     database: async_sessionmaker[AsyncSession]
     logins: GatewayOperatorSessions
     kratos: KratosIdentityTransport
-    capsys: pytest.CaptureFixture[str]
     monkeypatch: pytest.MonkeyPatch
 
-    async def invoke(self, *argv: object) -> tuple[int, str, str]:
-        self.monkeypatch.setattr(sys, "argv", ["gateway_operator", *map(str, argv)])
-        self.capsys.readouterr()
-        # main() owns an event loop, so give it a thread without one.
-        code = await asyncio.to_thread(gateway_operator.main)
-        captured = self.capsys.readouterr()
-        return code, captured.out, captured.err
+    async def invoke(self, *argv: object, isolated: bool = False) -> tuple[int, str, str]:
+        command = tuple(map(str, argv))
+        if not isolated:
+            return await asyncio.to_thread(_run_gateway_cli, command)
+
+        context = multiprocessing.get_context("fork")
+        receiver, sender = context.Pipe(duplex=False)
+        process = context.Process(target=_run_gateway_cli_process, args=(command, sender), daemon=True)
+        try:
+            process.start()
+            sender.close()
+            try:
+                if not await _wait_for_gateway_cli_process(process, timeout=10):
+                    await _stop_gateway_cli_process(process)
+                    message = "gateway CLI child exceeded its ten-second deadline"
+                    raise TimeoutError(message)
+            except asyncio.CancelledError:
+                await _stop_gateway_cli_process(process)
+                raise
+            try:
+                payload = receiver.recv()
+            except EOFError as error:
+                message = "gateway CLI child exited without a result"
+                raise RuntimeError(message) from error
+            if (
+                not isinstance(payload, tuple)
+                or len(payload) != 3
+                or not isinstance(payload[0], int)
+                or not isinstance(payload[1], str)
+                or not isinstance(payload[2], str)
+            ):
+                message = "gateway CLI child returned an invalid result"
+                raise RuntimeError(message)
+            return cast(tuple[int, str, str], payload)
+        finally:
+            receiver.close()
+            sender.close()
+            if process.pid is not None:
+                if process.is_alive():
+                    await _stop_gateway_cli_process(process)
+                if not process.is_alive():
+                    process.join(timeout=0)
+                    process.close()
 
     async def run(self, *argv: object) -> dict[str, str]:
         code, out, err = await self.invoke(*argv)
@@ -289,7 +438,6 @@ async def _complete_pre_request_recovery_retry(
 @pytest.fixture
 def operator(
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
     session_maker: async_sessionmaker[AsyncSession],
     gateway_operator_sessions: GatewayOperatorSessions,
     kratos_identity_transport: KratosIdentityTransport,
@@ -297,7 +445,7 @@ def operator(
     monkeypatch.setenv("GATEWAY_OPERATOR_DATABASE_URL", _url(gateway_operator_sessions.operator_a))
     monkeypatch.setattr(settings, "kratos_admin_url", "http://kratos.test")
     monkeypatch.setattr(settings, "gateway_audit_reference_key", REFERENCE_KEY)
-    return Operator(session_maker, gateway_operator_sessions, kratos_identity_transport, capsys, monkeypatch)
+    return Operator(session_maker, gateway_operator_sessions, kratos_identity_transport, monkeypatch)
 
 
 async def test_invite_creates_identity_and_delivers_code_without_admitting(operator: Operator) -> None:
@@ -371,6 +519,38 @@ async def test_map_user_creates_one_mapping_and_refuses_another_target(operator:
     assert "linked to another application user" in error
 
 
+async def test_map_user_propagates_unrelated_integrity_failure(operator: Operator) -> None:
+    """The mapping flush preserves unrelated owner uniqueness failures."""
+    subject_id = await operator.activated()
+    target = User(id=uuid4(), email=f"mapping-target-{uuid4()}@example.test", name="Mapping target")
+    await operator.add(target)
+    assert target.id is not None
+
+    # Reserve this customer's owner slot under another key to exercise its unrelated constraint at mapping flush.
+    unrelated_identity_id = uuid4()
+    async with operator.database() as setup_session:
+        setup_session.add(IdentityClaim(kratos_identity_id=unrelated_identity_id, app_user_id=target.id))
+        await setup_session.commit()
+
+    evidence = await gateway_operator._subject_evidence(operator.logins.operator_a, subject_id)
+    before_audits = [audit.id for audit in await operator.rows(ActivityLog)]
+    async with operator.logins.operator_a() as session:
+        with pytest.raises(IntegrityError) as failure:
+            async with session.begin():
+                await gateway_provisioning.bind_user(session, subject_id, target.id, evidence)
+
+    constraint_name = getattr(getattr(failure.value.orig, "diag", None), "constraint_name", None)
+    assert constraint_name == "uq_identity_claim_app_user_id"
+    assert not is_external_identity_claim_conflict(failure.value)
+    persisted = await operator.one(User, id=target.id)
+    assert persisted.kratos_identity_id is None
+    claims = await operator.rows(IdentityClaim)
+    assert len(claims) == 1
+    assert claims[0].app_user_id == target.id
+    assert claims[0].kratos_identity_id == unrelated_identity_id
+    assert [audit.id for audit in await operator.rows(ActivityLog)] == before_audits
+
+
 @pytest.mark.parametrize(
     ("user_email", "linked", "use_id", "message"),
     [
@@ -392,6 +572,164 @@ async def test_map_user_refuses_unsafe_application_users(
     assert message in error
     added = [user for user in await operator.rows(User) if user.email != SEEDED_USER_EMAIL]
     assert [user.kratos_identity_id for user in added] == ([linked] if user_email else [])
+
+
+async def _run_tagged_map_user(
+    operator: Operator,
+    subject_id: UUID,
+    identity_id: UUID,
+    target: User | None,
+    operator_commits: bool,
+) -> tuple[int, str, str]:
+    holder = operator.database()
+    transaction = await holder.begin()
+    tag = f"gateway-map-{uuid4().hex}"
+    cli_task: asyncio.Task[tuple[int, str, str]] | None = None
+    original_bind_user = gateway_provisioning.bind_user
+
+    async def tagged_bind_user(
+        session: AsyncSession,
+        mapped_subject_id: UUID,
+        user_id: UUID | None,
+        evidence: KratosIdentityEvidence,
+    ) -> User:
+        if mapped_subject_id == subject_id and (target is None or user_id == target.id):
+            await session.execute(text("SELECT set_config('application_name', :tag, true)"), {"tag": tag})
+            await session.execute(
+                text("SELECT set_config('statement_timeout', :timeout, true)"), {"timeout": "8000ms"}
+            )
+        return await original_bind_user(session, mapped_subject_id, user_id, evidence)
+
+    operator.monkeypatch.setattr(gateway_provisioning, "bind_user", tagged_bind_user)
+    try:
+        await bind_platform_operator(
+            holder,
+            _VerifiedIdentity(
+                subject=str(identity_id),
+                issuer="https://ory.example/",
+                email=None,
+                organization_id=None,
+                namespace=IdentityNamespace.KRATOS,
+                auth_source="gateway-map-race-test",
+            ),
+            PlatformRole.PLATFORM_ADMIN,
+        )
+        holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+        assert holder_pid is not None
+        map_args: tuple[object, ...] = ("--user-id", target.id) if target is not None and target.id is not None else ()
+        cli_task = asyncio.create_task(operator.invoke("map-user", subject_id, *map_args, isolated=True))
+        waiter_pid = await _wait_for_tagged_backend(operator.database, tag, holder_pid)
+        assert waiter_pid != holder_pid
+        assert not cli_task.done()
+        if operator_commits:
+            await transaction.commit()
+        else:
+            await transaction.rollback()
+        return await _finish_gateway_cli_task(cli_task)
+    finally:
+        try:
+            if transaction.is_active:
+                await transaction.rollback()
+        finally:
+            try:
+                if cli_task is not None and not cli_task.done():
+                    await _finish_gateway_cli_task(cli_task)
+                elif cli_task is not None and not cli_task.cancelled():
+                    cli_task.result()
+            finally:
+                try:
+                    await holder.close()
+                finally:
+                    operator.monkeypatch.setattr(gateway_provisioning, "bind_user", original_bind_user)
+
+
+async def _assert_map_user_refused(
+    operator: Operator,
+    target: User | None,
+    before_snapshot: tuple[list[UUID | None], list[UUID | None]],
+    identity_id: UUID,
+    result: tuple[int, str, str],
+) -> None:
+    code, output, error = result
+    assert code == 1
+    assert output == ""
+    assert error == "External identity is unavailable.\n"
+    assert EMAIL not in error
+    assert str(identity_id) not in error
+    current_users = [user for user in await operator.rows(User) if user.email != SEEDED_USER_EMAIL]
+    assert [user.id for user in current_users] == ([target.id] if target is not None else [])
+    if target is not None:
+        assert target.id is not None
+        persisted = await operator.one(User, id=target.id)
+        assert persisted.kratos_identity_id is None
+    assert [membership.id for membership in await operator.rows(Membership)] == before_snapshot[0]
+    assert [audit.id for audit in await operator.rows(ActivityLog)] == before_snapshot[1]
+
+
+async def _assert_map_user_succeeded(
+    operator: Operator,
+    subject_id: UUID,
+    identity_id: UUID,
+    target: User | None,
+    result: tuple[int, str, str],
+) -> None:
+    code, output, error = result
+    assert code == 0, error
+    first: dict[str, str] = json.loads(output)
+    map_args: tuple[object, ...] = ("--user-id", target.id) if target is not None and target.id is not None else ()
+    retry = await operator.run("map-user", subject_id, *map_args)
+    assert first["user_id"] == retry["user_id"]
+    mapped_user = await operator.one(User, id=UUID(first["user_id"]))
+    assert str(mapped_user.kratos_identity_id) == str(identity_id)
+    async with operator.database() as session:
+        with pytest.raises(IntegrityError) as rejected_operator:
+            async with session.begin_nested():
+                await bind_platform_operator(
+                    session,
+                    _VerifiedIdentity(
+                        subject=str(identity_id),
+                        issuer="https://ory.example/",
+                        email=None,
+                        organization_id=None,
+                        namespace=IdentityNamespace.KRATOS,
+                        auth_source="gateway-map-commit-test",
+                    ),
+                    PlatformRole.PLATFORM_ADMIN,
+                )
+        assert is_external_identity_claim_conflict(rejected_operator.value)
+
+
+@pytest.mark.parametrize("explicit_user", [False, True], ids=["new-user", "existing-user"])
+@pytest.mark.parametrize("operator_commits", [True, False], ids=["operator-commit", "operator-rollback"])
+async def test_map_user_waits_on_the_exact_operator_claim(
+    operator: Operator,
+    explicit_user: bool,
+    operator_commits: bool,
+) -> None:
+    """The real map-user transaction waits on the operator holder before release."""
+    subject_id = await operator.activated()
+    subject = await operator.subject()
+    identity_id = subject.kratos_identity_id
+    assert identity_id is not None
+    target: User | None = None
+    if explicit_user:
+        target = User(id=uuid4(), email=f"explicit-{uuid4()}@example.test", name="Explicit target")
+        await operator.add(target)
+    before_snapshot = (
+        [membership.id for membership in await operator.rows(Membership)],
+        [audit.id for audit in await operator.rows(ActivityLog)],
+    )
+    result = await _run_tagged_map_user(operator, subject_id, identity_id, target, operator_commits)
+    if operator_commits:
+        await _assert_map_user_refused(
+            operator,
+            target,
+            before_snapshot,
+            identity_id,
+            result,
+        )
+    else:
+        await _assert_map_user_succeeded(operator, subject_id, identity_id, target, result)
 
 
 async def test_deactivate_then_reactivate_revokes_sessions_before_restoring(operator: Operator) -> None:
@@ -1054,6 +1392,52 @@ async def test_unexpected_failures_do_not_leak_their_detail(operator: Operator) 
 
     assert error.splitlines()[-1] == "gateway operator operation failed"
     assert "connection-detail-canary" not in error
+
+
+@pytest.mark.parametrize("table", ["platform_operator", "identity_claim"])
+async def test_gateway_login_cannot_read_or_write_private_operator_tables(operator: Operator, table: str) -> None:
+    relation = f"public.{table}"
+    async with operator.logins.operator_a() as session:
+        privileges = (
+            await session.execute(
+                text(
+                    "SELECT "
+                    "has_table_privilege(current_user, :relation, 'SELECT'), "
+                    "has_table_privilege(current_user, :relation, 'INSERT'), "
+                    "has_table_privilege(current_user, :relation, 'UPDATE'), "
+                    "has_table_privilege(current_user, :relation, 'DELETE'), "
+                    "COALESCE((SELECT bool_or(has_column_privilege(current_user, :relation, "
+                    "column_info.attname, 'SELECT')) "
+                    "FROM pg_catalog.pg_attribute AS column_info "
+                    "WHERE column_info.attrelid = pg_catalog.to_regclass(:relation) "
+                    "AND column_info.attnum > 0 AND NOT column_info.attisdropped), false), "
+                    "COALESCE((SELECT bool_or(has_column_privilege(current_user, :relation, "
+                    "column_info.attname, 'INSERT')) "
+                    "FROM pg_catalog.pg_attribute AS column_info "
+                    "WHERE column_info.attrelid = pg_catalog.to_regclass(:relation) "
+                    "AND column_info.attnum > 0 AND NOT column_info.attisdropped), false), "
+                    "COALESCE((SELECT bool_or(has_column_privilege(current_user, :relation, "
+                    "column_info.attname, 'UPDATE')) "
+                    "FROM pg_catalog.pg_attribute AS column_info "
+                    "WHERE column_info.attrelid = pg_catalog.to_regclass(:relation) "
+                    "AND column_info.attnum > 0 AND NOT column_info.attisdropped), false)"
+                ),
+                {"relation": relation},
+            )
+        ).one()
+    assert tuple(privileges) == (False, False, False, False, False, False, False)
+
+    statements = (
+        f"SELECT * FROM {table}",
+        f"INSERT INTO {table} DEFAULT VALUES",
+        f"UPDATE {table} SET updated_at = CURRENT_TIMESTAMP",
+        f"DELETE FROM {table}",
+    )
+    for statement in statements:
+        async with operator.logins.operator_a() as session:
+            with pytest.raises(ProgrammingError) as denied:
+                await session.execute(text(statement))
+        assert getattr(denied.value.orig, "sqlstate", None) == "42501"
 
 
 @pytest.mark.parametrize(

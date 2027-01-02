@@ -15,6 +15,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, EmailStr, field_validator
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
@@ -27,6 +28,13 @@ from fastapi_template.models.organization import Organization
 from fastapi_template.models.user import User
 from fastapi_template.services.gateway_policy import GatewayDecisionReason, check_service_access
 
+# COPIER:PROFILE-INTEGRATION-BEGIN
+from fastapi_template.services.platform_operator import (
+    IDENTITY_UNAVAILABLE_MESSAGE,
+    is_external_identity_claim_conflict,
+)
+
+# COPIER:PROFILE-INTEGRATION-END
 # COPIER:PROFILE-ORY-END
 
 # COPIER:PROFILE-ORY-BEGIN
@@ -234,7 +242,15 @@ async def handle_registration(
         kratos_identity_id=identity_id,
     )
     session.add(user)
-    await session.flush()  # Get user.id
+    try:
+        await session.flush()  # Get user.id
+    except IntegrityError as error:
+        if is_external_identity_claim_conflict(error):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=IDENTITY_UNAVAILABLE_MESSAGE,
+            ) from None
+        raise
 
     # Create default organization
     org = Organization(name=f"{full_name}'s Organization")
