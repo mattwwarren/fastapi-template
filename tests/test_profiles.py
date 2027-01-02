@@ -363,11 +363,15 @@ def _assert_privileged_audit_profile_docs(deployment: str, activity_guide: str, 
         assert "\\password :audit_cli" in deployment
         assert 'CREATE ROLE :"audit_service" LOGIN PASSWORD' not in deployment
         assert 'CREATE ROLE :"audit_cli" LOGIN PASSWORD' not in deployment
+        assert deployment.index("audit_privileges_verified") < deployment.index('ALTER ROLE :"audit_service" LOGIN')
         assert "operator_search" in activity_guide
         assert "identification has not succeeded" in activity_guide
+        retention = activity_guide.split("# Archive logs older than 1 year", 1)[1].split("```", 2)[1]
+        assert "ordinary_activity_maintenance_predicate()" in retention
     else:
         assert "privileged_mutation" not in deployment
         assert "privileged_mutation" not in activity_guide
+        assert "ordinary_activity_maintenance_predicate" not in activity_guide
 
 
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
@@ -382,6 +386,11 @@ def _assert_profile_support_files(destination: Path, profile: str) -> None:
         rendered_guide = path.read_text(encoding="utf-8") if path.is_file() else ""
         if profile not in INTEGRATION_PROFILES:
             assert "privileged_mutation" not in rendered_guide, guide
+        elif guide == "log_archival":
+            assert "archived_logs/{org_id}/{batch_date.isoformat()}/{batch_digest}.json.gz" in rendered_guide
+            assert 'Prefix=f"activity-logs/' not in rendered_guide
+            assert "customer_activity_predicate(authorized_resources, archived=True)" in rendered_guide
+            assert "ordinary_activity_maintenance_predicate(archived=True)" in rendered_guide
     deployment = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
     activity_guide_path = destination / "docs/activity_logging.md"
     activity_guide = activity_guide_path.read_text(encoding="utf-8") if activity_guide_path.is_file() else ""

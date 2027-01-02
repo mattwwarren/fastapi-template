@@ -646,15 +646,18 @@ either runtime pool. The CLI suffix is a random UUID without hyphens and maps to
 one person in deployment-owned access records; do not reassign it to another
 person. Keep the service login separate from every human login.
 
-Run this once as the trusted table owner or database administrator in an
+Run the first block as the trusted table owner or database administrator in an
 interactive `psql` session. Replace the role-name placeholders with newly
 generated names. The roles stay `NOLOGIN` while `\password` securely prompts
-for each credential; do not put runtime passwords in SQL, psql variables,
-command arguments, shell history, or a provisioning file. The logins do not
-receive `activity_log_archive` access. Their organization grants are separate
+for each credential, grants are applied, and effective privileges are checked.
+psql expands role-name variables in meta-command arguments, including
+`\password`; the prompt keeps each password out of SQL, variables, arguments,
+history, and provisioning files. The logins do not receive
+`activity_log_archive` access. Their organization grants are separate
 business-operation grants and are not implied by this block.
 
 ```text
+\set ON_ERROR_STOP on
 \set audit_database app
 \set audit_service audit_service_<32_lowercase_uuid_hex>
 \set audit_cli audit_cli_<32_lowercase_uuid_hex>
@@ -663,10 +666,16 @@ CREATE ROLE :"audit_service" NOLOGIN
   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE ROLE :"audit_cli" NOLOGIN
   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+SELECT current_setting('password_encryption') = 'scram-sha-256' AS scram_passwords
+\gset
+\if :scram_passwords
+  \echo 'SCRAM password encryption is active.'
+\else
+  \echo 'SCRAM password encryption is required; do not configure passwords.'
+  \quit 3
+\endif
 \password :audit_service
 \password :audit_cli
-ALTER ROLE :"audit_service" LOGIN;
-ALTER ROLE :"audit_cli" LOGIN;
 
 GRANT CONNECT ON DATABASE :"audit_database" TO :"audit_service", :"audit_cli";
 GRANT USAGE ON SCHEMA public TO :"audit_service", :"audit_cli";
@@ -698,6 +707,7 @@ FROM pg_catalog.pg_roles AS role
 CROSS JOIN pg_catalog.pg_class AS log
 CROSS JOIN pg_catalog.pg_class AS archive
 WHERE role.rolname IN (:'audit_service', :'audit_cli')
+  AND current_database() = :'audit_database'
   AND log.oid = 'public.activity_log'::regclass
   AND archive.oid = 'public.activity_log_archive'::regclass;
 
@@ -709,24 +719,114 @@ JOIN pg_catalog.pg_roles AS granted_role ON granted_role.oid = membership.roleid
 WHERE member_role.rolname IN (:'audit_service', :'audit_cli')
    OR granted_role.rolname IN (:'audit_service', :'audit_cli');
 
-SELECT defaclrole::regrole AS grantor, defaclnamespace::regnamespace AS schema,
+SELECT defaclrole::regrole AS grantor,
+       CASE WHEN defaclnamespace = 0 THEN 'global' ELSE defaclnamespace::regnamespace::text END AS schema,
        defaclobjtype, defaclacl
 FROM pg_catalog.pg_default_acl
-WHERE defaclnamespace = 'public'::regnamespace;
+WHERE defaclnamespace IN (0, 'public'::regnamespace);
 \dp public.activity_log
 \dp public.activity_log_archive
+
+-- Fail closed while both roles are still NOLOGIN.
+SELECT count(*) = 2 AND bool_and(
+       NOT role.rolcanlogin
+       AND NOT role.rolsuper
+       AND NOT role.rolcreatedb
+       AND NOT role.rolcreaterole
+       AND NOT role.rolreplication
+       AND NOT role.rolbypassrls
+       AND role.oid NOT IN (log.relowner, archive.relowner)
+       AND has_database_privilege(role.oid, current_database(), 'CONNECT')
+       AND has_schema_privilege(role.oid, 'public', 'USAGE')
+       AND NOT has_schema_privilege(role.oid, 'public', 'CREATE')
+       AND NOT has_table_privilege(role.oid, log.oid, 'INSERT')
+       AND has_column_privilege(role.oid, log.oid, 'action', 'INSERT')
+       AND has_column_privilege(role.oid, log.oid, 'resource_type', 'INSERT')
+       AND has_column_privilege(role.oid, log.oid, 'resource_id', 'INSERT')
+       AND has_column_privilege(role.oid, log.oid, 'details', 'INSERT')
+       AND NOT EXISTS (
+           SELECT 1
+           FROM pg_catalog.pg_attribute AS attribute
+           WHERE attribute.attrelid = log.oid
+             AND attribute.attnum > 0
+             AND NOT attribute.attisdropped
+             AND attribute.attname NOT IN ('action', 'resource_type', 'resource_id', 'details')
+             AND has_column_privilege(role.oid, log.oid, attribute.attname, 'INSERT')
+       )
+       AND NOT has_table_privilege(role.oid, log.oid, 'SELECT')
+       AND has_column_privilege(role.oid, log.oid, 'id', 'SELECT')
+       AND has_column_privilege(role.oid, log.oid, 'created_at', 'SELECT')
+       AND has_column_privilege(role.oid, log.oid, 'updated_at', 'SELECT')
+       AND NOT EXISTS (
+           SELECT 1
+           FROM pg_catalog.pg_attribute AS attribute
+           WHERE attribute.attrelid = log.oid
+             AND attribute.attnum > 0
+             AND NOT attribute.attisdropped
+             AND attribute.attname NOT IN ('id', 'created_at', 'updated_at')
+             AND has_column_privilege(role.oid, log.oid, attribute.attname, 'SELECT')
+       )
+       AND NOT has_table_privilege(role.oid, log.oid, 'UPDATE')
+       AND NOT has_any_column_privilege(role.oid, log.oid, 'UPDATE')
+       AND NOT has_table_privilege(role.oid, log.oid, 'DELETE')
+       AND NOT has_table_privilege(role.oid, log.oid, 'TRUNCATE')
+       AND NOT has_table_privilege(role.oid, log.oid, 'TRIGGER')
+       AND NOT has_table_privilege(role.oid, log.oid, 'REFERENCES')
+       AND NOT has_any_column_privilege(role.oid, log.oid, 'REFERENCES')
+       AND NOT has_table_privilege(role.oid, archive.oid, 'SELECT')
+       AND NOT has_any_column_privilege(role.oid, archive.oid, 'SELECT')
+       AND NOT has_table_privilege(role.oid, archive.oid, 'INSERT')
+       AND NOT has_any_column_privilege(role.oid, archive.oid, 'INSERT')
+       AND NOT has_table_privilege(role.oid, archive.oid, 'UPDATE')
+       AND NOT has_any_column_privilege(role.oid, archive.oid, 'UPDATE')
+       AND NOT has_table_privilege(role.oid, archive.oid, 'DELETE')
+       AND NOT has_table_privilege(role.oid, archive.oid, 'TRUNCATE')
+       AND NOT has_table_privilege(role.oid, archive.oid, 'TRIGGER')
+       AND NOT has_table_privilege(role.oid, archive.oid, 'REFERENCES')
+       AND NOT has_any_column_privilege(role.oid, archive.oid, 'REFERENCES')
+       AND NOT EXISTS (
+           SELECT 1
+           FROM pg_catalog.pg_auth_members AS membership
+           WHERE membership.member = role.oid OR membership.roleid = role.oid
+       )
+) AS audit_privileges_verified
+FROM pg_catalog.pg_roles AS role
+CROSS JOIN pg_catalog.pg_class AS log
+CROSS JOIN pg_catalog.pg_class AS archive
+WHERE role.rolname IN (:'audit_service', :'audit_cli')
+  AND current_database() = :'audit_database'
+  AND log.oid = 'public.activity_log'::regclass
+  AND archive.oid = 'public.activity_log_archive'::regclass
+\gset
+\if :audit_privileges_verified
+  \echo 'Audit privileges verified; both roles remain NOLOGIN.'
+\else
+  \echo 'Audit privilege verification failed; do not enable either role.'
+  \quit 3
+\endif
 ```
 
-Expected: no effective UPDATE, DELETE, TRUNCATE, or TRIGGER privileges; no table-
-level INSERT; no INSERT column privilege outside the four event columns; and no
-archive privileges or role memberships. `SELECT` on the live table is limited to
-`id`, `created_at`, and `updated_at` for `INSERT ... RETURNING`. Inspect grants
-to `PUBLIC`, direct grants, inherited memberships, default privileges, and actual
-ownership before enabling writers. Remove a conflicting grant at its source.
-Revoking a table grant does not remove access inherited from another role, and a
-table owner retains control despite revocation. The writer repeats the identity
-and effective-rights proof on every transaction; PostgreSQL itself enforces the
-event INSERT.
+The verification must print `audit_privileges_verified = t` and the final psql
+message before proceeding. It checks effective column and table privileges,
+owners, role attributes, and memberships; `has_*_privilege` also includes
+privileges granted to `PUBLIC`. Inspect `\ddp`, `\dp`, and the ownership output
+for default and direct grants before enabling. Remove conflicting access at its
+source. Revoking a table grant does not remove access inherited from another
+role, and an owner retains control despite revocation. The writer repeats the
+identity and effective-rights proof on every transaction; PostgreSQL itself
+enforces the event INSERT.
+
+Only after the first block exits successfully, run this separate enable step in
+the same database as the trusted administrator. The transaction makes the pair
+of role changes atomic if either statement fails:
+
+```text
+\set ON_ERROR_STOP on
+BEGIN;
+ALTER ROLE :"audit_service" LOGIN;
+ALTER ROLE :"audit_cli" LOGIN;
+COMMIT;
+```
 
 The service and CLI logins may receive the minimum business-table permissions
 their operations need, separately from audit grants. Keep the archive table and

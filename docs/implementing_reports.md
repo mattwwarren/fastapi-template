@@ -1578,7 +1578,7 @@ async def get_report_data_with_timezone(
     # Convert log times to org timezone for display
     logs_in_tz = []
     for log in logs:
-        log_dict = log.to_dict()
+        log_dict = log.model_dump(mode="json")
         # Convert created_at from UTC to org timezone
         log_dict["created_at_local"] = log.created_at.astimezone(tz).isoformat()
         logs_in_tz.append(log_dict)

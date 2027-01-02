@@ -73,7 +73,7 @@ logger.info("activity_logs_archived", extra={...})  # Misleading log
 Replace the placeholder function with actual archival logic:
 
 ```python
-async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> None:
+async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> int:
     """Archive activity logs older than specified days."""
     try:
         logger.info(
@@ -189,45 +189,12 @@ async def process_logs_by_date_range(
 
 ---
 
-## Database Index Requirements
+## Query Performance
 
-For efficient archival queries, create indexes on frequently queried columns:
-
-### Required Indexes
-
-```python
-# alembic/versions/XXXXXX_add_activity_log_indexes.py
-
-from alembic import op
-
-def upgrade():
-    # Composite index for archival queries (org_id + created_at)
-    op.create_index(
-        'ix_activity_logs_org_created',
-        'activity_logs',
-        ['org_id', 'created_at'],
-        unique=False
-    )
-
-    # Index for org lookups
-    op.create_index(
-        'ix_activity_logs_org_id',
-        'activity_logs',
-        ['org_id'],
-        unique=False
-    )
-
-def downgrade():
-    op.drop_index('ix_activity_logs_org_created')
-    op.drop_index('ix_activity_logs_org_id')
-```
-
-### Why These Indexes?
-
-- **`(org_id, created_at)`**: Covers the WHERE clause in archival queries (`org_id = ? AND created_at < ?`). Database can use index-only scan.
-- **`org_id`**: Supports queries that only filter by organization.
-
-### Query Performance Impact
+`ActivityLog` and `ActivityLogArchive` have no `org_id` column. Use the
+tenant-authorized resource-pair query above with the existing schema. Inspect
+the query plan on representative data before proposing an index; any schema
+change needs its own migration and review.
 
 Without indexes:
 - 1M logs: ~5-10 seconds for archival query (full table scan)
@@ -295,8 +262,12 @@ With indexes:
 
 ## Failure Recovery Patterns
 
-When archival tasks are interrupted (network failures, server restarts, timeouts), you need a way to resume from where you left off. This section covers checkpointing strategies for resilient archival.
+Use the bounded operation in Strategy 1 for S3. Its deterministic content key
+makes retry safe after an upload or database failure. Do not add a separate
+checkpoint loop that changes the selected IDs, cutoff, authorization, or delete
+scope.
 
+<!-- Retired checkpoint example used a different, unsafe selection/deletion path.
 ### Checkpointing Pattern: Resume Interrupted Archival
 
 **Problem**: If archival fails after processing 50,000 logs out of 100,000, restarting from log 1 wastes time and may cause rate limiting.
@@ -556,206 +527,28 @@ async def archive_logs_to_s3_with_checkpoint(
             raise
 ```
 
+-->
+
 ### Data Integrity Verification
 
-After archival completes, verify that archived data matches the source:
-
-```python
-async def verify_s3_archive_integrity(
-    org_id: UUID,
-    from_date: date,
-    to_date: date
-) -> dict:
-    """Verify archived logs match database source."""
-    from fastapi_template.core.database import AsyncSessionLocal
-    from fastapi_template.core.config import settings
-    from fastapi_template.services.privileged_audit import (
-        customer_activity_predicate,
-        ordinary_activity_maintenance_predicate,
-    )
-    import json
-    import gzip
-
-    async with AsyncSessionLocal() as session:
-        # Count logs in database before archival
-        db_count_stmt = select(func.count(ActivityLog.id)).where(
-            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-            ordinary_activity_maintenance_predicate(),
-            ActivityLog.created_at >= from_date,
-            ActivityLog.created_at < to_date
-        )
-        db_result = await session.execute(db_count_stmt)
-        db_count = db_result.scalar()
-
-        # Count logs in S3 archive
-        s3_count = 0
-        async with aioboto3.Session().client("s3") as s3:
-            paginator = s3.get_paginator("list_objects_v2")
-            prefix = f"archived_logs/{org_id}/"
-
-            async for page in paginator.paginate(Bucket=settings.archive_bucket, Prefix=prefix):
-                if "Contents" not in page:
-                    continue
-
-                for obj in page["Contents"]:
-                    response = await s3.get_object(Bucket=settings.archive_bucket, Key=obj["Key"])
-                    body = await response["Body"].read()
-                    decompressed = gzip.decompress(body)
-                    logs = json.loads(decompressed)
-                    s3_count += len(logs)
-
-        # Verify counts match
-        if db_count != s3_count:
-            logger.error(
-                "archive_integrity_mismatch",
-                extra={
-                    "org_id": str(org_id),
-                    "db_count": db_count,
-                    "s3_count": s3_count,
-                    "difference": db_count - s3_count
-                }
-            )
-            raise ValueError(f"Archive mismatch: DB has {db_count} logs, S3 has {s3_count}")
-
-        logger.info(
-            "archive_integrity_verified",
-            extra={
-                "org_id": str(org_id),
-                "count": db_count
-            }
-        )
-
-        return {
-            "verified": True,
-            "db_count": db_count,
-            "s3_count": s3_count
-        }
-```
+The Strategy 1 operation reads back the exact object and checks its SHA-256
+before deleting the selected source IDs. Do not compare a tenant-wide live count
+with all objects under a prefix: that mixes prior archive contents, current
+authorization, and rows outside the batch being copied.
 
 ### S3 Unavailable Scenario
 
-If S3 is unavailable, implement graceful degradation with retry and queuing:
-
-```python
-async def archive_logs_with_s3_fallback(
-    org_id: UUID,
-    days_older_than: int = 90
-) -> None:
-    """Archive to S3 with fallback to queue if S3 is down."""
-    from fastapi_template.core.database import AsyncSessionLocal
-    from fastapi_template.core.config import settings
-    from fastapi_template.services.privileged_audit import (
-        customer_activity_predicate,
-        ordinary_activity_maintenance_predicate,
-    )
-    from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
-    from botocore.exceptions import ClientError
-
-    async def upload_with_fallback():
-        try:
-            # Try archival with S3
-            await archive_logs_to_s3_with_checkpoint(org_id, days_older_than)
-        except ClientError as e:
-            if e.response["Error"]["Code"] in ["ServiceUnavailable", "RequestTimeTooLarge"]:
-                logger.warning(
-                    "s3_unavailable_queuing_for_retry",
-                    extra={
-                        "org_id": str(org_id),
-                        "error": e.response["Error"]["Code"]
-                    }
-                )
-                # Queue for retry later
-                await queue_archival_retry(org_id, days_older_than, retry_count=0)
-
-                # Alert ops
-                await send_alert(
-                    title="S3 Archival Delayed",
-                    message=f"Log archival for org {org_id} queued due to S3 unavailability",
-                    severity="warning"
-                )
-            else:
-                # Other S3 errors should be re-raised
-                raise
-
-    await upload_with_fallback()
-
-async def queue_archival_retry(org_id: UUID, days_older_than: int, retry_count: int = 0):
-    """Queue failed archival for retry with exponential backoff."""
-    from fastapi_template.core.database import AsyncSessionLocal
-
-    max_retries = 5
-    if retry_count >= max_retries:
-        logger.critical(
-            "archival_max_retries_exceeded",
-            extra={"org_id": str(org_id), "retry_count": retry_count}
-        )
-        return
-
-    # Schedule retry with exponential backoff
-    retry_delay_seconds = (2 ** retry_count) * 60  # 1 min, 2 min, 4 min, 8 min, 16 min
-    retry_time = datetime.now(UTC) + timedelta(seconds=retry_delay_seconds)
-
-    # Store in database for async job processor to pick up
-    async with AsyncSessionLocal() as session:
-        archival_job = ArchivalRetryJob(
-            org_id=org_id,
-            days_older_than=days_older_than,
-            retry_count=retry_count,
-            next_retry_at=retry_time,
-            created_at=datetime.now(UTC)
-        )
-        session.add(archival_job)
-        await session.commit()
-
-        logger.info(
-            "archival_retry_queued",
-            extra={
-                "org_id": str(org_id),
-                "retry_count": retry_count,
-                "next_retry_at": retry_time.isoformat()
-            }
-        )
-```
-
-**Key principles for S3 unavailable scenarios:**
-
-1. **Don't delete logs** - If S3 upload fails, logs stay in database
-2. **Queue for later** - Store failed archival in retry queue with exponential backoff
-3. **Alert operators** - Send warnings so ops team can investigate
-4. **Preserve checkpoint** - Resume from last successful batch when retrying
-5. **Max retry limit** - After 5 retries, escalate to critical alert instead of trying again
+If upload or read-back verification fails, the operation raises before deleting
+source rows. Retry the same selected batch using Strategy 1's deterministic
+content key. This guide defines no retry queue or scheduled archival job; those
+would need their own durable job state and ownership contract.
 
 ### Database Down Mid-Operation
 
-Transaction rollback ensures safety if database fails mid-archival:
-
-```python
-async def safe_archival_with_transaction():
-    """Transactions ensure atomicity - either fully succeeds or fully rolls back."""
-    async with AsyncSessionLocal() as session:
-        try:
-            async with session.begin():  # Start transaction
-                # Step 1: Upload to S3
-                await upload_batch_to_s3(batch)
-
-                # Step 2: Delete from database (only if upload succeeded)
-                await session.execute(
-                    delete(ActivityLog).where(
-                        ActivityLog.id.in_(batch_ids),
-                        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                        ordinary_activity_maintenance_predicate(),
-                    )
-                )
-                # Commit happens at end of 'async with session.begin()' block
-
-        except Exception:
-            # Transaction automatically rolls back on exception
-            # Both upload (if idempotent) and delete are undone
-            logger.exception("Archival transaction rolled back")
-            raise
-```
-
-**Important**: S3 uploads are idempotent (same key = overwrite), so retrying a failed transaction is safe. Logs will be re-uploaded to S3 but won't be deleted from the database on retry.
+The database transaction can roll back the source deletion, but it cannot undo
+an S3 write. Strategy 1 verifies a deterministic object before deleting the
+exact source IDs. If the database commit fails afterward, the source rows remain
+and a retry writes the same object key again.
 
 ---
 ## Archival Strategies
@@ -781,9 +574,11 @@ ARCHIVE_BUCKET=myapp-log-archives
 ```python
 import json
 import gzip
+import hashlib
 import aioboto3
-from datetime import datetime, timedelta, UTC
-from sqlalchemy import select, delete
+from datetime import datetime, timedelta, UTC, time
+from sqlalchemy import select, delete, func
+from sqlmodel import col
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 from botocore.exceptions import ClientError
 from fastapi_template.models import ActivityLog
@@ -814,51 +609,79 @@ async def archive_logs_to_s3(
 
     async with AsyncSessionLocal() as session:
         try:
-            # Step 1: Fetch logs in transaction
+            # One date prefix keeps this object discoverable by the read examples.
+            oldest_created_at = await session.scalar(
+                select(func.min(col(ActivityLog.created_at))).where(
+                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
+                    ordinary_activity_maintenance_predicate(),
+                    col(ActivityLog.created_at) < cutoff_date,
+                )
+            )
+            if oldest_created_at is None:
+                return 0
+            batch_date = oldest_created_at.astimezone(UTC).date()
+            day_start = datetime.combine(batch_date, time.min, tzinfo=UTC)
+            day_end = day_start + timedelta(days=1)
+
+            # Step 1: Freeze one bounded set from one date prefix.
             logs_query = select(ActivityLog).where(
                 customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                 ordinary_activity_maintenance_predicate(),
-                ActivityLog.created_at < cutoff_date
-            ).limit(batch_size)
+                col(ActivityLog.created_at) < cutoff_date,
+                col(ActivityLog.created_at) >= day_start,
+                col(ActivityLog.created_at) < day_end,
+            ).order_by(col(ActivityLog.created_at), col(ActivityLog.id)).limit(batch_size).with_for_update(
+                skip_locked=True
+            )
 
             result = await session.execute(logs_query)
             logs = result.scalars().all()
 
             if not logs:
-                return
+                return 0
 
             # Step 2: Serialize logs
-            logs_json = json.dumps([log.to_dict() for log in logs])
-            logs_gzipped = gzip.compress(logs_json.encode())
+            logs_json = json.dumps(
+                [log.model_dump(mode="json") for log in logs], sort_keys=True, separators=(",", ":")
+            )
+            logs_gzipped = gzip.compress(logs_json.encode(), mtime=0)
+            batch_digest = hashlib.sha256(logs_gzipped).hexdigest()
 
             # Step 3: Upload to S3 (with retry)
             async with aioboto3.Session().client("s3") as s3:
-                key = f"archived_logs/{org_id}/{datetime.now(UTC).date()}.json.gz"
+                key = f"archived_logs/{org_id}/{batch_date.isoformat()}/{batch_digest}.json.gz"
                 await upload_to_s3_with_retry(
                     s3, settings.archive_bucket, key, logs_gzipped
                 )
 
-            # Step 4: Verify upload succeeded (optional but recommended)
+            # Step 4: Read back the exact object before deleting source rows.
             async with aioboto3.Session().client("s3") as s3:
-                response = await s3.head_object(Bucket=settings.archive_bucket, Key=key)
-                if response["ContentLength"] != len(logs_gzipped):
-                    raise ValueError("S3 upload size mismatch")
+                response = await s3.get_object(Bucket=settings.archive_bucket, Key=key)
+                copied_bytes = await response["Body"].read()
+                if hashlib.sha256(copied_bytes).hexdigest() != batch_digest:
+                    raise ValueError("S3 archive readback checksum mismatch")
 
-            # Step 5: Delete from database ONLY after S3 upload verified
-            log_ids = [log.id for log in logs]
-            await session.execute(
+            # Step 5: Delete only the exact verified batch, with scope rechecked.
+            log_ids = [log.id for log in logs if log.id is not None]
+            if len(log_ids) != len(logs):
+                raise ValueError("persisted activity rows must have IDs")
+            delete_result = await session.execute(
                 delete(ActivityLog).where(
-                    ActivityLog.id.in_(log_ids),
+                    col(ActivityLog.id).in_(log_ids),
                     customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                     ordinary_activity_maintenance_predicate(),
+                    col(ActivityLog.created_at) < cutoff_date,
                 )
             )
+            if delete_result.rowcount != len(log_ids):
+                raise ValueError("verified S3 batch no longer matches the eligible source rows")
             await session.commit()
 
             logger.info(
                 "archived_logs_to_s3",
                 extra={"org_id": str(org_id), "count": len(logs), "s3_key": key}
             )
+            return len(log_ids)
 
         except Exception as e:
             await session.rollback()
@@ -924,13 +747,13 @@ async def retrieve_archived_logs(
     from fastapi_template.core.config import settings
 
     all_logs = []
-    session = aioboto3.Session()
+    aws_session = aioboto3.Session()
 
-    async with session.client("s3", region_name=settings.aws_region) as s3:
+    async with aws_session.client("s3", region_name=settings.aws_region) as s3:
         # List all archives in date range
         current_date = from_date
         while current_date <= to_date:
-            prefix = f"activity-logs/{org_id}/{current_date.isoformat()}/"
+            prefix = f"archived_logs/{org_id}/{current_date.isoformat()}/"
 
             paginator = s3.get_paginator("list_objects_v2")
             async for page in paginator.paginate(Bucket=settings.archive_bucket, Prefix=prefix):
@@ -964,78 +787,108 @@ that relation; it has no tenant or user ID columns.
 
 ```python
 async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> None:
-    """Archive old activity logs to cold storage table."""
-    try:
-        logger.info(
-            "archiving_old_activity_logs",
-            extra={"org_id": str(org_id), "days_older_than": days_older_than},
-        )
+    """Move one bounded tenant-authorized batch to the archive atomically."""
+    from datetime import datetime, timedelta, UTC
+    from fastapi_template.core.database import AsyncSessionLocal
+    from fastapi_template.models.activity_log import ActivityLog, ActivityLogArchive
+    from fastapi_template.services.privileged_audit import (
+        customer_activity_predicate,
+        ordinary_activity_maintenance_predicate,
+    )
+    from sqlalchemy import delete, insert, select
+    from sqlmodel import col
 
-        from fastapi_template.core.database import AsyncSessionLocal
-        from fastapi_template.models.activity_log import ActivityLog, ActivityLogArchive
-        from fastapi_template.services.privileged_audit import (
-            customer_activity_predicate,
-            ordinary_activity_maintenance_predicate,
-        )
-        from sqlalchemy import select, delete, insert
-        from sqlmodel import col
+    cutoff = datetime.now(UTC) - timedelta(days=days_older_than)
+    authorized_resources = tenant_authorized_activity_resources(org_id)
 
-        cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
-
-        async with AsyncSessionLocal() as session:
-            # Use INSERT...SELECT for atomic operation
-            stmt = insert(ActivityLogArchive).from_select(
-                [
-                    "id",
-                    "action",
-                    "resource_type",
-                    "resource_id",
-                    "details",
-                    "created_at",
-                    "updated_at",
-                ],
-                select(
-                    col(ActivityLog.id),
-                    col(ActivityLog.action),
-                    col(ActivityLog.resource_type),
-                    col(ActivityLog.resource_id),
-                    col(ActivityLog.details),
-                    col(ActivityLog.created_at),
-                    col(ActivityLog.updated_at),
-                ).where(
-                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                    ordinary_activity_maintenance_predicate(),
-                    ActivityLog.created_at < cutoff_date
+    async with AsyncSessionLocal() as session, session.begin():
+        # Lock and freeze one exact, ordered, bounded set for this transaction.
+        batch = list(
+            (
+                await session.scalars(
+                    select(ActivityLog)
+                    .where(
+                        customer_activity_predicate(authorized_resources),
+                        ordinary_activity_maintenance_predicate(),
+                        col(ActivityLog.created_at) < cutoff,
+                    )
+                    .order_by(col(ActivityLog.created_at), col(ActivityLog.id))
+                    .limit(1000)
+                    .with_for_update(skip_locked=True)
                 )
-            )
+            ).all()
+        )
+        if not batch:
+            return 0
 
-            result = await session.execute(stmt)
-            total_archived = result.rowcount
+        batch_ids = [row.id for row in batch if row.id is not None]
+        if len(batch_ids) != len(batch):
+            raise ValueError("persisted activity rows must have IDs")
+        expected = {
+            row.id: (row.action, row.resource_type, row.resource_id, row.details, row.created_at, row.updated_at)
+            for row in batch
+            if row.id is not None
+        }
 
-            # Delete from active table
+        # The archive table has no org_id; authorize by exact resource pairs.
+        archive_insert = insert(ActivityLogArchive).from_select(
+            ["id", "action", "resource_type", "resource_id", "details", "created_at", "updated_at"],
+            select(
+                col(ActivityLog.id),
+                col(ActivityLog.action),
+                col(ActivityLog.resource_type),
+                col(ActivityLog.resource_id),
+                col(ActivityLog.details),
+                col(ActivityLog.created_at),
+                col(ActivityLog.updated_at),
+            ).where(
+                col(ActivityLog.id).in_(batch_ids),
+                customer_activity_predicate(authorized_resources),
+                ordinary_activity_maintenance_predicate(),
+                col(ActivityLog.created_at) < cutoff,
+            ),
+        )
+        await session.execute(archive_insert)
+
+        copied_rows = (
             await session.execute(
-                delete(ActivityLog).where(
-                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                    ordinary_activity_maintenance_predicate(),
-                    ActivityLog.created_at < cutoff_date
-                )
+                select(
+                    col(ActivityLogArchive.id),
+                    col(ActivityLogArchive.action),
+                    col(ActivityLogArchive.resource_type),
+                    col(ActivityLogArchive.resource_id),
+                    col(ActivityLogArchive.details),
+                    col(ActivityLogArchive.created_at),
+                    col(ActivityLogArchive.updated_at),
+                ).where(col(ActivityLogArchive.id).in_(batch_ids))
             )
+        ).all()
+        copied = {row[0]: tuple(row[1:]) for row in copied_rows}
+        if copied != expected:
+            raise ValueError("archive copy did not match the exact selected row IDs")
 
-            await session.commit()
-
-            logger.info(
-                "activity_logs_archived",
-                extra={"org_id": str(org_id), "total_archived": total_archived},
+        # Recheck scope, cutoff, and the same IDs. Any short delete rolls back
+        # both the archive copy and the source deletion.
+        delete_result = await session.execute(
+            delete(ActivityLog).where(
+                col(ActivityLog.id).in_(batch_ids),
+                customer_activity_predicate(authorized_resources),
+                ordinary_activity_maintenance_predicate(),
+                col(ActivityLog.created_at) < cutoff,
             )
-
-    except Exception:
-        logger.exception(
-            "Failed to archive activity logs",
-            extra={"org_id": str(org_id)},
         )
+        if delete_result.rowcount != len(batch_ids):
+            raise ValueError("archive delete did not match the exact copied row IDs")
+        return len(batch_ids)
 ```
 
-**Query archived logs**:
+This procedure selects one bounded set, verifies the copied values for those
+IDs only, and deletes that same set in the same database transaction. A failed
+attempt rolls back both writes. A retry after rollback selects the still-live
+rows; a retry after commit finds no source rows from the completed batch. It
+never counts prior archive contents or expands the delete to newer rows.
+
+**Query one bounded page of archived logs**:
 
 ```python
 from fastapi_template.models.activity_log import ActivityLogArchive
@@ -1045,8 +898,9 @@ async def get_archived_logs(
     org_id: UUID,
     from_date: date,
     to_date: date,
+    page_size: int = 100,
 ):
-    """Return only tenant-authorized ordinary archived logs."""
+    """Return one bounded page of currently authorized ordinary archive rows."""
     from datetime import datetime, time, UTC
     from fastapi_template.services.privileged_audit import customer_activity_predicate
     from sqlalchemy import select
@@ -1060,6 +914,8 @@ async def get_archived_logs(
         ordinary_activity_maintenance_predicate(archived=True),
         col(ActivityLogArchive.created_at) >= start_utc,
         col(ActivityLogArchive.created_at) < end_utc,
+    ).order_by(col(ActivityLogArchive.created_at).desc(), col(ActivityLogArchive.id).desc()).limit(
+        min(max(page_size, 1), 100)
     )
     result = await session.execute(stmt)
     return list(result.scalars().all())
@@ -1073,45 +929,31 @@ async def get_archived_logs(
 
 **⚠️ WARNING**: Deleted logs cannot be recovered. Only use if you don't need historical data.
 
-**Implementation**:
+**Implementation**: Keep a per-organization hard delete scoped to the
+tenant-authorized resource pairs. `ActivityLog` has no `org_id` column, so the
+global maintenance predicate alone is never a tenant boundary:
 
 ```python
-async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> None:
-    """Delete old activity logs (non-recoverable)."""
-    try:
-        logger.warning(
-            "deleting_old_activity_logs",
-            extra={
-                "org_id": str(org_id),
-                "days_older_than": days_older_than,
-                "warning": "Deleted logs cannot be recovered"
-            },
+from datetime import datetime, timedelta, UTC
+from sqlalchemy import delete
+from sqlmodel import col
+from fastapi_template.services.privileged_audit import (
+    customer_activity_predicate,
+    ordinary_activity_maintenance_predicate,
+)
+
+async def delete_old_activity_logs(session: AsyncSession, org_id: UUID, days_older_than: int) -> int:
+    cutoff = datetime.now(UTC) - timedelta(days=days_older_than)
+    authorized_resources = tenant_authorized_activity_resources(org_id)
+    result = await session.execute(
+        delete(ActivityLog).where(
+            customer_activity_predicate(authorized_resources),
+            ordinary_activity_maintenance_predicate(),
+            col(ActivityLog.created_at) < cutoff,
         )
-
-        from fastapi_template.core.database import AsyncSessionLocal
-        from sqlalchemy import delete
-
-        cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
-
-        async with AsyncSessionLocal() as session:
-            result = await session.execute(
-                delete(ActivityLog).where(
-                    ordinary_activity_maintenance_predicate(),
-                    ActivityLog.created_at < cutoff_date
-                )
-            )
-            await session.commit()
-
-            logger.info(
-                "activity_logs_deleted",
-                extra={"org_id": str(org_id), "total_deleted": result.rowcount},
-            )
-
-    except Exception:
-        logger.exception(
-            "Failed to delete activity logs",
-            extra={"org_id": str(org_id)},
-        )
+    )
+    await session.commit()
+    return result.rowcount or 0
 ```
 
 ---
@@ -1129,7 +971,7 @@ async def handle_gdpr_deletion_request(
     user_id: UUID,
     org_id: UUID
 ) -> None:
-    """Delete all user activity logs per GDPR right to be forgotten."""
+    """Delete ordinary database activity attributed to this tenant's user."""
     try:
         logger.info(
             "processing_gdpr_deletion",
@@ -1149,12 +991,12 @@ async def handle_gdpr_deletion_request(
         await session.execute(
             delete(ActivityLogArchive).where(
                 customer_activity_predicate(tenant_authorized_activity_resources(org_id), archived=True),
+                ordinary_activity_maintenance_predicate(archived=True),
                 col(ActivityLogArchive.details)["actor_user_id"].as_string() == str(user_id),
             )
         )
 
-        # Delete from S3 archives (if using S3)
-        await delete_user_archives_from_s3(user_id, org_id)
+        # Deployment-owned external archives follow their approved removal process.
 
         await session.commit()
 
@@ -1170,201 +1012,21 @@ async def handle_gdpr_deletion_request(
             extra={"user_id": str(user_id), "org_id": str(org_id)}
         )
         raise
-
-async def delete_user_archives_from_s3(user_id: UUID, org_id: UUID) -> None:
-    """Delete all S3 archives containing user's personal data."""
-    import aioboto3
-    from fastapi_template.core.config import settings
-
-    session = aioboto3.Session()
-    async with session.client("s3") as s3:
-        # List all archives for this user
-        paginator = s3.get_paginator("list_objects_v2")
-        async for page in paginator.paginate(
-            Bucket=settings.archive_bucket,
-            Prefix=f"archived_logs/{org_id}/"
-        ):
-            if "Contents" not in page:
-                continue
-
-            # For each archive, download, filter out user's data, and re-upload
-            for obj in page["Contents"]:
-                # Download
-                response = await s3.get_object(
-                    Bucket=settings.archive_bucket,
-                    Key=obj["Key"]
-                )
-                body = await response["Body"].read()
-
-                # Decompress and parse
-                import gzip, json
-                decompressed = gzip.decompress(body)
-                logs = json.loads(decompressed)
-
-                # Filter out user's logs
-                filtered_logs = [
-                    log for log in logs
-                    if log.get("user_id") != str(user_id)
-                ]
-
-                if not filtered_logs:
-                    # No logs left, delete the object
-                    await s3.delete_object(
-                        Bucket=settings.archive_bucket,
-                        Key=obj["Key"]
-                    )
-                else:
-                    # Re-upload filtered logs
-                    filtered_json = json.dumps(filtered_logs)
-                    filtered_gzipped = gzip.compress(filtered_json.encode())
-                    await s3.put_object(
-                        Bucket=settings.archive_bucket,
-                        Key=obj["Key"],
-                        Body=filtered_gzipped
-                    )
 ```
 
-### HIPAA (Health Insurance Portability and Accountability Act)
+External archive removal needs a deployment-owned workflow. It must recheck
+current tenant authorization by exact resource type/ID pairs, select only rows
+whose observed `actor_user_id` matches the requested user, preserve unrelated
+and privileged rows, and verify the exact replacement before removing the old
+object. This guide does not implement that storage workflow.
 
-**Audit Log Requirements**:
-- Retention: 6+ years
-- Immutable: Cannot be modified once written
-- Encryption: At rest and in transit
-- Access Control: Audit who accesses logs
+### Compliance-specific retention
 
-**Implementation**:
-```python
-# Use WORM (Write-Once-Read-Many) S3 configuration
-async def create_hipaa_compliant_s3_bucket() -> None:
-    """Create S3 bucket with HIPAA compliance features."""
-    import aioboto3
-    from fastapi_template.core.config import settings
-
-    session = aioboto3.Session()
-    async with session.client("s3") as s3:
-        # Enable Object Lock (WORM)
-        await s3.create_bucket(
-            Bucket=settings.archive_bucket,
-            CreateBucketConfiguration={'LocationConstraint': settings.aws_region},
-            ObjectLockEnabledForBucket=True
-        )
-
-        # Enable versioning (required for Object Lock)
-        await s3.put_bucket_versioning(
-            Bucket=settings.archive_bucket,
-            VersioningConfiguration={'Status': 'Enabled'}
-        )
-
-        # Set Object Lock retention policy (6+ years = 2190 days)
-        await s3.put_object_lock_configuration(
-            Bucket=settings.archive_bucket,
-            ObjectLockConfiguration={
-                'ObjectLockEnabled': 'Enabled',
-                'Rule': {
-                    'DefaultRetention': {
-                        'Mode': 'COMPLIANCE',  # Cannot be overridden
-                        'Days': 2190  # 6 years
-                    }
-                }
-            }
-        )
-
-        # Enable encryption at rest
-        await s3.put_bucket_encryption(
-            Bucket=settings.archive_bucket,
-            ServerSideEncryptionConfiguration={
-                'Rules': [
-                    {
-                        'ApplyServerSideEncryptionByDefault': {
-                            'SSEAlgorithm': 'aws:kms',
-                            'KMSMasterKeyID': settings.kms_key_id
-                        }
-                    }
-                ]
-            }
-        )
-
-        logger.info(
-            "hipaa_compliant_bucket_created",
-            extra={"bucket": settings.archive_bucket}
-        )
-
-async def archive_logs_hipaa_compliant(
-    session: AsyncSession,
-    org_id: UUID,
-    days_older_than: int = 90
-) -> None:
-    """Archive logs with HIPAA compliance: immutable + 6+ year retention."""
-    from datetime import datetime, timedelta, UTC
-    import json, gzip
-    import aioboto3
-    from fastapi_template.core.config import settings
-    from fastapi_template.services.privileged_audit import (
-        customer_activity_predicate,
-        ordinary_activity_maintenance_predicate,
-    )
-
-    cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
-
-    # Fetch logs
-    logs_query = select(ActivityLog).where(
-        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-        ordinary_activity_maintenance_predicate(),
-        ActivityLog.created_at < cutoff_date
-    ).limit(1000)
-
-    result = await session.execute(logs_query)
-    logs = result.scalars().all()
-
-    if not logs:
-        return
-
-    # Serialize with audit metadata
-    logs_data = {
-        "archived_at": datetime.now(UTC).isoformat(),
-        "org_id": str(org_id),
-        "log_count": len(logs),
-        "logs": [log.to_dict() for log in logs]
-    }
-
-    logs_json = json.dumps(logs_data)
-    logs_gzipped = gzip.compress(logs_json.encode())
-
-    # Upload to S3 (WORM bucket)
-    session_aws = aioboto3.Session()
-    async with session_aws.client("s3") as s3:
-        key = f"hipaa-compliant-archives/{org_id}/{datetime.now(UTC).date().isoformat()}.json.gz"
-
-        # Upload with metadata for audit trail
-        await s3.put_object(
-            Bucket=settings.archive_bucket,
-            Key=key,
-            Body=logs_gzipped,
-            Metadata={
-                "org_id": str(org_id),
-                "archived_at": datetime.now(UTC).isoformat(),
-                "compliance": "hipaa"
-            },
-            ServerSideEncryption="aws:kms",
-            SSEKMSKeyId=settings.kms_key_id
-        )
-
-    # Delete from active table AFTER upload confirmed
-    log_ids = [log.id for log in logs]
-    await session.execute(
-        delete(ActivityLog).where(
-            ActivityLog.id.in_(log_ids),
-            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-            ordinary_activity_maintenance_predicate(),
-        )
-    )
-    await session.commit()
-
-    logger.info(
-        "logs_archived_hipaa_compliant",
-        extra={"org_id": str(org_id), "s3_key": key}
-    )
-```
+Retention duration, encryption, access review, and immutable storage belong to
+the deployment's approved compliance policy. This guide does not configure
+WORM storage or certify HIPAA, SOC 2, or another compliance program. Use the
+bounded S3 or cold-storage procedure above only after deployment owners approve
+the storage and retention controls.
 
 ### SOC2 (System and Organization Controls)
 
@@ -1443,104 +1105,26 @@ async def get_organization_logs(
 
 ### Atomic Archive + Delete
 
-Ensure logs are safely archived before deletion:
-
-```python
-async def safe_archive_with_transaction(org_id: UUID, days_older_than: int):
-    """Archive with transaction rollback on failure."""
-    from fastapi_template.core.database import AsyncSessionLocal
-    from sqlalchemy import select, delete
-
-    try:
-        async with AsyncSessionLocal() as session:
-            # Start transaction
-            async with session.begin():
-                cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
-
-                # Step 1: Insert into archive
-                stmt = insert(ActivityLogArchive).from_select(
-                    ..., select(...).where(
-                        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                        ordinary_activity_maintenance_predicate(),
-                    )
-                )
-                result = await session.execute(stmt)
-                rows_archived = result.rowcount
-
-                # Step 2: Verify archive count
-                verify_stmt = select(func.count(ActivityLogArchive.id)).where(
-                    customer_activity_predicate(
-                        tenant_authorized_activity_resources(org_id), archived=True
-                    ),
-                    ordinary_activity_maintenance_predicate(archived=True),
-                )
-                verify_result = await session.execute(verify_stmt)
-                rows_in_archive = verify_result.scalar()
-
-                if rows_archived != rows_in_archive:
-                    raise Exception(f"Archive count mismatch: {rows_archived} vs {rows_in_archive}")
-
-                # Step 3: Delete from active table
-                delete_stmt = delete(ActivityLog).where(
-                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                    ordinary_activity_maintenance_predicate(),
-                )
-                await session.execute(delete_stmt)
-
-            # If we get here, transaction committed successfully
-            logger.info("Archive and delete completed successfully")
-
-    except Exception as e:
-        # Transaction auto-rolled back on exception
-        logger.exception("Archive failed, rolled back", extra={"error": str(e)})
-        raise
-```
+Use the single bounded cold-storage transaction in [Strategy 2](#strategy-2-move-to-cold-storage-table).
+It verifies copied rows by the selected IDs and values, then deletes only those
+IDs with the same tenant, resource, and cutoff predicates. Do not compare a new
+batch with the full archive table or issue a second, wider delete.
 
 ---
 
 ## Testing Log Archival
 
-### Unit Test: Mock Database
-
-```python
-import pytest
-from unittest.mock import AsyncMock, patch
-from uuid import UUID
-from datetime import datetime, timedelta
-
-@pytest.mark.asyncio
-async def test_archive_old_activity_logs_s3():
-    """Test archival with mocked S3 and database."""
-    org_id = UUID("12345678-1234-5678-1234-567812345678")
-    days_older_than = 90
-
-    # Create test logs
-    cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
-    old_logs = [
-        ActivityLog(id=UUID(int=1), org_id=org_id, created_at=cutoff_date - timedelta(days=1)),
-        ActivityLog(id=UUID(int=2), org_id=org_id, created_at=cutoff_date - timedelta(days=30)),
-    ]
-
-    with patch("aioboto3.Session") as mock_s3_session:
-        with patch("SessionLocal") as mock_session_local:
-            # Mock database
-            mock_session = AsyncMock()
-            mock_session_local.return_value = mock_session
-
-            # Mock S3
-            mock_s3 = AsyncMock()
-            mock_s3_session.return_value.client.return_value.__aenter__.return_value = mock_s3
-
-            # Call function
-            await archive_old_activity_logs_task(org_id, days_older_than)
-
-            # Verify S3 was called
-            mock_s3.put_object.assert_called()
-```
+Test storage failures at the S3 boundary. Test tenant scope, the exact copied
+IDs, cutoff handling, and rollback against PostgreSQL with an organization,
+document, and activity rows linked by the document's resource pair. The activity
+tables have no `org_id` field, so seed authorization through those source models.
 
 ### Integration Test: Real Database (Test Database)
 
 ```python
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+from fastapi_template.core.background_tasks import archive_old_activity_logs_task
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog, ActivityLogArchive
 from fastapi_template.models.document import Document
 from fastapi_template.models.organization import Organization
@@ -1553,7 +1137,7 @@ from sqlmodel import col
 @pytest.mark.asyncio
 async def test_archive_cold_storage_integration(test_session):
     """Test archival with real test database."""
-    org_id = UUID("12345678-1234-5678-1234-567812345678")
+    org_id = uuid4()
     organization = Organization(id=org_id, name="archive-test")
     document = Document(
         filename="archive.pdf",
@@ -1568,13 +1152,13 @@ async def test_archive_cold_storage_integration(test_session):
     assert document.id is not None
 
     # Create test logs
-    cutoff_date = datetime.now(UTC) - timedelta(days=91)
+    cutoff_date = datetime.now(UTC) - timedelta(days=90)
     old_log = ActivityLog(
         id=UUID(int=1),
         action=ActivityAction.CREATE,
         resource_type="document",
         resource_id=document.id,
-        created_at=cutoff_date
+        created_at=cutoff_date - timedelta(days=1)
     )
     test_session.add(old_log)
     await test_session.commit()
@@ -1592,20 +1176,20 @@ async def test_archive_cold_storage_integration(test_session):
     await archive_old_activity_logs_task(org_id, 90)
 
     # Verify log moved to archive
-    stmt = select(func.count(ActivityLogArchive.id)).where(
+    stmt = select(ActivityLogArchive.id).where(
+        col(ActivityLogArchive.id) == old_log.id,
         customer_activity_predicate(tenant_authorized_activity_resources(org_id), archived=True),
         ordinary_activity_maintenance_predicate(archived=True),
     )
     result = await test_session.execute(stmt)
-    assert result.scalar() == 1
+    assert result.scalar_one_or_none() == old_log.id
 
     # Verify log deleted from active table
-    stmt = select(func.count(ActivityLog.id)).where(
-        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-        ordinary_activity_maintenance_predicate(),
+    stmt = select(ActivityLog.id).where(
+        col(ActivityLog.id) == old_log.id,
     )
     result = await test_session.execute(stmt)
-    assert result.scalar() == 0
+    assert result.scalar_one_or_none() is None
 ```
 
 ### Edge Cases to Test
@@ -1673,24 +1257,10 @@ async for batch in process_logs_in_batches(session, org_id, 90, batch_size=1000)
 
 ### ❌ Mistake 2: Missing Transaction Rollback
 
-```python
-# BAD - if S3 upload fails, logs deleted but not archived
-for log in logs:
-    archive_to_s3(log)  # Fails halfway
-    session.execute(
-        delete(ActivityLog).where(..., ordinary_activity_maintenance_predicate())
-    )  # Executed anyway
-```
-
-**Fix**: Use transaction wrapping:
-```python
-# GOOD - all or nothing
-async with session.begin():
-    archive_result = await session.execute(insert(...))
-    if archive_result.rowcount != expected:
-        raise Exception("Archive count mismatch")
-    delete_result = await session.execute(delete(...))
-```
+Use Strategy 1 for S3 or Strategy 2 for the archive table. Both bind deletion
+to the exact selected IDs and verify the copy first. A database rollback cannot
+undo an S3 write; a failed database commit leaves the source rows available for
+the same deterministic object-key retry.
 
 ### ❌ Mistake 3: Archiving Too Aggressively
 
@@ -1821,14 +1391,12 @@ groups:
 Use structured logging to enable better monitoring and debugging:
 
 ```python
-from datetime import datetime, timedelta, UTC
+from datetime import datetime, UTC
 import logging
-import json
 
 logger = logging.getLogger(__name__)
 
 async def archive_logs_with_structured_logging(
-    session: AsyncSession,
     org_id: UUID,
     days_older_than: int = 90
 ) -> None:
@@ -1846,72 +1414,8 @@ async def archive_logs_with_structured_logging(
             }
         )
 
-        cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
-
-        # Fetch logs
-        logs_query = select(func.count(ActivityLog.id)).where(
-            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-            ordinary_activity_maintenance_predicate(),
-            ActivityLog.created_at < cutoff_date
-        )
-        result = await session.execute(logs_query)
-        total_to_archive = result.scalar()
-
-        logger.info(
-            "archival_logs_found",
-            extra={
-                "org_id": str(org_id),
-                "total_count": total_to_archive
-            }
-        )
-
-        if total_to_archive == 0:
-            logger.info(
-                "archival_skipped_no_logs",
-                extra={"org_id": str(org_id)}
-            )
-            return
-
-        # Archive in batches with progress tracking
-        batch_size = 1000
-        for batch_num in range(0, total_to_archive, batch_size):
-            batch_start = datetime.now(UTC)
-
-            # Archive batch...
-            archive_stmt = select(ActivityLog).where(
-                customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                ordinary_activity_maintenance_predicate(),
-                ActivityLog.created_at < cutoff_date
-            ).limit(batch_size)
-
-            result = await session.execute(archive_stmt)
-            batch = result.scalars().all()
-            rows_archived += len(batch)
-
-            batch_duration = (datetime.now(UTC) - batch_start).total_seconds()
-
-            logger.info(
-                "archival_batch_completed",
-                extra={
-                    "org_id": str(org_id),
-                    "batch_number": batch_num // batch_size + 1,
-                    "batch_size": len(batch),
-                    "batch_duration_seconds": batch_duration,
-                    "cumulative_rows": rows_archived,
-                    "progress_percent": (rows_archived / total_to_archive * 100)
-                }
-            )
-
-            # Delete from database
-            await session.execute(
-                delete(ActivityLog).where(
-                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                    ordinary_activity_maintenance_predicate(),
-                    ActivityLog.created_at < cutoff_date
-                ).limit(batch_size)
-            )
-
-        await session.commit()
+        # The canonical operation owns selection, copy verification, and delete.
+        rows_archived = await archive_old_activity_logs_task(org_id, days_older_than)
 
         total_duration = (datetime.now(UTC) - start_time).total_seconds()
 
@@ -2171,12 +1675,14 @@ async def archive_all_orgs_with_concurrency(days_older_than: int = 90) -> None:
 
 Optimize retrieval of archived logs:
 
-Use this only for objects created by the tenant-scoped copy query above. That
-query authorizes exact resource type/ID pairs in the database before writing;
-the per-organization key prefix does not authorize arbitrary decoded records.
+Both retrieval implementations recheck current database authorization after
+download and before returning records. A tenant prefix or copy-time
+authorization does not grant read access after membership or resource access
+changes.
 
 ```python
 async def retrieve_archived_logs_optimized(
+    session: AsyncSession,
     org_id: UUID,
     from_date: date,
     to_date: date,
@@ -2188,11 +1694,11 @@ async def retrieve_archived_logs_optimized(
     from fastapi_template.core.config import settings
 
     all_logs = []
-    session = aioboto3.Session()
+    aws_session = aioboto3.Session()
 
     # List all archives in date range
     keys_to_download = []
-    async with session.client("s3") as s3:
+    async with aws_session.client("s3") as s3:
         current_date = from_date
         while current_date <= to_date:
             prefix = f"archived_logs/{org_id}/{current_date.isoformat()}/"
@@ -2213,7 +1719,7 @@ async def retrieve_archived_logs_optimized(
 
         async def download_archive(key: str) -> list[dict]:
             async with semaphore:
-                async with session.client("s3") as s3:
+                async with aws_session.client("s3") as s3:
                     response = await s3.get_object(
                         Bucket=settings.archive_bucket,
                         Key=key
@@ -2227,7 +1733,7 @@ async def retrieve_archived_logs_optimized(
         all_logs = [log for result in results for log in result]
     else:
         # Sequential download for small number of files
-        async with session.client("s3") as s3:
+        async with aws_session.client("s3") as s3:
             for key in keys_to_download:
                 response = await s3.get_object(
                     Bucket=settings.archive_bucket,
@@ -2238,7 +1744,7 @@ async def retrieve_archived_logs_optimized(
                 logs = json.loads(decompressed)
                 all_logs.extend(logs)
 
-    return all_logs
+    return await filter_s3_records_for_tenant(session, org_id, all_logs)
 ```
 
 ---
@@ -2291,17 +1797,17 @@ async def archive_with_metrics(
         rows_archived = await archive_old_activity_logs_task(org_id, days_older_than)
 
         # Record success metrics
-        archival_rows_total.labels(org_id=str(org_id), strategy="s3").inc(rows_archived)
+        archival_rows_total.labels(org_id=str(org_id), strategy="cold_storage").inc(rows_archived)
         database_rows_archived_total.labels(org_id=str(org_id)).set(rows_archived)
 
     except Exception as e:
         archival_failures_total.labels(
             org_id=str(org_id),
-            strategy="s3",
+            strategy="cold_storage",
             error_type=type(e).__name__
         ).inc()
         raise
     finally:
         duration = time.time() - start_time
-        archival_duration_seconds.labels(org_id=str(org_id), strategy="s3").observe(duration)
+        archival_duration_seconds.labels(org_id=str(org_id), strategy="cold_storage").observe(duration)
 ```

@@ -542,7 +542,7 @@ async def _archive_snapshot(
 
 async def _seed_activity_visibility(
     session_maker: async_sessionmaker[AsyncSession],
-) -> tuple[UUID, UUID, datetime]:
+) -> tuple[UUID, UUID, UUID, datetime]:
     """Seed authorized, unauthorized, gateway, protected, and archived rows."""
     now = datetime.now(UTC)
     cutoff = now - timedelta(days=30)
@@ -656,6 +656,15 @@ async def _seed_activity_visibility(
                 ),
                 ActivityLogArchive(
                     action=ActivityAction.CREATE,
+                    resource_type="gateway_subject",
+                    resource_id=authorized_id,
+                    details={"gateway": True},
+                    archived_at=cutoff - timedelta(days=1),
+                    created_at=cutoff - timedelta(days=1),
+                    updated_at=cutoff - timedelta(days=1),
+                ),
+                ActivityLogArchive(
+                    action=ActivityAction.CREATE,
                     resource_type="document",
                     resource_id=unauthorized_id,
                     details={"ordinary": "different tenant"},
@@ -665,7 +674,7 @@ async def _seed_activity_visibility(
                 ),
             ]
         )
-    return authorized_org_id, authorized_id, cutoff
+    return authorized_org_id, other_org_id, authorized_id, cutoff
 
 
 @pytest.mark.integration
@@ -674,11 +683,15 @@ async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_pre
     session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Tenant-authorized ordinary reads and retention omit reserved history."""
-    authorized_org_id, authorized_id, cutoff = await _seed_activity_visibility(session_maker)
+    authorized_org_id, other_org_id, authorized_id, cutoff = await _seed_activity_visibility(session_maker)
 
-    authorized_resources = select(literal("document"), col(Document.id)).where(
-        col(Document.organization_id) == authorized_org_id
-    )
+    authorized_resources = [
+        ("document", authorized_id),
+        # Deliberately over-broaden this input to prove the predicate's positive
+        # allowlist still rejects protected and gateway records sharing the ID.
+        ("privileged_mutation", authorized_id),
+        ("gateway_subject", authorized_id),
+    ]
     customer_predicate = customer_activity_predicate(authorized_resources)
     archived_customer_predicate = customer_activity_predicate(authorized_resources, archived=True)
     async with session_maker() as session:
@@ -709,6 +722,28 @@ async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_pre
         archived_private_rows = list(
             await session.scalars(select(ActivityLogArchive).where(privileged_activity_predicate(archived=True)))
         )
+
+    async with session_maker() as session, session.begin():
+        document = await session.get(Document, authorized_id)
+        assert document is not None
+        document.organization_id = other_org_id
+
+    current_authorized_resources = select(literal("document"), col(Document.id)).where(
+        col(Document.organization_id) == authorized_org_id
+    )
+    async with session_maker() as session:
+        after_resource_revocation = list(
+            await session.scalars(
+                select(ActivityLogArchive).where(
+                    customer_activity_predicate(current_authorized_resources, archived=True)
+                )
+            )
+        )
+
+    async with session_maker() as session, session.begin():
+        document = await session.get(Document, authorized_id)
+        assert document is not None
+        document.organization_id = authorized_org_id
 
     async with session_maker() as session, session.begin():
         await session.execute(
@@ -753,6 +788,7 @@ async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_pre
     assert "malformed_privileged_payload" not in serialized_page
     assert "must not serialize" not in serialized_page
     assert archived_customer_count == 1
+    assert not any(row.resource_id == authorized_id for row in after_resource_revocation)
     assert [row.resource_type for row in private_rows] == ["privileged_mutation"]
     assert [row.resource_type for row in archived_private_rows] == ["privileged_mutation"]
     assert [row.resource_type for row in old_live_after_retention] == ["privileged_mutation"]

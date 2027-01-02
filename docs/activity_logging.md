@@ -521,11 +521,18 @@ async def anonymize_user_activity(
 # Archive logs older than 1 year
 async def archive_old_activity_logs(session: AsyncSession) -> None:
     """Archive activity logs older than retention period."""
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+    from fastapi_template.services.privileged_audit import ordinary_activity_maintenance_predicate
+<!-- COPIER:PROFILE-INTEGRATION-END -->
+
     retention_days = 365
     cutoff = datetime.now(UTC) - timedelta(days=retention_days)
 
     stmt = delete(ActivityLog).where(
         col(ActivityLog.created_at) < cutoff,
+<!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
+        ordinary_activity_maintenance_predicate(),
+<!-- COPIER:PROFILE-INTEGRATION-END -->
     )
     await session.execute(stmt)
     await session.commit()
