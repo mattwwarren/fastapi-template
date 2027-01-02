@@ -211,7 +211,14 @@ def log_privileged_security_event(event: PrivilegedSecurityEvent) -> None:
     if not isinstance(event, PrivilegedSecurityEvent):
         msg = "event must be a PrivilegedSecurityEvent"
         raise TypeError(msg)
-    event = PrivilegedSecurityEvent.model_validate(event.__dict__)
+    try:
+        # model_copy() and model_construct() bypass validation. Revalidate the
+        # raw fields before reading enums, and replace Pydantic's field-location
+        # errors so an untrusted extra key cannot be echoed to the caller.
+        event = PrivilegedSecurityEvent.model_validate(event.__dict__)
+    except ValidationError:
+        msg = "event must be a valid PrivilegedSecurityEvent"
+        raise ValueError(msg) from None
 
     level, message = _event_message(event.kind)
     extra = {

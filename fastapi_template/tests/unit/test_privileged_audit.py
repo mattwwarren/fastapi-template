@@ -416,11 +416,20 @@ def test_security_emitter_revalidates_model_copy_and_constructed_events(
         "exception-canary",
     )
 
+    def assert_rejected_without_echo(candidate: PrivilegedSecurityEvent) -> None:
+        with warnings.catch_warnings(record=True) as observed_warnings:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match="event must be a valid PrivilegedSecurityEvent") as error:
+                log_privileged_security_event(candidate)
+
+        assert str(error.value) == "event must be a valid PrivilegedSecurityEvent"
+        assert error.value.__cause__ is None
+        assert error.value.__suppress_context__
+        assert not observed_warnings
+
     for canary in canaries:
         copied = event.model_copy(update={"reason_code": canary})
-        with pytest.raises(ValidationError) as error:
-            log_privileged_security_event(copied)
-        assert canary not in str(error.value)
+        assert_rejected_without_echo(copied)
 
         constructed = PrivilegedSecurityEvent.model_construct(
             kind=SecurityEventKind.AUTHENTICATION_FAILED,
@@ -428,9 +437,22 @@ def test_security_emitter_revalidates_model_copy_and_constructed_events(
             reason_code=canary,
             outcome=SecurityEventOutcome.FAILED,
         )
-        with pytest.raises(ValidationError) as error:
-            log_privileged_security_event(constructed)
-        assert canary not in str(error.value)
+        assert_rejected_without_echo(constructed)
+
+    unknown_key = "untrusted-extra-field-name-canary"
+    unknown_value = "untrusted-extra-field-value-canary"
+    copied_with_extra = event.model_copy(update={unknown_key: unknown_value})
+    assert copied_with_extra.__dict__[unknown_key] == unknown_value
+    assert_rejected_without_echo(copied_with_extra)
+
+    invalid_source = "untrusted-invalid-source-canary"
+    constructed_with_invalid_field = PrivilegedSecurityEvent.model_construct(
+        kind=SecurityEventKind.AUTHENTICATION_FAILED,
+        source=cast(SecurityEventSource, invalid_source),
+        outcome=SecurityEventOutcome.FAILED,
+    )
+    assert constructed_with_invalid_field.__dict__["source"] == invalid_source
+    assert_rejected_without_echo(constructed_with_invalid_field)
 
     assert not [record for record in caplog.records if record.name == "fastapi_template.services.privileged_audit"]
 
@@ -483,5 +505,34 @@ async def test_mutation_writer_rejects_malicious_copies_without_serializing_inpu
     assert not observed_warnings
     assert canary not in str(error.value)
     assert canary not in caplog.text
+    mock_session.execute.assert_not_called()
+    mock_session.add.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mutation_writer_rejects_untrusted_extra_key_without_echoing_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unknown copied keys stay out of mutation errors and serializer warnings."""
+    unknown_key = "untrusted-extra-field-name-canary"
+    unknown_value = "untrusted-extra-field-value-canary"
+    event = PrivilegedMutation.model_validate(_operator_event_data()).model_copy(update={unknown_key: unknown_value})
+    assert event.__dict__[unknown_key] == unknown_value
+    mock_session = Mock()
+    mock_session.in_transaction.return_value = True
+
+    with warnings.catch_warnings(record=True) as observed_warnings:
+        warnings.simplefilter("always")
+        with pytest.raises(PrivilegedAuditError, match="event must be a valid PrivilegedMutation") as error:
+            await record_privileged_mutation(cast(AsyncSession, mock_session), event)
+
+    assert not observed_warnings
+    assert str(error.value) == "event must be a valid PrivilegedMutation"
+    assert error.value.__cause__ is None
+    assert error.value.__suppress_context__
+    assert unknown_key not in str(error.value)
+    assert unknown_value not in str(error.value)
+    assert unknown_key not in caplog.text
+    assert unknown_value not in caplog.text
     mock_session.execute.assert_not_called()
     mock_session.add.assert_not_called()
