@@ -23,6 +23,7 @@ from typing import Any
 
 from ory_stack import (
     APP_SERVICE,
+    MACHINE_SERVICE,
     OBSERVATION_FILE,
     REPLICA_SERVICE,
     TEMPLATE_ROOT,
@@ -83,9 +84,11 @@ def write_scenario(stack: Stack, scenario: dict[str, Any]) -> None:
 
 
 def observations(
-    stack: Stack, since: float = 0.0, services: tuple[str, ...] = (APP_SERVICE, REPLICA_SERVICE)
+    stack: Stack,
+    since: float = 0.0,
+    services: tuple[str, ...] = (APP_SERVICE, REPLICA_SERVICE, MACHINE_SERVICE),
 ) -> list[dict[str, Any]]:
-    """Both replicas' records on their shared monotonic timeline, from ``since`` on."""
+    """Public replica and machine records on one monotonic timeline, from ``since`` on."""
     records: list[dict[str, Any]] = []
     for service in services:
         output = stack.compose(
@@ -209,7 +212,8 @@ class _Timeline:
         self.replicas: dict[str, str] = {}
 
     def _latest(self, kind: str, before: float | None = None, **match: object) -> dict[str, Any] | None:
-        for record in reversed(self.records):
+        for index in range(len(self.records) - 1, -1, -1):
+            record = self.records[index]
             if record["kind"] != kind or (before is not None and record["at"] > before):
                 continue
             if all(record.get(key) == value for key, value in match.items()):
@@ -543,6 +547,20 @@ def build_ui(stack: Stack, react_source: Path) -> Path:
         "VITE_WS_URL": stack.origin,
         "VITE_USE_MOCKS": "false",
     }
+    run(["bash", "scripts/export-openapi.sh"], cwd=stack.api, env=environment, label="export-public-openapi")
+    public_spec_path = stack.workdir / "specs" / "openapi.json"
+    public_spec: object = json.loads(public_spec_path.read_text(encoding="utf-8"))
+    assert isinstance(public_spec, dict)
+    paths = public_spec.get("paths")
+    assert isinstance(paths, dict)
+    assert all(not str(path).startswith("/_admin") for path in paths)
+    assert "/users" in paths
+    run(
+        ["npm", "run", "generate:types"],
+        cwd=project,
+        env=clean_environment({"OPENAPI_FILE": "../specs/openapi.json"}),
+        label="generate-public-api-types",
+    )
     run(["npm", "run", "build"], cwd=project, env=clean_environment(settings), label="build-react")
     built = run(["git", "rev-parse", "HEAD"], cwd=clone, label="react-revision")
     (project / "dist" / REVISION_STAMP).write_text(built, encoding="utf-8")
@@ -620,13 +638,16 @@ def provenance(stack: Stack) -> dict[str, Any]:
     compose = stack.compose("config", "--format", "json", label="config")
     services = json.loads(compose)["services"]
     backend_revision = _container(stack, APP_SERVICE, '{{index .Config.Labels "gate.revision"}}')
+    policy_revision = _container(stack, MACHINE_SERVICE, '{{index .Config.Labels "gate.revision"}}')
     pinned = dict(build["pinned"])
     observed = dict(build["installed"])
     observed["frontendSourceRevision"] = frontend_revision
     observed["frontendArtifactIdentity"] = f"sha256:{digest.hexdigest()}"
-    observed["backendSourceRevision"] = observed["policySourceRevision"] = backend_revision
+    observed["backendSourceRevision"] = backend_revision
+    observed["policySourceRevision"] = policy_revision
     pinned["backendImageDigest"] = pinned["policyImageDigest"] = _image_id(stack.env["FASTAPI_IMAGE"], stack.api)
-    observed["backendImageDigest"] = observed["policyImageDigest"] = _container(stack, APP_SERVICE, "{{.Image}}")
+    observed["backendImageDigest"] = _container(stack, APP_SERVICE, "{{.Image}}")
+    observed["policyImageDigest"] = _container(stack, MACHINE_SERVICE, "{{.Image}}")
     for service in ("kratos", "oathkeeper"):
         pinned[f"{service}ImageDigest"] = _image_id(services[service]["image"], stack.api)
         observed[f"{service}ImageDigest"] = _container(stack, service, "{{.Image}}")

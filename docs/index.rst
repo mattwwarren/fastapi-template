@@ -4,12 +4,12 @@ FastAPI Template
 This documentation is designed for future developers (including AI agents)
 using the template as the foundation for new services.
 
+Start with the `Quickstart <../QUICKSTART.md>`_ and
+`Configuration Guide <../CONFIGURATION-GUIDE.md>`_.
+
 .. toctree::
    :maxdepth: 2
    :caption: Getting Started
-
-   ../QUICKSTART
-   ../CONFIGURATION-GUIDE
 
 .. toctree::
    :maxdepth: 2
@@ -32,6 +32,7 @@ using the template as the foundation for new services.
    :maxdepth: 2
 
    TENANT_ISOLATION
+   deployment_variants
 
 .. COPIER:PROFILE-DEMO-END
 .. toctree::
@@ -56,6 +57,13 @@ using the template as the foundation for new services.
 
    resilience_patterns
 
+.. COPIER:PROFILE-SOURCE-BEGIN
+.. toctree::
+   :hidden:
+
+   type-checker-comparison
+.. COPIER:PROFILE-SOURCE-END
+
 .. COPIER:PROFILE-DEMO-BEGIN
 .. toctree::
    :maxdepth: 2
@@ -77,6 +85,7 @@ using the template as the foundation for new services.
    implementing_email_service
    implementing_log_archival
    implementing_reports
+   copier_auth_configuration
 
 .. COPIER:PROFILE-INTEGRATION-END
 .. toctree::

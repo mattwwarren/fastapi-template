@@ -1,11 +1,6 @@
-"""Admin and internal API endpoints.
-
-SECURITY WARNING: All endpoints in this module are internal-only and MUST be
-blocked from external access via Traefik or Ory Oathkeeper rules.
-
-These endpoints are called by internal services (Ory Oathkeeper, Kratos) and should
-never be accessible from the public internet.
-"""
+"""Private Ory machine callbacks. Mount these routers only on the machine listener. Require the dedicated Oathkeeper \
+credential for policy checks and the separate Kratos credential for registration. Restrict network access to the \
+intended workloads and block both paths at public ingress."""
 
 import hmac
 import json
@@ -162,7 +157,11 @@ async def _authenticate_kratos_registration(request: Request) -> None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Registration caller rejected")
 
 
-@webhooks_router.post("/registration", dependencies=[Depends(_authenticate_kratos_registration)])
+@webhooks_router.post(
+    "/registration",
+    dependencies=[Depends(_authenticate_kratos_registration)],
+    include_in_schema=False,
+)
 async def handle_registration(
     payload: KratosRegistrationPayload,
     session: Annotated[AsyncSession, Depends(get_session)],

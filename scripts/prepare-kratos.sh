@@ -50,7 +50,7 @@ from pathlib import Path
 
 import yaml
 
-REFERENCE_WEBHOOK_URL = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+REFERENCE_WEBHOOK_URL = "http://machine-api:8000/_admin/webhooks/kratos/registration"
 PLACEHOLDER = "__KRATOS_REGISTRATION_TOKEN__"
 
 
@@ -154,9 +154,9 @@ config_dir = Path(os.environ["KRATOS_CONFIG_DIR"])
 REFERENCE_PUBLIC_BASE_URL = "https://ory-gateway.test:8444/"
 REFERENCE_FRONTEND_ORIGIN = "https://ory-gateway.test:8443"
 REFERENCE_ADMIN_BASE_URL = "http://kratos-admin:4434"
-REFERENCE_WEBHOOK_URL = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+REFERENCE_WEBHOOK_URL = "http://machine-api:8000/_admin/webhooks/kratos/registration"
 REFERENCE_SESSION_URL = "http://kratos:4433/sessions/whoami"
-REFERENCE_POLICY_URL = "http://fastapi-template:8000/_admin/internal/check-service"
+REFERENCE_POLICY_URL = "http://machine-api:8000/_admin/internal/check-service"
 REFERENCE_UPSTREAM_URL = "http://fastapi-template:8000"
 REFERENCE_SMTP_URI = "smtp://mailpit:1025/?disable_starttls=true"
 PUBLIC_RULE_URLS = {
@@ -625,6 +625,9 @@ policy_url = validate_http_endpoint(
     "Oathkeeper policy endpoint",
     "/_admin/internal/check-service",
 )
+for description, endpoint in (("Kratos registration callback", webhook_url), ("Oathkeeper policy endpoint", policy_url)):
+    if urlsplit(endpoint).hostname in {"fastapi-template", "operator-api"}:
+        raise SystemExit(f"{description} must target the private machine listener, not a customer or operator listener")
 if remote_config.get("payload") != "{}":
     raise SystemExit("Oathkeeper remote_json must retain its required empty global payload")
 remote_headers = mapping(remote_config.get("headers"), "Oathkeeper remote_json headers")
@@ -937,9 +940,10 @@ for rule in rule_maps:
             raise SystemExit("Oathkeeper upstream contains an unsupported per-rule override")
         if upstream.get("preserve_host", False) is not False or upstream.get("strip_path", "") != "":
             raise SystemExit("Oathkeeper upstream must preserve the reference host and path behavior")
-        upstream_urls.append(
-            validate_http_origin(upstream.get("url"), "Oathkeeper upstream URL", allow_root_path=True)
-        )
+        upstream_url = validate_http_origin(upstream.get("url"), "Oathkeeper upstream URL", allow_root_path=True)
+        if urlsplit(upstream_url).hostname in {"machine-api", "operator-api"}:
+            raise SystemExit("Public Oathkeeper proxy rules must not target private machine or operator listeners")
+        upstream_urls.append(upstream_url)
 
 if shared := sorted(set(rule_services.values()) & (protected_seen | route_prefixes)):
     raise SystemExit(f"Oathkeeper upstream rules must not overlap an application prefix: {', '.join(shared)}")
@@ -1150,18 +1154,27 @@ compose_source = yaml.safe_load((root / "compose.kratos.yaml").read_text(encodin
 compose_services = mapping(mapping(compose_source, "Compose file").get("services"), "Compose services")
 app_service = mapping(compose_services.get("fastapi-template"), "Compose application service")
 app_environment = mapping(app_service.get("environment"), "Compose application environment")
+operator_service = mapping(compose_services.get("operator-api"), "Compose operator service")
+operator_environment = mapping(operator_service.get("environment"), "Compose operator environment")
+machine_service = mapping(compose_services.get("machine-api"), "Compose machine service")
+machine_environment = mapping(machine_service.get("environment"), "Compose machine environment")
 oathkeeper_service = mapping(compose_services.get("oathkeeper"), "Compose Oathkeeper service")
 kratos_service = mapping(compose_services.get("kratos"), "Compose Kratos service")
 edge_service = mapping(compose_services.get("ory-edge"), "Compose HTTPS edge service")
 ui_service = mapping(compose_services.get("ory-ui"), "Compose private static UI service")
 edge_ports = edge_service.get("ports")
 if (
-    any("ports" in service for service in (app_service, oathkeeper_service, kratos_service, ui_service))
+    any(
+        "ports" in service
+        for service in (app_service, operator_service, machine_service, oathkeeper_service, kratos_service, ui_service)
+    )
     or not isinstance(edge_ports, list)
     or len(edge_ports) != 2
     or any(not isinstance(port_mapping, str) or not port_mapping.startswith("127.0.0.1:") for port_mapping in edge_ports)
 ):
     raise SystemExit("Only the HTTPS edge may publish loopback ports; application and Ory services stay private")
+if any("volumes" in service for service in (app_service, operator_service, machine_service)):
+    raise SystemExit("Public, operator, and machine API services must not mount Ory runtime configuration")
 kratos_command = kratos_service.get("command")
 if kratos_command != ["serve", "-c", "/run/secrets/kratos.yaml", "--watch-courier"]:
     raise SystemExit("Compose Kratos must serve the rendered runtime configuration without development mode")
@@ -1179,6 +1192,16 @@ if edge_source.count("__TRUSTED_ORIGINS__") != 2:
     raise SystemExit("HAProxy edge must check exact origins on both TLS listeners")
 if app_environment.get("PROJECT_SLUG") != packages[0].name:
     raise SystemExit("Compose PROJECT_SLUG must name the application package")
+if operator_environment.get("PROJECT_SLUG") != packages[0].name or machine_environment.get("PROJECT_SLUG") != packages[0].name:
+    raise SystemExit("All API listeners must use the rendered application package")
+if (
+    app_service.get("image") != operator_service.get("image")
+    or app_service.get("image") != machine_service.get("image")
+    or operator_service.get("command") != ["sh", "scripts/start.sh", "operator"]
+    or machine_service.get("command") != ["sh", "scripts/start.sh", "machine"]
+    or operator_service.get("profiles") != ["console"]
+):
+    raise SystemExit("All listeners must use one image and fixed private factory commands")
 if (
     app_environment.get("TRUST_GATEWAY_IDENTITY_HEADERS") != "true"
     or app_environment.get("OATHKEEPER_JWKS_URL") != "http://oathkeeper:4456/.well-known/jwks.json"
@@ -1186,14 +1209,52 @@ if (
     or app_environment.get("OATHKEEPER_AUDIENCE") != APPLICATION_SERVICE_ID
     or app_environment.get("CORS_ALLOWED_ORIGINS") != "${CORS_ALLOWED_ORIGINS:-https://ory-gateway.test:${ORY_EDGE_PORT:-8443}}"
 ):
-    raise SystemExit("The private reference app must opt into gateway identity and JWT trust")
+    raise SystemExit("The public reference app must opt into gateway identity and JWT trust")
 
-if app_environment.get("KRATOS_ADMIN_URL") != "http://kratos:4434":
-    raise SystemExit("Compose must configure the private Kratos admin origin")
-if app_environment.get(POLICY_CALLER_VARIABLE) != "${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}":
-    raise SystemExit("Compose must pass the policy token only to the policy host")
-if app_environment.get(REGISTRATION_CALLER_VARIABLE) != "${KRATOS_REGISTRATION_TOKEN:?Set KRATOS_REGISTRATION_TOKEN}":
-    raise SystemExit("Compose must pass the registration token to the application")
+if app_environment.get("KRATOS_ADMIN_URL") != "http://kratos:4434" or "KRATOS_ADMIN_URL" not in machine_environment:
+    raise SystemExit("Public and machine services must receive the Kratos origin for their own checks")
+if any(key in app_environment or key in operator_environment for key in (POLICY_CALLER_VARIABLE, REGISTRATION_CALLER_VARIABLE)):
+    raise SystemExit("Callback credentials must stay out of public and operator environments")
+if (
+    machine_environment.get("KRATOS_ADMIN_URL") != "http://kratos:4434"
+    or machine_environment.get(POLICY_CALLER_VARIABLE) != "${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}"
+    or machine_environment.get(REGISTRATION_CALLER_VARIABLE)
+    != "${KRATOS_REGISTRATION_TOKEN:?Set KRATOS_REGISTRATION_TOKEN}"
+    or "KRATOS_ADMIN_URL" in operator_environment
+):
+    raise SystemExit("Only the machine service may receive both callback credentials and Kratos authority")
+
+
+def network_names(service: Mapping[str, object]) -> set[str]:
+    networks = service.get("networks")
+    if networks is None:
+        return {"default"}
+    if isinstance(networks, list) and all(isinstance(name, str) for name in networks):
+        return set(networks)
+    if isinstance(networks, Mapping) and all(isinstance(name, str) for name in networks):
+        return set(networks)
+    raise SystemExit("Compose service network membership is invalid")
+
+
+if (
+    network_names(operator_service) != {"operator-internal"}
+    or network_names(machine_service) != {"machine-internal"}
+    or network_names(app_service) != {"default"}
+    or not {"default", "machine-internal"}.issubset(network_names(kratos_service))
+    or not {"default", "machine-internal"}.issubset(network_names(oathkeeper_service))
+):
+    raise SystemExit("Compose API listeners must remain on their separate private networks")
+if (
+    mapping(operator_service.get("depends_on"), "Compose operator dependencies").get("app-migrate")
+    != {"condition": "service_completed_successfully"}
+    or mapping(machine_service.get("depends_on"), "Compose machine dependencies").get("app-migrate")
+    != {"condition": "service_completed_successfully"}
+    or mapping(kratos_service.get("depends_on"), "Compose Kratos dependencies").get("machine-api")
+    != {"condition": "service_healthy"}
+    or mapping(oathkeeper_service.get("depends_on"), "Compose Oathkeeper dependencies").get("machine-api")
+    != {"condition": "service_healthy"}
+):
+    raise SystemExit("Private listeners must be ready before migrations and Ory callers start")
 compose_secrets = mapping(mapping(compose_source, "Compose file").get("secrets"), "Compose secrets")
 if mapping(compose_secrets.get("oathkeeper-runtime-config"), "Oathkeeper runtime config secret").get(
     "environment"
@@ -1206,7 +1267,15 @@ if mapping(compose_secrets.get("kratos-runtime-config"), "Kratos runtime config 
 if kratos_service.get("secrets") != [{"source": "kratos-runtime-config", "target": "kratos.yaml"}]:
     raise SystemExit("Only the Kratos serving container may mount the runtime registration config")
 kratos_migrate_service = mapping(compose_services.get("kratos-migrate"), "Compose Kratos migration service")
-for service in (app_service, oathkeeper_service, kratos_migrate_service, edge_service, ui_service):
+for service in (
+    app_service,
+    operator_service,
+    machine_service,
+    oathkeeper_service,
+    kratos_migrate_service,
+    edge_service,
+    ui_service,
+):
     service_secrets = service.get("secrets", [])
     if not isinstance(service_secrets, list) or any(
         isinstance(secret, Mapping) and secret.get("source") == "kratos-runtime-config"

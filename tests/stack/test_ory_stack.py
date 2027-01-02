@@ -12,11 +12,11 @@ from types import ModuleType
 import httpx
 import pytest
 import yaml
-from ory_stack import STATE_FILE, TEMPLATE_ROOT, Stack, StackError, run
+from ory_stack import KRATOS_REGISTRATION_CALLBACK, STATE_FILE, TEMPLATE_ROOT, Stack, StackError, run
 
 REGISTRATION_CREDENTIAL = "registration-test-token-0123456789.ABC"
 REGISTRATION_CREDENTIAL_PLACEHOLDER = "__KRATOS_REGISTRATION_TOKEN__"
-REGISTRATION_CALLBACK = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+REGISTRATION_CALLBACK = KRATOS_REGISTRATION_CALLBACK
 
 
 def _prepared_kratos_source() -> str:
@@ -146,7 +146,8 @@ def test_compose_refuses_a_changed_kratos_callback_before_launch(
     webhook = next(hook["config"] for hook in hooks if hook["hook"] == "web_hook")
     auth = webhook["auth"]
     if case == "destination":
-        webhook["url"] = REGISTRATION_CALLBACK.replace("fastapi-template", "replacement-host")
+        assert "machine-api" in REGISTRATION_CALLBACK
+        webhook["url"] = REGISTRATION_CALLBACK.replace("machine-api", "replacement-host")
     elif case == "auth-type":
         auth["type"] = "bearer"
     elif case == "header-name":

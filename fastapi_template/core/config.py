@@ -519,23 +519,30 @@ class Settings(
 
     # COPIER:PROFILE-ORY-BEGIN
     def _validate_gateway_policy_config(self, errors: list[str]) -> None:
-        """Require a complete private policy trust configuration when enabled."""
-        if bool(self.kratos_admin_url) != bool(self.gateway_policy_token):
-            errors.append("KRATOS_ADMIN_URL and GATEWAY_POLICY_TOKEN must be configured together")
-        if self.kratos_admin_url:
-            parsed = urlsplit(self.kratos_admin_url)
+        """Validate Kratos authority and the independent HTTP caller secret."""
+        has_url = self.kratos_admin_url is not None
+        has_token = self.gateway_policy_token is not None
+        if has_token and not has_url:
+            errors.append("GATEWAY_POLICY_TOKEN requires KRATOS_ADMIN_URL")
+        if has_url and not has_token and not gateway_trust_configured(self):
+            errors.append("KRATOS_ADMIN_URL requires GATEWAY_POLICY_TOKEN or complete gateway trust settings")
+        if self.kratos_admin_url is not None:
+            origin = self.kratos_admin_url
+            parsed = urlsplit(origin)
             if (
-                parsed.scheme not in KRATOS_ADMIN_URL_SCHEMES
+                not origin.strip()
+                or parsed.scheme not in KRATOS_ADMIN_URL_SCHEMES
                 or not parsed.netloc
                 or parsed.username
                 or parsed.password
             ):
                 errors.append("KRATOS_ADMIN_URL must be a private HTTP(S) origin without embedded credentials")
-        if self.gateway_policy_token:
+        if self.gateway_policy_token is not None:
             token = self.gateway_policy_token
             normalized = token.strip().lower()
             if (
-                len(token) < MIN_GATEWAY_POLICY_TOKEN_LENGTH
+                not token.strip()
+                or len(token) < MIN_GATEWAY_POLICY_TOKEN_LENGTH
                 or normalized in WEAK_GATEWAY_POLICY_TOKENS
                 or len(set(token)) < MIN_GATEWAY_POLICY_TOKEN_DISTINCT_CHARACTERS
             ):

@@ -59,7 +59,7 @@ data:
       remote_json:
         enabled: true
         config:
-          remote: http://fastapi-template:8000/_admin/internal/check-service
+          remote: http://machine-api:8000/_admin/internal/check-service
           payload: "{}"
           headers:
             X-Gateway-Policy: "__GATEWAY_POLICY_TOKEN__"

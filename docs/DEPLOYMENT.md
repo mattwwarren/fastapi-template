@@ -19,8 +19,47 @@ authentication middleware, provider settings and trusted gateway boundary
 before deployment; generation does not secure a deployment.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-ORY-BEGIN -->
-Block public access to `/_admin` and keep the Ory and Oathkeeper endpoints on
-private networks.
+Block public access to `/_admin` and keep Ory, Oathkeeper and the machine
+listener on private networks.
+
+### Separate public, operator and machine listeners
+
+The Ory profile runs three FastAPI processes from one image. The public
+`fastapi-template` process serves customer routes only and returns 404 for the
+entire reserved `/_admin` namespace, including preflight requests. The
+`machine-api` process owns only `POST /_admin/internal/check-service` and
+`POST /_admin/webhooks/kratos/registration`; it has no published host port and
+must be reachable only by Oathkeeper and Kratos. The optional `operator-api`
+process uses a separate private network and Compose `console` profile. In F2
+its only operation is `GET /_admin/platform/v1/me`, which always returns 403;
+F4 owns sign-in, identity and capabilities.
+
+Keep environment values scoped to the process that uses them. The public
+process receives the Kratos admin URL only for Socket.IO policy evaluation and
+receives no callback token. `machine-api` receives the Kratos URL,
+`GATEWAY_POLICY_TOKEN` and `KRATOS_REGISTRATION_TOKEN`. Oathkeeper and Kratos
+receive only their respective caller secret. `operator-api` receives neither
+callback secret nor Kratos URL. Policy evaluation inside the public process
+requires complete gateway trust; the machine HTTP route always independently
+checks its policy token.
+
+The reference Compose networks keep public ingress separate from both private
+listeners. Kratos and Oathkeeper can reach the machine network; Postgres joins
+both private networks. No caller can use the operator listener to reach machine
+routes or use the machine listener to reach operator routes. The private health
+check requires only Postgres, so Oathkeeper can wait for machine readiness
+without a Kratos startup cycle. Preserve these boundaries in Kubernetes
+NetworkPolicies, use private TLS between workloads, and pin both upstreams to
+`http://machine-api:8000` while keeping customer API rules on the public
+service.
+
+For a cutover, start and verify `machine-api` before switching Kratos and
+Oathkeeper. Probe callbacks from their intended workload containers; do not
+grant the gateway operator job callback credentials. Verify public `/_admin`
+denial, machine credential refusal, callback success and policy allow/deny
+before reopening traffic. Rotate callback credentials with their caller
+configuration and machine process as one change. Roll back callers and
+image/configuration as a matched set.
 
 ### Ory deployment inputs and migration rehearsal
 
@@ -102,16 +141,16 @@ Edit these keys first:
   private Kratos service, retaining `/sessions/whoami`, such as
   `http://identity.auth.svc:8443/sessions/whoami`. The two values must be equal.
   Set
-  `data.config.yaml.authorizers.remote_json.config.remote` to the private app
-  service and retain `/_admin/internal/check-service`, such as
-  `http://api.apps.svc:8080/_admin/internal/check-service`.
+  `data.config.yaml.authorizers.remote_json.config.remote` to the private
+  machine service and retain `/_admin/internal/check-service`, such as
+  `http://machine-api.apps.svc:8000/_admin/internal/check-service`.
 - In `k8s/oathkeeper-rules.yaml`, set `data.access-rules.yaml[].upstream.url`
   on every public and protected rule to the private app origin, such as
   `http://api.apps.svc:8080`. The administrative deny rule has no upstream.
 - In `k8s/kratos-config.yaml`, set the registration hook at
   `data.kratos.yaml.selfservice.flows.registration.after.password.hooks` to
-  `POST` `/_admin/webhooks/kratos/registration` on the private app service,
-  such as `https://api.apps.svc:8443/_admin/webhooks/kratos/registration`.
+  `POST` `/_admin/webhooks/kratos/registration` on the private machine service,
+  such as `https://machine-api.apps.svc:8443/_admin/webhooks/kratos/registration`.
 - In `k8s/kratos-config.yaml`, set
   `data.kratos.yaml.courier.smtp.connection_uri`, replacing the Mailpit URI, to
   a credential-free SMTP relay URI that uses
@@ -124,24 +163,26 @@ Edit these keys first:
 The registration callback provisions users, organizations, and owner
 memberships. It requires a dedicated `KRATOS_REGISTRATION_TOKEN` of at least
 32 URL-safe random characters and eight distinct characters. Deliver the same
-value to FastAPI through its protected environment or secret mount and to
-Kratos as the `X-Kratos-Registration` API-key header. Never put the value in a
-ConfigMap, checked-in example, command argument, or prepared inspection file.
+value to the machine process through its protected environment or secret mount
+and to Kratos as the `X-Kratos-Registration` API-key header. Never put the
+value in a ConfigMap, checked-in example, command argument, or prepared
+inspection file.
 
-Keep `/_admin/webhooks/kratos/registration` private. Configure network policy
-so only the serving Kratos workload can reach the callback service, and deny
-the route at public ingress. Use private TLS for this connection and validate
+Keep `/_admin/webhooks/kratos/registration` private on `machine-api`. Configure
+network policy so only the serving Kratos workload can reach the registration
+callback, and deny the route at public ingress. Use private TLS for this
+connection and validate
 the service certificate at Kratos or the service mesh. A dedicated header
 alone does not prevent other internal workloads from using owner-provisioning
 authority. Disabling self-service registration does not disable this callback.
 
 For initial deployment, generate the token in the secret manager, validate the
-Kratos callback destination against the intended private FastAPI service and
+Kratos callback destination against the intended private machine service and
 verify the exact POST/API-key/header/response structure in one configuration
 snapshot. Render the single `__KRATOS_REGISTRATION_TOKEN__` placeholder from
 that validated snapshot into a protected Kratos runtime config mount; point
 the serving Kratos process at that mounted file. Inject the matching value
-into FastAPI's `KRATOS_REGISTRATION_TOKEN`. Prepared YAML and JSON remain
+only into `machine-api` as `KRATOS_REGISTRATION_TOKEN`. Prepared YAML and JSON remain
 placeholder-only. Confirm private callback success and public ingress denial
 before enabling any registration flow.
 
@@ -272,13 +313,12 @@ Compose network, with the runtime inputs exported. It prints ``422`` and then
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-  run --rm -T --no-deps -e KRATOS_REGISTRATION_TOKEN \
-  --entrypoint /app/.venv/bin/python gateway-operator - <<'PY'
+  exec -T machine-api /app/.venv/bin/python - <<'PY'
 import os
 
 import httpx
 
-url = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+url = "http://127.0.0.1:8000/_admin/webhooks/kratos/registration"
 headers = {"X-Kratos-Registration": os.environ["KRATOS_REGISTRATION_TOKEN"]}
 print(httpx.post(url, json={}, headers=headers).status_code)
 print(httpx.post(url, json={}).status_code)
@@ -354,20 +394,22 @@ and migrate before the switch, because ``--no-deps`` skips ``app-migrate``:
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory run --rm -T --no-deps app-migrate
 ```
 
-Which services to switch depends on the serving release's
-``compose.kratos.yaml``. If it has an ``ory-edge`` service, recreate FastAPI and
-Kratos:
+For the F2 listener split, recreate `machine-api` first. Wait for its DB-only
+health check, then recreate callers and public gateway services. `--no-deps`
+does not wait on dependencies, so keep the steps separate:
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-  up --detach --no-deps --force-recreate fastapi-template kratos
+  up --detach --no-deps --force-recreate machine-api
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  exec -T machine-api /app/.venv/bin/python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge
 ```
 
-If it has ``GATEWAY_POLICY_TOKEN`` but no ``ory-edge`` service, its Kratos
-publishes its own host port and the new Compose file publishes none. The command
-above would leave Kratos unreachable from the host. After the same ``build``
-and ``app-migrate``, switch with this command instead, which also creates the
-edge and UI:
+Older releases without the private machine service keep their historical
+switch commands in their release-specific runbooks. The service list above is
+for the F2 topology and switches the new service before its callers.
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
@@ -448,7 +490,7 @@ and in Kubernetes leave out that release's migration Job or init container.
   ```bash
   docker compose --project-name fastapi-ory stop ory-ui ory-edge
   ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-    up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
+  up --detach --no-build --no-deps --force-recreate fastapi-template oathkeeper kratos
   ```
 
   Clients reach that Kratos over plain HTTP at
@@ -697,7 +739,7 @@ To rotate an operator password, set it with ``\password`` in ``psql``, which
 keeps the new value out of statement logs, and replace it in that operator's
 protected store:
 
-```sql
+```text
 \password gateway_op_<32_lowercase_uuid_hex>
 ```
 
@@ -837,10 +879,11 @@ a Kubernetes Secret, or a secret-manager mount, and point Kratos's ``--config``
 at that mount. The ``kratos-config`` ConfigMap keeps only the placeholder:
 require exactly one in the source and none in the rendered file.
 
-Use these same rendering steps for fresh Kubernetes installs. Apply the new
-application, Kratos configuration, Oathkeeper configuration and access rules
-together with the matching application tokens, and restart the application,
-Kratos and Oathkeeper together. Verify an adopted account is admitted, an
+Use these same rendering steps for fresh Kubernetes installs. Apply the public,
+operator and machine Deployments, NetworkPolicies, Kratos configuration,
+Oathkeeper configuration and access rules together with each process's scoped
+secrets. Start the machine Deployment and wait for DB-only readiness before
+switching Kratos and Oathkeeper. Verify an adopted account is admitted, an
 unadopted account gets 403, public ``/_admin`` access is refused and the
 registration callback checks above pass before reopening traffic.
 
@@ -902,10 +945,13 @@ fails.
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory run --rm -T --no-deps -e GATEWAY_OPERATOR_DATABASE_URL gateway-operator map-user <subject-uuid> --user-id <application-user-uuid>
 ```
 
-With traffic still stopped, switch the application, gateway and Kratos together.
-Kratos must be recreated to receive the registration token:
+With traffic still stopped, recreate the machine listener first and confirm its
+DB-only health check succeeds. Then switch the application, gateway and Kratos
+together. Kratos must be recreated to receive the registration token:
 
 ```bash
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --detach --no-deps --force-recreate machine-api
+./scripts/prepare-kratos.sh --run --project-name fastapi-ory exec -T machine-api /app/.venv/bin/python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge
 ```
 
@@ -956,10 +1002,11 @@ So complete the mapping review and the keep-out steps **before** you restore
 the previous application image. None of them needs a running candidate
 application: run them as one-off jobs from the candidate checkout, with the
 candidate ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` still exported. Keep
-Postgres and Kratos running, and stop the candidate application and gateway:
+Postgres and Kratos running, and stop the candidate public, machine and gateway
+services:
 
 ```bash
-docker compose --project-name fastapi-ory stop oathkeeper fastapi-template
+docker compose --project-name fastapi-ory stop machine-api oathkeeper fastapi-template
 ```
 
 If the previous release has no ``ory-edge``, also stop ``ory-ui`` and
@@ -1424,7 +1471,7 @@ Before deploying, ensure you have:
 - Access to a container registry (Docker Hub, ECR, GCR, ACR)
 - PostgreSQL database provisioned
 - (Optional) Kubernetes cluster for k8s deployment
-- Environment variables configured (see [Configuration Guide](../CONFIGURATION-GUIDE.md))
+- Environment variables configured (see the :doc:`configuration` reference)
 
 ## Deployment Options
 
@@ -1889,7 +1936,7 @@ server {
 
 Add this step to your CI/CD pipeline:
 
-```yaml
+```text
 # GitHub Actions example
 - name: Run Database Migrations
   env:

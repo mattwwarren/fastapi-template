@@ -47,20 +47,19 @@ EXEMPTION_CASES = (
     pytest.param("/redoc/other", False, False, id="redoc-subpath"),
     pytest.param("/users", False, False, id="users"),
     pytest.param("/_admin", False, False, id="admin"),
+    pytest.param("/_admin/internal/check-service", False, False, id="machine-policy-is-protected"),
+    pytest.param("/_admin/webhooks/kratos/registration", False, False, id="machine-webhook-is-protected"),
+    pytest.param("/_admin/platform/v1/me", False, False, id="operator-is-protected"),
+    pytest.param("/_admin/internal/check-service/", False, False, id="policy-trailing-slash-protected"),
+    pytest.param("/_admin/webhooks/kratos/registration/", False, False, id="webhook-trailing-slash-protected"),
     pytest.param("/Health", False, False, id="case-sensitive"),
-    # COPIER:PROFILE-ORY-BEGIN
-    pytest.param("/_admin/internal/check-service", True, True, id="policy-call"),
-    pytest.param("/_admin/internal/check-service/", False, False, id="policy-call-trailing-slash"),
-    pytest.param("/_admin/internal/check-service/other", False, False, id="policy-call-subpath"),
-    pytest.param("/_admin/internal/check-services", False, False, id="policy-call-prefix-collision"),
-    pytest.param("/_admin/internal", False, False, id="admin-internal"),
-    pytest.param("/_admin/webhooks/kratos/registration", True, True, id="registration-webhook"),
-    pytest.param("/_admin/webhooks/kratos", False, False, id="registration-webhook-parent"),
-    pytest.param("/_admin/webhooks/kratos/registration/", False, False, id="registration-webhook-trailing-slash"),
-    pytest.param("/_admin/webhooks/kratos/registration/child", False, False, id="registration-webhook-child"),
-    pytest.param("/_admin/webhooks/kratos/registrations", False, False, id="registration-webhook-plural"),
-    pytest.param("/_ADMIN/webhooks/kratos/registration", False, False, id="registration-webhook-case"),
-    # COPIER:PROFILE-ORY-END
+    pytest.param("/_admin/internal/check-service/other", False, False, id="policy-subpath-protected"),
+    pytest.param("/_admin/internal/check-services", False, False, id="policy-prefix-protected"),
+    pytest.param("/_admin/internal", False, False, id="admin-internal-protected"),
+    pytest.param("/_admin/webhooks/kratos", False, False, id="webhook-parent-protected"),
+    pytest.param("/_admin/webhooks/kratos/registration/child", False, False, id="webhook-subpath-protected"),
+    pytest.param("/_admin/webhooks/kratos/registrations", False, False, id="webhook-prefix-protected"),
+    pytest.param("/_ADMIN/webhooks/kratos/registration", False, False, id="admin-case-protected"),
 )
 
 

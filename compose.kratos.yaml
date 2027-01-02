@@ -17,6 +17,10 @@ services:
       interval: 2s
       timeout: 2s
       retries: 30
+    networks:
+      - default
+      - operator-internal
+      - machine-internal
 
   app-migrate:
     image: "${FASTAPI_IMAGE:-fastapi-kratos-api:local}"
@@ -43,8 +47,6 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/app
       PROJECT_SLUG: fastapi_template
       KRATOS_ADMIN_URL: http://kratos:4434
-      GATEWAY_POLICY_TOKEN: ${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}
-      KRATOS_REGISTRATION_TOKEN: ${KRATOS_REGISTRATION_TOKEN:?Set KRATOS_REGISTRATION_TOKEN}
       TRUST_GATEWAY_IDENTITY_HEADERS: "true"
       OATHKEEPER_JWKS_URL: http://oathkeeper:4456/.well-known/jwks.json
       OATHKEEPER_ISSUER: http://oathkeeper:4456/
@@ -52,14 +54,66 @@ services:
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-https://ory-gateway.test:${ORY_EDGE_PORT:-8443}}
       ORY_EDGE_PORT: ${ORY_EDGE_PORT:-8443}
       KRATOS_PORT: ${KRATOS_PORT:-8444}
-    volumes:
-      - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.json:/etc/ory-config/kratos.json:ro"
-      - "${KRATOS_CONFIG_DIR:-./build/kratos}/kratos.yaml:/etc/ory-config/kratos.yaml:ro"
-      - "${KRATOS_CONFIG_DIR:-./build/kratos}/identity.schema.json:/etc/ory-config/identity.schema.json:ro"
-      - "${KRATOS_CONFIG_DIR:-./build/kratos}/access-rules.json:/etc/ory-config/access-rules.json:ro"
-      - "${KRATOS_CONFIG_DIR:-./build/kratos}/oathkeeper.yaml:/etc/ory-config/oathkeeper.yaml:ro"
-      - "${KRATOS_CONFIG_DIR:-./build/kratos}/access-rules.yaml:/etc/ory-config/access-rules.yaml:ro"
-      - "${KRATOS_CONFIG_DIR:-./build/kratos}/ory-edge-ca.pem:/etc/ory-config/ory-edge-ca.pem:ro"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      app-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/.venv/bin/python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  operator-api:
+    image: "${FASTAPI_IMAGE:-fastapi-kratos-api:local}"
+    profiles: ["console"]
+    command: ["sh", "scripts/start.sh", "operator"]
+    expose:
+      - "8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/app
+      PROJECT_SLUG: fastapi_template
+    networks:
+      - operator-internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      app-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/.venv/bin/python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  machine-api:
+    image: "${FASTAPI_IMAGE:-fastapi-kratos-api:local}"
+    command: ["sh", "scripts/start.sh", "machine"]
+    expose:
+      - "8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/app
+      PROJECT_SLUG: fastapi_template
+      KRATOS_ADMIN_URL: http://kratos:4434
+      GATEWAY_POLICY_TOKEN: ${GATEWAY_POLICY_TOKEN:?Set GATEWAY_POLICY_TOKEN}
+      KRATOS_REGISTRATION_TOKEN: ${KRATOS_REGISTRATION_TOKEN:?Set KRATOS_REGISTRATION_TOKEN}
+    networks:
+      - machine-internal
     depends_on:
       postgres:
         condition: service_healthy
@@ -113,10 +167,13 @@ services:
     depends_on:
       kratos-migrate:
         condition: service_completed_successfully
-      fastapi-template:
+      machine-api:
         condition: service_healthy
       mailpit:
         condition: service_started
+    networks:
+      - default
+      - machine-internal
 
   oathkeeper:
     image: oryd/oathkeeper:v26.2.0
@@ -132,10 +189,13 @@ services:
         target: jwks.json
     command: ["serve", "--config", "/run/secrets/config.yaml"]
     depends_on:
-      fastapi-template:
+      machine-api:
         condition: service_healthy
       kratos:
         condition: service_started
+    networks:
+      - default
+      - machine-internal
 
   ory-ui:
     image: nginx:1.27-alpine
@@ -173,6 +233,13 @@ services:
     expose:
       - "1025"
       - "8025"
+
+networks:
+  default: {}
+  operator-internal:
+    internal: true
+  machine-internal:
+    internal: true
 
 configs:
   # Client-side routes such as /recovery and /settings must serve the application shell.

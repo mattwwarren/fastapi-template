@@ -615,8 +615,65 @@ def _prepare_openapi_and_types(projects: StackProjects) -> None:
 
     _run(["bash", "scripts/export-openapi.sh"], cwd=projects.api, env=_project_env(), timeout=300)
     assert projects.spec.is_file(), f"FastAPI did not create the contract spec at {projects.spec}"
+    public_spec: object = json.loads(projects.spec.read_text(encoding="utf-8"))
+    _assert_public_contract_artifact(public_spec)
     _run(["npm", "run", "generate:types"], cwd=projects.react, env=react_env, timeout=300)
+    assert generated_types.is_file(), "React did not generate types from the public contract"
+    _assert_public_contract_artifact(generated_types.read_text(encoding="utf-8"))
     _run(["npm", "run", "build"], cwd=projects.react, env=_project_env(), timeout=300)
+    built_files = [
+        path
+        for path in (projects.react / "dist").rglob("*")
+        if path.is_file() and path.suffix in {".js", ".mjs", ".map"}
+    ]
+    assert built_files, "React build emitted no inspectable JavaScript assets"
+    for path in built_files:
+        _assert_public_contract_artifact(path.read_text(encoding="utf-8"))
+
+
+PRIVATE_CONTRACT_MARKERS = (
+    "/_admin/platform/v1/me",
+    "checkOperatorAccess",
+    "KratosRegistrationPayload",
+    "KratosIdentity",
+    "KratosIdentityTraits",
+    "GatewayServiceCheck",
+    "admin-webhooks",
+    "admin-internal",
+    "operator-access",
+    "x-kratos-registration",
+    "x-gateway-policy",
+    "KRATOS_REGISTRATION_TOKEN",
+    "GATEWAY_POLICY_TOKEN",
+)
+
+
+def _assert_public_contract_artifact(artifact: object) -> None:
+    encoded = json.dumps(artifact, sort_keys=True) if not isinstance(artifact, str) else artifact
+    assert all(marker not in encoded for marker in PRIVATE_CONTRACT_MARKERS)
+    if isinstance(artifact, dict):
+        paths = artifact.get("paths")
+        assert isinstance(paths, dict)
+        assert all(not str(path).startswith("/_admin") for path in paths)
+        assert "/users" in paths
+
+
+def test_public_contract_guard_rejects_private_operations_and_orphan_components() -> None:
+    public: dict[str, object] = {
+        "paths": {"/users": {"get": {"operationId": "listUsers"}}},
+        "components": {"schemas": {"UserRead": {"type": "object"}}},
+    }
+    _assert_public_contract_artifact(public)
+
+    private_operation = json.loads(json.dumps(public))
+    private_operation["paths"]["/_admin/platform/v1/me"] = {"get": {"operationId": "checkOperatorAccess"}}
+    with pytest.raises(AssertionError):
+        _assert_public_contract_artifact(private_operation)
+
+    orphan_component = json.loads(json.dumps(public))
+    orphan_component["components"]["schemas"]["KratosIdentity"] = {"type": "object"}
+    with pytest.raises(AssertionError):
+        _assert_public_contract_artifact(orphan_component)
 
 
 def _service_environment(docker_ip: str, postgres_port: int, redis_url: str) -> dict[str, str]:

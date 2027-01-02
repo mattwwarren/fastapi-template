@@ -196,10 +196,17 @@ before preparation and startup to choose another loopback port.
 The registration hook uses a separate `KRATOS_REGISTRATION_TOKEN` in the
 `X-Kratos-Registration` header. Preparation can run without it, but starting
 Kratos with the hook requires it. The app checks this credential before
-provisioning an owner; only the exact callback path bypasses bearer and tenant
-middleware. Keep the callback private to the serving Kratos workload and deny
-it at public ingress. Disabling self-service registration does not revoke this
+provisioning an owner. The callback is available only on `machine-api`; the
+public process has no admin routes and never receives callback tokens. Keep the
+machine listener private to Kratos and Oathkeeper and deny both callback paths
+at public ingress. Disabling self-service registration does not revoke this
 callback's provisioning authority.
+
+The public, operator and machine listeners run distinct factories from the same
+image. `operator-api` is opt-in through the Compose `console` profile and only
+serves `GET /_admin/platform/v1/me`, which returns HTTP 403 until F4 provides
+operator authentication. Public customer OpenAPI stays in `../specs`; the
+operator contract exports separately to `../private-specs/openapi.json`.
 The browser edge is `https://ory-gateway.test:<ORY_EDGE_PORT>/`; Kratos public
 flows use `https://ory-gateway.test:<KRATOS_PORT>/`. Both origins must match the
 generated Kratos return URLs and CORS allowlist.

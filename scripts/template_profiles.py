@@ -12,9 +12,11 @@ PROFILE_CONDITIONS = {
     "INTEGRATION": "profile in ['external', 'ory']",
     "MINIMAL": "profile == 'minimal'",
     "ORY": "profile == 'ory'",
+    "SOURCE": "profile == 'source'",
     "STANDALONE": "profile == 'standalone'",
 }
 DATABASE_QUERY_PANEL_ID = 13
+COMPOSE_APPLICATION_PACKAGE_REFERENCE_COUNT = 3
 MARKER = re.compile(
     r"^\s*(?:#|<!--|\.\.)\s*COPIER:(?:PROFILE-(?P<group>[A-Z]+)|(?P<public>PUBLIC)(?:-IMPORT)?)"
     r"-(?P<edge>BEGIN|END)(?:\s*-->)?\s*$"
@@ -151,7 +153,9 @@ def _conditionalize_paths(root: Path) -> None:
     integration_paths = [
         "api/realtime_schemas.py",
         "api/users.py",
+        "operator_api.py",
         "core/background_tasks.py",
+        "core/operator_auth.py",
         "tests/unit/test_background_tasks.py",
         "core/auth.py",
         "core/http_client.py",
@@ -159,6 +163,7 @@ def _conditionalize_paths(root: Path) -> None:
         "tests/integration/test_auth_security.py",
         "tests/integration/test_realtime_e2e.py",
         "tests/integration/test_users.py",
+        "tests/integration/test_private_entrypoints.py",
         "tests/unit/test_auth_unit.py",
         "tests/unit/test_exemptions.py",
         "tests/unit/test_http_client.py",
@@ -167,6 +172,7 @@ def _conditionalize_paths(root: Path) -> None:
     ]
     ory_paths = [
         "api/admin.py",
+        "machine_api.py",
         "tests/integration/test_admin_webhook.py",
     ]
     standalone_paths = [
@@ -218,6 +224,15 @@ def _conditionalize_paths(root: Path) -> None:
     }
     _conditionalize_files(root, selected)
     _conditionalize_migrations(root)
+    _conditionalize_files(
+        root,
+        {
+            "scripts/export-operator-openapi.sh": (
+                PROFILE_CONDITIONS["INTEGRATION"],
+                "private operator OpenAPI exporter",
+            )
+        },
+    )
 
     ory_files = [
         "compose.kratos.yaml",
@@ -484,8 +499,11 @@ def _render_ory_defaults(root: Path) -> None:
     compose = root / "compose.kratos.yaml"
     content = compose.read_text(encoding="utf-8")
     old = "PROJECT_SLUG: fastapi_template"
-    if content.count(old) != 1:
-        msg = f"Expected one application package name in {compose}, found {content.count(old)}"
+    if content.count(old) != COMPOSE_APPLICATION_PACKAGE_REFERENCE_COUNT:
+        msg = (
+            f"Expected {COMPOSE_APPLICATION_PACKAGE_REFERENCE_COUNT} application package names in {compose}, "
+            f"found {content.count(old)}"
+        )
         raise ValueError(msg)
     compose.write_text(content.replace(old, 'PROJECT_SLUG: "{{ project_slug }}"'), encoding="utf-8")
 

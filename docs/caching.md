@@ -28,8 +28,7 @@ The Socket.IO layer reads the same `REDIS_URL` variable.
 
 ## Configuration
 
-See [CONFIGURATION-GUIDE.md](../CONFIGURATION-GUIDE.md#redis-caching-configuration)
-for environment variables.
+See the :doc:`configuration` reference for ``REDIS_URL`` and related settings.
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Multi-Tenancy: Explicit Tenant Threading

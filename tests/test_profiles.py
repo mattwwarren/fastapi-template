@@ -260,7 +260,7 @@ class LegacyProfileConfig(NamedTuple):
     rejected_profile: str
 
 
-def _assert_profile_package_files(package: Path, profile: str) -> None:
+def _assert_profile_package_files(destination: Path, package: Path, profile: str) -> None:
     """Check profile-specific Python modules and generated tests."""
     core_files = (
         "main.py",
@@ -307,12 +307,15 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
     integration_files = (
         "api/users.py",
         "api/realtime_schemas.py",
+        "operator_api.py",
+        "core/operator_auth.py",
         "core/auth.py",
         "core/http_client.py",
         "realtime/revocation.py",
         "realtime/server.py",
         "tests/integration/test_auth_security.py",
         "tests/integration/test_users.py",
+        "tests/integration/test_private_entrypoints.py",
         "tests/unit/test_exemptions.py",
         "tests/unit/test_auth_unit.py",
     )
@@ -321,6 +324,7 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
 
     ory_files = (
         "api/admin.py",
+        "machine_api.py",
         "gateway_operator.py",
         "services/gateway_policy.py",
         "services/gateway_provisioning.py",
@@ -339,6 +343,7 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
     )
     for relative_path in ory_files:
         assert (package / relative_path).is_file() is (profile == "ory"), relative_path
+    assert (destination / "scripts/export-operator-openapi.sh").is_file() is (profile in INTEGRATION_PROFILES)
 
 
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
@@ -450,6 +455,18 @@ def _assert_profile_gateway_trust(destination: Path, profile: str) -> None:
     ]
     app_environment = ("compose.kratos.yaml", ("services", "fastapi-template", "environment"))
     assert enabled == ([app_environment] if profile == "ory" else [])
+    if profile == "ory":
+        compose = read_yaml(destination / "compose.kratos.yaml")
+        services = cast(dict[str, object], compose["services"])
+        public = cast(dict[str, object], cast(dict[str, object], services["fastapi-template"])["environment"])
+        operator = cast(dict[str, object], cast(dict[str, object], services["operator-api"])["environment"])
+        machine = cast(dict[str, object], cast(dict[str, object], services["machine-api"])["environment"])
+        assert "GATEWAY_POLICY_TOKEN" not in public
+        assert "KRATOS_REGISTRATION_TOKEN" not in public
+        assert "GATEWAY_POLICY_TOKEN" not in operator
+        assert "KRATOS_REGISTRATION_TOKEN" not in operator
+        assert "GATEWAY_POLICY_TOKEN" in machine
+        assert "KRATOS_REGISTRATION_TOKEN" in machine
 
 
 def _assert_profile_toctrees(destination: Path, profile: str) -> None:
@@ -2401,8 +2418,6 @@ def test_storage_override_check_accepts_fixture_and_direct_override() -> None:
 
 
 TOCTREE_ENTRIES = (
-    "../QUICKSTART",
-    "../CONFIGURATION-GUIDE",
     "conventions",
     "architecture",
     "howto_add_feature",
@@ -2417,13 +2432,20 @@ TOCTREE_ENTRIES = (
     "api",
     "troubleshooting",
 )
-DEMO_TOCTREE_ENTRIES = ("TENANT_ISOLATION", "activity_logging", "caching", "testing_external_services")
+DEMO_TOCTREE_ENTRIES = (
+    "TENANT_ISOLATION",
+    "deployment_variants",
+    "activity_logging",
+    "caching",
+    "testing_external_services",
+)
 INTEGRATION_TOCTREE_ENTRIES = (
     "background_jobs",
     "service_integration_patterns",
     "implementing_email_service",
     "implementing_log_archival",
     "implementing_reports",
+    "copier_auth_configuration",
 )
 
 
@@ -2598,7 +2620,7 @@ def test_rendered_profile_changes_code_dependencies_tests_docs_and_deployment(
     assert dashboard_text.startswith("{")
     assert dashboard_text.endswith("}\n")
     assert not dashboard_text.endswith("\n\n")
-    _assert_profile_package_files(package, profile)
+    _assert_profile_package_files(destination, package, profile)
     _assert_profile_support_files(destination, profile)
     _assert_profile_dependencies(destination, profile)
     _assert_profile_dotenv_sections(destination, profile)
@@ -2685,29 +2707,54 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     assert "secrets" not in migration_service
     migration_volumes = cast(list[str], migration_service["volumes"])
     assert any(volume.endswith("/kratos.yaml:/etc/config/kratos.yaml:ro") for volume in migration_volumes)
+    _assert_ory_compose_app_services(services)
+    _assert_ory_upstream_recipe(destination)
+    _assert_ory_cutover_guide(destination)
+
+
+def _assert_ory_compose_app_services(services: dict[str, object]) -> None:
+    """Check app listener commands, network-facing settings, and callback secrets."""
     app_service = cast(dict[str, object], services["fastapi-template"])
     app_environment = cast(dict[str, object], app_service["environment"])
-    operator_service = cast(dict[str, object], services["gateway-operator"])
-    operator_environment = cast(dict[str, object], operator_service["environment"])
+    gateway_operator = cast(dict[str, object], services["gateway-operator"])
+    operator_environment = cast(dict[str, object], gateway_operator["environment"])
+    console_service = cast(dict[str, object], services["operator-api"])
+    machine_service = cast(dict[str, object], services["machine-api"])
+    console_environment = cast(dict[str, object], console_service["environment"])
+    machine_environment = cast(dict[str, object], machine_service["environment"])
     assert "ports" not in app_service
     assert "ports" not in cast(dict[str, object], services["oathkeeper"])
-    assert operator_service["image"] == app_service["image"]
-    assert operator_service["profiles"] == ["operator"]
-    assert operator_service["entrypoint"] == [
+    assert console_service["image"] == app_service["image"] == machine_service["image"]
+    assert console_service["profiles"] == ["console"]
+    assert console_service["command"] == ["sh", "scripts/start.sh", "operator"]
+    assert machine_service["command"] == ["sh", "scripts/start.sh", "machine"]
+    assert gateway_operator["profiles"] == ["operator"]
+    assert gateway_operator["entrypoint"] == [
         "/app/.venv/bin/python",
         "-m",
         "ory_validation.gateway_operator",
     ]
     assert operator_environment == {"KRATOS_ADMIN_URL": "http://kratos:4434"}
-    assert not {"depends_on", "ports", "volumes", "secrets"} & set(operator_service)
+    assert not {"depends_on", "ports", "volumes", "secrets"} & set(gateway_operator)
+    assert "ports" not in console_service
+    assert "ports" not in machine_service
+    assert "volumes" not in app_service
+    assert "volumes" not in console_service
+    assert "volumes" not in machine_service
     assert app_environment["PROJECT_SLUG"] == "ory_validation"
     assert app_environment["KRATOS_ADMIN_URL"] == "http://kratos:4434"
     token_name = "GATEWAY" + "_POLICY_TOKEN"
-    assert app_environment[token_name] == "${" + token_name + ":?Set " + token_name + "}"
     registration_env_key = KRATOS_REGISTRATION_ENV_KEY
-    assert app_environment[registration_env_key] == (
+    assert token_name not in app_environment
+    assert registration_env_key not in app_environment
+    assert token_name not in console_environment
+    assert registration_env_key not in console_environment
+    assert machine_environment[token_name] == "${" + token_name + ":?Set " + token_name + "}"
+    assert machine_environment[registration_env_key] == (
         "${" + registration_env_key + ":?Set " + registration_env_key + "}"
     )
+    assert machine_environment["PROJECT_SLUG"] == "ory_validation"
+    assert machine_environment["KRATOS_ADMIN_URL"] == "http://kratos:4434"
     oathkeeper_environment = cast(dict[str, object], cast(dict[str, object], services["oathkeeper"])["environment"])
     assert token_name not in oathkeeper_environment
     assert registration_env_key not in oathkeeper_environment
@@ -2715,9 +2762,6 @@ def _assert_ory_compose_contract(destination: Path) -> None:
     assert app_environment["OATHKEEPER_JWKS_URL"] == "http://oathkeeper:4456/.well-known/jwks.json"
     assert app_environment["OATHKEEPER_ISSUER"] == "http://oathkeeper:4456/"
     assert app_environment["OATHKEEPER_AUDIENCE"] == "api"
-
-    _assert_ory_upstream_recipe(destination)
-    _assert_ory_cutover_guide(destination)
 
 
 def _assert_ory_upstream_recipe(destination: Path) -> None:
@@ -2833,11 +2877,15 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
 def _assert_ory_first_upgrade_guide(first_upgrade: str, launcher: str) -> None:
     """The first upgrade builds, migrates, then switches what the serving release needs."""
     assert first_upgrade.index("Pause registration") < first_upgrade.index("Switch FastAPI and Kratos together")
-    assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos" in first_upgrade
-    # A release with no ory-edge publishes Kratos itself: two services alone would leave it no host port.
-    edgeless_upgrade = first_upgrade.split("If it has ``GATEWAY_POLICY_TOKEN`` but no ``ory-edge`` service", 1)[1]
-    edgeless_switch = "up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge"
-    assert f"{launcher} \\ {edgeless_switch}" in edgeless_upgrade
+    machine_start = first_upgrade.index(f"{launcher} \\ up --detach --no-deps --force-recreate machine-api")
+    machine_health = first_upgrade.index(f"{launcher} \\ exec -T machine-api /app/.venv/bin/python -c")
+    caller_switch = first_upgrade.index(
+        f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge"
+    )
+    assert machine_start < machine_health < caller_switch
+    historical_upgrade = first_upgrade.split("Older releases without the private machine service", 1)[1]
+    historical_switch = "up --detach --no-deps --force-recreate fastapi-template oathkeeper kratos ory-ui ory-edge"
+    assert f"{launcher} \\ {historical_switch}" in historical_upgrade
     # A release with no gateway policy is sent to the cut-over before any command can migrate its database.
     before_commands = first_upgrade.split("```bash", 1)[0]
     pre_policy = before_commands.split("``GATEWAY_POLICY_TOKEN``, it predates the gateway policy", 1)[1]
@@ -2846,8 +2894,7 @@ def _assert_ory_first_upgrade_guide(first_upgrade: str, launcher: str) -> None:
     # The switches pass --no-deps, so the new image is built and migrated by hand before either one.
     build = first_upgrade.index(f"{launcher} build fastapi-template")
     migrate = first_upgrade.index(f"{launcher} run --rm -T --no-deps app-migrate")
-    switch = first_upgrade.index(f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos")
-    assert build < migrate < switch < first_upgrade.index(f"{launcher} \\ {edgeless_switch}")
+    assert build < migrate < machine_start < machine_health < caller_switch
 
 
 def _assert_ory_credential_rollback_guide(rollback: str, launcher: str) -> None:
@@ -2896,7 +2943,7 @@ def _assert_ory_oathkeeper_contract(destination: Path) -> None:
     oathkeeper_data = cast(dict[str, object], oathkeeper_manifest["data"])
     oathkeeper_text = str(oathkeeper_data["config.yaml"])
     assert "http://kratos:4433/sessions/whoami" in oathkeeper_text
-    assert "http://fastapi-template:8000/_admin/internal/check-service" in oathkeeper_text
+    assert "http://machine-api:8000/_admin/internal/check-service" in oathkeeper_text
     assert "file:///run/secrets/jwks.json" in oathkeeper_text
     oathkeeper_config = yaml.safe_load(oathkeeper_text)
     assert isinstance(oathkeeper_config, dict)
@@ -3181,7 +3228,7 @@ def test_ory_run_uses_the_validated_kratos_snapshot_if_prepared_file_is_replaced
     tmp_path: Path,
 ) -> None:
     destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
-    original_url = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+    original_url = "http://machine-api:8000/_admin/webhooks/kratos/registration"
     replacement_url = "http://replacement-host:8000/_admin/webhooks/kratos/registration"
     script = destination / "scripts/prepare-kratos.sh"
     source = script.read_text(encoding="utf-8")
@@ -3222,7 +3269,7 @@ def test_ory_run_uses_the_validated_kratos_snapshot_if_prepared_file_is_replaced
         'oathkeeper = os.environ["OATHKEEPER_RUNTIME_CONFIG"]\n'
         'if prepared_webhook["url"] != "http://replacement-host:8000/_admin/webhooks/kratos/registration":\n'
         "    raise SystemExit(90)\n"
-        'if runtime_webhook["url"] != "http://fastapi-template:8000/_admin/webhooks/kratos/registration":\n'
+        'if runtime_webhook["url"] != "http://machine-api:8000/_admin/webhooks/kratos/registration":\n'
         "    raise SystemExit(91)\n"
         'if "replacement-host" in runtime_text or token not in runtime_text:\n'
         "    raise SystemExit(92)\n"
@@ -3355,7 +3402,7 @@ def test_ory_direct_runtime_renderer_uses_a_validated_snapshot_and_preserves_str
     runtime = yaml.safe_load(rendered.stdout)
     hooks = runtime["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"]
     webhook = next(hook["config"] for hook in hooks if hook["hook"] == "web_hook")
-    assert webhook["url"] == "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+    assert webhook["url"] == "http://machine-api:8000/_admin/webhooks/kratos/registration"
     assert webhook["auth"]["config"]["value"] == env["KRATOS_REGISTRATION_TOKEN"]
     assert isinstance(webhook["auth"]["config"]["value"], str)
     assert "__KRATOS_REGISTRATION_TOKEN__" in (config_dir / "kratos.yaml").read_text(encoding="utf-8")
@@ -3391,7 +3438,9 @@ def test_ory_direct_runtime_renderer_rejects_changed_callback_before_launch(
     webhook = next(hook["config"] for hook in hooks if hook["hook"] == "web_hook")
     auth = webhook["auth"]
     if case == "destination":
-        webhook["url"] = webhook["url"].replace("fastapi-template", "replacement-host")
+        webhook_url = str(webhook["url"])
+        assert "machine-api" in webhook_url
+        webhook["url"] = webhook_url.replace("machine-api", "replacement-host")
     elif case == "auth-type":
         auth["type"] = "bearer"
     elif case == "header-name":
@@ -3741,6 +3790,18 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
             "https://operator:do-not-print@api.apps.svc:8443/_admin/webhooks/kratos/registration",
         ),
         "reference-webhook": ("webhook-url", "https://api.apps.svc:8443/_admin/webhooks/kratos/registration"),
+        "public-webhook-destination": (
+            "webhook-url",
+            "http://fastapi-template:8000/_admin/webhooks/kratos/registration",
+        ),
+        "operator-webhook-destination": (
+            "webhook-url",
+            "http://operator-api:8000/_admin/webhooks/kratos/registration",
+        ),
+        "custom-private-webhook-destination": (
+            "webhook-url",
+            "https://machine.apps.svc:8443/_admin/webhooks/kratos/registration",
+        ),
         "wrong-session-path": ("session-url", "http://kratos:4433/sessions/other"),
         "malformed-session-url": (
             "session-url",
@@ -3750,6 +3811,18 @@ def _mutate_service_preparation_input(destination: Path, case: str) -> None:
         "reference-session": ("session-url", "http://identity.auth.svc:8443/sessions/whoami"),
         "wrong-policy-path": ("membership-url", "http://fastapi-template:8000/_admin/internal/other"),
         "reference-membership": ("membership-url", "http://api.apps.svc:8080/_admin/internal/check-service"),
+        "public-policy-destination": (
+            "membership-url",
+            "http://fastapi-template:8000/_admin/internal/check-service",
+        ),
+        "operator-policy-destination": (
+            "membership-url",
+            "http://operator-api:8000/_admin/internal/check-service",
+        ),
+        "custom-private-policy-destination": (
+            "membership-url",
+            "https://machine.apps.svc:8443/_admin/internal/check-service",
+        ),
         "reference-courier": ("smtp-uri", "smtp://relay.apps.svc:587"),
         "insecure-remote-smtp": ("smtp-uri", "smtp://relay.apps.svc:25/?disable_starttls=true"),
         "reference-public-base": ("public-base", "https://identity.example.org/"),
@@ -4292,12 +4365,18 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         "webhook-duplicate-placeholder",
         "credentialed-webhook",
         "reference-webhook",
+        "public-webhook-destination",
+        "operator-webhook-destination",
+        "custom-private-webhook-destination",
         "wrong-session-path",
         "malformed-session-url",
         "invalid-session-port",
         "reference-session",
         "wrong-policy-path",
         "reference-membership",
+        "public-policy-destination",
+        "operator-policy-destination",
+        "custom-private-policy-destination",
         "reference-courier",
         "insecure-remote-smtp",
         "reference-public-base",
@@ -4711,6 +4790,51 @@ def test_ory_reference_preparation_rejects_custom_destinations(
     assert failed.returncode != 0, case
     assert "--reference requires the isolated Compose service addresses" in failed.stderr
     assert not (config_dir / "kratos.json").exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "public-webhook-destination",
+        "operator-webhook-destination",
+        "public-policy-destination",
+        "operator-policy-destination",
+    ],
+)
+def test_ory_ordinary_preparation_rejects_public_and_operator_callback_destinations(
+    case: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Ordinary preparation also keeps both Ory callbacks off public and operator listeners."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, case)
+
+    failed = _run_ory_prepare(destination, env)
+
+    assert failed.returncode != 0, case
+    assert "must target the private machine listener" in failed.stderr
+    assert not (config_dir / "kratos.json").exists()
+
+
+def test_ory_ordinary_preparation_accepts_custom_private_callback_destinations(
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """Custom private DNS names remain valid outside the fixed reference stack."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, "custom-private-webhook-destination")
+    _mutate_preparation_input(destination, "custom-private-policy-destination")
+
+    prepared = _run_ory_prepare(destination, env)
+
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    kratos = yaml.safe_load((config_dir / "kratos.yaml").read_text(encoding="utf-8"))
+    webhook = kratos["selfservice"]["flows"]["registration"]["after"]["password"]["hooks"][0]["config"]
+    assert webhook["url"] == "https://machine.apps.svc:8443/_admin/webhooks/kratos/registration"
+    oathkeeper = yaml.safe_load((config_dir / "oathkeeper.yaml").read_text(encoding="utf-8"))
+    policy_url = oathkeeper["authorizers"]["remote_json"]["config"]["remote"]
+    assert policy_url == "https://machine.apps.svc:8443/_admin/internal/check-service"
 
 
 def test_ory_password_check_override_tracks_reference_inputs_only(

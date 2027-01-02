@@ -115,19 +115,27 @@ and `OATHKEEPER_AUDIENCE` together. Set
 caller-supplied identity headers and injects verified values. Keep `/_admin`
 private.
 
-The gateway also asks the application whether a subject may use a service.
-Set `KRATOS_ADMIN_URL` (the private Kratos admin origin) and
-`GATEWAY_POLICY_TOKEN` (at least 32 random characters, the same value
-Oathkeeper sends as `X-Gateway-Policy`) together. Without them the policy route
-answers 503 and the gateway refuses protected requests.
+The gateway calls `POST /_admin/internal/check-service` on the private
+`machine-api` listener. Its process receives `KRATOS_ADMIN_URL` and
+`GATEWAY_POLICY_TOKEN` (at least 32 random characters, shared with Oathkeeper).
+The public process receives the Kratos URL for Socket.IO checks and complete
+gateway trust settings, but no callback token. A URL without the policy token
+is valid only with complete gateway trust; the HTTP machine callback always
+requires its own token.
 
 The Kratos registration callback uses a different secret. Generate at least
-32 URL-safe random characters, set `KRATOS_REGISTRATION_TOKEN` in the app
-environment, and give the same value to Kratos as `X-Kratos-Registration`.
-The registration route returns 403 for an invalid caller and 503 when its
-secret is not configured. Keep the callback reachable only by the serving
-Kratos workload, and deny it at public ingress. Turning off self-service
-registration does not disable callback provisioning.
+32 URL-safe random characters, set `KRATOS_REGISTRATION_TOKEN` only in the
+`machine-api` environment, and give the same value to Kratos as
+`X-Kratos-Registration`. The registration route returns 403 for an invalid
+caller and 503 when its secret is not configured. The public service has no
+callback route. Keep the machine listener reachable only by its intended
+callers and deny both callback paths at public ingress. Turning off
+self-service registration does not disable callback provisioning.
+
+The public, operator and machine processes use one image with separate
+factories. Start the console listener only with the Compose `console` profile;
+it exposes only `GET /_admin/platform/v1/me`, which always returns HTTP 403 in
+this release. F4 owns operator sign-in and capabilities.
 <!-- COPIER:PROFILE-ORY-END -->
 
 **Available Providers**: ory, auth0, keycloak, cognito

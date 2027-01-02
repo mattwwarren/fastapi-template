@@ -37,7 +37,16 @@ from ory_evidence import (
     wait_disconnect,
     write_scenario,
 )
-from ory_stack import APP_SERVICE, EDGE_HOST, REPLICA_SERVICE, TEMPLATE_ROOT, Stack, clean_environment, executable
+from ory_stack import (
+    APP_SERVICE,
+    EDGE_HOST,
+    MACHINE_SERVICE,
+    REPLICA_SERVICE,
+    TEMPLATE_ROOT,
+    Stack,
+    clean_environment,
+    executable,
+)
 
 STACK_ROOT = Path(__file__).resolve().parent
 SHORT_SESSION_SECONDS = 20
@@ -174,6 +183,8 @@ def test_no_service_log_carries_a_credential_from_a_query(stack: Stack) -> None:
     # The requests did reach the logs that are being searched.
     assert '"GET /api/users HTTP/' in logs["ory-edge"]
     assert "GET /users" in logs[APP_SERVICE] + logs[REPLICA_SERVICE]
+    assert "POST /_admin/internal/check-service HTTP/" in logs[MACHINE_SERVICE]
+    assert "POST /_admin/webhooks/kratos/registration HTTP/" in logs[MACHINE_SERVICE]
     # Named, not quoted: a failure must not copy a live credential into the test report.
     assert [service for service, log in logs.items() if any(value in log for value in values)] == []
 

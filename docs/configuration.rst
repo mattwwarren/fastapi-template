@@ -75,6 +75,7 @@ The following environment variables are available. All have sensible defaults
 for local development.
 
 .. autoclass:: fastapi_template.core.config.Settings
+   :no-index:
    :members:
    :undoc-members:
    :show-inheritance:
@@ -139,14 +140,19 @@ for local development.
 
    .. COPIER:PROFILE-ORY-BEGIN
 
-   - ``KRATOS_ADMIN_URL`` - Private Kratos admin origin used for live identity
-     evidence by HTTP and Socket.IO policy checks
-   - ``GATEWAY_POLICY_TOKEN`` - Private caller secret shared by the policy host
-     and Oathkeeper's internal remote authorizer
+   - ``KRATOS_ADMIN_URL`` - Kratos admin origin used for live identity evidence
+     by public Socket.IO checks and machine-listener HTTP policy checks
+   - ``GATEWAY_POLICY_TOKEN`` - Machine-listener caller secret shared only with
+     Oathkeeper's internal remote authorizer
+   - ``KRATOS_REGISTRATION_TOKEN`` - Separate machine-listener secret shared
+     with the Kratos registration hook
 
-   Set both policy values together. Use a private admin route with no embedded
-   credentials and a high-entropy token of at least 32 characters. Missing
-   policy inputs deny policy checks. The reference Compose launcher substitutes
+   A supplied URL is always validated. A policy token requires the URL and a
+   URL without the token is valid only when all gateway identity verification
+   settings are configured for in-process Socket.IO checks. The HTTP machine
+   callback still requires its dedicated token. A token without a URL, a blank
+   token, or a weak token is invalid. Use a private admin route with no embedded
+   credentials and a high-entropy token of at least 32 characters. The reference Compose launcher substitutes
    the token into Oathkeeper's in-memory config and passes it as an
    environment-backed secret; with Compose, keep it out of extracted YAML. For a
    fresh Kubernetes install, follow the "Kubernetes cut-over" section in
@@ -154,8 +160,12 @@ for local development.
    placeholder from the shared Secret into a private mounted config and point
    Oathkeeper's ``--config`` there. Verify placeholder removal without printing
    the rendered file, keep the source ConfigMap token-free, and rotate/restart
-   the application and Oathkeeper together. The
-   private operator CLI separately requires ``GATEWAY_OPERATOR_DATABASE_URL``
+   the application and Oathkeeper together. The public, operator and machine
+   applications have separate process
+   environments. The public process receives the Kratos URL for socket policy
+   checks, but never the callback tokens. Only the machine process receives both
+   callback tokens. The operator process receives neither. The private operator
+   CLI separately requires ``GATEWAY_OPERATOR_DATABASE_URL``
    in its protected process environment, not in the API service config. That
    job also needs ``KRATOS_ADMIN_URL`` for every command that reaches Kratos,
    and ``GATEWAY_AUDIT_REFERENCE_KEY`` (at least 32 characters) for ``cancel``,
@@ -180,8 +190,8 @@ for local development.
 
    .. COPIER:PROFILE-ORY-BEGIN
 
-   The Ory reference Compose app enables it because the application is private
-   to the Compose network. Oathkeeper replaces client identity, role and
+   The Ory reference Compose app enables it because the public application is
+   private to the Compose network. Oathkeeper replaces client identity, role and
    service headers, denies ``/_admin`` and ``/metrics``, and requires a Kratos
    session, a service policy decision and a signed bearer token on the
    protected route groups and the Socket.IO path that the rules list.
@@ -326,6 +336,7 @@ Configuration Errors
 --------------------
 
 .. autoclass:: fastapi_template.core.config.ConfigurationError
+   :no-index:
    :members:
    :show-inheritance:
 

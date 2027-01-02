@@ -143,15 +143,21 @@ TRUST_GATEWAY_IDENTITY_HEADERS=true
 Set `TRUST_GATEWAY_IDENTITY_HEADERS=true` only when the gateway strips
 caller-supplied identity headers and injects values it verified itself. Keep
 `/_admin` private; do not publish it through the public application ingress.
+The public factory has no admin routes and returns 404 for that namespace.
+The operator listener and machine listener use separate private networks and
+separate process environments.
 
-The gateway policy also needs `KRATOS_ADMIN_URL` (the private Kratos admin
-origin) and `GATEWAY_POLICY_TOKEN` (at least 32 characters, shared with
-Oathkeeper). Policy checks are denied without them. See the private gateway
-policy section of [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+The public process uses `KRATOS_ADMIN_URL` for Socket.IO policy checks with
+complete gateway trust settings. The private `machine-api` process also gets
+that URL and `GATEWAY_POLICY_TOKEN` (at least 32 characters, shared with
+Oathkeeper) for HTTP policy callbacks. Keep the policy token out of public and
+operator environments. Policy evaluation fails closed when authority is
+missing. See the private listener and gateway policy sections of
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 The Kratos registration callback has a separate `KRATOS_REGISTRATION_TOKEN`
 secret (at least 32 characters, eight distinct characters, URL-safe). Configure
-it in FastAPI and in Kratos's `X-Kratos-Registration` hook header. It is
+it only in the machine process and in Kratos's `X-Kratos-Registration` hook header. It is
 required when that hook runs; offline configuration preparation and app startup
 without a configured hook remain possible. The route returns 403 for a missing
 or invalid caller and 503 when the app secret is absent. Restrict the callback
@@ -160,8 +166,8 @@ and block it at public ingress. Disabling self-service registration alone
 does not disable the callback's provisioning authority.
 
 Oathkeeper's policy call, `POST /_admin/internal/check-service`, carries no
-bearer token, so both middleware exempt that exact path. The route checks
-`X-Gateway-Policy` itself.
+bearer token and runs only on the machine listener. The route checks exactly
+one `X-Gateway-Policy` header itself. The public listener has no policy route.
 <!-- COPIER:PROFILE-ORY-END -->
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 

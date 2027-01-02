@@ -17,13 +17,6 @@ _EXEMPTION_RULES: tuple[tuple[re.Pattern[str], frozenset[_Layer]], ...] = (
     (re.compile(r"/openapi\.json/?"), _BOTH_LAYERS),
     (re.compile(r"/metrics(?:/.*)?"), _BOTH_LAYERS),
     (re.compile(r"/redoc/?"), _TENANT_ONLY),
-    # COPIER:PROFILE-ORY-BEGIN
-    # Oathkeeper carries no bearer token here: the route requires X-Gateway-Policy
-    # itself. Exactly this path, so no other /_admin route opens with it.
-    (re.compile(r"/_admin/internal/check-service"), _BOTH_LAYERS),
-    # Kratos carries its own registration secret. Exempt only the callback path.
-    (re.compile(r"/_admin/webhooks/kratos/registration"), _BOTH_LAYERS),
-    # COPIER:PROFILE-ORY-END
 )
 
 _ORGANIZATION_LIST_PATH = re.compile(r"/organizations/?")

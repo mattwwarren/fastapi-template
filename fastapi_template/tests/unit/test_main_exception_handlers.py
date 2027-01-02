@@ -19,16 +19,15 @@ from pydantic_core import InitErrorDetails, PydanticCustomError
 from starlette.requests import Request
 from starlette.responses import Response
 
-from fastapi_template.core.config import ConfigurationError, Settings
-from fastapi_template.main import (
-    _rate_limit_exception_handler,
+from fastapi_template.app_runtime import (
     generic_exception_handler,
-    lifespan,
     pydantic_validation_exception_handler,
     type_error_exception_handler,
     validation_exception_handler,
     value_error_exception_handler,
 )
+from fastapi_template.core.config import ConfigurationError, Settings
+from fastapi_template.main import _rate_limit_exception_handler, lifespan
 
 MAX_NAME_LENGTH = 64
 
@@ -315,11 +314,11 @@ class TestLifespanEvents:
                 autospec=True,
                 return_value=["Warning 1", "Warning 2"],
             ) as validate_config,
-            patch("fastapi_template.main.create_db_engine", return_value=mock_engine),
-            patch("fastapi_template.main.create_session_maker"),
+            patch("fastapi_template.app_runtime.create_db_engine", return_value=mock_engine),
+            patch("fastapi_template.app_runtime.create_session_maker"),
             patch("fastapi_template.main._initialize_optional_services", new=AsyncMock()),
         ):
-            caplog.set_level("INFO", logger="fastapi_template.main")
+            caplog.set_level("INFO", logger="fastapi_template.app_runtime")
             async with lifespan(mock_app):
                 pass
 
@@ -365,8 +364,8 @@ class TestLifespanEvents:
         mock_engine.dispose = AsyncMock()
 
         with (
-            patch("fastapi_template.main.create_db_engine", return_value=mock_engine),
-            patch("fastapi_template.main.create_session_maker"),
+            patch("fastapi_template.app_runtime.create_db_engine", return_value=mock_engine),
+            patch("fastapi_template.app_runtime.create_session_maker"),
             patch.object(Settings, "validate_config", return_value=[]),
         ):
             with pytest.raises(RuntimeError, match="Failed to connect to database") as exc_info:

@@ -8,18 +8,16 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from fastapi_template.api.admin import check_service
 from fastapi_template.core.auth import AuthMiddleware
 from fastapi_template.core.config import Settings
 from fastapi_template.core.tenants import TenantIsolationMiddleware
-from fastapi_template.db.session import get_session
+from fastapi_template.machine_api import create_machine_app
 from fastapi_template.main import create_app
 from fastapi_template.models.gateway_policy import (
     GatewayDeny,
@@ -39,6 +37,7 @@ from fastapi_template.tests.conftest import (
 )
 
 POLICY_TOKEN = "policy-test-token-3e62113f-8bca-4fc0-9fe4"
+REGISTRATION_TOKEN = "registration-only-token-0123456789.ABC"
 POLICY_PATH = "/_admin/internal/check-service"
 
 
@@ -154,18 +153,11 @@ async def test_internal_service_route_requires_private_header_and_strict_body(
 ) -> None:
     seed = await gateway_policy_factory(GatewayPolicySeedOptions(service_id="api"))
     kratos_identity_transport.add_identity(seed.identity_id, seed.email, "active", email_verified=True)
-    application = FastAPI()
     configuration = _configuration(test_settings_factory)
-    application.state.settings = configuration
+    application = create_machine_app(configuration)
+    application.state.async_session_maker = session_maker
     policy_token = configuration.gateway_policy_token
     assert policy_token is not None
-
-    async def get_session_override() -> AsyncGenerator[AsyncSession]:
-        async with session_maker() as session:
-            yield session
-
-    application.dependency_overrides[get_session] = get_session_override
-    application.add_api_route("/_admin/internal/check-service", check_service, methods=["POST"])
     async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
         spoofed = await client.post(
             "/_admin/internal/check-service",
@@ -285,11 +277,12 @@ async def test_subjects_are_independent_and_a_database_failure_denies_until_reco
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_a_non_ascii_caller_credential_is_refused(test_settings_factory: Callable[..., Settings]) -> None:
-    application = FastAPI()
-    application.state.settings = _configuration(test_settings_factory)
-    application.dependency_overrides[get_session] = lambda: None
-    application.add_api_route("/_admin/internal/check-service", check_service, methods=["POST"])
+async def test_a_non_ascii_caller_credential_is_refused(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    application = create_machine_app(_configuration(test_settings_factory))
+    application.state.async_session_maker = session_maker
 
     async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
         response = await client.post(
@@ -300,22 +293,33 @@ async def test_a_non_ascii_caller_credential_is_refused(test_settings_factory: C
 
 
 @pytest.fixture
-async def protected_client(
+async def machine_client(
     session_maker: async_sessionmaker[AsyncSession],
     test_settings_factory: Callable[..., Settings],
 ) -> AsyncGenerator[AsyncClient]:
-    """The application with the middleware production requires, behind a trusted gateway."""
-    configuration = _configuration(test_settings_factory).model_copy(
-        update={
-            "enforce_tenant_isolation": True,
-            "oathkeeper_jwks_url": "http://oathkeeper.test/.well-known/jwks.json",
-            "oathkeeper_issuer": "http://oathkeeper.test/",
-            "oathkeeper_audience": "api",
-        }
+    """A machine listener with its real callback router and test database."""
+    configuration = _configuration(test_settings_factory)
+    application = create_machine_app(configuration)
+    application.state.async_session_maker = session_maker
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
+        yield client
+
+
+@pytest.fixture
+async def protected_public_client(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_settings_factory: Callable[..., Settings],
+) -> AsyncGenerator[AsyncClient]:
+    configuration = test_settings_factory(
+        kratos_admin_url="http://kratos.test",
+        gateway_policy_token=POLICY_TOKEN,
+        enforce_tenant_isolation=True,
+        oathkeeper_jwks_url="http://oathkeeper.test/.well-known/jwks.json",
+        oathkeeper_issuer="http://oathkeeper.test/",
+        oathkeeper_audience="api",
     )
     application = create_app(configuration)
     application.state.async_session_maker = session_maker
-    # Tenant first, then Auth, as documented: the last added runs first.
     application.add_middleware(TenantIsolationMiddleware, configuration=configuration)
     application.add_middleware(AuthMiddleware, configuration=configuration)
     async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
@@ -331,8 +335,8 @@ async def protected_client(
         pytest.param(True, (403, {"detail": "Service access denied"}), id="denied"),
     ],
 )
-async def test_the_policy_call_reaches_the_evaluator_through_the_middleware(
-    protected_client: AsyncClient,
+async def test_the_policy_call_reaches_the_evaluator_through_the_machine_factory(
+    machine_client: AsyncClient,
     gateway_policy_factory: GatewayPolicyFactory,
     kratos_identity_transport: KratosIdentityTransport,
     denied: bool,
@@ -341,7 +345,7 @@ async def test_the_policy_call_reaches_the_evaluator_through_the_middleware(
     seed = await gateway_policy_factory(GatewayPolicySeedOptions(service_id="api", denied=denied))
     kratos_identity_transport.add_identity(seed.identity_id, seed.email, "active", email_verified=True)
 
-    response = await protected_client.post(
+    response = await machine_client.post(
         POLICY_PATH,
         headers={"X-Gateway-Policy": POLICY_TOKEN},
         json={"subject": str(seed.identity_id), "service_id": "api"},
@@ -353,7 +357,7 @@ async def test_the_policy_call_reaches_the_evaluator_through_the_middleware(
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_missing_kratos_identity_is_forbidden_through_the_policy_route(
-    protected_client: AsyncClient,
+    machine_client: AsyncClient,
     gateway_policy_factory: GatewayPolicyFactory,
     kratos_identity_transport: KratosIdentityTransport,
 ) -> None:
@@ -364,14 +368,14 @@ async def test_missing_kratos_identity_is_forbidden_through_the_policy_route(
     request_body = {"subject": identity_id, "service_id": "api"}
     identity_path = f"/admin/identities/{identity_id}"
 
-    accepted = await protected_client.post(POLICY_PATH, headers=request_headers, json=request_body)
+    accepted = await machine_client.post(POLICY_PATH, headers=request_headers, json=request_body)
 
     assert (accepted.status_code, accepted.json()) == (200, {"allowed": True})
     assert ("GET", identity_path) in kratos_identity_transport.requests
 
     kratos_identity_transport.requests.clear()
     del kratos_identity_transport.identities[identity_id]
-    refused = await protected_client.post(POLICY_PATH, headers=request_headers, json=request_body)
+    refused = await machine_client.post(POLICY_PATH, headers=request_headers, json=request_body)
 
     assert (refused.status_code, refused.json()) == (403, {"detail": "Service access denied"})
     assert ("GET", identity_path) in kratos_identity_transport.requests
@@ -386,14 +390,15 @@ async def test_missing_kratos_identity_is_forbidden_through_the_policy_route(
         pytest.param({}, id="missing"),
         pytest.param({"X-Gateway-Policy": "wrong-policy-token-0123456789abcdefgh"}, id="wrong"),
         pytest.param({"Authorization": "Bearer not-the-policy-credential"}, id="bearer-only"),
+        pytest.param({"X-Kratos-Registration": REGISTRATION_TOKEN}, id="registration-secret-only"),
     ],
 )
 async def test_the_exempt_policy_route_still_requires_its_own_credential(
-    protected_client: AsyncClient,
+    machine_client: AsyncClient,
     kratos_identity_transport: KratosIdentityTransport,
     headers: dict[str, str],
 ) -> None:
-    response = await protected_client.post(
+    response = await machine_client.post(
         POLICY_PATH, headers=headers, json={"subject": str(uuid4()), "service_id": "api"}
     )
 
@@ -420,9 +425,9 @@ async def test_the_exempt_policy_route_still_requires_its_own_credential(
     ],
 )
 async def test_neighbouring_admin_paths_still_require_authentication(
-    protected_client: AsyncClient,
+    protected_public_client: AsyncClient,
     path: str,
 ) -> None:
-    response = await protected_client.post(path, headers={"X-Gateway-Policy": POLICY_TOKEN}, json={})
+    response = await protected_public_client.post(path, headers={"X-Gateway-Policy": POLICY_TOKEN}, json={})
 
     assert (response.status_code, response.json()) == (401, {"detail": "Missing or invalid Authorization header"})

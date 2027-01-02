@@ -68,7 +68,7 @@ data:
                 # hook ends the chain, so any hook listed after it never runs.
                 - hook: web_hook
                   config:
-                    url: http://fastapi-template:8000/_admin/webhooks/kratos/registration
+                    url: http://machine-api:8000/_admin/webhooks/kratos/registration
                     method: POST
                     auth:
                       type: api_key

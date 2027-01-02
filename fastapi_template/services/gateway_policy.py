@@ -14,7 +14,7 @@ from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col
 
-from fastapi_template.core.config import Settings
+from fastapi_template.core.config import Settings, gateway_trust_configured
 from fastapi_template.models.gateway_policy import (
     DEFAULT_GATEWAY_ROLE,
     ROLE_PATTERN,
@@ -177,7 +177,12 @@ async def _decide(
 ) -> GatewayPolicyDecision:
     if not SERVICE_SLUG_PATTERN.fullmatch(service_id):
         return _refused(GatewayDecisionReason.INVALID_SERVICE)
-    if not configuration.kratos_admin_url or not configuration.gateway_policy_token:
+    policy_token = configuration.gateway_policy_token
+    if (
+        not configuration.kratos_admin_url
+        or (policy_token is not None and not policy_token.strip())
+        or (policy_token is None and not gateway_trust_configured(configuration))
+    ):
         return _refused(GatewayDecisionReason.POLICY_NOT_CONFIGURED)
     row = await _load_policy_row(session, subject_id, service_id)
     # Give the pooled connection back before the Kratos call. The loaded rows stay

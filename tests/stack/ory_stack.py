@@ -33,10 +33,11 @@ OBSERVATION_DIRECTORY = "/gate-state"
 OBSERVATION_FILE = f"{OBSERVATION_DIRECTORY}/observations.jsonl"
 APP_SERVICE = "fastapi-template"
 REPLICA_SERVICE = "fastapi-template-b"
+MACHINE_SERVICE = "machine-api"
 COMMAND_TIMEOUT = 900
 READY_ATTEMPTS = 120
 KRATOS_REGISTRATION_CREDENTIAL_PLACEHOLDER = "__KRATOS_REGISTRATION_TOKEN__"
-KRATOS_REGISTRATION_CALLBACK = "http://fastapi-template:8000/_admin/webhooks/kratos/registration"
+KRATOS_REGISTRATION_CALLBACK = "http://machine-api:8000/_admin/webhooks/kratos/registration"
 MIN_REGISTRATION_CREDENTIAL_LENGTH = 32
 MIN_REGISTRATION_CREDENTIAL_DISTINCT_CHARACTERS = 8
 
@@ -340,6 +341,19 @@ class Stack:
         }
         revision = run(["git", "rev-parse", "HEAD"], cwd=TEMPLATE_ROOT, label="revision").strip()
         application["build"] = {"labels": {"gate.revision": revision}}
+        machine_start = (
+            "PYTHONPATH=/app:/gate exec /app/.venv/bin/uvicorn ory_observer:observed_machine_app --factory "
+            '--host "$${HOST:-0.0.0.0}" --port "$${PORT:-8000}" --proxy-headers '
+            '--forwarded-allow-ips "$${FORWARDED_ALLOW_IPS-10.42.0.0/16}" '
+            '--log-config "$${PROJECT_SLUG}/core/logging.yaml"'
+        )
+        machine = {
+            "command": ["sh", "-c", machine_start],
+            "volumes": [mount],
+            "tmpfs": [f"{OBSERVATION_DIRECTORY}:mode=1777"],
+            "environment": {"GATE_REPLICA": "machine"},
+            "build": {"labels": {"gate.revision": revision}},
+        }
         base = yaml.safe_load((self.api / "compose.kratos.yaml").read_text(encoding="utf-8"))
         replica = dict(base["services"][APP_SERVICE])
         replica.pop("build", None)
@@ -357,6 +371,7 @@ class Stack:
             "services": {
                 APP_SERVICE: application,
                 REPLICA_SERVICE: replica,
+                MACHINE_SERVICE: machine,
                 "gate-redis": {"image": "redis:8-alpine"},
                 "reports": {
                     "image": self.env["FASTAPI_IMAGE"],

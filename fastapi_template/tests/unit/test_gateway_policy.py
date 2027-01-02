@@ -19,7 +19,7 @@ from fastapi_template.api import admin as admin_api
 from fastapi_template.api.admin import GatewayServiceCheck, _unique_json_object
 from fastapi_template.core.config import Settings
 from fastapi_template.db.session import get_session
-from fastapi_template.main import create_app
+from fastapi_template.machine_api import create_machine_app
 from fastapi_template.models.gateway_policy import (
     GatewayDeny,
     GatewayService,
@@ -210,7 +210,7 @@ async def test_internal_route_authenticates_before_policy_and_is_not_public_sche
 ) -> None:
     policy_token = "a" * 40 + "bcdefghijk"
     configuration = test_settings_factory(kratos_admin_url="http://kratos.test", gateway_policy_token=policy_token)
-    application = create_app(configuration)
+    application = create_machine_app(configuration)
 
     async def fake_session() -> AsyncGenerator[AsyncSession]:
         yield cast(AsyncSession, object())
@@ -248,6 +248,11 @@ async def test_internal_route_authenticates_before_policy_and_is_not_public_sche
             json={"subject": CANONICAL_SUBJECT, "service_id": "api"},
             headers=[("x-gateway-policy", policy_token), ("x-gateway-policy", policy_token)],
         )
+        registration_secret = await client.post(
+            "/_admin/internal/check-service",
+            json={"subject": CANONICAL_SUBJECT, "service_id": "api"},
+            headers={"x-kratos-registration": "registration-only-token-0123456789"},
+        )
         accepted = await client.post(
             "/_admin/internal/check-service",
             json={"subject": CANONICAL_SUBJECT, "service_id": "api"},
@@ -274,6 +279,7 @@ async def test_internal_route_authenticates_before_policy_and_is_not_public_sche
     assert denied.status_code == 403
     assert duplicate_key.status_code == 422
     assert duplicate_header.status_code == 403
+    assert registration_secret.status_code == 403
     assert accepted.status_code == 200
     assert accepted.json() == {"allowed": True}
     assert service_unavailable.status_code == 503
@@ -292,7 +298,7 @@ async def test_policy_route_is_not_capped_by_the_per_address_rate_limit(
     """
     policy_token = "a" * 40 + "bcdefghijk"
     configuration = test_settings_factory(kratos_admin_url="http://kratos.test", gateway_policy_token=policy_token)
-    application = create_app(configuration)
+    application = create_machine_app(configuration)
 
     async def fake_session() -> AsyncGenerator[AsyncSession]:
         yield cast(AsyncSession, object())

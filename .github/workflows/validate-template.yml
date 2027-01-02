@@ -44,6 +44,7 @@ on:
       - 'scripts/check_skill_collisions.py'
       - 'scripts/skill_drift.py'
       - 'scripts/export-openapi.sh'
+      - 'scripts/export-operator-openapi.sh'
       - 'scripts/templatize.sh'
       - 'scripts/template_profiles.py'
       - 'scripts/prepare-kratos.sh'
@@ -1108,6 +1109,46 @@ jobs:
           cd "$GENERATED_PROJECT_DIR"
           uv sync --locked --dev
 
+      - name: Export and verify the private operator contract
+        if: matrix.name == 'auth-auth0' || matrix.name == 'auth-ory'
+        run: |
+          set -euo pipefail
+          unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+          cd "$GENERATED_PROJECT_DIR"
+          python3 - <<'PY'
+          import json
+          import os
+          import stat
+          import subprocess
+          from pathlib import Path
+
+          root = Path.cwd()
+          private = root.parent / "private-specs" / "openapi.json"
+          public = root.parent / "specs" / "openapi.json"
+          public.parent.mkdir(parents=True, exist_ok=True)
+          before = b'{"public-contract":"unchanged"}\n'
+          public.write_bytes(before)
+          subprocess.run(["bash", "scripts/export-operator-openapi.sh"], check=True)
+          assert public.read_bytes() == before, "operator export modified the public OpenAPI file"
+          assert stat.S_IMODE(private.stat().st_mode) == 0o600
+          schema = json.loads(private.read_text(encoding="utf-8"))
+          paths = schema["paths"]
+          assert set(paths) == {"/_admin/platform/v1/me"}, sorted(paths)
+          operation = paths["/_admin/platform/v1/me"]["get"]
+          assert set(paths["/_admin/platform/v1/me"]) == {"get"}
+          assert operation["operationId"] == "checkOperatorAccess"
+          assert operation["tags"] == ["operator-access"]
+          assert operation["description"] == (
+              "This endpoint is reserved for operator identity and capabilities. "
+              "Operator sign-in is unavailable. Every request is denied."
+          )
+          assert set(operation["responses"]) == {"403"}
+          assert operation["responses"]["403"]["description"] == (
+              "Operator access denied. This endpoint always returns HTTP 403 "
+              "until operator authentication is available."
+          )
+          PY
+
       - name: Minimal project passes documented pytest commands
         if: matrix.name == 'minimal'
         run: |
@@ -1502,7 +1543,8 @@ jobs:
           assert call("GET", "/metrics/")[0] == 200
           status, body = call("GET", "/openapi.json")
           assert status == 200, status
-          paths = set(json.loads(body)["paths"])
+          public_spec = json.loads(body)
+          paths = set(public_spec["paths"])
 
           def has(prefix):
               return any(path == prefix or path.startswith(prefix + "/") for path in paths)
@@ -1511,7 +1553,21 @@ jobs:
           for prefix in ("/organizations", "/memberships", "/documents"):
               assert has(prefix) is demo, (prefix, sorted(paths))
           assert has("/users") is (profile in {"external", "ory"}), sorted(paths)
-          assert has("/_admin") is (profile == "ory"), sorted(paths)
+          assert not has("/_admin"), sorted(paths)
+          private_headers = {
+              "Content-Type": "application/json",
+              "X-Gateway-Policy": "policy-test-token-0123456789abcdef",
+              "X-Kratos-Registration": "registration-test-token-0123456789abcdef",
+          }
+          private_body = json.dumps({"subject": "00000000-0000-4000-8000-000000000000", "service_id": "api"}).encode()
+          for private_path in (
+              "/_admin",
+              "/_admin/platform/v1/me",
+              "/_admin/internal/check-service",
+              "/_admin/webhooks/kratos/registration",
+          ):
+              assert call("GET", private_path, headers=private_headers)[0] == 404, private_path
+              assert call("POST", private_path, private_body, private_headers)[0] == 404, private_path
 
           if profile == "standalone":
               boundary = "profile-check"

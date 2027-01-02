@@ -5,8 +5,32 @@ host="${HOST:-0.0.0.0}"
 port="${PORT:-8000}"
 project_slug="${PROJECT_SLUG:-fastapi_template}"
 forwarded_allow_ips="${FORWARDED_ALLOW_IPS-10.42.0.0/16}"
+target="${1-}"
 
-exec /app/.venv/bin/uvicorn "${project_slug}.main:app" \
+if [ "$#" -gt 1 ]; then
+  echo "Usage: scripts/start.sh [operator]" >&2
+  exit 2
+fi
+
+case "$target" in
+  "")
+    set -- "${project_slug}.main:app"
+    ;;
+  operator)
+    set -- "${project_slug}.operator_api:create_operator_app" --factory
+    ;;
+  # COPIER:PROFILE-ORY-BEGIN
+  machine)
+    set -- "${project_slug}.machine_api:create_machine_app" --factory
+    ;;
+  # COPIER:PROFILE-ORY-END
+  *)
+    echo "Unknown application target: ${target}" >&2
+    exit 2
+    ;;
+esac
+
+exec /app/.venv/bin/uvicorn "$@" \
   --host "${host}" \
   --port "${port}" \
   --proxy-headers \

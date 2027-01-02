@@ -11,6 +11,7 @@ compose_started=false
 project=""
 config_dir=""
 image_name=""
+probe_override=""
 compose_override=""
 registration_prefix=""
 operator_database_url=""
@@ -51,7 +52,7 @@ cleanup_current() {
   local exit_status=$?
   trap - EXIT INT TERM
   if [[ "$compose_started" == true ]]; then
-    "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || {
+    run_candidate_compose --profile console down --volumes --remove-orphans >/dev/null 2>&1 || {
       echo "Compose cleanup failed for project $project" >&2
       ((exit_status != 0)) || exit_status=1
     }
@@ -122,6 +123,17 @@ PY
   export KRATOS_RUNTIME_CONFIG
   KRATOS_RUNTIME_CONFIG="$("$PROJECT_ROOT/scripts/prepare-kratos.sh" --render-prepared-runtime)"
   compose=(docker compose -f "$PROJECT_ROOT/compose.kratos.yaml" --project-name "$project")
+  probe_override="$config_dir/probe.override.yaml"
+  cat > "$probe_override" <<'YAML'
+services:
+  fastapi-template:
+    volumes:
+      - "${KRATOS_CONFIG_DIR}/ory-edge-ca.pem:/etc/ory-config/ory-edge-ca.pem:ro"
+      - "${KRATOS_CONFIG_DIR}/kratos.json:/etc/ory-config/kratos.json:ro"
+      - "${KRATOS_CONFIG_DIR}/identity.schema.json:/etc/ory-config/identity.schema.json:ro"
+      - "${KRATOS_CONFIG_DIR}/access-rules.json:/etc/ory-config/access-rules.json:ro"
+YAML
+  compose+=(--file "$probe_override")
   compose_started=false
   compose_override=""
 }
@@ -159,7 +171,7 @@ YAML
 }
 
 run_candidate_compose() {
-  local arguments=(--project-name "$project")
+  local arguments=(--project-name "$project" --file "$probe_override")
   if [[ -n "$compose_override" ]]; then
     arguments+=(--file "$compose_override")
   fi
@@ -167,7 +179,7 @@ run_candidate_compose() {
 }
 
 run_candidate_compose_without_operator_dsn() {
-  local arguments=(--project-name "$project")
+  local arguments=(--project-name "$project" --file "$probe_override")
   if [[ -n "$compose_override" ]]; then
     arguments+=(--file "$compose_override")
   fi
@@ -259,7 +271,7 @@ run_helper() {
     helper_command+=(-e "GATEWAY_AUDIT_REFERENCE_KEY=$GATEWAY_AUDIT_REFERENCE_KEY")
   fi
   if [[ "$mode" == policy-contract ]]; then
-    "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_policy_flows.py
+    "${helper_command[@]}" machine-api /app/.venv/bin/python /app/scripts/ory_policy_flows.py
   elif [[ "$mode" == verify-adoption ]]; then
     "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_gateway_flows.py \
       verify-adoption "$expected"
@@ -277,6 +289,36 @@ run_helper() {
     helper_command+=(--interactive)
     "${helper_command[@]}" fastapi-template /app/.venv/bin/python /app/scripts/ory_flows.py "$mode" \
       <<< "$TEST_LOGIN_PASSWORD"
+  fi
+}
+
+assert_private_listeners() {
+  local forbidden_env='import os,sys; sys.exit(1 if any(key in os.environ for key in ("GATEWAY_POLICY_TOKEN", "KRATOS_REGISTRATION_TOKEN")) else 0)'
+  local exact_operator_refusal='import httpx,sys; r=httpx.get("http://127.0.0.1:8000/_admin/platform/v1/me"); sys.exit(0 if r.status_code == 403 and r.content == b"{\"detail\":\"Operator access denied\"}" else 1)'
+  local listener_env='import os,sys; sys.exit(0 if all(os.environ.get(key) for key in ("KRATOS_ADMIN_URL", "GATEWAY_POLICY_TOKEN", "KRATOS_REGISTRATION_TOKEN")) else 1)'
+  local wrong_machine_credential='import httpx,sys; c=httpx.Client(base_url="http://127.0.0.1:8000"); h=c.get("/health"); r=c.post("/_admin/internal/check-service", json={"subject":"00000000-0000-4000-8000-000000000157","service_id":"api"}, headers={"X-Gateway-Policy":"wrong-policy-credential"}); sys.exit(0 if h.status_code == 200 and r.status_code == 403 else 1)'
+  if ! run_candidate_compose --profile console up --detach --wait --no-deps operator-api; then
+    echo "Could not start the optional operator listener" >&2
+    report_services
+    return 1
+  fi
+  for service in fastapi-template operator-api; do
+    if ! run_candidate_compose --profile console exec -T "$service" /app/.venv/bin/python -c "$forbidden_env"; then
+      echo "A public or operator process received a callback credential" >&2
+      return 1
+    fi
+  done
+  if ! "${compose[@]}" exec -T machine-api /app/.venv/bin/python -c "$listener_env"; then
+    echo "The machine listener did not receive its own private caller configuration" >&2
+    return 1
+  fi
+  if ! "${compose[@]}" exec -T machine-api /app/.venv/bin/python -c "$wrong_machine_credential"; then
+    echo "The machine loopback refused neither its health probe nor a wrong policy credential" >&2
+    return 1
+  fi
+  if ! run_candidate_compose --profile console exec -T operator-api /app/.venv/bin/python -c "$exact_operator_refusal"; then
+    echo "The operator loopback probe did not return its exact F2 refusal" >&2
+    return 1
   fi
 }
 
@@ -509,7 +551,7 @@ SQL
 }
 
 teardown_project() {
-  "${compose[@]}" down --volumes --remove-orphans
+  run_candidate_compose --profile console down --volumes --remove-orphans
   compose_started=false
   docker image rm "$image_name" >/dev/null
   rm -rf -- "$config_dir"
@@ -645,6 +687,7 @@ PY
 
 new_project shared
 compose_up
+assert_private_listeners
 assert_empty_rules_fail_gate
 shared_result="$(run_helper shared)"
 shared_identities="$(jq -ce '.identities' <<< "$shared_result")"
@@ -731,7 +774,7 @@ if [[ "$operator_api_service_count" != 0 ]]; then
   echo "A missing personal database URL created the api service" >&2
   exit 1
 fi
-operator_serving_containers_before="$("${compose[@]}" ps -q fastapi-template oathkeeper | sort)"
+operator_serving_containers_before="$("${compose[@]}" ps -q fastapi-template machine-api oathkeeper | sort)"
 if [[ -z "$operator_serving_containers_before" ]] || ! run_helper ready >/dev/null; then
   echo "Application and gateway must be ready before the one-off operator job" >&2
   exit 1
@@ -746,7 +789,7 @@ if [[ "$operator_enroll_database_after" != "$registration_database_before" ]]; t
   echo "Operator enrollment changed existing application identity mappings" >&2
   exit 1
 fi
-operator_serving_containers_after="$("${compose[@]}" ps -q fastapi-template oathkeeper | sort)"
+operator_serving_containers_after="$("${compose[@]}" ps -q fastapi-template machine-api oathkeeper | sort)"
 if [[ "$operator_serving_containers_before" != "$operator_serving_containers_after" ]] || ! run_helper ready >/dev/null; then
   echo "The one-off enrollment changed a serving container or readiness" >&2
   exit 1
@@ -778,7 +821,7 @@ INSERT INTO app_user (id, email, name) VALUES (gen_random_uuid(), :'email', 'Ope
 SQL
 )"
 expect_operator_access 403 "before adoption"
-operator_serving_containers_before="$("${compose[@]}" ps -q fastapi-template oathkeeper | sort)"
+operator_serving_containers_before="$("${compose[@]}" ps -q fastapi-template machine-api oathkeeper | sort)"
 operator_adopt_result="$(run_operator_job adopt "$operator_identity_id")"
 jq -e --arg identity "$operator_identity_id" \
   '.status == "active" and .identity_id == $identity and (.subject_id | length) > 0' \
@@ -786,7 +829,7 @@ jq -e --arg identity "$operator_identity_id" \
   echo "The one-off operator job did not adopt the verified fixture identity" >&2
   exit 1
 }
-operator_serving_containers_after="$("${compose[@]}" ps -q fastapi-template oathkeeper | sort)"
+operator_serving_containers_after="$("${compose[@]}" ps -q fastapi-template machine-api oathkeeper | sort)"
 if [[ "$operator_serving_containers_before" != "$operator_serving_containers_after" ]] || ! run_helper ready >/dev/null; then
   echo "The one-off adoption changed a serving container or readiness" >&2
   exit 1
@@ -800,9 +843,9 @@ fi
 # The gateway policy now admits the identity; the application itself refuses it.
 expect_operator_access 401 "after adoption, before mapping"
 operator_retained_before="$("${compose[@]}" ps -q postgres kratos | sort)"
-"${compose[@]}" stop oathkeeper fastapi-template
+"${compose[@]}" stop oathkeeper fastapi-template machine-api
 operator_running="$("${compose[@]}" ps --status running --services)"
-if grep -Eqx 'oathkeeper|fastapi-template' <<< "$operator_running"; then
+if grep -Eqx 'oathkeeper|fastapi-template|machine-api' <<< "$operator_running"; then
   echo "The application or gateway kept serving before the identity was mapped" >&2
   exit 1
 fi
@@ -818,7 +861,7 @@ if [[ "$operator_link_count" != 1 ]]; then
   echo "The explicit application mapping was not persisted" >&2
   exit 1
 fi
-run_candidate_compose up --detach --no-deps --force-recreate fastapi-template oathkeeper
+run_candidate_compose up --detach --no-deps --force-recreate fastapi-template machine-api oathkeeper
 wait_until_ready >/dev/null
 if [[ "$("${compose[@]}" ps -q postgres kratos | sort)" != "$operator_retained_before" ]]; then
   echo "The application and gateway switch recreated Postgres or Kratos" >&2

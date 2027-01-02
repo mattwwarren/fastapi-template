@@ -122,14 +122,15 @@ weight:
 - `fastapi_template/realtime/` — Socket.IO server, event contracts
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-ORY-BEGIN -->
-- `fastapi_template/api/admin.py` — the internal-only `/_admin` surface
+- `fastapi_template/operator_api.py` — private console contract and operator factory
+- `fastapi_template/machine_api.py` and `api/admin.py` — Ory machine callback factory and routes
 <!-- COPIER:PROFILE-ORY-END -->
 - `alembic/` — migrations (generated artifacts, never hand-edited)
 - `k8s/`, `devspace.yaml`, `Dockerfile` — deployment surface
 
 ## Application configuration and lifecycle
 
-`fastapi_template.main:create_app(settings=None)` returns a new FastAPI app.
+`fastapi_template.main:create_app(settings=None)` returns the public FastAPI app.
 When settings are omitted, the factory uses the existing module-level default;
 an explicit `Settings` object is kept on `app.state.settings`. Middleware,
 router setup, optional metrics, lifespan startup and request database sessions
@@ -138,6 +139,22 @@ the existing Uvicorn and OpenAPI targets. Tests that need a different
 configuration should create an app with `create_app(test_settings)` and attach
 worker database resources to that app, rather than changing the exported app
 or module-level settings.
+
+<!-- COPIER:PROFILE-ORY-BEGIN -->
+`operator_api.create_operator_app` and `machine_api.create_machine_app` each
+create an independent private app with its own settings, engine and session
+maker. They share `app_runtime` for startup, disposal, tracing and HTTP error
+handlers. Operator mounts only hidden infrastructure health probes and
+`GET /_admin/platform/v1/me`; machine mounts the two Ory callbacks. Neither
+private app mounts customer routes, customer middleware, metrics, sockets,
+served OpenAPI or docs. Compose runs all factories from one image; operator
+and machine each have separate internal networks and credentials.
+
+The public factory never registers an `/_admin` operation. A narrow public
+middleware returns 404 for the decoded first path segment `_admin` before CORS
+can answer a preflight. The public OpenAPI exporter remains public-only. The
+operator schema has its own exporter and private output directory.
+<!-- COPIER:PROFILE-ORY-END -->
 
 `main.py` uses the lifespan context manager (not deprecated `on_event`):
 
@@ -294,12 +311,21 @@ Each layer is fail-closed:
   dangerous operations.
 
 <!-- COPIER:PROFILE-ORY-BEGIN -->
-The `/_admin` routers must be blocked at public ingress. The Kratos registration
-callback is the only Ory webhook exempt from bearer and tenant middleware, and
-it checks one dedicated `X-Kratos-Registration` secret
-(`KRATOS_REGISTRATION_TOKEN`) before provisioning. Restrict its private network access to the serving Kratos workload. Disabling
-self-service registration does not revoke the callback's owner-provisioning
-authority. Other internal routes keep their own caller checks and policy.
+The public app has no `/_admin` route and rejects that reserved namespace.
+Operator and machine operations live on separate private listeners. Machine
+registration checks exactly one dedicated `X-Kratos-Registration` secret
+(`KRATOS_REGISTRATION_TOKEN`) before provisioning. Restrict machine network
+access to the intended callers. Disabling self-service registration does not
+revoke the callback's owner-provisioning authority.
+
+The operator app exposes only `GET /_admin/platform/v1/me`, operation ID
+`checkOperatorAccess`, and tag `operator-access`. Its exact operation
+description is "This endpoint is reserved for operator identity and
+capabilities. Operator sign-in is unavailable. Every request is denied." It
+always returns HTTP 403 with `{"detail":"Operator access denied"}`. The
+response description is "Operator access denied. This endpoint always returns
+HTTP 403 until operator authentication is available." F4 owns sign-in,
+identity and capabilities.
 
 ### Invite-only gateway service policy
 
@@ -315,10 +341,13 @@ This replaces the gateway's organization-membership callback
 admission is now a per-service decision made before an organization is chosen,
 and the application still checks membership on each tenant request.
 
-Oathkeeper's `remote_json` calls `POST /_admin/internal/check-service` on
-every protected HTTP request and Socket.IO polling or upgrade. It sends the
+Oathkeeper's `remote_json` calls `POST /_admin/internal/check-service` on the
+machine listener, not the public process, for every protected HTTP request and
+Socket.IO polling or upgrade. It sends the
 verified Kratos `.Subject` and a literal service ID from the matched rule.
-The internal token authenticates the caller; browser headers, query, path, and
+Only the machine process receives `GATEWAY_POLICY_TOKEN` and
+`KRATOS_REGISTRATION_TOKEN`; the public process receives neither. The internal
+token authenticates the caller; browser headers, query, path, and
 body do not select identity, role, or service. The evaluator reads current
 Postgres policy and live Kratos account evidence with a bounded deadline. A
 missing service, pending/disabled/unverified identity, incomplete policy,

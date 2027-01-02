@@ -286,6 +286,14 @@ def observed_app() -> Application:
     return HttpObserver(application)
 
 
+def observed_machine_app() -> Application:
+    """Observe the real private machine factory separately from public replicas."""
+    package = os.environ["PROJECT_SLUG"]
+    sys.path.insert(0, os.getcwd())
+    application = import_module(f"{package}.machine_api").create_machine_app()
+    return HttpObserver(application)
+
+
 # ---------------------------------------------------------------------------
 # Private fixture commands
 # ---------------------------------------------------------------------------

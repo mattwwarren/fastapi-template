@@ -17,7 +17,11 @@ from uvicorn._types import ASGI3Application
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 
-def _start_script_arguments(tmp_path: Path, forwarded_allow_ips: str | None) -> list[str]:
+def _run_start_script(
+    tmp_path: Path,
+    forwarded_allow_ips: str | None,
+    arguments: tuple[str, ...] = (),
+) -> subprocess.CompletedProcess[str]:
     """Capture the arguments passed by start.sh to Uvicorn.
 
     start.sh execs the container image's Uvicorn by absolute path, so this runs
@@ -48,14 +52,23 @@ def _start_script_arguments(tmp_path: Path, forwarded_allow_ips: str | None) -> 
         script.replace(image_command, f"exec {shlex.quote(str(uvicorn_stub))} "),
         encoding="utf-8",
     )
-    result = subprocess.run(
-        ["/bin/sh", str(script_copy)],
+    return subprocess.run(
+        ["/bin/sh", str(script_copy), *arguments],
         cwd=project_root,
         env=child_env,
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def _start_script_arguments(
+    tmp_path: Path,
+    forwarded_allow_ips: str | None,
+    target: str | None = None,
+) -> list[str]:
+    arguments = () if target is None else (target,)
+    result = _run_start_script(tmp_path, forwarded_allow_ips, arguments)
     assert result.returncode == 0, f"start.sh failed:\n{result.stderr}"
 
     lines = result.stdout.splitlines()
@@ -93,6 +106,41 @@ def test_start_script_passes_proxy_options_and_allowlist(
         "--log-config",
         "example_api/core/logging.yaml",
     ]
+
+
+def test_start_script_selects_operator_factory(tmp_path: Path) -> None:
+    arguments = _start_script_arguments(tmp_path, None, "operator")
+    assert arguments == [
+        "example_api.operator_api:create_operator_app",
+        "--factory",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "9001",
+        "--proxy-headers",
+        "--forwarded-allow-ips",
+        "10.42.0.0/16",
+        "--log-config",
+        "example_api/core/logging.yaml",
+    ]
+
+
+# COPIER:PROFILE-ORY-BEGIN
+def test_start_script_selects_machine_factory(tmp_path: Path) -> None:
+    arguments = _start_script_arguments(tmp_path, None, "machine")
+    assert arguments[:3] == [
+        "example_api.machine_api:create_machine_app",
+        "--factory",
+        "--host",
+    ]
+
+
+# COPIER:PROFILE-ORY-END
+@pytest.mark.parametrize("arguments", [("unknown",), ("operator", "extra")])
+def test_start_script_rejects_unknown_or_extra_arguments(tmp_path: Path, arguments: tuple[str, ...]) -> None:
+    result = _run_start_script(tmp_path, None, arguments)
+    assert result.returncode == 2
+    assert result.stdout == ""
 
 
 @pytest.mark.anyio

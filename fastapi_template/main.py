@@ -6,11 +6,12 @@ FastAPI/Starlette middleware executes in REVERSE order of addition:
 - Last added middleware = FIRST to process requests
 - First added middleware = LAST to process requests
 
-Verified request flow for the active stack (empirically confirmed via
+Verified request flow for the public app (empirically confirmed via
 app.user_middleware):
 1. LoggingMiddleware - added last, executes first
-2. AsyncRateLimitMiddleware (rate limiting) - added second
-3. CORSMiddleware - added first, executes last before endpoint
+2. AsyncRateLimitMiddleware (rate limiting)
+3. ReservedAdminNamespaceMiddleware
+4. CORSMiddleware - added first, executes last before endpoint
 
 Response flow is the reverse (CORS first, Logging last).
 
@@ -21,7 +22,7 @@ Their application.add_middleware() calls are deliberately placed in this
 order: Tenant, then Auth, then Logging (last). Uncommenting them in place
 yields this execution order::
 
-    Logging -> Auth -> Tenant -> AsyncRateLimitMiddleware -> CORS
+    Logging -> Auth -> Tenant -> AsyncRateLimitMiddleware -> ReservedAdminNamespaceMiddleware -> CORS
 
 Auth runs before Tenant so request.state.user exists when tenant
 isolation checks it. See ARCHITECTURE.md's "Request lifecycle" section.
@@ -53,17 +54,14 @@ from contextlib import asynccontextmanager
 from typing import Protocol, cast
 
 from fastapi import FastAPI, Request, status
-from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi_pagination import add_pagination
-from pydantic import ValidationError
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi import extension as slowapi_extension
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import _check_limits, _find_route_handler, _should_exempt
 from slowapi.util import get_remote_address
-from sqlalchemy import text
 
 # COPIER:PUBLIC-IMPORT-BEGIN
 from sqlalchemy.exc import ProgrammingError
@@ -77,11 +75,7 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 # COPIER:PROFILE-INTEGRATION-END
-# COPIER:PROFILE-ORY-BEGIN
-from fastapi_template.api.admin import router as admin_internal_router
-from fastapi_template.api.admin import webhooks_router as admin_webhooks_router
-
-# COPIER:PROFILE-ORY-END
+from fastapi_template import app_runtime
 from fastapi_template.api.routes import router as api_router
 
 # COPIER:PROFILE-DEMO-BEGIN
@@ -89,7 +83,7 @@ from fastapi_template.cache import client as cache_client
 from fastapi_template.cache.client import create_redis_client
 
 # COPIER:PROFILE-DEMO-END
-from fastapi_template.core.config import ConfigurationError, Settings
+from fastapi_template.core.config import Settings
 from fastapi_template.core.config import settings as default_settings
 from fastapi_template.core.logging import LoggingMiddleware
 from fastapi_template.core.metrics import metrics_app
@@ -99,8 +93,6 @@ from fastapi_template.core.pagination import configure_pagination
 from fastapi_template.core.tenants import TenantIsolationMiddleware, public_single_tenant_enabled
 
 # COPIER:PUBLIC-IMPORT-END
-from fastapi_template.db.session import PoolConfig, create_db_engine, create_session_maker
-
 # COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.realtime import server as realtime_server
 from fastapi_template.realtime.revocation import SocketRevocationWatcher
@@ -176,37 +168,9 @@ _UNDEFINED_TABLE_SQLSTATE = "42P01"
 # COPIER:PUBLIC-END
 
 
-async def _initialize_database(app: FastAPI) -> None:
-    """Create app database resources and complete database startup work."""
+async def _provision_single_tenant(app: FastAPI) -> None:
+    """Provision the public default actor after shared database startup."""
     configuration: Settings = app.state.settings
-    app.state.tracer_provider = None
-    # COPIER:PROFILE-DEMO-BEGIN
-    app.state.redis_client = None
-    # COPIER:PROFILE-DEMO-END
-
-    pool_config = PoolConfig(
-        size=configuration.db_pool_size,
-        max_overflow=configuration.db_max_overflow,
-        timeout=configuration.db_pool_timeout,
-        recycle=configuration.db_pool_recycle,
-        pre_ping=configuration.db_pool_pre_ping,
-    )
-    app.state.engine = create_db_engine(
-        configuration.database_url,
-        echo=configuration.sqlalchemy_echo,
-        pool=pool_config,
-    )
-    app.state.async_session_maker = create_session_maker(app.state.engine)
-
-    safe_url = str(configuration.database_url).split("@")[-1]
-    try:
-        async with app.state.engine.begin() as connection:
-            await connection.execute(text("SELECT 1"))
-        logger.info("Database connection successful: %s", safe_url)
-    except Exception as exc:
-        error_msg = f"Failed to connect to database on startup: {exc}. Check DATABASE_URL={safe_url}"
-        raise RuntimeError(error_msg) from exc
-
     # COPIER:PUBLIC-BEGIN
     if getattr(app.state, "public_single_tenant_enabled", False) and public_single_tenant_enabled(configuration):
         try:
@@ -243,31 +207,16 @@ async def _initialize_optional_services(app: FastAPI) -> None:
         logger.warning("Redis caching disabled - cache operations will be no-ops")
 
     # COPIER:PROFILE-DEMO-END
-    if configuration.otel_enabled:
-        from fastapi_template.core.tracing import setup_tracing  # noqa: PLC0415
-
-        app.state.tracer_provider = setup_tracing(app)
-        logger.info("OpenTelemetry tracing enabled")
-    else:
-        app.state.tracer_provider = None
 
 
 async def _shutdown_resources(app: FastAPI) -> None:
-    """Close startup resources after normal shutdown or a failed startup."""
-    if getattr(app.state, "tracer_provider", None) is not None:
-        from fastapi_template.core.tracing import shutdown_tracing  # noqa: PLC0415
-
-        shutdown_tracing(app, app.state.tracer_provider)
-        logger.info("OpenTelemetry tracing shut down")
+    """Close public-only resources before shared runtime disposes the engine."""
     # COPIER:PROFILE-INTEGRATION-BEGIN
     watcher = getattr(app.state, "socket_revocation_watcher", None)
     if isinstance(watcher, SocketRevocationWatcher):
         await watcher.close()
         app.state.socket_revocation_watcher = None
     # COPIER:PROFILE-INTEGRATION-END
-    if getattr(app.state, "engine", None) is not None:
-        logger.info("Shutting down: draining database connection pool")
-        await app.state.engine.dispose()
     # COPIER:PUBLIC-BEGIN
     app.state.single_tenant_identity = None
     # COPIER:PUBLIC-END
@@ -278,7 +227,6 @@ async def _shutdown_resources(app: FastAPI) -> None:
         app.state.redis_client = None
         logger.info("Redis cache connection closed")
     # COPIER:PROFILE-DEMO-END
-    logger.info("Shutdown complete: all database connections closed")
 
 
 @asynccontextmanager
@@ -296,32 +244,23 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     Yields:
         None after startup completes, resumes for shutdown on context exit.
     """
-    configuration: Settings = app.state.settings
-    # Startup: Validate configuration first (fail fast on misconfiguration)
-    try:
-        config_warnings = configuration.validate_config()
-        for warning in config_warnings:
-            logger.warning("Configuration warning: %s", warning)
-    except ConfigurationError:
-        logger.exception("Configuration validation failed")
-        raise
-
-    try:
-        await _initialize_database(app)
-        await _initialize_optional_services(app)
-    except Exception:
-        await _shutdown_resources(app)
-        raise
-
+    # COPIER:PROFILE-DEMO-BEGIN
+    app.state.redis_client = None
+    # COPIER:PROFILE-DEMO-END
     # COPIER:PUBLIC-BEGIN
-    if getattr(app.state, "single_tenant_identity", None) is not None:
-        logger.info("Application running in single-tenant mode with shared default actor")
+    app.state.single_tenant_identity = None
     # COPIER:PUBLIC-END
-
-    try:
-        yield
-    finally:
-        await _shutdown_resources(app)
+    async with app_runtime.lifespan(app):
+        try:
+            await _provision_single_tenant(app)
+            await _initialize_optional_services(app)
+            # COPIER:PUBLIC-BEGIN
+            if getattr(app.state, "single_tenant_identity", None) is not None:
+                logger.info("Application running in single-tenant mode with shared default actor")
+            # COPIER:PUBLIC-END
+            yield
+        finally:
+            await _shutdown_resources(app)
 
 
 # Rate Limiting Middleware
@@ -425,149 +364,6 @@ def _rate_limit_storage_options(configuration: Settings | None = None) -> dict[s
     }
 
 
-# Global Exception Handlers
-# These provide consistent error responses across the entire API
-
-
-def _validation_details(
-    exc: RequestValidationError | ValidationError,
-) -> list[dict[str, object]]:
-    """Return validation details without rejected input or exception context.
-
-    Only each error's location, message, and type are exposed to callers.
-    """
-    return [
-        {
-            "loc": list(error["loc"]),
-            "msg": error["msg"],
-            "type": error["type"],
-        }
-        for error in exc.errors()
-    ]
-
-
-async def validation_exception_handler(
-    request: Request,  # noqa: ARG001 - Required by FastAPI signature
-    exc: Exception,
-) -> JSONResponse:
-    """Handle Pydantic validation errors from request payloads.
-
-    Return location, message, and type for each error, omitting rejected input
-    and exception context. FastAPI uses RequestValidationError for request body
-    validation failures.
-    """
-    if not isinstance(exc, RequestValidationError):
-        msg = "Request validation handler received an unexpected exception"
-        raise TypeError(msg)
-    return JSONResponse(
-        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-        content={
-            "status_code": status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "error_code": "VALIDATION_ERROR",
-            "message": "Request validation failed",
-            "details": _validation_details(exc),
-        },
-    )
-
-
-async def pydantic_validation_exception_handler(
-    request: Request,  # noqa: ARG001 - Required by FastAPI signature
-    exc: Exception,
-) -> JSONResponse:
-    """Handle Pydantic validation errors from internal model validation.
-
-    Return location, message, and type for each error, omitting rejected input
-    and exception context. This catches ValidationError raised in the service
-    layer or business logic.
-    """
-    if not isinstance(exc, ValidationError):
-        msg = "Pydantic validation handler received an unexpected exception"
-        raise TypeError(msg)
-    return JSONResponse(
-        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-        content={
-            "status_code": status.HTTP_422_UNPROCESSABLE_CONTENT,
-            "error_code": "VALIDATION_ERROR",
-            "message": "Data validation failed",
-            "details": _validation_details(exc),
-        },
-    )
-
-
-async def value_error_exception_handler(
-    request: Request,  # noqa: ARG001 - Required by FastAPI signature
-    exc: Exception,
-) -> JSONResponse:
-    """Handle ValueError as 400 Bad Request.
-
-    ValueError typically indicates invalid input data that passed initial
-    validation but failed business logic validation (e.g., invalid UUID format,
-    out-of-range values).
-    """
-    if not isinstance(exc, ValueError):
-        msg = "ValueError handler received an unexpected exception"
-        raise TypeError(msg)
-    error_message = str(exc) if str(exc) else "Invalid value provided"
-    logger.warning("ValueError in request: %s", error_message, exc_info=exc)
-    return JSONResponse(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        content={
-            "status_code": status.HTTP_400_BAD_REQUEST,
-            "error_code": "INVALID_VALUE",
-            "message": error_message,
-        },
-    )
-
-
-async def type_error_exception_handler(
-    request: Request,  # noqa: ARG001 - Required by FastAPI signature
-    exc: Exception,
-) -> JSONResponse:
-    """Handle TypeError as 400 Bad Request.
-
-    TypeError typically indicates incorrect data types in the request,
-    which suggests a client error in how the API is being called.
-    """
-    if not isinstance(exc, TypeError):
-        msg = "TypeError handler received an unexpected exception"
-        raise TypeError(msg)
-    error_message = str(exc) if str(exc) else "Invalid type provided"
-    logger.warning("TypeError in request: %s", error_message, exc_info=exc)
-    return JSONResponse(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        content={
-            "status_code": status.HTTP_400_BAD_REQUEST,
-            "error_code": "INVALID_TYPE",
-            "message": error_message,
-        },
-    )
-
-
-async def generic_exception_handler(
-    request: Request,  # noqa: ARG001 - Required by FastAPI signature
-    exc: Exception,
-) -> JSONResponse:
-    """Handle unexpected exceptions as 500 Internal Server Error.
-
-    Logs full exception details for debugging but returns sanitized message
-    to clients to avoid leaking internal implementation details.
-    This is a catch-all handler for any unhandled exceptions.
-    """
-    # Log full exception details for debugging
-    logger.exception("Unhandled exception in request", exc_info=exc)
-
-    # Return sanitized error to client (no internal details)
-    sanitized_message = "An internal server error occurred"
-    return JSONResponse(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content={
-            "status_code": status.HTTP_500_INTERNAL_SERVER_ERROR,
-            "error_code": "INTERNAL_ERROR",
-            "message": sanitized_message,
-        },
-    )
-
-
 async def _rate_limit_exception_handler(request: Request, exc: Exception) -> Response:
     """Adapt slowapi's handler to Starlette's application exception contract."""
     if not isinstance(exc, RateLimitExceeded):
@@ -589,6 +385,19 @@ def _create_limiter(configuration: Settings) -> Limiter:
     )
 
 
+class ReservedAdminNamespaceMiddleware(BaseHTTPMiddleware):
+    """Reject the reserved private namespace before CORS can answer requests."""
+
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        segments = request.url.path.lstrip("/").split("/", 1)
+        if segments[0] == "_admin":
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"detail": "Not Found"},
+            )
+        return await call_next(request)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build a fresh FastAPI application around one selected configuration."""
     configuration = settings if settings is not None else default_settings
@@ -596,12 +405,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.settings = configuration
 
     application.include_router(api_router)
-    # COPIER:PROFILE-ORY-BEGIN
-    # Internal/admin endpoints (/_admin namespace)
-    # SECURITY: Must be blocked from external access via Traefik
-    application.include_router(admin_internal_router)
-    application.include_router(admin_webhooks_router)
-    # COPIER:PROFILE-ORY-END
     configure_pagination(configuration)
     add_pagination(application)
 
@@ -616,6 +419,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Selected-Org"],
     )
+    application.add_middleware(ReservedAdminNamespaceMiddleware)
     application.state.limiter = _create_limiter(configuration)
     application.add_middleware(AsyncRateLimitMiddleware)
 
@@ -637,11 +441,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.add_middleware(LoggingMiddleware, configuration=configuration)
 
     application.add_exception_handler(RateLimitExceeded, _rate_limit_exception_handler)
-    application.add_exception_handler(RequestValidationError, validation_exception_handler)
-    application.add_exception_handler(ValidationError, pydantic_validation_exception_handler)
-    application.add_exception_handler(ValueError, value_error_exception_handler)
-    application.add_exception_handler(TypeError, type_error_exception_handler)
-    application.add_exception_handler(Exception, generic_exception_handler)
+    app_runtime.install_exception_handlers(application)
     return application
 
 

@@ -51,6 +51,14 @@ from slowapi.errors import RateLimitExceeded
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 
+from fastapi_template.app_runtime import (
+    generic_exception_handler,
+    pydantic_validation_exception_handler,
+    type_error_exception_handler,
+    validation_exception_handler,
+    value_error_exception_handler,
+)
+
 # COPIER:PROFILE-INTEGRATION-BEGIN
 from fastapi_template.core.auth import AuthMiddleware
 
@@ -71,11 +79,6 @@ from fastapi_template.core.tenants import TenantIsolationMiddleware
 from fastapi_template.main import (
     _rate_limit_exception_handler,
     create_app,
-    generic_exception_handler,
-    pydantic_validation_exception_handler,
-    type_error_exception_handler,
-    validation_exception_handler,
-    value_error_exception_handler,
 )
 from fastapi_template.main import (
     app as uvicorn_app,
@@ -137,10 +140,62 @@ def test_factory_keeps_the_export_and_instances_independent(
 
     first_paths = first.openapi()["paths"]
     assert "/health" in first_paths
-    # COPIER:PROFILE-ORY-BEGIN
-    assert first.url_path_for("check_service") == "/_admin/internal/check-service"
-    assert "/_admin/webhooks/kratos/registration" in first_paths
-    # COPIER:PROFILE-ORY-END
+    expected_method_paths = {
+        ("get", "/health"),
+        ("get", "/healthz"),
+        ("get", "/ping"),
+    }
+    # COPIER:PROFILE-DEMO-BEGIN
+    expected_method_paths.update(
+        {
+            ("get", "/organizations"),
+            ("post", "/organizations"),
+            ("get", "/organizations/{organization_id}"),
+            ("patch", "/organizations/{organization_id}"),
+            ("delete", "/organizations/{organization_id}"),
+            ("post", "/organizations/{organization_id}/disable"),
+            ("post", "/organizations/{organization_id}/enable"),
+            ("get", "/memberships"),
+            ("post", "/memberships"),
+            ("patch", "/memberships/{membership_id}"),
+            ("delete", "/memberships/{membership_id}"),
+            ("post", "/documents"),
+            ("get", "/documents/{document_id}"),
+            ("delete", "/documents/{document_id}"),
+        }
+    )
+    # COPIER:PROFILE-DEMO-END
+    # COPIER:PROFILE-INTEGRATION-BEGIN
+    expected_method_paths.update(
+        {
+            ("post", "/users"),
+            ("get", "/users"),
+            ("get", "/users/{user_id}"),
+            ("patch", "/users/{user_id}"),
+            ("delete", "/users/{user_id}"),
+            ("post", "/users/me/disable"),
+            ("get", "/users/debug/headers"),
+            ("get", "/realtime/events"),
+        }
+    )
+    # COPIER:PROFILE-INTEGRATION-END
+    actual_method_paths = {(method.lower(), path) for path, operations in first_paths.items() for method in operations}
+    assert actual_method_paths == expected_method_paths
+    assert all(
+        not getattr(route, "path", "").startswith("/_admin")
+        and getattr(route, "name", "") not in {"check_service", "kratos_registration"}
+        for route in first.routes
+    )
+    assert all("admin" not in tag.get("name", "").lower() for tag in first.openapi().get("tags", []))
+    assert all(
+        name not in first.openapi().get("components", {}).get("schemas", {})
+        for name in (
+            "KratosRegistrationPayload",
+            "KratosIdentity",
+            "KratosIdentityTraits",
+            "GatewayServiceCheck",
+        )
+    )
     # COPIER:PROFILE-DEMO-BEGIN
     organization_parameters = first_paths["/organizations"]["get"]["parameters"]
     assert {parameter["name"] for parameter in organization_parameters} >= {"page", "size"}
@@ -184,6 +239,33 @@ def test_factory_configures_the_injected_pagination_page_class(
         create_app(test_settings_factory(pagination_page_class=f"{__name__}.SecondPage"))
 
     assert [call.args for call in set_page.call_args_list] == [(FirstPage,), (SecondPage,)]
+
+
+def test_public_schema_generation_order_does_not_add_private_inventory(
+    test_settings_factory: Callable[..., Settings],
+) -> None:
+    """The singleton and independent public factories keep their own schema inventory."""
+    forbidden = {
+        "checkOperatorAccess",
+        "GatewayServiceCheck",
+        "KratosRegistrationPayload",
+        "KratosIdentity",
+        "KratosIdentityTraits",
+        "admin-internal",
+        "admin-webhooks",
+        "operator-access",
+    }
+
+    for first_app, second_app in (
+        (uvicorn_app, create_app(test_settings_factory(app_name="Independent first"))),
+        (create_app(test_settings_factory(app_name="Independent first")), uvicorn_app),
+    ):
+        first_spec = first_app.openapi()
+        second_spec = second_app.openapi()
+        for spec in (first_spec, second_spec):
+            serialized = str(spec)
+            assert not any(item in serialized for item in forbidden)
+            assert not any(path.startswith("/_admin") for path in spec["paths"])
 
 
 @pytest.mark.asyncio
@@ -343,8 +425,8 @@ async def test_lifespan_passes_the_app_settings_to_socketio(
     engine.dispose = AsyncMock()
 
     with (
-        patch("fastapi_template.main.create_db_engine", return_value=engine),
-        patch("fastapi_template.main.create_session_maker") as create_maker,
+        patch("fastapi_template.app_runtime.create_db_engine", return_value=engine),
+        patch("fastapi_template.app_runtime.create_session_maker") as create_maker,
         patch(
             "fastapi_template.main.realtime_server.init_sio",
             return_value=(MagicMock(), Starlette()),
@@ -371,8 +453,8 @@ async def test_lifespan_drains_socket_watchers_before_disposing_the_engine(
     watcher.close = AsyncMock(side_effect=lambda: order.append("close"))
 
     with (
-        patch("fastapi_template.main.create_db_engine", return_value=engine),
-        patch("fastapi_template.main.create_session_maker"),
+        patch("fastapi_template.app_runtime.create_db_engine", return_value=engine),
+        patch("fastapi_template.app_runtime.create_session_maker"),
         patch("fastapi_template.main.realtime_server.init_sio", return_value=(MagicMock(), Starlette())),
         patch("fastapi_template.main.realtime_server.get_revocation_watcher", return_value=watcher),
     ):

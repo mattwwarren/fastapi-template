@@ -31,7 +31,7 @@ def _middleware_classes(application: FastAPI) -> list[object]:
 
 
 @pytest.mark.parametrize("enable_metrics", [False, True], ids=["without-metrics", "with-metrics"])
-def test_active_middleware_executes_logging_then_ratelimit_then_cors(
+def test_active_middleware_executes_logging_ratelimit_reserved_guard_then_cors(
     enable_metrics: bool,
     test_settings_factory: Callable[..., Settings],
 ) -> None:
@@ -44,6 +44,7 @@ def test_active_middleware_executes_logging_then_ratelimit_then_cors(
     assert _middleware_classes(application) == [
         LoggingMiddleware,
         main_module.AsyncRateLimitMiddleware,
+        main_module.ReservedAdminNamespaceMiddleware,
         CORSMiddleware,
     ]
 
@@ -80,6 +81,7 @@ def test_middleware_stack_for_tenant_mode(
         LoggingMiddleware,
         *tenant_stack,
         main_module.AsyncRateLimitMiddleware,
+        main_module.ReservedAdminNamespaceMiddleware,
         CORSMiddleware,
     ]
     assert application.state.settings is candidate

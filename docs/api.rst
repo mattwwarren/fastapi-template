@@ -91,17 +91,40 @@ request.
 
 .. COPIER:PROFILE-ORY-BEGIN
 
-Kratos registration webhook
----------------------------
+Private applications
+--------------------
+
+The public factory does not mount any ``/_admin`` route. It rejects the
+reserved ``/_admin`` namespace with HTTP 404 before CORS handles preflight
+requests. The ``operator`` factory serves the private console contract, and
+the ``machine`` factory serves only the Ory callbacks. Both private listeners
+disable docs, served OpenAPI, metrics, customer routes and customer middleware.
+
+The operator application exposes only ``GET /_admin/platform/v1/me`` with
+operation ID ``checkOperatorAccess`` and tag ``operator-access``. Its operation
+description is: "This endpoint is reserved for operator identity and
+capabilities. Operator sign-in is unavailable. Every request is denied." Every
+request returns HTTP 403 with ``{"detail":"Operator access denied"}``; the
+response description is: "Operator access denied. This endpoint always
+returns HTTP 403 until operator authentication is available." F4 owns sign-in,
+identity and capabilities. There are no aliases or credentials that permit
+access in this release.
+
+The private operator schema is exported separately with
+``scripts/export-operator-openapi.sh`` to ``../private-specs/openapi.json``.
+The public exporter continues to write only ``../specs/openapi.json``.
+
+Kratos registration callback
+----------------------------
 
 The Ory Kratos registration workflow provisions linked users through
-``POST /_admin/webhooks/kratos/registration``. Deployment edge rules must
-restrict access to the serving Kratos workload and deny the route at public
-ingress. The route requires exactly one ``X-Kratos-Registration`` header
+``POST /_admin/webhooks/kratos/registration`` on the machine listener.
+Deployment network rules must restrict access to the serving Kratos workload
+and deny the route at public ingress. The route requires exactly one ``X-Kratos-Registration`` header
 matching the separately configured ``KRATOS_REGISTRATION_TOKEN`` before it
 looks up or provisions a user. Missing or invalid credentials return 403;
-missing app configuration returns 503. Only this exact route is exempt from
-bearer and tenant middleware. Disabling self-service registration does not
+missing machine configuration returns 503. The public application has no route
+at this path. Disabling self-service registration does not
 remove the callback's provisioning authority. After verifying and activating
 an invited subject, run
 ``uv run python -m fastapi_template.gateway_operator map-user <subject-uuid>``.
@@ -112,8 +135,8 @@ user with ``--user-id``.
 Private service admission
 -------------------------
 
-``POST /_admin/internal/check-service`` is an Oathkeeper-only policy call and
-is excluded from OpenAPI. It replaces the removed ``GET`` and ``POST
+``POST /_admin/internal/check-service`` is an Oathkeeper-only policy call on
+the machine listener and is excluded from OpenAPI. It replaces the removed ``GET`` and ``POST
 /_admin/internal/check-org-membership`` routes: the gateway now asks for a
 service decision, and organization membership is checked by the application on
 each tenant request. The default per-address rate limit does not apply to
@@ -134,8 +157,9 @@ Oathkeeper sends ``.Subject`` from its verified Kratos cookie session and a
 fixed service ID for the matched rule. It overwrites trusted identity headers,
 forwards no policy response headers, and does not include an organization in
 the minted claims. The private policy token is an environment-backed secret
-in the reference Compose launcher. Keep this route and the Kratos admin API
-off public ingress.
+in the reference Compose launcher. Only the machine process receives the
+callback credentials. Keep the machine service on its private network and keep
+it and the Kratos admin API off public ingress.
 
 .. COPIER:PROFILE-ORY-END
 
@@ -209,6 +233,7 @@ Core modules (auto-documented):
 
 .. automodule:: fastapi_template.db.session
    :members:
+   :no-index:
 
 .. automodule:: fastapi_template.db.base
    :members:

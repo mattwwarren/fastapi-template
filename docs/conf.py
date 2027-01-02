@@ -37,7 +37,7 @@ templates_path = ["_templates"]
 exclude_patterns = ["_build"]
 
 html_theme = "furo"
-html_static_path = ["_static"]
+html_static_path: list[str] = []
 
 # Autodoc configuration
 autodoc_typehints = "description"
