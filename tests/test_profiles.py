@@ -371,18 +371,66 @@ def _assert_profile_operator_rendering(destination: Path, profile: str) -> None:
         )
 
 
+def _assert_single_migration_chain(revisions: list[Path], profile: str) -> None:
+    """Require every rendered revision to belong to one connected linear chain."""
+    if not revisions:
+        return
+
+    revision_links: dict[str, str | None] = {}
+    for path in revisions:
+        module = ast.parse(path.read_text(encoding="utf-8"))
+        assignments: dict[str, object] = {}
+        for statement in module.body:
+            if not isinstance(statement, ast.Assign):
+                continue
+            for target in statement.targets:
+                if isinstance(target, ast.Name) and target.id in {"revision", "down_revision"}:
+                    assignments[target.id] = ast.literal_eval(statement.value)
+        revision = assignments.get("revision")
+        predecessor = assignments.get("down_revision")
+        assert isinstance(revision, str), f"{profile}: {path.name} has no literal revision id"
+        assert "down_revision" in assignments, f"{profile}: {path.name} has no literal predecessor"
+        assert predecessor is None or isinstance(predecessor, str), (
+            f"{profile}: {path.name} is not part of a linear migration chain"
+        )
+        assert revision not in revision_links, f"{profile}: duplicate revision id {revision}"
+        revision_links[revision] = predecessor
+
+    roots = {revision for revision, predecessor in revision_links.items() if predecessor is None}
+    assert len(roots) == 1, f"{profile}: expected one migration root, found {roots}"
+    predecessors = {predecessor for predecessor in revision_links.values() if predecessor is not None}
+    heads = set(revision_links) - predecessors
+    assert len(heads) == 1, f"{profile}: expected one migration head, found {heads}"
+
+    visited: set[str] = set()
+    revision = next(iter(heads))
+    while revision not in visited:
+        visited.add(revision)
+        predecessor = revision_links[revision]
+        if predecessor is None:
+            break
+        assert predecessor in revision_links, f"{profile}: {revision} has missing predecessor {predecessor}"
+        revision = predecessor
+    assert visited == set(revision_links), f"{profile}: migration revisions are disconnected or cyclic"
+
+
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
     """Check profile-specific migrations, docs and bundled infrastructure."""
     _assert_profile_operator_rendering(destination, profile)
-    revisions = list((destination / "alembic/versions").glob("*.py"))
+    revisions = sorted((destination / "alembic/versions").glob("*.py"))
     expected_revisions = {"minimal": 0, "standalone": 12, "external": 14, "ory": 14}
     assert len(revisions) == expected_revisions[profile]
+    _assert_single_migration_chain(revisions, profile)
     operator_revisions = {
         "249a00000001_add_platform_operators.py",
         "249a00000002_operator_claim_triggers.py",
     }
     found_operator_revisions = {path.name for path in revisions} & operator_revisions
     assert found_operator_revisions == (operator_revisions if profile in INTEGRATION_PROFILES else set())
+    api_documentation = (destination / "docs/api.rst").read_text(encoding="utf-8")
+    assert ("Platform operators\n------------------" in api_documentation) is (profile in INTEGRATION_PROFILES), (
+        f"{profile}: platform operator documentation"
+    )
     assert (destination / "docs/TENANT_ISOLATION.md").is_file() is (profile in DEMO_PROFILES)
     assert (destination / "docs/copier_auth_configuration.md").is_file() is (profile in INTEGRATION_PROFILES)
     for guide in ("email_service", "log_archival", "reports"):

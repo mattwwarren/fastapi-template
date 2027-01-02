@@ -7,12 +7,16 @@ operator login. Only Kratos is replaced, at its HTTP boundary.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import multiprocessing
 import sys
 from collections.abc import Awaitable, Callable
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from multiprocessing.connection import Connection
+from multiprocessing.process import BaseProcess
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -107,20 +111,63 @@ async def _wait_for_tagged_backend(
 
 
 async def _finish_gateway_cli_task(task: asyncio.Task[tuple[int, str, str]]) -> tuple[int, str, str]:
-    """Fail on the first deadline instead of accepting a late CLI result."""
-    return await asyncio.wait_for(asyncio.shield(task), timeout=10)
+    """Fail at the first deadline; cancellation terminates and joins the CLI process."""
+    return await asyncio.wait_for(task, timeout=10)
 
 
-async def _drain_gateway_cli_task(task: asyncio.Task[tuple[int, str, str]]) -> None:
-    """Join a CLI worker after releasing its claim holder, with one bounded wait."""
-    if task.done():
-        await task
-        return
+async def _wait_for_gateway_cli_process(process: BaseProcess, timeout: float) -> bool:
+    """Wait for this child process without leaving an executor thread behind."""
+    loop = asyncio.get_running_loop()
+    exited: asyncio.Future[None] = loop.create_future()
+
+    def mark_exited() -> None:
+        if not exited.done():
+            exited.set_result(None)
+
+    loop.add_reader(process.sentinel, mark_exited)
     try:
-        await asyncio.wait_for(asyncio.shield(task), timeout=10)
-    except TimeoutError as error:
-        msg = "Gateway CLI worker did not stop after releasing the claim holder"
-        raise AssertionError(msg) from error
+        await asyncio.wait_for(exited, timeout=timeout)
+    except TimeoutError:
+        return False
+    finally:
+        loop.remove_reader(process.sentinel)
+    process.join(timeout=0)
+    return True
+
+
+async def _stop_gateway_cli_process(process: BaseProcess) -> None:
+    """Terminate a cancelled CLI child and require bounded process shutdown."""
+    if not process.is_alive():
+        process.join(timeout=0)
+        return
+    process.terminate()
+    if not await _wait_for_gateway_cli_process(process, timeout=1):
+        process.kill()
+        if not await _wait_for_gateway_cli_process(process, timeout=1):
+            message = "gateway CLI child did not stop after termination"
+            raise TimeoutError(message)
+
+
+def _run_gateway_cli(argv: tuple[str, ...]) -> tuple[int, str, str]:
+    """Run the real CLI and return its captured streams."""
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    previous_argv = sys.argv
+    sys.argv = ["gateway_operator", *argv]
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = gateway_operator.main()
+        return code, stdout.getvalue(), stderr.getvalue()
+    finally:
+        sys.argv = previous_argv
+
+
+def _run_gateway_cli_process(argv: tuple[str, ...], output: Connection) -> None:
+    """Run the real CLI in a killable child and return its captured streams."""
+    try:
+        output.send(_run_gateway_cli(argv))
+    finally:
+        output.close()
 
 
 @dataclass
@@ -130,17 +177,51 @@ class Operator:
     database: async_sessionmaker[AsyncSession]
     logins: GatewayOperatorSessions
     kratos: KratosIdentityTransport
-    capsys: pytest.CaptureFixture[str]
     monkeypatch: pytest.MonkeyPatch
 
-    async def invoke(self, *argv: object) -> tuple[int, str, str]:
-        self.monkeypatch.setattr(sys, "argv", ["gateway_operator", *map(str, argv)])
-        self.capsys.readouterr()
-        # main() owns an event loop, so give it a thread without one.
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="gateway-operator-test") as executor:
-            code = await asyncio.get_running_loop().run_in_executor(executor, gateway_operator.main)
-        captured = self.capsys.readouterr()
-        return code, captured.out, captured.err
+    async def invoke(self, *argv: object, isolated: bool = False) -> tuple[int, str, str]:
+        command = tuple(map(str, argv))
+        if not isolated:
+            return await asyncio.to_thread(_run_gateway_cli, command)
+
+        context = multiprocessing.get_context("fork")
+        receiver, sender = context.Pipe(duplex=False)
+        process = context.Process(target=_run_gateway_cli_process, args=(command, sender), daemon=True)
+        try:
+            process.start()
+            sender.close()
+            try:
+                if not await _wait_for_gateway_cli_process(process, timeout=10):
+                    await _stop_gateway_cli_process(process)
+                    message = "gateway CLI child exceeded its ten-second deadline"
+                    raise TimeoutError(message)
+            except asyncio.CancelledError:
+                await _stop_gateway_cli_process(process)
+                raise
+            try:
+                payload = receiver.recv()
+            except EOFError as error:
+                message = "gateway CLI child exited without a result"
+                raise RuntimeError(message) from error
+            if (
+                not isinstance(payload, tuple)
+                or len(payload) != 3
+                or not isinstance(payload[0], int)
+                or not isinstance(payload[1], str)
+                or not isinstance(payload[2], str)
+            ):
+                message = "gateway CLI child returned an invalid result"
+                raise RuntimeError(message)
+            return cast(tuple[int, str, str], payload)
+        finally:
+            receiver.close()
+            sender.close()
+            if process.pid is not None:
+                if process.is_alive():
+                    await _stop_gateway_cli_process(process)
+                if not process.is_alive():
+                    process.join(timeout=0)
+                    process.close()
 
     async def run(self, *argv: object) -> dict[str, str]:
         code, out, err = await self.invoke(*argv)
@@ -357,7 +438,6 @@ async def _complete_pre_request_recovery_retry(
 @pytest.fixture
 def operator(
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
     session_maker: async_sessionmaker[AsyncSession],
     gateway_operator_sessions: GatewayOperatorSessions,
     kratos_identity_transport: KratosIdentityTransport,
@@ -365,7 +445,7 @@ def operator(
     monkeypatch.setenv("GATEWAY_OPERATOR_DATABASE_URL", _url(gateway_operator_sessions.operator_a))
     monkeypatch.setattr(settings, "kratos_admin_url", "http://kratos.test")
     monkeypatch.setattr(settings, "gateway_audit_reference_key", REFERENCE_KEY)
-    return Operator(session_maker, gateway_operator_sessions, kratos_identity_transport, capsys, monkeypatch)
+    return Operator(session_maker, gateway_operator_sessions, kratos_identity_transport, monkeypatch)
 
 
 async def test_invite_creates_identity_and_delivers_code_without_admitting(operator: Operator) -> None:
@@ -505,7 +585,7 @@ async def _run_tagged_map_user(
         holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
         assert holder_pid is not None
         map_args: tuple[object, ...] = ("--user-id", target.id) if target is not None and target.id is not None else ()
-        cli_task = asyncio.create_task(operator.invoke("map-user", subject_id, *map_args))
+        cli_task = asyncio.create_task(operator.invoke("map-user", subject_id, *map_args, isolated=True))
         waiter_pid = await _wait_for_tagged_backend(operator.database, tag, holder_pid)
         assert waiter_pid != holder_pid
         assert not cli_task.done()
@@ -520,8 +600,10 @@ async def _run_tagged_map_user(
                 await transaction.rollback()
         finally:
             try:
-                if cli_task is not None:
-                    await _drain_gateway_cli_task(cli_task)
+                if cli_task is not None and not cli_task.done():
+                    await _finish_gateway_cli_task(cli_task)
+                elif cli_task is not None and not cli_task.cancelled():
+                    cli_task.result()
             finally:
                 try:
                     await holder.close()
@@ -1282,10 +1364,41 @@ async def test_unexpected_failures_do_not_leak_their_detail(operator: Operator) 
 
 @pytest.mark.parametrize("table", ["platform_operator", "identity_claim"])
 async def test_gateway_login_cannot_read_or_write_private_operator_tables(operator: Operator, table: str) -> None:
+    relation = f"public.{table}"
+    async with operator.logins.operator_a() as session:
+        privileges = (
+            await session.execute(
+                text(
+                    "SELECT "
+                    "has_table_privilege(current_user, :relation, 'SELECT'), "
+                    "has_table_privilege(current_user, :relation, 'INSERT'), "
+                    "has_table_privilege(current_user, :relation, 'UPDATE'), "
+                    "has_table_privilege(current_user, :relation, 'DELETE'), "
+                    "COALESCE((SELECT bool_or(has_column_privilege(current_user, :relation, "
+                    "column_info.attname, 'SELECT')) "
+                    "FROM pg_catalog.pg_attribute AS column_info "
+                    "WHERE column_info.attrelid = pg_catalog.to_regclass(:relation) "
+                    "AND column_info.attnum > 0 AND NOT column_info.attisdropped), false), "
+                    "COALESCE((SELECT bool_or(has_column_privilege(current_user, :relation, "
+                    "column_info.attname, 'INSERT')) "
+                    "FROM pg_catalog.pg_attribute AS column_info "
+                    "WHERE column_info.attrelid = pg_catalog.to_regclass(:relation) "
+                    "AND column_info.attnum > 0 AND NOT column_info.attisdropped), false), "
+                    "COALESCE((SELECT bool_or(has_column_privilege(current_user, :relation, "
+                    "column_info.attname, 'UPDATE')) "
+                    "FROM pg_catalog.pg_attribute AS column_info "
+                    "WHERE column_info.attrelid = pg_catalog.to_regclass(:relation) "
+                    "AND column_info.attnum > 0 AND NOT column_info.attisdropped), false)"
+                ),
+                {"relation": relation},
+            )
+        ).one()
+    assert tuple(privileges) == (False, False, False, False, False, False, False)
+
     statements = (
         f"SELECT * FROM {table}",
         f"INSERT INTO {table} DEFAULT VALUES",
-        f"UPDATE {table} SET updated_at = updated_at",
+        f"UPDATE {table} SET updated_at = CURRENT_TIMESTAMP",
         f"DELETE FROM {table}",
     )
     for statement in statements:

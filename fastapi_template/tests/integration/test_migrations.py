@@ -200,6 +200,7 @@ class LegacyCustomerRows:
     kratos_user_id: uuid.UUID
     direct_identity_id: uuid.UUID
     organization_id: uuid.UUID
+    membership_id: uuid.UUID
     direct_subject: str
     issuer: str
     kratos_identity_id: uuid.UUID
@@ -235,14 +236,69 @@ def _seed_legacy_customers(engine: sa.engine.Engine, rows: LegacyCustomerRows) -
                 user_id=rows.direct_user_id,
             )
         )
-        connection.execute(organizations.insert().values(id=rows.organization_id, name="Migration tenant"))
+        connection.execute(
+            organizations.insert().values(id=rows.organization_id, name="Migration tenant", enabled=True)
+        )
         connection.execute(
             memberships.insert().values(
+                id=rows.membership_id,
                 user_id=rows.kratos_user_id,
                 organization_id=rows.organization_id,
                 role="owner",
             )
         )
+
+
+def _assert_legacy_customer_state(engine: sa.engine.Engine, rows: LegacyCustomerRows) -> None:
+    """Check each seeded customer key and access flag independently."""
+    users = SQLModel.metadata.tables["app_user"]
+    organizations = SQLModel.metadata.tables["organization"]
+    memberships = SQLModel.metadata.tables["membership"]
+    provider_identities = SQLModel.metadata.tables["provider_identity"]
+    direct_email = f"migration-disabled-{rows.direct_user_id}@example.test"
+    kratos_email = f"migration-kratos-{rows.kratos_user_id}@example.test"
+    with engine.connect() as connection:
+        assert tuple(
+            connection.execute(
+                sa.select(users.c.id, users.c.email, users.c.enabled, users.c.kratos_identity_id).where(
+                    users.c.id == rows.direct_user_id
+                )
+            ).one()
+        ) == (rows.direct_user_id, direct_email, False, None)
+        assert tuple(
+            connection.execute(
+                sa.select(users.c.id, users.c.email, users.c.enabled, users.c.kratos_identity_id).where(
+                    users.c.id == rows.kratos_user_id
+                )
+            ).one()
+        ) == (rows.kratos_user_id, kratos_email, True, rows.kratos_identity_id)
+        assert tuple(
+            connection.execute(
+                sa.select(organizations.c.id, organizations.c.name, organizations.c.enabled).where(
+                    organizations.c.id == rows.organization_id
+                )
+            ).one()
+        ) == (rows.organization_id, "Migration tenant", True)
+        assert tuple(
+            connection.execute(
+                sa.select(
+                    provider_identities.c.id,
+                    provider_identities.c.issuer,
+                    provider_identities.c.subject,
+                    provider_identities.c.user_id,
+                ).where(provider_identities.c.id == rows.direct_identity_id)
+            ).one()
+        ) == (rows.direct_identity_id, rows.issuer, rows.direct_subject, rows.direct_user_id)
+        assert tuple(
+            connection.execute(
+                sa.select(
+                    memberships.c.id,
+                    memberships.c.user_id,
+                    memberships.c.organization_id,
+                    memberships.c.role,
+                ).where(memberships.c.id == rows.membership_id)
+            ).one()
+        ) == (rows.membership_id, rows.kratos_user_id, rows.organization_id, "owner")
 
 
 def _cleanup_operator_migration_rows(engine: sa.engine.Engine, rows: LegacyCustomerRows) -> None:
@@ -267,8 +323,6 @@ def test_operator_migrations_preserve_customers_and_reserve_existing_links(
 ) -> None:
     """Operator storage is additive, rejects legacy links, and fully rolls back."""
     users = SQLModel.metadata.tables["app_user"]
-    memberships = SQLModel.metadata.tables["membership"]
-    provider_identities = SQLModel.metadata.tables["provider_identity"]
     operators = SQLModel.metadata.tables["platform_operator"]
     claims = SQLModel.metadata.tables["identity_claim"]
     old_head = "232a00000001"
@@ -278,6 +332,7 @@ def test_operator_migrations_preserve_customers_and_reserve_existing_links(
         kratos_user_id=uuid.uuid4(),
         direct_identity_id=uuid.uuid4(),
         organization_id=uuid.uuid4(),
+        membership_id=uuid.uuid4(),
         direct_subject=f"migration-subject-{uuid.uuid4()}",
         issuer="https://migration.example/",
         kratos_identity_id=uuid.uuid4(),
@@ -286,23 +341,11 @@ def test_operator_migrations_preserve_customers_and_reserve_existing_links(
     try:
         alembic_runner.migrate_down_to(old_head)
         _seed_legacy_customers(alembic_engine, rows)
+        _assert_legacy_customer_state(alembic_engine, rows)
 
         alembic_runner.migrate_up_to(head)
+        _assert_legacy_customer_state(alembic_engine, rows)
         with alembic_engine.begin() as connection:
-            assert connection.scalar(sa.select(users.c.enabled).where(users.c.id == rows.direct_user_id)) is False
-            assert (
-                connection.scalar(sa.select(users.c.kratos_identity_id).where(users.c.id == rows.kratos_user_id))
-                == rows.kratos_identity_id
-            )
-            assert connection.scalar(
-                sa.select(memberships.c.role).where(memberships.c.user_id == rows.kratos_user_id)
-            ) == ("owner")
-            assert (
-                connection.scalar(
-                    sa.select(provider_identities.c.id).where(provider_identities.c.id == rows.direct_identity_id)
-                )
-                == rows.direct_identity_id
-            )
             assert connection.scalar(sa.select(operators.c.id)) is None
             legacy_claims = sa.select(
                 claims.c.provider_identity_id, claims.c.app_user_id, claims.c.issuer, claims.c.subject
