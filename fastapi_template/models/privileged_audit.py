@@ -47,6 +47,18 @@ class PrivilegedOperation(StrEnum):
     MEMBERSHIP_OWNERSHIP_REPAIR = "membership_ownership_repair"
 
 
+OPERATION_TARGET_KIND: dict[PrivilegedOperation, PrivilegedTargetKind] = {
+    PrivilegedOperation.OPERATOR_BOOTSTRAP: PrivilegedTargetKind.OPERATOR,
+    PrivilegedOperation.OPERATOR_RECOVERY: PrivilegedTargetKind.OPERATOR,
+    PrivilegedOperation.OPERATOR_ROLE_CHANGE: PrivilegedTargetKind.OPERATOR,
+    PrivilegedOperation.USER_SUSPENSION: PrivilegedTargetKind.USER,
+    PrivilegedOperation.USER_RESTORATION: PrivilegedTargetKind.USER,
+    PrivilegedOperation.ORGANIZATION_SUSPENSION: PrivilegedTargetKind.ORGANIZATION,
+    PrivilegedOperation.ORGANIZATION_RESTORATION: PrivilegedTargetKind.ORGANIZATION,
+    PrivilegedOperation.MEMBERSHIP_OWNERSHIP_REPAIR: PrivilegedTargetKind.MEMBERSHIP,
+}
+
+
 class PrivilegedReasonCode(StrEnum):
     """Closed, short reason vocabulary for mutation and security events."""
 
@@ -187,6 +199,7 @@ class PrivilegedSecurityEvent(SQLModel):
         if expected_outcome is None or self.outcome != expected_outcome:
             msg = "refusal events require a matching closed reason and outcome"
             raise ValueError(msg)
+        self._validate_operation_target_pair()
 
     def _validate_authentication_failure(self) -> None:
         if (
@@ -206,6 +219,20 @@ class PrivilegedSecurityEvent(SQLModel):
             or self.outcome not in {SecurityEventOutcome.SUCCEEDED, SecurityEventOutcome.FAILED}
         ):
             msg = "emergency events require a mutation, target, emergency reason, and result"
+            raise ValueError(msg)
+        self._validate_operation_target_pair()
+
+    def _validate_operation_target_pair(self) -> None:
+        """Keep identified refusal and emergency targets consistent with mutations."""
+        if (
+            self.operation is not None
+            and self.target_kind is not None
+            and (
+                not isinstance(self.operation, PrivilegedOperation)
+                or OPERATION_TARGET_KIND[self.operation] != self.target_kind
+            )
+        ):
+            msg = "security event operation and target do not match"
             raise ValueError(msg)
 
 
@@ -264,49 +291,45 @@ class PrivilegedMutation(SQLModel):
         self._validate_actor()
         self._validate_delta_pairs()
 
-        target_kind, reason_code, actor_kinds = {
+        reason_code, actor_kinds = {
             PrivilegedOperation.OPERATOR_BOOTSTRAP: (
-                PrivilegedTargetKind.OPERATOR,
                 PrivilegedReasonCode.OPERATOR_BOOTSTRAP,
                 {PrivilegedActorKind.EXECUTOR},
             ),
             PrivilegedOperation.OPERATOR_RECOVERY: (
-                PrivilegedTargetKind.OPERATOR,
                 PrivilegedReasonCode.OPERATOR_RECOVERY,
                 {PrivilegedActorKind.EXECUTOR},
             ),
             PrivilegedOperation.OPERATOR_ROLE_CHANGE: (
-                PrivilegedTargetKind.OPERATOR,
                 PrivilegedReasonCode.OPERATOR_ROLE_CHANGE,
                 {PrivilegedActorKind.OPERATOR},
             ),
             PrivilegedOperation.USER_SUSPENSION: (
-                PrivilegedTargetKind.USER,
                 PrivilegedReasonCode.USER_SUSPENSION,
                 {PrivilegedActorKind.OPERATOR, PrivilegedActorKind.EXECUTOR},
             ),
             PrivilegedOperation.USER_RESTORATION: (
-                PrivilegedTargetKind.USER,
                 PrivilegedReasonCode.USER_RESTORATION,
                 {PrivilegedActorKind.OPERATOR, PrivilegedActorKind.EXECUTOR},
             ),
             PrivilegedOperation.ORGANIZATION_SUSPENSION: (
-                PrivilegedTargetKind.ORGANIZATION,
                 PrivilegedReasonCode.ORGANIZATION_SUSPENSION,
                 {PrivilegedActorKind.OPERATOR, PrivilegedActorKind.EXECUTOR},
             ),
             PrivilegedOperation.ORGANIZATION_RESTORATION: (
-                PrivilegedTargetKind.ORGANIZATION,
                 PrivilegedReasonCode.ORGANIZATION_RESTORATION,
                 {PrivilegedActorKind.OPERATOR, PrivilegedActorKind.EXECUTOR},
             ),
             PrivilegedOperation.MEMBERSHIP_OWNERSHIP_REPAIR: (
-                PrivilegedTargetKind.MEMBERSHIP,
                 PrivilegedReasonCode.OWNERSHIP_REPAIR,
                 {PrivilegedActorKind.OPERATOR},
             ),
         }[self.operation]
-        if self.target_kind != target_kind or self.reason_code != reason_code or self.actor_kind not in actor_kinds:
+        if (
+            self.target_kind != OPERATION_TARGET_KIND[self.operation]
+            or self.reason_code != reason_code
+            or self.actor_kind not in actor_kinds
+        ):
             msg = "privileged operation has an invalid actor, target, or reason"
             raise ValueError(msg)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -10,15 +11,17 @@ import pytest
 from fastapi.encoders import jsonable_encoder
 from fastapi_pagination import Page, Params
 from psycopg import sql
-from sqlalchemy import delete, func, literal, select, text
+from sqlalchemy import String, Uuid, column, delete, func, insert, literal, select, text, tuple_, union_all, values
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql.selectable import Select
 from sqlmodel import col
 
 from fastapi_template.core.config import settings as app_settings
 from fastapi_template.models.activity_log import ActivityAction, ActivityLog, ActivityLogArchive, ActivityLogRead
 from fastapi_template.models.document import Document
+from fastapi_template.models.membership import Membership
 from fastapi_template.models.organization import Organization
 from fastapi_template.models.privileged_audit import (
     PrivilegedActorKind,
@@ -28,6 +31,7 @@ from fastapi_template.models.privileged_audit import (
     PrivilegedRole,
     PrivilegedTargetKind,
 )
+from fastapi_template.models.user import User
 from fastapi_template.services.privileged_audit import (
     PrivilegedAuditError,
     customer_activity_predicate,
@@ -98,6 +102,362 @@ async def _rows_for_target(session_maker: async_sessionmaker[AsyncSession], targ
                 )
             )
         )
+
+
+def _tenant_authorized_activity_resources(org_id: UUID) -> Select[str, UUID | None]:
+    """Keep customer-readable resource IDs paired with their resource types."""
+    resource_pairs = union_all(
+        select(literal("document").label("resource_type"), col(Document.id).label("resource_id")).where(
+            col(Document.organization_id) == org_id
+        ),
+        select(literal("user").label("resource_type"), col(Membership.user_id).label("resource_id")).where(
+            col(Membership.organization_id) == org_id
+        ),
+        select(literal("membership").label("resource_type"), col(Membership.id).label("resource_id")).where(
+            col(Membership.organization_id) == org_id
+        ),
+        select(literal("organization").label("resource_type"), col(Organization.id).label("resource_id")).where(
+            col(Organization.id) == org_id
+        ),
+    ).subquery()
+    return select(resource_pairs.c.resource_type, resource_pairs.c.resource_id)
+
+
+def _tenant_maintainable_activity_resources(org_id: UUID) -> Select[str, UUID | None]:
+    """Select organization-owned resource pairs and leave global user rows out."""
+    resource_pairs = union_all(
+        select(literal("document").label("resource_type"), col(Document.id).label("resource_id")).where(
+            col(Document.organization_id) == org_id
+        ),
+        select(literal("membership").label("resource_type"), col(Membership.id).label("resource_id")).where(
+            col(Membership.organization_id) == org_id
+        ),
+        select(literal("organization").label("resource_type"), col(Organization.id).label("resource_id")).where(
+            col(Organization.id) == org_id
+        ),
+    ).subquery()
+    return select(resource_pairs.c.resource_type, resource_pairs.c.resource_id)
+
+
+async def _archive_exact_tenant_batch(
+    session: AsyncSession,
+    maintainable_resources: Select[str, UUID | None],
+    row_ids: set[UUID],
+    cutoff: datetime,
+) -> None:
+    """Copy, verify, then remove only one tenant-owned row-ID set."""
+    await session.execute(
+        insert(ActivityLogArchive).from_select(
+            ["id", "action", "resource_type", "resource_id", "details", "created_at", "updated_at"],
+            select(
+                col(ActivityLog.id),
+                col(ActivityLog.action),
+                col(ActivityLog.resource_type),
+                col(ActivityLog.resource_id),
+                col(ActivityLog.details),
+                col(ActivityLog.created_at),
+                col(ActivityLog.updated_at),
+            ).where(
+                col(ActivityLog.id).in_(row_ids),
+                customer_activity_predicate(maintainable_resources),
+                ordinary_activity_maintenance_predicate(),
+                col(ActivityLog.created_at) < cutoff,
+            ),
+        )
+    )
+    copied_ids = set(
+        await session.scalars(select(col(ActivityLogArchive.id)).where(col(ActivityLogArchive.id).in_(row_ids)))
+    )
+    assert copied_ids == row_ids
+    deleted_ids = set(
+        await session.scalars(
+            delete(ActivityLog)
+            .where(
+                col(ActivityLog.id).in_(row_ids),
+                customer_activity_predicate(maintainable_resources),
+                ordinary_activity_maintenance_predicate(),
+                col(ActivityLog.created_at) < cutoff,
+            )
+            .returning(col(ActivityLog.id))
+        )
+    )
+    assert deleted_ids == row_ids
+
+
+async def _filter_s3_records_for_tenant(
+    session_maker: async_sessionmaker[AsyncSession], org_id: UUID, records: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    """Recheck decoded object rows against current exact-pair authorization."""
+    customer_types = {"user", "organization", "membership", "document"}
+    record_pairs: list[tuple[str, UUID]] = []
+    for record in records:
+        resource_type = record.get("resource_type")
+        resource_id = record.get("resource_id")
+        if resource_type in customer_types and resource_id is not None:
+            record_pairs.append((str(resource_type), UUID(str(resource_id))))
+    if not record_pairs:
+        return []
+    downloaded_pairs = values(
+        column("resource_type", String), column("resource_id", Uuid), name="downloaded_resource_pairs"
+    ).data(record_pairs)
+    statement = select(downloaded_pairs.c.resource_type, downloaded_pairs.c.resource_id).where(
+        tuple_(downloaded_pairs.c.resource_type, downloaded_pairs.c.resource_id).in_(
+            _tenant_authorized_activity_resources(org_id)
+        )
+    )
+    async with session_maker() as session:
+        allowed_pairs = set((str(row[0]), row[1]) for row in (await session.execute(statement)).all())
+    return [
+        record
+        for record in records
+        if record.get("resource_type") in customer_types
+        and record.get("resource_id") is not None
+        and (str(record["resource_type"]), UUID(str(record["resource_id"]))) in allowed_pairs
+    ]
+
+
+async def _assert_tenant_maintenance_snapshots(
+    session_maker: async_sessionmaker[AsyncSession],
+    shared_user_id: UUID,
+    owned_document_id: UUID,
+    recent_owned_document_id: UUID,
+    other_document_id: UUID,
+) -> None:
+    """Check both relations retain rows outside the requesting tenant's ownership."""
+    async with session_maker() as session:
+        remaining_live = {
+            (row[0], row[1])
+            for row in (
+                await session.execute(select(col(ActivityLog.resource_type), col(ActivityLog.resource_id)))
+            ).all()
+        }
+        remaining_archive = {
+            (row[0], row[1])
+            for row in (
+                await session.execute(
+                    select(col(ActivityLogArchive.resource_type), col(ActivityLogArchive.resource_id))
+                )
+            ).all()
+        }
+    assert ("user", shared_user_id) in remaining_live
+    assert ("document", other_document_id) in remaining_live
+    assert ("gateway_subject", owned_document_id) in remaining_live
+    assert ("privileged_mutation", owned_document_id) in remaining_live
+    assert ("document", recent_owned_document_id) not in remaining_live
+    assert ("user", shared_user_id) in remaining_archive
+    assert ("document", other_document_id) in remaining_archive
+    assert ("gateway_subject", owned_document_id) in remaining_archive
+    assert ("privileged_mutation", owned_document_id) in remaining_archive
+
+
+@dataclass(frozen=True)
+class _TenantMaintenanceResources:
+    """Database identifiers used by the per-tenant maintenance proof."""
+
+    org_a_id: UUID
+    org_b_id: UUID
+    shared_user_id: UUID
+    owned_document_id: UUID
+    recent_owned_document_id: UUID
+    other_document_id: UUID
+    membership_a_id: UUID
+
+
+@dataclass(frozen=True)
+class _TenantMaintenanceRowIds:
+    """Exact live rows selected for copy and retention checks."""
+
+    expected_archived_ids: set[UUID]
+    recent_owned_row_id: UUID
+    old_owned_archive_id: UUID
+
+
+async def _seed_tenant_maintenance_resources(session: AsyncSession) -> _TenantMaintenanceResources:
+    """Create two tenants, a shared user, and resources owned by each tenant."""
+    org_a = Organization(name=f"maintenance-a-{uuid4().hex}", enabled=True)
+    org_b = Organization(name=f"maintenance-b-{uuid4().hex}", enabled=True)
+    shared_user = User(name="Shared maintenance user", email=f"shared-{uuid4().hex}@example.invalid")
+    session.add_all([org_a, org_b, shared_user])
+    await session.flush()
+    assert org_a.id is not None
+    assert org_b.id is not None
+    assert shared_user.id is not None
+
+    owned_document = Document(
+        filename="owned.pdf",
+        content_type="application/pdf",
+        file_size=1,
+        organization_id=org_a.id,
+        storage_path=f"{org_a.id}/{uuid4().hex}",
+        storage_url="https://storage.invalid/owned",
+    )
+    recent_owned_document = Document(
+        filename="recent-owned.pdf",
+        content_type="application/pdf",
+        file_size=1,
+        organization_id=org_a.id,
+        storage_path=f"{org_a.id}/{uuid4().hex}",
+        storage_url="https://storage.invalid/recent-owned",
+    )
+    other_document = Document(
+        filename="other.pdf",
+        content_type="application/pdf",
+        file_size=1,
+        organization_id=org_b.id,
+        storage_path=f"{org_b.id}/{uuid4().hex}",
+        storage_url="https://storage.invalid/other",
+    )
+    membership_a = Membership(user_id=shared_user.id, organization_id=org_a.id)
+    membership_b = Membership(user_id=shared_user.id, organization_id=org_b.id)
+    session.add_all([owned_document, recent_owned_document, other_document, membership_a, membership_b])
+    await session.flush()
+    assert owned_document.id is not None
+    assert recent_owned_document.id is not None
+    assert other_document.id is not None
+    assert membership_a.id is not None
+
+    return _TenantMaintenanceResources(
+        org_a_id=org_a.id,
+        org_b_id=org_b.id,
+        shared_user_id=shared_user.id,
+        owned_document_id=owned_document.id,
+        recent_owned_document_id=recent_owned_document.id,
+        other_document_id=other_document.id,
+        membership_a_id=membership_a.id,
+    )
+
+
+async def _seed_tenant_maintenance_rows(
+    session: AsyncSession,
+    resources: _TenantMaintenanceResources,
+    archive_cutoff: datetime,
+    delete_cutoff: datetime,
+) -> _TenantMaintenanceRowIds:
+    """Add tenant, shared-user, gateway, and privileged rows at both ages."""
+    older = archive_cutoff - timedelta(days=1)
+    recent = delete_cutoff - timedelta(days=1)
+    live_rows = [
+        ActivityLog(
+            action=ActivityAction.READ,
+            resource_type="document",
+            resource_id=resources.owned_document_id,
+            details={"owner": "organization-a"},
+            created_at=older,
+            updated_at=older,
+        ),
+        ActivityLog(
+            action=ActivityAction.READ,
+            resource_type="membership",
+            resource_id=resources.membership_a_id,
+            details={"owner": "organization-a"},
+            created_at=older,
+            updated_at=older,
+        ),
+        ActivityLog(
+            action=ActivityAction.UPDATE,
+            resource_type="organization",
+            resource_id=resources.org_a_id,
+            details={"owner": "organization-a"},
+            created_at=older,
+            updated_at=older,
+        ),
+        ActivityLog(
+            action=ActivityAction.READ,
+            resource_type="document",
+            resource_id=resources.recent_owned_document_id,
+            details={"owner": "organization-a"},
+            created_at=recent,
+            updated_at=recent,
+        ),
+        ActivityLog(
+            action=ActivityAction.UPDATE,
+            resource_type="user",
+            resource_id=resources.shared_user_id,
+            details={"actor_user_id": str(resources.shared_user_id)},
+            created_at=older,
+            updated_at=older,
+        ),
+        ActivityLog(
+            action=ActivityAction.READ,
+            resource_type="document",
+            resource_id=resources.other_document_id,
+            details={"owner": "organization-b"},
+            created_at=older,
+            updated_at=older,
+        ),
+        ActivityLog(
+            action=ActivityAction.READ,
+            resource_type="gateway_subject",
+            resource_id=resources.owned_document_id,
+            details={"gateway": True},
+            created_at=older,
+            updated_at=older,
+        ),
+        ActivityLog(
+            action=ActivityAction.UPDATE,
+            resource_type="privileged_mutation",
+            resource_id=resources.owned_document_id,
+            details={"protected": True},
+            created_at=older,
+            updated_at=older,
+        ),
+    ]
+    archived_rows = [
+        ActivityLogArchive(
+            action=ActivityAction.READ,
+            resource_type="document",
+            resource_id=resources.owned_document_id,
+            details={"owner": "organization-a"},
+            created_at=older,
+            updated_at=older,
+            archived_at=older,
+        ),
+        ActivityLogArchive(
+            action=ActivityAction.UPDATE,
+            resource_type="user",
+            resource_id=resources.shared_user_id,
+            details={"actor_user_id": str(resources.shared_user_id)},
+            created_at=older,
+            updated_at=older,
+            archived_at=older,
+        ),
+        ActivityLogArchive(
+            action=ActivityAction.READ,
+            resource_type="document",
+            resource_id=resources.other_document_id,
+            details={"owner": "organization-b"},
+            created_at=older,
+            updated_at=older,
+            archived_at=older,
+        ),
+        ActivityLogArchive(
+            action=ActivityAction.READ,
+            resource_type="gateway_subject",
+            resource_id=resources.owned_document_id,
+            details={"gateway": True},
+            created_at=older,
+            updated_at=older,
+            archived_at=older,
+        ),
+        ActivityLogArchive(
+            action=ActivityAction.UPDATE,
+            resource_type="privileged_mutation",
+            resource_id=resources.owned_document_id,
+            details={"protected": True},
+            created_at=older,
+            updated_at=older,
+            archived_at=older,
+        ),
+    ]
+    session.add_all([*live_rows, *archived_rows])
+    await session.flush()
+    expected_archived_ids = {row.id for row in live_rows[:3] if row.id is not None}
+    recent_owned_row_id = live_rows[3].id
+    old_owned_archive_id = archived_rows[0].id
+    assert len(expected_archived_ids) == 3
+    assert recent_owned_row_id is not None
+    assert old_owned_archive_id is not None
+    return _TenantMaintenanceRowIds(expected_archived_ids, recent_owned_row_id, old_owned_archive_id)
 
 
 @pytest.mark.integration
@@ -739,7 +1099,6 @@ async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_pre
                 )
             )
         )
-
     async with session_maker() as session, session.begin():
         document = await session.get(Document, authorized_id)
         assert document is not None
@@ -794,6 +1153,101 @@ async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_pre
     assert [row.resource_type for row in old_live_after_retention] == ["privileged_mutation"]
     assert [row.resource_type for row in old_archive_after_retention] == ["privileged_mutation"]
     assert any(row.resource_id == authorized_id and row.resource_type == "privileged_mutation" for row in private_rows)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_s3_archive_object_rows_recheck_current_exact_pair_authorization(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Downloaded rows lose visibility after tenant access to their resource is revoked."""
+    authorized_org_id, other_org_id, authorized_id, _ = await _seed_activity_visibility(session_maker)
+    object_records: list[dict[str, object]] = [
+        {"resource_type": "document", "resource_id": str(authorized_id), "details": {"ordinary": True}},
+        {"resource_type": "document", "resource_id": str(uuid4()), "details": {"other tenant": True}},
+        {"resource_type": "user", "resource_id": str(authorized_id), "details": {"same UUID": True}},
+        {"resource_type": "gateway_subject", "resource_id": str(authorized_id), "details": {"gateway": True}},
+        {"resource_type": "privileged_mutation", "resource_id": str(authorized_id), "details": {"private": True}},
+    ]
+
+    visible_records = await _filter_s3_records_for_tenant(session_maker, authorized_org_id, object_records)
+    assert visible_records == [object_records[0]]
+
+    async with session_maker() as session, session.begin():
+        document = await session.get(Document, authorized_id)
+        assert document is not None
+        document.organization_id = other_org_id
+
+    revoked_records = await _filter_s3_records_for_tenant(session_maker, authorized_org_id, object_records)
+    assert revoked_records == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_tenant_maintenance_excludes_shared_user_and_other_tenant_rows(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Per-tenant copy and deletion retain global, second-tenant, and gateway history."""
+    now = datetime.now(UTC)
+    archive_cutoff = now - timedelta(days=30)
+    delete_cutoff = now - timedelta(days=10)
+    async with session_maker() as session, session.begin():
+        resources = await _seed_tenant_maintenance_resources(session)
+        row_ids = await _seed_tenant_maintenance_rows(session, resources, archive_cutoff, delete_cutoff)
+        maintainable_resources = _tenant_maintainable_activity_resources(resources.org_a_id)
+        eligible_rows = list(
+            await session.scalars(
+                select(col(ActivityLog.id)).where(
+                    customer_activity_predicate(maintainable_resources),
+                    ordinary_activity_maintenance_predicate(),
+                    col(ActivityLog.created_at) < archive_cutoff,
+                )
+            )
+        )
+        assert set(eligible_rows) == row_ids.expected_archived_ids
+
+        await _archive_exact_tenant_batch(
+            session, maintainable_resources, row_ids.expected_archived_ids, archive_cutoff
+        )
+
+        tenant_deleted_ids = set(
+            await session.scalars(
+                delete(ActivityLog)
+                .where(
+                    customer_activity_predicate(maintainable_resources),
+                    ordinary_activity_maintenance_predicate(),
+                    col(ActivityLog.created_at) < delete_cutoff,
+                )
+                .returning(col(ActivityLog.id))
+            )
+        )
+        assert tenant_deleted_ids == {row_ids.recent_owned_row_id}
+        archived_deleted_ids = set(
+            await session.scalars(
+                delete(ActivityLogArchive)
+                .where(
+                    customer_activity_predicate(maintainable_resources, archived=True),
+                    ordinary_activity_maintenance_predicate(archived=True),
+                    col(ActivityLogArchive.archived_at) < delete_cutoff,
+                )
+                .returning(col(ActivityLogArchive.id))
+            )
+        )
+        assert archived_deleted_ids == {row_ids.old_owned_archive_id}
+        remaining_copied_ids = set(
+            await session.scalars(
+                select(col(ActivityLogArchive.id)).where(col(ActivityLogArchive.id).in_(row_ids.expected_archived_ids))
+            )
+        )
+        assert remaining_copied_ids == row_ids.expected_archived_ids
+
+    await _assert_tenant_maintenance_snapshots(
+        session_maker,
+        resources.shared_user_id,
+        resources.owned_document_id,
+        resources.recent_owned_document_id,
+        resources.other_document_id,
+    )
 
 
 @pytest.mark.integration

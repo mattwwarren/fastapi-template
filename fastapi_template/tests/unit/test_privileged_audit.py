@@ -19,6 +19,7 @@ from fastapi_template.core.config import settings as app_settings
 from fastapi_template.models.activity_log import ActivityAction
 from fastapi_template.models.privileged_audit import (
     MAX_DETAILS_BYTES,
+    OPERATION_TARGET_KIND,
     PrivilegedActorKind,
     PrivilegedMutation,
     PrivilegedOperation,
@@ -351,11 +352,15 @@ def test_security_event_has_fixed_message_level_and_exact_redacted_fields(
         "payload-canary",
         "exception-canary",
     )
-    request_token = app_logging._request_id_var.set(canaries[0])
-    user_token = app_logging._user_id_var.set(canaries[1])
-    org_token = app_logging._org_id_var.set(canaries[2])
+    ambient_canaries = "|".join(canaries)
+    request_token = app_logging._request_id_var.set(ambient_canaries)
+    user_token = app_logging._user_id_var.set(ambient_canaries)
+    org_token = app_logging._org_id_var.set(ambient_canaries)
     event = _security_event(kind)
     try:
+        ambient_context = app_logging.get_logging_context()
+        assert set(ambient_context.values()) == {ambient_canaries}
+        assert all(canary in ambient_canaries for canary in canaries)
         with caplog.at_level(logging.INFO, logger="fastapi_template.services.privileged_audit"):
             log_privileged_security_event(event)
         records = [record for record in caplog.records if record.name == "fastapi_template.services.privileged_audit"]
@@ -393,6 +398,49 @@ def test_security_event_has_fixed_message_level_and_exact_redacted_fields(
         app_logging._request_id_var.reset(request_token)
         app_logging._user_id_var.reset(user_token)
         app_logging._org_id_var.reset(org_token)
+
+
+@pytest.mark.parametrize("operation", list(PrivilegedOperation))
+def test_refusal_and_emergency_events_log_only_matching_operation_targets(
+    operation: PrivilegedOperation,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Identified security records share the mutation operation-to-target contract."""
+    target_kind = OPERATION_TARGET_KIND[operation]
+    wrong_target = (
+        PrivilegedTargetKind.USER if target_kind != PrivilegedTargetKind.USER else PrivilegedTargetKind.ORGANIZATION
+    )
+    for kind, reason_code, outcome in (
+        (SecurityEventKind.REFUSED, PrivilegedReasonCode.AUTHORIZATION_DENIED, SecurityEventOutcome.DENIED),
+        (SecurityEventKind.EMERGENCY_ACTION, PrivilegedReasonCode.EMERGENCY_ACTION, SecurityEventOutcome.SUCCEEDED),
+    ):
+        event = PrivilegedSecurityEvent.model_validate(
+            {
+                "kind": kind,
+                "source": SecurityEventSource.CLI,
+                "operation": operation,
+                "target_kind": target_kind,
+                "reason_code": reason_code,
+                "outcome": outcome,
+            }
+        )
+        with caplog.at_level(logging.INFO, logger="fastapi_template.services.privileged_audit"):
+            log_privileged_security_event(event)
+        records = [record for record in caplog.records if record.name == "fastapi_template.services.privileged_audit"]
+        assert records[-1].__dict__["operation"] == operation.value
+        assert records[-1].__dict__["target_kind"] == target_kind.value
+
+        invalid_data = event.__dict__ | {"target_kind": wrong_target}
+        with pytest.raises(ValidationError, match="security event operation and target do not match"):
+            PrivilegedSecurityEvent.model_validate(invalid_data)
+
+        malformed_copy = event.model_copy(update={"target_kind": wrong_target})
+        with pytest.raises(ValueError, match="event must be a valid PrivilegedSecurityEvent"):
+            log_privileged_security_event(malformed_copy)
+        current_records = [
+            record for record in caplog.records if record.name == "fastapi_template.services.privileged_audit"
+        ]
+        assert len(current_records) == len(records)
 
 
 @pytest.mark.parametrize("activity_logging_enabled", [False, True])

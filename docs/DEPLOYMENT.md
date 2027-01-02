@@ -646,9 +646,18 @@ either runtime pool. The CLI suffix is a random UUID without hyphens and maps to
 one person in deployment-owned access records; do not reassign it to another
 person. Keep the service login separate from every human login.
 
-Run the first block as the trusted table owner or database administrator in an
-interactive `psql` session. Replace the role-name placeholders with newly
-generated names. The roles stay `NOLOGIN` while `\password` securely prompts
+Save the first block as `provision-privileged-audit.sql` and run it from an
+interactive terminal as the trusted table owner or database administrator:
+
+```bash
+psql -X -v ON_ERROR_STOP=1 --dbname app --file=provision-privileged-audit.sql
+```
+
+Replace the role-name placeholders with newly generated names. The script mode
+is required: with `ON_ERROR_STOP` enabled, a SQL error terminates the `-f`
+script and returns exit status 3 instead of returning to an interactive prompt.
+The transaction rolls back all role and grant changes when the script exits
+before `COMMIT`. The roles stay `NOLOGIN` while `\password` securely prompts
 for each credential, grants are applied, and effective privileges are checked.
 psql expands role-name variables in meta-command arguments, including
 `\password`; the prompt keeps each password out of SQL, variables, arguments,
@@ -662,6 +671,7 @@ business-operation grants and are not implied by this block.
 \set audit_service audit_service_<32_lowercase_uuid_hex>
 \set audit_cli audit_cli_<32_lowercase_uuid_hex>
 
+BEGIN;
 CREATE ROLE :"audit_service" NOLOGIN
   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 CREATE ROLE :"audit_cli" NOLOGIN
@@ -798,16 +808,18 @@ WHERE role.rolname IN (:'audit_service', :'audit_cli')
   AND log.oid = 'public.activity_log'::regclass
   AND archive.oid = 'public.activity_log_archive'::regclass
 \gset
+\echo audit_privileges_verified = :audit_privileges_verified
 \if :audit_privileges_verified
-  \echo 'Audit privileges verified; both roles remain NOLOGIN.'
+  \echo Both roles remain NOLOGIN.
 \else
-  \echo 'Audit privilege verification failed; do not enable either role.'
+  \echo Audit privilege verification failed; do not enable either role.
   \quit 3
 \endif
+COMMIT;
 ```
 
-The verification must print `audit_privileges_verified = t` and the final psql
-message before proceeding. It checks effective column and table privileges,
+The verification must print `audit_privileges_verified = t` and
+`Both roles remain NOLOGIN.` before the script commits. It checks effective column and table privileges,
 owners, role attributes, and memberships; `has_*_privilege` also includes
 privileges granted to `PUBLIC`. Inspect `\ddp`, `\dp`, and the ownership output
 for default and direct grants before enabling. Remove conflicting access at its
@@ -816,12 +828,21 @@ role, and an owner retains control despite revocation. The writer repeats the
 identity and effective-rights proof on every transaction; PostgreSQL itself
 enforces the event INSERT.
 
-Only after the first block exits successfully, run this separate enable step in
-the same database as the trusted administrator. The transaction makes the pair
-of role changes atomic if either statement fails:
+Only after the first script exits successfully and its grant, membership,
+owner, and default-ACL output has been reviewed, save this separate enable step
+as `enable-privileged-audit.sql` and run it from the same trusted terminal. The
+transaction makes the pair of role changes atomic if either statement fails:
+
+```bash
+psql -X -v ON_ERROR_STOP=1 --dbname app --file=enable-privileged-audit.sql
+```
+
+The file contains:
 
 ```text
 \set ON_ERROR_STOP on
+\set audit_service audit_service_<32_lowercase_uuid_hex>
+\set audit_cli audit_cli_<32_lowercase_uuid_hex>
 BEGIN;
 ALTER ROLE :"audit_service" LOGIN;
 ALTER ROLE :"audit_cli" LOGIN;

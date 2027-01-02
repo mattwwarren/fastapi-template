@@ -48,6 +48,7 @@ APPLICATION_SECRET_CONSUMER_COUNT = 2
 # The in-cluster URL comes from postgres-secret; this placeholder names no real Service or credentials.
 STALE_DATABASE_URL = "postgresql+psycopg://user:pass@db:5432/app"
 UPDATE_GUIDANCE_BASH_BLOCK_COUNT = 6
+PRIVILEGED_AUDIT_SCRIPT_COUNT = 2
 STORAGE_OVERRIDE = "dependency_overrides[get_storage_service]"
 STORAGE_OVERRIDE_FIXTURE = "recording_storage"
 # These fixtures patch core.storage.get_storage_service, which the route never looks up.
@@ -361,17 +362,52 @@ def _assert_privileged_audit_profile_docs(deployment: str, activity_guide: str, 
         assert "GRANT INSERT (action, resource_type, resource_id, details)" in deployment
         assert "\\password :audit_service" in deployment
         assert "\\password :audit_cli" in deployment
+        assert "psql -X -v ON_ERROR_STOP=1 --dbname app --file=provision-privileged-audit.sql" in deployment
+        assert "psql -X -v ON_ERROR_STOP=1 --dbname app --file=enable-privileged-audit.sql" in deployment
+        assert "\\echo audit_privileges_verified = :audit_privileges_verified" in deployment
+        writer_section = deployment.split("### Privileged audit writer", 1)[1].split(
+            "<!-- COPIER:PROFILE-ORY-BEGIN -->", 1
+        )[0]
+        sql_scripts = re.findall(r"```text\n(.*?)\n```", writer_section, flags=re.DOTALL)
+        assert len(sql_scripts) == PRIVILEGED_AUDIT_SCRIPT_COUNT
+        provision_sql, enable_sql = sql_scripts
+        assert provision_sql.index("BEGIN;") < provision_sql.index('CREATE ROLE :"audit_service"')
+        assert provision_sql.index("\\echo audit_privileges_verified") < provision_sql.index("COMMIT;")
+        assert enable_sql.index("BEGIN;") < enable_sql.index('ALTER ROLE :"audit_service" LOGIN')
+        assert enable_sql.index('ALTER ROLE :"audit_cli" LOGIN') < enable_sql.index("COMMIT;")
+        assert "\\set audit_service audit_service_<32_lowercase_uuid_hex>" in deployment
+        assert "\\set audit_cli audit_cli_<32_lowercase_uuid_hex>" in deployment
         assert 'CREATE ROLE :"audit_service" LOGIN PASSWORD' not in deployment
         assert 'CREATE ROLE :"audit_cli" LOGIN PASSWORD' not in deployment
         assert deployment.index("audit_privileges_verified") < deployment.index('ALTER ROLE :"audit_service" LOGIN')
         assert "operator_search" in activity_guide
         assert "identification has not succeeded" in activity_guide
-        retention = activity_guide.split("# Archive logs older than 1 year", 1)[1].split("```", 2)[1]
+        retention_section = activity_guide.split("# Archive logs older than 1 year", 1)[1]
+        retention = retention_section.split("```python", 1)[1].split("```", 1)[0]
         assert "ordinary_activity_maintenance_predicate()" in retention
     else:
         assert "privileged_mutation" not in deployment
         assert "privileged_mutation" not in activity_guide
         assert "ordinary_activity_maintenance_predicate" not in activity_guide
+
+
+def _assert_log_archival_profile_doc(rendered_guide: str) -> None:
+    """Check rendered archival uses stable S3 keys and current authorization."""
+    strategy = rendered_guide.split("### Strategy 1: Move to S3 Archive Storage", 1)[1].split(
+        "### Strategy 2: Move to Cold Storage Table", 1
+    )[0]
+    assert "from test_project.db.session import async_session_maker" in strategy
+    assert "from test_project.models.activity_log import ActivityLog" in strategy
+    assert 'IfNoneMatch="*"' in strategy
+    assert 'f"archived_logs/{org_id}/{record_date}/{row.id}.json.gz"' in strategy
+    assert "tenant_maintainable_activity_resources(org_id)" in strategy
+    assert "current `tenant_authorized_activity_resources(org_id)` query" in strategy
+    assert "archived_logs/{org_id}/{batch_date.isoformat()}/{batch_digest}.json.gz" not in strategy
+    assert "Checkpointing Pattern: Resume Interrupted Archival" not in rendered_guide
+    assert "archive_logs_to_s3_with_checkpoint" not in rendered_guide
+    assert 'Prefix=f"activity-logs/' not in rendered_guide
+    assert "customer_activity_predicate(authorized_resources, archived=True)" in rendered_guide
+    assert "ordinary_activity_maintenance_predicate(archived=True)" in rendered_guide
 
 
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
@@ -387,10 +423,7 @@ def _assert_profile_support_files(destination: Path, profile: str) -> None:
         if profile not in INTEGRATION_PROFILES:
             assert "privileged_mutation" not in rendered_guide, guide
         elif guide == "log_archival":
-            assert "archived_logs/{org_id}/{batch_date.isoformat()}/{batch_digest}.json.gz" in rendered_guide
-            assert 'Prefix=f"activity-logs/' not in rendered_guide
-            assert "customer_activity_predicate(authorized_resources, archived=True)" in rendered_guide
-            assert "ordinary_activity_maintenance_predicate(archived=True)" in rendered_guide
+            _assert_log_archival_profile_doc(rendered_guide)
     deployment = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
     activity_guide_path = destination / "docs/activity_logging.md"
     activity_guide = activity_guide_path.read_text(encoding="utf-8") if activity_guide_path.is_file() else ""

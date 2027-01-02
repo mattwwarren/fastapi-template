@@ -17,7 +17,10 @@ visible. The reserved rows have separate private-history retention; the
 placeholder task does not expire or archive them.
 
 `ActivityLog` and `ActivityLogArchive` have no `org_id` column. Resolve a
-tenant's resource IDs in SQL and keep each type paired with its ID:
+tenant's resource IDs in SQL and keep each type paired with its ID. Membership
+can authorize a tenant to read global user history, but it cannot prove that
+history belongs exclusively to that tenant. Tenant maintenance therefore uses
+a second query that excludes `user` resource IDs:
 
 ```python
 from sqlalchemy import literal, select, union_all
@@ -38,6 +41,21 @@ def tenant_authorized_activity_resources(org_id: UUID):
         ),
         select(literal("user").label("resource_type"), col(Membership.user_id).label("resource_id")).where(
             col(Membership.organization_id) == org_id
+        ),
+        select(literal("membership").label("resource_type"), col(Membership.id).label("resource_id")).where(
+            col(Membership.organization_id) == org_id
+        ),
+        select(literal("organization").label("resource_type"), col(Organization.id).label("resource_id")).where(
+            col(Organization.id) == org_id
+        ),
+    ).subquery()
+    return select(resource_pairs.c.resource_type, resource_pairs.c.resource_id)
+
+def tenant_maintainable_activity_resources(org_id: UUID):
+    """Return only resource pairs exclusively owned by this organization."""
+    resource_pairs = union_all(
+        select(literal("document").label("resource_type"), col(Document.id).label("resource_id")).where(
+            col(Document.organization_id) == org_id
         ),
         select(literal("membership").label("resource_type"), col(Membership.id).label("resource_id")).where(
             col(Membership.organization_id) == org_id
@@ -108,7 +126,7 @@ async def get_old_activity_logs(
     cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
 
     stmt = select(ActivityLog).where(
-        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
+        customer_activity_predicate(tenant_maintainable_activity_resources(org_id)),
         ordinary_activity_maintenance_predicate(),
         ActivityLog.created_at < cutoff_date
     )
@@ -137,7 +155,7 @@ async def process_old_logs_in_batches(
 
     while True:
         stmt = select(ActivityLog).where(
-            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
+            customer_activity_predicate(tenant_maintainable_activity_resources(org_id)),
             ordinary_activity_maintenance_predicate(),
             ActivityLog.created_at < cutoff_date
         ).offset(offset).limit(batch_size)
@@ -172,7 +190,7 @@ async def process_logs_by_date_range(
         next_date = current_date + timedelta(days=1)  # Process 1 day at a time
 
         stmt = select(ActivityLog).where(
-            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
+            customer_activity_predicate(tenant_maintainable_activity_resources(org_id)),
             ordinary_activity_maintenance_predicate(),
             ActivityLog.created_at >= current_date,
             ActivityLog.created_at < next_date
@@ -262,293 +280,37 @@ With indexes:
 
 ## Failure Recovery Patterns
 
-Use the bounded operation in Strategy 1 for S3. Its deterministic content key
-makes retry safe after an upload or database failure. Do not add a separate
-checkpoint loop that changes the selected IDs, cutoff, authorization, or delete
-scope.
+Use the bounded operation in Strategy 1 for S3. Its deterministic per-row key
+based on each activity row's ID makes retry safe after an upload or database
+failure: an existing key is read back and must match the same row bytes. Do not
+add a separate checkpoint loop that changes the cutoff, authorization, or
+delete scope.
 
-<!-- Retired checkpoint example used a different, unsafe selection/deletion path.
-### Checkpointing Pattern: Resume Interrupted Archival
 
-**Problem**: If archival fails after processing 50,000 logs out of 100,000, restarting from log 1 wastes time and may cause rate limiting.
-
-**Solution**: Track progress with checkpoints, resume from the last processed record.
-
-#### Step 1: Create Checkpoint Model
-
-```python
-from sqlalchemy import Column, DateTime, String, UUID as SQLAlchemy_UUID, Integer, Index
-from sqlalchemy.orm import declarative_base
-from datetime import datetime, UTC
-from uuid import uuid4
-
-Base = declarative_base()
-
-class ArchivalCheckpoint(Base):
-    """Track progress of archival operations for resumption after interruption."""
-    __tablename__ = "archival_checkpoints"
-
-    id = Column(SQLAlchemy_UUID, primary_key=True, default=uuid4)
-    org_id = Column(SQLAlchemy_UUID, nullable=False)
-    archival_type = Column(String(50), nullable=False)  # "s3", "cold_storage", "deletion"
-    last_processed_id = Column(SQLAlchemy_UUID, nullable=True)  # Last log ID processed
-    logs_processed = Column(Integer, default=0)
-    logs_failed = Column(Integer, default=0)
-    started_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC))
-    last_checkpoint_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC))
-    completed_at = Column(DateTime(timezone=True), nullable=True)
-    status = Column(String(20), nullable=False, default="in_progress")  # "in_progress", "completed", "failed"
-    error_message = Column(String(500), nullable=True)
-
-    __table_args__ = (
-        Index("ix_checkpoints_org_status", "org_id", "status"),
-    )
-```
-
-Create migration:
-```bash
-alembic revision --autogenerate -m "add_archival_checkpoints_table"
-alembic upgrade head
-```
-
-#### Step 2: Checkpoint Creation and Resumption Logic
-
-```python
-from sqlalchemy import select, update, and_
-from datetime import datetime, timedelta, UTC
-
-async def get_or_create_checkpoint(
-    session: AsyncSession,
-    org_id: UUID,
-    archival_type: str = "s3"
-) -> ArchivalCheckpoint:
-    """Get existing checkpoint or create new one."""
-    # Check for in-progress checkpoint
-    stmt = select(ArchivalCheckpoint).where(
-        ArchivalCheckpoint.org_id == org_id,
-        ArchivalCheckpoint.archival_type == archival_type,
-        ArchivalCheckpoint.status == "in_progress"
-    )
-    result = await session.execute(stmt)
-    checkpoint = result.scalar_one_or_none()
-
-    if checkpoint:
-        logger.info(
-            "resuming_archival_from_checkpoint",
-            extra={
-                "org_id": str(org_id),
-                "logs_processed": checkpoint.logs_processed,
-                "last_processed_id": str(checkpoint.last_processed_id),
-                "last_checkpoint_at": checkpoint.last_checkpoint_at.isoformat()
-            }
-        )
-        return checkpoint
-
-    # Create new checkpoint
-    new_checkpoint = ArchivalCheckpoint(
-        org_id=org_id,
-        archival_type=archival_type,
-        started_at=datetime.now(UTC),
-        last_checkpoint_at=datetime.now(UTC)
-    )
-    session.add(new_checkpoint)
-    await session.flush()  # Get ID without commit
-    return new_checkpoint
-
-async def update_checkpoint(
-    session: AsyncSession,
-    checkpoint: ArchivalCheckpoint,
-    last_processed_id: UUID,
-    logs_processed: int,
-    logs_failed: int = 0
-):
-    """Update checkpoint after processing a batch."""
-    checkpoint.last_processed_id = last_processed_id
-    checkpoint.logs_processed = logs_processed
-    checkpoint.logs_failed = logs_failed
-    checkpoint.last_checkpoint_at = datetime.now(UTC)
-    # Do NOT commit - caller will commit after successful S3 upload
-    await session.flush()
-
-async def complete_checkpoint(
-    session: AsyncSession,
-    checkpoint: ArchivalCheckpoint
-):
-    """Mark checkpoint as completed."""
-    checkpoint.status = "completed"
-    checkpoint.completed_at = datetime.now(UTC)
-    await session.flush()
-
-async def fail_checkpoint(
-    session: AsyncSession,
-    checkpoint: ArchivalCheckpoint,
-    error: str
-):
-    """Mark checkpoint as failed."""
-    checkpoint.status = "failed"
-    checkpoint.error_message = error
-    await session.flush()
-```
-
-#### Step 3: Resumable Archival Loop
-
-```python
-async def archive_logs_to_s3_with_checkpoint(
-    org_id: UUID,
-    days_older_than: int = 90,
-    batch_size: int = 1000
-) -> None:
-    """Archive logs to S3 with checkpoint-based resumption."""
-    from fastapi_template.core.database import AsyncSessionLocal
-    from fastapi_template.core.config import settings
-    from fastapi_template.services.privileged_audit import (
-        customer_activity_predicate,
-        ordinary_activity_maintenance_predicate,
-    )
-    import json
-    import gzip
-
-    async with AsyncSessionLocal() as session:
-        try:
-            # Get or resume checkpoint
-            checkpoint = await get_or_create_checkpoint(session, org_id, "s3")
-
-            cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
-            offset = 0
-            total_processed = checkpoint.logs_processed  # Resume from checkpoint count
-
-            while True:
-                # Query logs: if resuming, fetch after last_processed_id
-                if checkpoint.last_processed_id:
-                    logs_query = select(ActivityLog).where(
-                        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                        ordinary_activity_maintenance_predicate(),
-                        ActivityLog.created_at < cutoff_date,
-                        ActivityLog.id > checkpoint.last_processed_id  # Resume after last ID
-                    ).order_by(ActivityLog.id).limit(batch_size)
-                else:
-                    logs_query = select(ActivityLog).where(
-                        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                        ordinary_activity_maintenance_predicate(),
-                        ActivityLog.created_at < cutoff_date
-                    ).order_by(ActivityLog.id).limit(batch_size)
-
-                result = await session.execute(logs_query)
-                batch = result.scalars().all()
-
-                if not batch:
-                    break  # All logs processed
-
-                # Serialize and upload batch to S3
-                logs_json = json.dumps([log.to_dict() for log in batch])
-                logs_gzipped = gzip.compress(logs_json.encode())
-
-                key = f"archived_logs/{org_id}/{datetime.now(UTC).date().isoformat()}_batch_{total_processed}.json.gz"
-
-                try:
-                    async with aioboto3.Session().client("s3") as s3:
-                        # Upload with retry
-                        await upload_to_s3_with_retry(s3, settings.archive_bucket, key, logs_gzipped)
-
-                        # Verify upload
-                        response = await s3.head_object(Bucket=settings.archive_bucket, Key=key)
-                        if response["ContentLength"] != len(logs_gzipped):
-                            raise ValueError(f"S3 upload size mismatch for key {key}")
-
-                    # Delete batch from database
-                    log_ids = [log.id for log in batch]
-                    await session.execute(
-                        delete(ActivityLog).where(
-                            ActivityLog.id.in_(log_ids),
-                            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                            ordinary_activity_maintenance_predicate(),
-                        )
-                    )
-
-                    # Update checkpoint after successful batch
-                    total_processed += len(batch)
-                    await update_checkpoint(
-                        session,
-                        checkpoint,
-                        last_processed_id=batch[-1].id,
-                        logs_processed=total_processed
-                    )
-
-                    # Commit after each batch for durability
-                    await session.commit()
-
-                    logger.info(
-                        "archival_batch_processed",
-                        extra={
-                            "org_id": str(org_id),
-                            "batch_size": len(batch),
-                            "total_processed": total_processed,
-                            "s3_key": key
-                        }
-                    )
-
-                except Exception as e:
-                    logger.error(
-                        "s3_upload_failed",
-                        extra={
-                            "org_id": str(org_id),
-                            "batch_size": len(batch),
-                            "error": str(e),
-                            "checkpoint_id": str(checkpoint.id)
-                        }
-                    )
-                    await session.rollback()
-                    raise  # Will be caught by outer try/except
-
-            # Mark archival as complete
-            await complete_checkpoint(session, checkpoint)
-            await session.commit()
-
-            logger.info(
-                "archival_completed",
-                extra={
-                    "org_id": str(org_id),
-                    "total_processed": total_processed,
-                    "checkpoint_id": str(checkpoint.id)
-                }
-            )
-
-        except Exception as e:
-            await fail_checkpoint(session, checkpoint, str(e))
-            await session.commit()
-            logger.exception(
-                "archival_failed",
-                extra={
-                    "org_id": str(org_id),
-                    "error": str(e),
-                    "checkpoint_id": str(checkpoint.id)
-                }
-            )
-            raise
-```
-
--->
 
 ### Data Integrity Verification
 
-The Strategy 1 operation reads back the exact object and checks its SHA-256
-before deleting the selected source IDs. Do not compare a tenant-wide live count
-with all objects under a prefix: that mixes prior archive contents, current
-authorization, and rows outside the batch being copied.
+The Strategy 1 operation reads back every object and compares its bytes with the
+exact serialized source row before deleting the selected IDs. Do not compare a
+tenant-wide live count with all objects under a prefix: that mixes prior archive
+contents, current authorization, and rows outside the batch being copied.
 
 ### S3 Unavailable Scenario
 
 If upload or read-back verification fails, the operation raises before deleting
-source rows. Retry the same selected batch using Strategy 1's deterministic
-content key. This guide defines no retry queue or scheduled archival job; those
-would need their own durable job state and ownership contract.
+source rows. A later run can select a different overlapping batch because each
+row uses its own stable ID key; it conditionally creates or verifies each
+object's exact bytes before deleting the row. This guide defines no retry queue
+or scheduled archival job; those would need their own durable job state and
+ownership contract.
 
 ### Database Down Mid-Operation
 
 The database transaction can roll back the source deletion, but it cannot undo
-an S3 write. Strategy 1 verifies a deterministic object before deleting the
-exact source IDs. If the database commit fails afterward, the source rows remain
-and a retry writes the same object key again.
+an S3 write. Strategy 1 conditionally creates one object per stable source row
+ID and verifies existing object bytes before deleting the exact source IDs. If
+the database commit fails afterward, source rows remain; a retry can safely
+verify the same keys even if its next bounded selection overlaps differently.
 
 ---
 ## Archival Strategies
@@ -572,134 +334,116 @@ ARCHIVE_BUCKET=myapp-log-archives
 **Implementation**:
 
 ```python
-import json
 import gzip
-import hashlib
-import aioboto3
-from datetime import datetime, timedelta, UTC, time
-from sqlalchemy import select, delete, func
-from sqlmodel import col
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
-from botocore.exceptions import ClientError
-from fastapi_template.models import ActivityLog
+import json
 
-@retry(
-    retry=retry_if_exception_type(ClientError),
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=1, max=10)
+import aioboto3
+from botocore.exceptions import ClientError
+from sqlalchemy import delete, select
+from sqlmodel import col
+
+from fastapi_template.core.config import settings
+from fastapi_template.db.session import async_session_maker
+from fastapi_template.models.activity_log import ActivityLog
+from fastapi_template.services.privileged_audit import (
+    customer_activity_predicate,
+    ordinary_activity_maintenance_predicate,
 )
-async def upload_to_s3_with_retry(s3_client, bucket: str, key: str, data: bytes):
-    """Upload to S3 with automatic retry on transient failures."""
-    await s3_client.put_object(Bucket=bucket, Key=key, Body=data)
+
+
+async def put_verified_row(s3, bucket: str, key: str, payload: bytes) -> None:
+    """Create one immutable row object or verify the matching existing object."""
+    try:
+        await s3.put_object(Bucket=bucket, Key=key, Body=payload, IfNoneMatch="*")
+    except ClientError as error:
+        status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        code = error.response.get("Error", {}).get("Code")
+        if status != 412 and code != "PreconditionFailed":
+            raise
+
+    response = await s3.get_object(Bucket=bucket, Key=key)
+    stored = await response["Body"].read()
+    if stored != payload:
+        raise ValueError("existing S3 object does not match the selected activity row")
+
 
 async def archive_logs_to_s3(
     org_id: UUID,
     days_older_than: int = 90,
-    batch_size: int = 1000
-):
-    """Archive logs to S3 with proper transaction handling."""
-    from fastapi_template.core.database import AsyncSessionLocal
-    from fastapi_template.core.config import settings
-    from fastapi_template.services.privileged_audit import (
-        customer_activity_predicate,
-        ordinary_activity_maintenance_predicate,
-    )
+    batch_size: int = 1000,
+) -> int:
+    """Copy one bounded, exclusively tenant-owned batch before deleting it."""
+    from datetime import UTC, datetime, timedelta
 
-    cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
+    cutoff = datetime.now(UTC) - timedelta(days=days_older_than)
+    maintainable_resources = tenant_maintainable_activity_resources(org_id)
 
-    async with AsyncSessionLocal() as session:
+    async with async_session_maker() as session:
         try:
-            # One date prefix keeps this object discoverable by the read examples.
-            oldest_created_at = await session.scalar(
-                select(func.min(col(ActivityLog.created_at))).where(
-                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                    ordinary_activity_maintenance_predicate(),
-                    col(ActivityLog.created_at) < cutoff_date,
+            rows = list(
+                await session.scalars(
+                    select(ActivityLog)
+                    .where(
+                        customer_activity_predicate(maintainable_resources),
+                        ordinary_activity_maintenance_predicate(),
+                        col(ActivityLog.created_at) < cutoff,
+                    )
+                    .order_by(col(ActivityLog.created_at), col(ActivityLog.id))
+                    .limit(batch_size)
+                    .with_for_update(skip_locked=True)
                 )
             )
-            if oldest_created_at is None:
-                return 0
-            batch_date = oldest_created_at.astimezone(UTC).date()
-            day_start = datetime.combine(batch_date, time.min, tzinfo=UTC)
-            day_end = day_start + timedelta(days=1)
-
-            # Step 1: Freeze one bounded set from one date prefix.
-            logs_query = select(ActivityLog).where(
-                customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
-                ordinary_activity_maintenance_predicate(),
-                col(ActivityLog.created_at) < cutoff_date,
-                col(ActivityLog.created_at) >= day_start,
-                col(ActivityLog.created_at) < day_end,
-            ).order_by(col(ActivityLog.created_at), col(ActivityLog.id)).limit(batch_size).with_for_update(
-                skip_locked=True
-            )
-
-            result = await session.execute(logs_query)
-            logs = result.scalars().all()
-
-            if not logs:
+            if not rows:
                 return 0
 
-            # Step 2: Serialize logs
-            logs_json = json.dumps(
-                [log.model_dump(mode="json") for log in logs], sort_keys=True, separators=(",", ":")
-            )
-            logs_gzipped = gzip.compress(logs_json.encode(), mtime=0)
-            batch_digest = hashlib.sha256(logs_gzipped).hexdigest()
-
-            # Step 3: Upload to S3 (with retry)
-            async with aioboto3.Session().client("s3") as s3:
-                key = f"archived_logs/{org_id}/{batch_date.isoformat()}/{batch_digest}.json.gz"
-                await upload_to_s3_with_retry(
-                    s3, settings.archive_bucket, key, logs_gzipped
-                )
-
-            # Step 4: Read back the exact object before deleting source rows.
-            async with aioboto3.Session().client("s3") as s3:
-                response = await s3.get_object(Bucket=settings.archive_bucket, Key=key)
-                copied_bytes = await response["Body"].read()
-                if hashlib.sha256(copied_bytes).hexdigest() != batch_digest:
-                    raise ValueError("S3 archive readback checksum mismatch")
-
-            # Step 5: Delete only the exact verified batch, with scope rechecked.
-            log_ids = [log.id for log in logs if log.id is not None]
-            if len(log_ids) != len(logs):
+            row_ids = [row.id for row in rows if row.id is not None]
+            if len(row_ids) != len(rows):
                 raise ValueError("persisted activity rows must have IDs")
+
+            async with aioboto3.Session().client("s3", region_name=settings.aws_region) as s3:
+                for row in rows:
+                    if row.id is None or row.created_at is None:
+                        raise ValueError("persisted activity rows must have IDs and timestamps")
+                    payload = gzip.compress(
+                        json.dumps(row.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode(),
+                        mtime=0,
+                    )
+                    record_date = row.created_at.astimezone(UTC).date().isoformat()
+                    key = f"archived_logs/{org_id}/{record_date}/{row.id}.json.gz"
+                    await put_verified_row(s3, settings.archive_bucket, key, payload)
+
+            # The key is derived from each stable row ID. A retry may select an
+            # overlapping batch, but it can only verify the same object bytes.
             delete_result = await session.execute(
                 delete(ActivityLog).where(
-                    col(ActivityLog.id).in_(log_ids),
-                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
+                    col(ActivityLog.id).in_(row_ids),
+                    customer_activity_predicate(maintainable_resources),
                     ordinary_activity_maintenance_predicate(),
-                    col(ActivityLog.created_at) < cutoff_date,
+                    col(ActivityLog.created_at) < cutoff,
                 )
             )
-            if delete_result.rowcount != len(log_ids):
-                raise ValueError("verified S3 batch no longer matches the eligible source rows")
+            if delete_result.rowcount != len(row_ids):
+                raise ValueError("verified S3 rows no longer match the exact selected IDs")
             await session.commit()
-
-            logger.info(
-                "archived_logs_to_s3",
-                extra={"org_id": str(org_id), "count": len(logs), "s3_key": key}
-            )
-            return len(log_ids)
-
-        except Exception as e:
+            return len(row_ids)
+        except Exception:
             await session.rollback()
-            logger.error(
-                "s3_archival_failed",
-                extra={"org_id": str(org_id), "error": str(e)}
-            )
             raise
 ```
 
 **Retrieval Pattern** (when you need archived logs):
 
-Only place tenant-visible rows in an organization-prefixed object. The database
-copy query must apply both `ordinary_activity_maintenance_predicate()` and
-`customer_activity_predicate(tenant_authorized_activity_resources(org_id))`.
-During retrieval, recheck each bounded batch of decoded records against the
-same SQL authorization source. The S3 key prefix alone is not authorization,
-and this check does not materialize all resource IDs for the tenant.
+Each object has one stable row ID key, so a retry after a database rollback
+reuses the same object instead of creating overlapping batch objects. The
+conditional write rejects an existing key, and read-back must match the exact
+serialized row before source deletion. The copy and delete use only
+`tenant_maintainable_activity_resources(org_id)`; membership does not make
+global user history tenant-owned.
+
+For retrieval, recheck each bounded batch of decoded records against the
+current `tenant_authorized_activity_resources(org_id)` query. The S3 key prefix
+alone is not authorization, and this check does not materialize all resource
+IDs for the tenant.
 
 ```python
 from sqlalchemy import Uuid, String, column, select, tuple_, values
@@ -787,9 +531,9 @@ that relation; it has no tenant or user ID columns.
 
 ```python
 async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> None:
-    """Move one bounded tenant-authorized batch to the archive atomically."""
+    """Move one bounded, exclusively tenant-owned batch atomically."""
     from datetime import datetime, timedelta, UTC
-    from fastapi_template.core.database import AsyncSessionLocal
+    from fastapi_template.db.session import async_session_maker
     from fastapi_template.models.activity_log import ActivityLog, ActivityLogArchive
     from fastapi_template.services.privileged_audit import (
         customer_activity_predicate,
@@ -799,16 +543,16 @@ async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> 
     from sqlmodel import col
 
     cutoff = datetime.now(UTC) - timedelta(days=days_older_than)
-    authorized_resources = tenant_authorized_activity_resources(org_id)
+    maintainable_resources = tenant_maintainable_activity_resources(org_id)
 
-    async with AsyncSessionLocal() as session, session.begin():
+    async with async_session_maker() as session, session.begin():
         # Lock and freeze one exact, ordered, bounded set for this transaction.
         batch = list(
             (
                 await session.scalars(
                     select(ActivityLog)
                     .where(
-                        customer_activity_predicate(authorized_resources),
+                        customer_activity_predicate(maintainable_resources),
                         ordinary_activity_maintenance_predicate(),
                         col(ActivityLog.created_at) < cutoff,
                     )
@@ -843,7 +587,7 @@ async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> 
                 col(ActivityLog.updated_at),
             ).where(
                 col(ActivityLog.id).in_(batch_ids),
-                customer_activity_predicate(authorized_resources),
+                customer_activity_predicate(maintainable_resources),
                 ordinary_activity_maintenance_predicate(),
                 col(ActivityLog.created_at) < cutoff,
             ),
@@ -872,7 +616,7 @@ async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> 
         delete_result = await session.execute(
             delete(ActivityLog).where(
                 col(ActivityLog.id).in_(batch_ids),
-                customer_activity_predicate(authorized_resources),
+                customer_activity_predicate(maintainable_resources),
                 ordinary_activity_maintenance_predicate(),
                 col(ActivityLog.created_at) < cutoff,
             )
@@ -930,7 +674,8 @@ async def get_archived_logs(
 **⚠️ WARNING**: Deleted logs cannot be recovered. Only use if you don't need historical data.
 
 **Implementation**: Keep a per-organization hard delete scoped to the
-tenant-authorized resource pairs. `ActivityLog` has no `org_id` column, so the
+exclusively tenant-owned resource pairs. `ActivityLog` has no `org_id` column,
+and membership does not establish ownership of global user history, so the
 global maintenance predicate alone is never a tenant boundary:
 
 ```python
@@ -944,10 +689,10 @@ from fastapi_template.services.privileged_audit import (
 
 async def delete_old_activity_logs(session: AsyncSession, org_id: UUID, days_older_than: int) -> int:
     cutoff = datetime.now(UTC) - timedelta(days=days_older_than)
-    authorized_resources = tenant_authorized_activity_resources(org_id)
+    maintainable_resources = tenant_maintainable_activity_resources(org_id)
     result = await session.execute(
         delete(ActivityLog).where(
-            customer_activity_predicate(authorized_resources),
+            customer_activity_predicate(maintainable_resources),
             ordinary_activity_maintenance_predicate(),
             col(ActivityLog.created_at) < cutoff,
         )
@@ -981,7 +726,7 @@ async def handle_gdpr_deletion_request(
         # Delete from active logs
         await session.execute(
             delete(ActivityLog).where(
-                customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
+                customer_activity_predicate(tenant_maintainable_activity_resources(org_id)),
                 ordinary_activity_maintenance_predicate(),
                 col(ActivityLog.details)["actor_user_id"].as_string() == str(user_id),
             )
@@ -990,7 +735,7 @@ async def handle_gdpr_deletion_request(
         # Delete from archived logs (if using cold storage)
         await session.execute(
             delete(ActivityLogArchive).where(
-                customer_activity_predicate(tenant_authorized_activity_resources(org_id), archived=True),
+                customer_activity_predicate(tenant_maintainable_activity_resources(org_id), archived=True),
                 ordinary_activity_maintenance_predicate(archived=True),
                 col(ActivityLogArchive.details)["actor_user_id"].as_string() == str(user_id),
             )
@@ -1165,7 +910,7 @@ async def test_archive_cold_storage_integration(test_session):
 
     # Verify old log exists
     stmt = select(func.count(ActivityLog.id)).where(
-        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
+        customer_activity_predicate(tenant_maintainable_activity_resources(org_id)),
         ordinary_activity_maintenance_predicate(),
         ActivityLog.created_at < cutoff_date
     )
@@ -1178,7 +923,7 @@ async def test_archive_cold_storage_integration(test_session):
     # Verify log moved to archive
     stmt = select(ActivityLogArchive.id).where(
         col(ActivityLogArchive.id) == old_log.id,
-        customer_activity_predicate(tenant_authorized_activity_resources(org_id), archived=True),
+        customer_activity_predicate(tenant_maintainable_activity_resources(org_id), archived=True),
         ordinary_activity_maintenance_predicate(archived=True),
     )
     result = await test_session.execute(stmt)
@@ -1430,8 +1175,6 @@ async def archive_logs_with_structured_logging(
         )
 
     except Exception as e:
-        await session.rollback()
-
         duration = (datetime.now(UTC) - start_time).total_seconds()
 
         logger.exception(
@@ -1626,10 +1369,10 @@ Handle failures gracefully when archiving multiple organizations:
 ```python
 async def archive_all_orgs_with_concurrency(days_older_than: int = 90) -> None:
     """Archive logs for all organizations with proper concurrency control."""
-    from fastapi_template.core.database import AsyncSessionLocal
+    from fastapi_template.db.session import async_session_maker
     from sqlalchemy import select
 
-    async with AsyncSessionLocal() as session:
+    async with async_session_maker() as session:
         # Get all organizations
         orgs_stmt = select(Organization)
         result = await session.execute(orgs_stmt)

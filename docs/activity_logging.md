@@ -489,7 +489,11 @@ async def resource_activity_report(session: AsyncSession, org_id: UUID, days: in
 - Support right-to-be-forgotten (anonymization, not deletion)
 
 ```python
-from sqlalchemy import tuple_
+from sqlalchemy import literal, select, union_all
+from fastapi_template.models.document import Document
+from fastapi_template.models.membership import Membership
+from fastapi_template.models.organization import Organization
+from fastapi_template.services.privileged_audit import customer_activity_predicate
 
 async def anonymize_user_activity(
     session: AsyncSession,
@@ -497,11 +501,24 @@ async def anonymize_user_activity(
     user_id: UUID,
 ) -> None:
     """Remove PII only from ordinary events attributed to this tenant's user."""
-    authorized_resources = tenant_authorized_activity_resources(org_id)
+    # Membership gives a tenant read access to shared user history. It does not
+    # make that global history tenant-owned, so anonymize only organization,
+    # membership, and document resources in this tenant's scope.
+    resource_pairs = union_all(
+        select(literal("document").label("resource_type"), col(Document.id).label("resource_id")).where(
+            col(Document.organization_id) == org_id
+        ),
+        select(literal("membership").label("resource_type"), col(Membership.id).label("resource_id")).where(
+            col(Membership.organization_id) == org_id
+        ),
+        select(literal("organization").label("resource_type"), col(Organization.id).label("resource_id")).where(
+            col(Organization.id) == org_id
+        ),
+    ).subquery()
+    owned_resources = select(resource_pairs.c.resource_type, resource_pairs.c.resource_id)
     stmt = select(ActivityLog).where(
-        col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
-        tuple_(col(ActivityLog.resource_type), col(ActivityLog.resource_id)).in_(authorized_resources),
-        ActivityLog.details["actor_user_id"].as_string() == str(user_id),
+        customer_activity_predicate(owned_resources),
+        col(ActivityLog.details)["actor_user_id"].as_string() == str(user_id),
     )
     result = await session.execute(stmt)
     logs = result.scalars().all()
@@ -562,6 +579,31 @@ only its closed actor, operation, related IDs, request ID, reason, and changed
 role or enabled values. It never stores request headers, free text, search terms,
 credentials, or payloads.
 
+The mutation contract is closed:
+
+- `operator_bootstrap`: a named executor creates an `operator` target with
+  `CREATE`; `role_after` is `platform_admin` or `platform_superadmin`, with no
+  previous role or related IDs.
+- `operator_recovery`: a named executor updates an `operator` target with
+  distinct fixed platform `role_before` and `role_after` values.
+- `operator_role_change`: an operator updates an `operator` target with
+  distinct fixed platform `role_before` and `role_after` values.
+- `user_suspension` and `user_restoration`: an operator or named executor
+  updates a `user` target; `user_id` must equal the target and the only delta is
+  `enabled_before`/`enabled_after` (`true`/`false` for suspension, reversed for
+  restoration).
+- `organization_suspension` and `organization_restoration`: an operator or
+  named executor updates an `organization` target; `organization_id` must equal
+  the target and the only delta is the corresponding enabled transition.
+- `membership_ownership_repair`: an operator updates a `membership` target;
+  matching `membership_id`, `user_id`, and `organization_id` are required, and
+  distinct before/after values must be existing membership roles (`owner`,
+  `admin`, or `member`).
+
+Bootstrap maps to `CREATE`; every other operation maps to `UPDATE`. Each event
+also requires one actor identity, a non-nil request ID, and its matching closed
+reason code. Unrelated IDs and deltas are rejected.
+
 Private history reads select only `resource_type == "privileged_mutation"`,
 order by timestamp and ID, and cap each page (for example, at 100 rows). Customer
 queries use tenant-scoped resource IDs plus the positive ordinary resource-type
@@ -571,8 +613,10 @@ Apply the same predicates to live and archived relations.
 The separate security emitter writes fixed messages and a bounded set of
 application extras. Every event has `security_event_kind`, `security_source`,
 and `outcome`; the kind appears in both the fixed message and
-`security_event_kind`. Optional `operation`, `target_kind`, and `reason_code`
-appear only when the event contract provides them:
+`security_event_kind`. `security_event_kind`, `security_source`, and `outcome`
+are the enum values from `kind`, `source`, and `outcome`. Optional
+`operation`, `target_kind`, and `reason_code` are the same-named enum arguments
+and appear only when the event contract provides them:
 
 - `privileged_inspected`: `operation` is `operator_lookup` or `history_read`;
   `target_kind` is `operator` only when a lookup identified that target. No
@@ -581,12 +625,18 @@ appear only when the event contract provides them:
   are omitted. Outcome is `found` or `not_found`.
 - `privileged_refused`: include operation and target kind only when known.
   `authorization_denied` maps to `denied`; `target_not_found` maps to
-  `not_found`.
+  `not_found`. When both operation and target are known, they must match the
+  mutation map below.
 - `privileged_authentication_failed`: omit operation, target, and reason
   because identification has not succeeded. Outcome is `failed`.
 - `privileged_emergency_action`: include the closed mutation operation,
   identified target kind, `emergency_action` reason, and `succeeded` or
-  `failed` outcome.
+  `failed` outcome. The operation and target must match the mutation map.
+
+For both refusal and emergency records, `operator_bootstrap`,
+`operator_recovery`, and `operator_role_change` map to `operator`; the two
+`user_*` operations map to `user`; the two `organization_*` operations map to
+`organization`; and `membership_ownership_repair` maps to `membership`.
 
 Callers pass closed enum values. The emitter revalidates model instances before
 reading enum values, so copied or constructed inputs cannot bypass the contract.
