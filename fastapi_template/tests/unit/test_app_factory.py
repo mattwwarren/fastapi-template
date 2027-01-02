@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 # COPIER:PROFILE-ORY-BEGIN
 from pathlib import Path
@@ -115,6 +115,24 @@ class SecondPage[T](Page[T]):
     """Page class selected by the second configuration."""
 
 
+def _registered_route_paths_and_names(routes: Iterable[object]) -> tuple[list[str], set[str]]:
+    route_queue = list(routes)
+    registered_paths: list[str] = []
+    registered_names: set[str] = set()
+    while route_queue:
+        route = route_queue.pop()
+        route_path = getattr(route, "path", None)
+        if isinstance(route_path, str):
+            registered_paths.append(route_path)
+        route_name = getattr(route, "name", None)
+        if isinstance(route_name, str):
+            registered_names.add(route_name)
+        nested_routes = getattr(route, "routes", None)
+        if isinstance(nested_routes, list):
+            route_queue.extend(nested_routes)
+    return registered_paths, registered_names
+
+
 def test_factory_keeps_the_export_and_instances_independent(
     test_settings_factory: Callable[..., Settings],
 ) -> None:
@@ -181,11 +199,9 @@ def test_factory_keeps_the_export_and_instances_independent(
     # COPIER:PROFILE-INTEGRATION-END
     actual_method_paths = {(method.lower(), path) for path, operations in first_paths.items() for method in operations}
     assert actual_method_paths == expected_method_paths
-    assert all(
-        not getattr(route, "path", "").startswith("/_admin")
-        and getattr(route, "name", "") not in {"check_service", "kratos_registration"}
-        for route in first.routes
-    )
+    registered_paths, registered_names = _registered_route_paths_and_names(first.routes)
+    assert all(not path.startswith("/_admin") for path in registered_paths)
+    assert registered_names.isdisjoint({"check_service", "kratos_registration", "handle_registration"})
     assert all("admin" not in tag.get("name", "").lower() for tag in first.openapi().get("tags", []))
     assert all(
         name not in first.openapi().get("components", {}).get("schemas", {})

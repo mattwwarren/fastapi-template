@@ -17,6 +17,15 @@ shared data and upload documents. Restrict access at the network edge.
 Tenant isolation is enabled with no anonymous fallback. Configure the
 authentication middleware, provider settings and trusted gateway boundary
 before deployment; generation does not secure a deployment.
+
+### Separate operator console origin
+
+Deploy the operator console on its own origin, with a dedicated client and a
+host-only session cookie. Keep its browser session separate from customer
+sessions, and require application authorization for every operator action.
+Place the operator API behind a private network or an identity-aware proxy.
+In F2, `GET /_admin/platform/v1/me` always returns HTTP 403; F4 owns operator
+sign-in, identity and capabilities.
 <!-- COPIER:PROFILE-INTEGRATION-END -->
 <!-- COPIER:PROFILE-ORY-BEGIN -->
 Block public access to `/_admin` and keep Ory, Oathkeeper and the machine
@@ -206,6 +215,28 @@ restarting a process that keeps its old input.
 it from the Kratos workload or set it to ``false``. Then change what the serving
 release gives Kratos:
 
+Use the same release selection for pause, resume, probe and rollback. Check the
+serving release's own Compose file and environment before running a command:
+
+- A split release has ``machine-api`` plus both callback tokens. Its callbacks
+  run on ``machine-api``.
+- A credentialed unsplit release has both callback tokens but no
+  ``machine-api``. Its callbacks run on ``fastapi-template`` and its previous
+  ``--run`` launcher renders runtime secrets.
+- A policy-era unsplit release has ``GATEWAY_POLICY_TOKEN`` but no
+  ``KRATOS_REGISTRATION_TOKEN`` or ``machine-api``. Keep using its previous
+  ``--run`` launcher.
+- A pre-policy release with Oathkeeper, including release ``3231758``, has
+  ``OATHKEEPER_JWKS`` but neither callback token and has no ``--run`` launcher.
+  Use direct Compose from that release's checkout.
+- A pre-policy release without Oathkeeper has no callback tokens, Oathkeeper
+  or launcher-rendered runtime config. Use direct Compose from that release's
+  checkout.
+
+Use the serving release's checkout for pause and resume, and the previous
+release's checkout for rollback. Do not select a launcher or probe target from
+the candidate release when operating an older topology.
+
 - Kubernetes: if
   ``data.kratos.yaml.selfservice.flows.registration.enabled`` is ``true``, set
   it to ``false``, the shipped value. On a release with the credential, render
@@ -228,7 +259,7 @@ credential needs are ``POSTGRES_USER``, ``POSTGRES_PASSWORD``,
 ``KRATOS_REGISTRATION_TOKEN``. Also export ``KRATOS_CONFIG_DIR``,
 ``FASTAPI_IMAGE``, ``ORY_EDGE_PORT``, ``KRATOS_PORT`` and
 ``CORS_ALLOWED_ORIGINS`` wherever the stack does not use the default. On a
-release with the credential, with these exported:
+split or credentialed unsplit release, with these exported:
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
@@ -248,6 +279,23 @@ resume step needs the same values.
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
+  up --detach --no-deps --force-recreate kratos
+```
+
+A pre-policy release with Oathkeeper has no ``--run`` launcher, even though
+Compose still needs ``OATHKEEPER_JWKS``. For release ``3231758``, use direct
+Compose with its previous inputs and keep both callback tokens unset. Preserve
+non-default ``KRATOS_PORT`` and ``ORY_EDGE_PORT`` values too:
+
+```bash
+: "${POSTGRES_USER:?Set POSTGRES_USER}"
+: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+: "${SECRETS_COOKIE:?Set SECRETS_COOKIE}"
+: "${SECRETS_CIPHER:?Set SECRETS_CIPHER}"
+: "${OATHKEEPER_JWKS:?Set OATHKEEPER_JWKS}"
+: "${FASTAPI_IMAGE:?Set FASTAPI_IMAGE}"
+: "${KRATOS_CONFIG_DIR:?Set KRATOS_CONFIG_DIR}"
+docker compose --project-name fastapi-ory --file compose.kratos.yaml \
   up --detach --no-deps --force-recreate kratos
 ```
 
@@ -309,7 +357,20 @@ launcher supplies the Oathkeeper runtime config. Preparation also needs
 ``KRATOS_PORT``. Test clients must then trust the ``ory-edge-ca.pem`` in that
 directory.
 
-Before you resume registration, verify both directions:
+For a pre-policy release with Oathkeeper, use its previous Compose file and
+export ``OATHKEEPER_JWKS`` with the other runtime inputs. It has no ``--run``
+launcher, so recreate ``ory-edge`` with direct Compose from that release's
+checkout rather than using the candidate launcher's runtime rendering.
+
+Before you resume registration, use the release selection above. A split
+release must pass private success on ``machine-api`` and public denial at
+ingress. A credentialed unsplit release must pass the callback probe on
+``fastapi-template``; that historical route intentionally shares the public
+process. A policy-era or pre-policy release without a registration credential
+has no credential-status probe; confirm the registration flow remains disabled
+until resume.
+
+For a split release, verify both directions:
 
 - Private success: from the Kratos network boundary, ``POST`` an empty JSON
   object to the callback with the ``X-Kratos-Registration`` header. It returns
@@ -320,9 +381,9 @@ Before you resume registration, verify both directions:
 - Public denial: public ingress itself refuses the same path. A refusal from the
   application does not count.
 
-With the reference stack, this job sends both private requests from inside the
-Compose network, with the runtime inputs exported. It prints ``422`` and then
-``403``:
+With the reference split stack, this job sends both private requests from
+inside ``machine-api``, with the runtime inputs exported. It prints ``422`` and
+then ``403``:
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
@@ -352,21 +413,44 @@ curl --cacert <edge-config-dir>/ory-edge-ca.pem \
 The status alone is not enough, because the application also answers ``403`` to
 this request. A body of ``{"detail":"Registration caller rejected"}`` means the
 request reached the application: the check failed, so keep registration paused
-and fix public ingress.
+and fix public ingress. Do not use this ingress-denial check for an unsplit
+historical release whose callback route is still served by ``fastapi-template``.
+For a credentialed unsplit release, use the rollback credential probe below
+with ``service=fastapi-template``. A release without a registration credential
+has no credential-status probe.
 
 To resume, reverse the pause. In Kubernetes, restore the ``enabled`` value or
 the override, render or apply it the same way and restart Kratos. With the
-reference stack, add the override file back and recreate Kratos. On a release
-with the credential:
+reference stack, add the override file back and recreate Kratos. On a split or
+credentialed unsplit release:
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory --file <override-file> \
   up --detach --no-deps --force-recreate kratos
 ```
 
-On a release without it, add ``--file <override-file>`` to the plain Compose
-command above. A deployment that never enabled registration has nothing to
-resume.
+On a policy-era unsplit release without registration credentials, use its
+``--run`` launcher with the override file and policy-era runtime inputs. On a
+pre-policy release with Oathkeeper, add ``--file <override-file>`` to its
+direct Compose command and preserve ``OATHKEEPER_JWKS``. On a pre-policy
+release without Oathkeeper, add the override to its direct Compose command.
+A deployment that never enabled registration has nothing to resume.
+
+For the pre-policy release with Oathkeeper, keep its historical inputs and
+restore the override through direct Compose. Preserve non-default
+``KRATOS_PORT`` and ``ORY_EDGE_PORT`` values:
+
+```bash
+: "${POSTGRES_USER:?Set POSTGRES_USER}"
+: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+: "${SECRETS_COOKIE:?Set SECRETS_COOKIE}"
+: "${SECRETS_CIPHER:?Set SECRETS_CIPHER}"
+: "${OATHKEEPER_JWKS:?Set OATHKEEPER_JWKS}"
+: "${FASTAPI_IMAGE:?Set FASTAPI_IMAGE}"
+: "${KRATOS_CONFIG_DIR:?Set KRATOS_CONFIG_DIR}"
+docker compose --project-name fastapi-ory --file compose.kratos.yaml --file <override-file> \
+  up --detach --no-deps --force-recreate kratos
+```
 
 After you resume, complete one test signup to confirm that Kratos sends the
 token.
@@ -725,20 +809,21 @@ before changing policy or contacting Kratos.
 
 #### Rotating credentials and removing an operator
 
-``GATEWAY_POLICY_TOKEN`` is one secret held by both the application and
-Oathkeeper, with no window in which two tokens are accepted. Change both sides
-together. While they differ, every protected request is denied, so expect a
-brief outage while they restart. With the reference stack, export the new token
-with the other runtime inputs and recreate both services:
+``GATEWAY_POLICY_TOKEN`` is one secret held by ``machine-api`` and Oathkeeper,
+with no window in which two tokens are accepted. Change both sides together.
+While they differ, every protected request is denied, so expect a brief outage
+while they restart. With the reference stack, export the new token with the
+other runtime inputs and recreate both services:
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
-  up --detach --force-recreate fastapi-template oathkeeper
+  up --detach --wait --wait-timeout 90 --no-deps --force-recreate machine-api oathkeeper
 ```
 
-In Kubernetes, update the application secret and the rendered Oathkeeper
-configuration secret (see "Kubernetes cut-over" below), then restart both
-workloads.
+In Kubernetes, update the ``machine-api`` Secret and the rendered Oathkeeper
+configuration Secret (see "Kubernetes cut-over" below), then restart both
+workloads. Keep the public API's JWT trust settings unchanged; it does not
+receive ``GATEWAY_POLICY_TOKEN``.
 
 ``KRATOS_REGISTRATION_TOKEN`` is a separate secret shared by ``machine-api`` and
 Kratos; see "Rotating the registration token" above.
@@ -869,7 +954,8 @@ paused and use the deployment's existing Secret or secret-manager mount. Set
 process settings on their owning Deployments. The public API receives
 ``KRATOS_ADMIN_URL`` for socket policy checks and its complete Oathkeeper JWT
 trust settings (``OATHKEEPER_JWKS_URL``, ``OATHKEEPER_ISSUER`` and
-``OATHKEEPER_AUDIENCE=api``), but receives neither callback token. The optional
+``OATHKEEPER_AUDIENCE=api``), plus ``TRUST_GATEWAY_IDENTITY_HEADERS=true``;
+it receives neither callback token. The optional
 operator API receives its database settings only. The machine API receives its
 database settings, ``KRATOS_ADMIN_URL``, ``GATEWAY_POLICY_TOKEN`` and
 ``KRATOS_REGISTRATION_TOKEN``; do not give it partial Oathkeeper JWT settings.
@@ -1014,20 +1100,23 @@ prepares ``build/kratos`` again from that checkout.
 
 #### Rollback if the candidate fails
 
-Keep ingress closed until the last step here is done. The previous release
-enforces none of the gateway policy: it never reads ``gateway_subject``,
-``gateway_deny`` or service roles. It admits every identity that can sign in
-and is linked to an application user, so revoked, restricted and recovering
-accounts get back in, as do identities you chose not to adopt. Removing
+Keep ingress closed until the last step here is done. Select the previous
+release using the same inventory above. A split release and a policy-era
+unsplit release still enforce gateway policy; preserve their subject, deny and
+role state and skip the pre-policy account deactivation steps below. A
+pre-policy release has no ``GATEWAY_POLICY_TOKEN`` and ignores
+``gateway_subject``, ``gateway_deny`` and service roles. It can admit every
+identity linked to an application user, including revoked, restricted and
+recovering accounts and identities you chose not to adopt. Removing
 organization memberships does not keep an account out, because a request that
 selects no organization needs none.
 
-So complete the mapping review and the keep-out steps **before** you restore
-the previous application image. None of them needs a running candidate
-application: run them as one-off jobs from the candidate checkout, with the
-candidate ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` still exported. Keep
-Postgres and Kratos running, and stop the candidate public, machine and gateway
-services:
+For a pre-policy target only, complete the mapping review and keep-out steps
+**before** restoring the previous application image. None needs a running
+candidate application: run them as one-off jobs from the candidate checkout,
+with the candidate ``FASTAPI_IMAGE`` and ``KRATOS_CONFIG_DIR`` still exported.
+For every target, keep Postgres and Kratos running, and stop the candidate
+public, machine and gateway services:
 
 ```bash
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory \
@@ -1042,9 +1131,9 @@ the candidate edge must not keep serving beside it.
 ./scripts/prepare-kratos.sh --run --project-name fastapi-ory stop ory-ui ory-edge
 ```
 
-First, the mapping review. List every application link the operator job
-created, and decide for each whether the previous release's access rules may
-admit that account:
+For a pre-policy target, first do the mapping review. List every application
+link the operator job created, and decide for each whether the previous
+release's access rules may admit that account:
 
 ```sql
 SELECT a.created_at, s.id AS subject_id, s.kratos_identity_id,
@@ -1159,8 +1248,8 @@ container.
 Before restoring either pre-policy Compose topology, complete the mapping
 review and keep-out actions above. This applies to the pre-policy release that
 already ran Oathkeeper too: its ``OATHKEEPER_JWKS`` verifies signed identity,
-but it does not provide the current gateway policy controls. Keep ingress
-closed until those account restrictions are in place.
+but it does not provide current gateway policy controls. Keep ingress closed
+until those account restrictions are in place.
 
 With Compose, run a restore from the previous release's checkout, which has its
 own Compose file, launcher and service names. Point ``FASTAPI_IMAGE`` at the
@@ -1301,8 +1390,10 @@ docker image inspect <candidate-image-tag> >/dev/null &&
   docker tag <preserved-old-image-tag> fastapi-kratos-api:local
 ```
 
-Verify readiness, that a kept-out account is refused and that an account that
-should have access is admitted, then reopen traffic.
+Verify readiness and one permitted and one denied identity under the selected
+release's controls. For a pre-policy target, verify the account deactivated in
+the keep-out steps is refused. Reopen traffic only after the selected
+release's probes pass.
 
 #### Adopting an existing identity
 

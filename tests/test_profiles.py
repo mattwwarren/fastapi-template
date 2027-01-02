@@ -353,6 +353,16 @@ def _assert_profile_package_files(destination: Path, package: Path, profile: str
 
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
     """Check profile-specific migrations, docs and bundled infrastructure."""
+    deployment = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
+    assert ("Separate operator console origin" in deployment) is (profile in INTEGRATION_PROFILES)
+    if profile in INTEGRATION_PROFILES:
+        for term in (
+            "dedicated client",
+            "host-only session cookie",
+            "private network or an identity-aware proxy",
+            "GET /_admin/platform/v1/me` always returns HTTP 403",
+        ):
+            assert term in deployment, (profile, term)
     revisions = list((destination / "alembic/versions").glob("*.py"))
     assert len(revisions) == (12 if profile in DEMO_PROFILES else 0)
     assert (destination / "docs/TENANT_ISOLATION.md").is_file() is (profile in DEMO_PROFILES)
@@ -2946,6 +2956,15 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     section = normalized.split("#### Registration callback credential and rollout", 1)[1]
     section = section.split("The preparation check rejects", 1)[0]
     pause, first_upgrade = section.split("##### First upgrade from an uncredentialed callback", 1)
+    for release_class in (
+        "same release selection for pause, resume, probe and rollback",
+        "a split release has",
+        "a credentialed unsplit release has",
+        "a policy-era unsplit release has",
+        "a pre-policy release with oathkeeper, including release ``3231758``",
+        "a pre-policy release without oathkeeper",
+    ):
+        assert release_class in pause.lower(), release_class
     # A restart reruns Kratos on the input it already has: the pause re-renders it or recreates the container.
     assert "render the edited source into the protected Secret or mount again" in pause
     assert f"{launcher} \\ up --detach --no-deps --force-recreate kratos" in pause
@@ -2969,18 +2988,7 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
     first_upgrade, rotation = first_upgrade.split("##### Rotating the registration token", 1)
     rotation, _ = rotation.split("##### Rolling back the registration credential", 1)
     _assert_ory_first_upgrade_guide(first_upgrade, launcher)
-    # Policy-era releases still need the launcher for Oathkeeper's runtime secret.
-    policy_pause = pause.split("A policy-era release without registration credentials", 1)[1].split("```bash", 1)[0]
-    for name in ("OATHKEEPER_JWKS", "GATEWAY_POLICY_TOKEN", "KRATOS_CONFIG_DIR"):
-        assert f"``{name}``" in policy_pause, name
-    assert f"{launcher} \\ up --detach --no-deps --force-recreate kratos" in pause
-    pre_policy_pause = pause.split("On a pre-policy release without Oathkeeper", 1)[1].split("```bash", 1)[0]
-    assert "non-default ``KRATOS_PORT`` as the serving release uses it" in pause
-    assert "direct Compose" in pre_policy_pause
-    rotation_command = (
-        f"{launcher} \\ up --detach --wait --wait-timeout 90 --no-deps --force-recreate machine-api kratos"
-    )
-    assert rotation_command in rotation
+    _assert_ory_registration_pause_resume_guide(pause, rotation, launcher)
     raw_registration = guide.split("#### Registration callback credential and rollout", 1)[1]
     raw_registration = raw_registration.split("The preparation check rejects", 1)[0]
     raw_rotation = raw_registration.split("##### First upgrade from an uncredentialed callback", 1)[1]
@@ -2996,7 +3004,66 @@ def _assert_ory_registration_credential_guide(guide: str) -> None:
         assert term in origins, term
     # The edge renders the trusted origins and the application reads them, so all three are recreated.
     assert f"{launcher} \\ up --detach --no-deps --force-recreate fastapi-template kratos ory-edge" in origins
+    policy_rotation = normalized.split("#### Rotating credentials and removing an operator", 1)[1].split(
+        "To rotate an operator password", 1
+    )[0]
+    assert "machine-api and Oathkeeper" in policy_rotation
+    assert (
+        f"{launcher} \\ up --detach --wait --wait-timeout 90 --no-deps --force-recreate machine-api oathkeeper"
+        in policy_rotation
+    )
+    assert "machine-api Secret" in policy_rotation
+    assert "application secret" not in policy_rotation
+    assert "fastapi-template" not in policy_rotation
     _assert_ory_kubernetes_process_settings(normalized)
+
+
+def _assert_ory_registration_pause_resume_guide(
+    pause: str,
+    rotation: str,
+    launcher: str,
+) -> None:
+    """Keep pause and resume instructions aligned across supported release generations."""
+    # Policy-era releases still need the launcher for Oathkeeper's runtime secret.
+    policy_pause = pause.split("A policy-era release without registration credentials", 1)[1].split("```bash", 1)[0]
+    for name in ("OATHKEEPER_JWKS", "GATEWAY_POLICY_TOKEN", "KRATOS_CONFIG_DIR"):
+        assert f"``{name}``" in policy_pause, name
+    pre_policy_oathkeeper_pause = pause.split("A pre-policy release with Oathkeeper has no", 1)[1].split(
+        "On a pre-policy release without Oathkeeper", 1
+    )[0]
+    for name in (
+        "OATHKEEPER_JWKS",
+        "FASTAPI_IMAGE",
+        "KRATOS_CONFIG_DIR",
+        "POSTGRES_USER",
+        "POSTGRES_PASSWORD",
+        "SECRETS_COOKIE",
+        "SECRETS_CIPHER",
+        "KRATOS_PORT",
+        "ORY_EDGE_PORT",
+    ):
+        assert f"``{name}``" in pre_policy_oathkeeper_pause, name
+    assert "3231758" in pre_policy_oathkeeper_pause
+    assert "both callback tokens unset" in pre_policy_oathkeeper_pause
+    assert f"{launcher} \\ up --detach --no-deps --force-recreate kratos" in pause
+    pre_policy_pause = pause.split("On a pre-policy release without Oathkeeper", 1)[1].split("```bash", 1)[0]
+    assert "non-default ``KRATOS_PORT`` as the serving release uses it" in pause
+    assert "direct Compose" in pre_policy_pause
+    resume = pause.split("To resume, reverse the pause", 1)[1].split("After you resume", 1)[0]
+    assert "On a policy-era unsplit release without registration credentials" in resume
+    assert "On a pre-policy release with Oathkeeper" in resume
+    assert "--file <override-file>" in resume
+    assert "OATHKEEPER_JWKS" in resume
+    assert "KRATOS_PORT" in resume
+    assert "ORY_EDGE_PORT" in resume
+    assert (
+        "a policy-era or pre-policy release without a registration credential has no credential-status probe"
+        in pause.lower()
+    )
+    rotation_command = (
+        f"{launcher} \\ up --detach --wait --wait-timeout 90 --no-deps --force-recreate machine-api kratos"
+    )
+    assert rotation_command in rotation
 
 
 def _assert_ory_kubernetes_process_settings(guide: str) -> None:
@@ -3007,6 +3074,7 @@ def _assert_ory_kubernetes_process_settings(guide: str) -> None:
         "__KRATOS_REGISTRATION_TOKEN__",
         "Kratos's ``--config``",
         "OATHKEEPER_AUDIENCE=api",
+        "TRUST_GATEWAY_IDENTITY_HEADERS=true",
         "receives neither callback token",
         "do not give it partial Oathkeeper JWT settings",
     ):
@@ -3018,6 +3086,7 @@ def _assert_ory_kubernetes_process_settings(guide: str) -> None:
     )[0]
     assert "GATEWAY_POLICY_TOKEN" not in public_settings
     assert "KRATOS_REGISTRATION_TOKEN" not in public_settings
+    assert "TRUST_GATEWAY_IDENTITY_HEADERS=true" in public_settings
     assert "GATEWAY_POLICY_TOKEN" in machine_settings
     assert "KRATOS_REGISTRATION_TOKEN" in machine_settings
     assert "OATHKEEPER_AUDIENCE" not in machine_settings
@@ -3054,6 +3123,10 @@ def _assert_ory_first_upgrade_guide(first_upgrade: str, launcher: str) -> None:
 
 def _assert_ory_credential_rollback_guide(rollback: str, launcher: str) -> None:
     """Restore each historical service inventory through the runtime secret owner."""
+    normalized_rollback = " ".join(rollback.split())
+    assert "A split release and a policy-era unsplit release still enforce gateway policy" in normalized_rollback
+    assert "skip the pre-policy account deactivation steps below" in normalized_rollback
+    assert "For a pre-policy target only, complete the mapping review and keep-out steps" in normalized_rollback
     split = rollback.split("- To a split release that has the credential:", 1)[1].split(
         "- To an unsplit release that had registration credentials:", 1
     )[0]
@@ -3356,6 +3429,10 @@ def _assert_ory_registration_rollback_verification(rollback: str) -> None:
     normalized = " ".join(rollback.split())
     assert "single rollback procedure" in normalized
     assert "finish its mapping review and keep-out steps there before starting" in normalized
+    assert (
+        "Use ``machine-api`` for a split release and ``fastapi-template`` for a credentialed unsplit release"
+        in normalized
+    )
     probe = _bash_block_after(rollback, "After restore, verify each credentialed callback")
     tokens = shlex.split(re.sub(r"\\\s*\n\s*", " ", probe), comments=True)
     assert tokens[:2] == ["service=machine-api", "./scripts/prepare-kratos.sh"]
@@ -4909,6 +4986,13 @@ COMPOSE_NETWORK_CASES = {
     "kratos-migrate-joins-operator-network",
     "rogue-service-joins-machine-network",
     "rogue-service-joins-operator-network",
+    "other-service-shares-machine-network-namespace",
+}
+LISTENER_TARGET_CASES = {
+    "public-command-private-target",
+    "public-entrypoint-private-target",
+    "operator-entrypoint-override",
+    "machine-entrypoint-override",
 }
 
 
@@ -5009,7 +5093,10 @@ def _mutate_compose_network(destination: Path, case: str) -> None:
     compose = read_yaml(compose_path)
     services = cast(dict[str, object], compose["services"])
     networks = cast(dict[str, object], compose["networks"])
-    if case == "postgres-missing-machine-network":
+    if case == "other-service-shares-machine-network-namespace":
+        service = cast(dict[str, object], services["ory-ui"])
+        service["network_mode"] = "service:machine-api"
+    elif case == "postgres-missing-machine-network":
         postgres = cast(dict[str, object], services["postgres"])
         postgres_networks = cast(list[str], postgres["networks"])
         postgres_networks.remove("machine-internal")
@@ -5059,9 +5146,27 @@ def _mutate_compose_network(destination: Path, case: str) -> None:
     compose_path.write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
 
 
+def _mutate_listener_target(destination: Path, case: str) -> None:
+    compose_path = destination / "compose.kratos.yaml"
+    compose = read_yaml(compose_path)
+    services = cast(dict[str, object], compose["services"])
+    service_name = {
+        "public-command-private-target": "fastapi-template",
+        "public-entrypoint-private-target": "fastapi-template",
+        "operator-entrypoint-override": "operator-api",
+        "machine-entrypoint-override": "machine-api",
+    }[case]
+    service = cast(dict[str, object], services[service_name])
+    field_name = "command" if case == "public-command-private-target" else "entrypoint"
+    service[field_name] = ["sh", "scripts/start.sh", "operator"]
+    compose_path.write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
+
+
 def _mutate_private_listener_contract(destination: Path, case: str) -> None:
     if case in CALLBACK_CREDENTIAL_ALIAS_CASES:
         _mutate_callback_credential_alias(destination, case)
+    elif case in LISTENER_TARGET_CASES:
+        _mutate_listener_target(destination, case)
     else:
         _mutate_compose_network(destination, case)
 
@@ -5156,7 +5261,7 @@ def _mutate_preparation_input(destination: Path, case: str) -> None:
         _mutate_handler_preparation_input(destination, case)
     elif case in ORY_GATEWAY_CONTRACT_CASES:
         _mutate_gateway_contract_input(destination, case)
-    elif case in CALLBACK_CREDENTIAL_ALIAS_CASES | COMPOSE_NETWORK_CASES:
+    elif case in CALLBACK_CREDENTIAL_ALIAS_CASES | COMPOSE_NETWORK_CASES | LISTENER_TARGET_CASES:
         _mutate_private_listener_contract(destination, case)
     elif case in ORY_RULE_EDITS:
         old, new = ORY_RULE_EDITS[case]
@@ -5603,12 +5708,12 @@ def test_ory_preparation_rejects_callback_credential_aliases_on_unauthorized_ser
 
 
 @pytest.mark.parametrize("case", sorted(COMPOSE_NETWORK_CASES))
-def test_ory_preparation_rejects_database_and_edge_network_isolation_regressions(
+def test_ory_preparation_rejects_compose_network_isolation_regressions(
     case: str,
     template_path: Path,
     tmp_path: Path,
 ) -> None:
-    """Keep Postgres reachable from both private listeners and keep edge networks public-only."""
+    """Keep private networks isolated and reject network namespace sharing."""
     destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
     _mutate_preparation_input(destination, case)
 
@@ -5616,6 +5721,23 @@ def test_ory_preparation_rejects_database_and_edge_network_isolation_regressions
 
     assert failed.returncode != 0, case
     assert "network" in (failed.stdout + failed.stderr).lower()
+    assert not (config_dir / "kratos.json").exists()
+
+
+@pytest.mark.parametrize("case", sorted(LISTENER_TARGET_CASES))
+def test_ory_preparation_rejects_compose_listener_target_overrides(
+    case: str,
+    template_path: Path,
+    tmp_path: Path,
+) -> None:
+    """The public image command and fixed private commands cannot be replaced before launch."""
+    destination, config_dir, env = _ory_prepare_project(template_path, tmp_path)
+    _mutate_preparation_input(destination, case)
+
+    failed = _run_ory_prepare(destination, env)
+
+    assert failed.returncode != 0, case
+    assert "Compose listener targets must use the image public target" in (failed.stdout + failed.stderr)
     assert not (config_dir / "kratos.json").exists()
 
 

@@ -315,6 +315,7 @@ async def test_machine_lifespan_denial_rolls_back_without_identity_context(
     test_settings_factory: Callable[..., Settings],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """Session events use get_logging_context and omit spoofed private caller data."""
     configuration = test_settings_factory(
         database_url=database_url,
         kratos_admin_url="http://kratos.test",
@@ -338,6 +339,7 @@ async def test_machine_lifespan_denial_rolls_back_without_identity_context(
             json=policy_payload,
             headers={
                 "X-Request-ID": request_id,
+                "Cookie": "operator-session=opaque-cookie",
                 "X-User-ID": str(uuid4()),
                 "X-Email": "spoofed@example.com",
                 "X-Selected-Org": str(uuid4()),
@@ -360,6 +362,9 @@ async def test_machine_lifespan_denial_rolls_back_without_identity_context(
         assert record.__dict__.get("user_id") is None
         assert record.__dict__.get("org_id") is None
     assert "spoofed@example.com" not in caplog.text
+    assert POLICY_TOKEN not in caplog.text
+    assert REGISTRATION_TOKEN not in caplog.text
+    assert policy_payload["subject"] not in caplog.text
     assert await snapshot_tenant_state(session_maker) == before
 
 

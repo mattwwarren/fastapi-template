@@ -1231,13 +1231,15 @@ if app_environment.get("PROJECT_SLUG") != packages[0].name:
 if operator_environment.get("PROJECT_SLUG") != packages[0].name or machine_environment.get("PROJECT_SLUG") != packages[0].name:
     raise SystemExit("All API listeners must use the rendered application package")
 if (
-    app_service.get("image") != operator_service.get("image")
+    "command" in app_service
+    or any("entrypoint" in service for service in (app_service, operator_service, machine_service))
+    or app_service.get("image") != operator_service.get("image")
     or app_service.get("image") != machine_service.get("image")
     or operator_service.get("command") != ["sh", "scripts/start.sh", "operator"]
     or machine_service.get("command") != ["sh", "scripts/start.sh", "machine"]
     or operator_service.get("profiles") != ["console"]
 ):
-    raise SystemExit("All listeners must use one image and fixed private factory commands")
+    raise SystemExit("Compose listener targets must use the image public target and fixed private factory commands without entrypoint overrides")
 if (
     app_environment.get("TRUST_GATEWAY_IDENTITY_HEADERS") != "true"
     or app_environment.get("OATHKEEPER_JWKS_URL") != "http://oathkeeper:4456/.well-known/jwks.json"
@@ -1262,6 +1264,8 @@ if (
 
 
 def network_names(service: Mapping[str, object]) -> set[str]:
+    if "network_mode" in service:
+        raise SystemExit("Compose network_mode overrides prevent reliable private listener network isolation")
     networks = service.get("networks")
     if networks is None:
         return {"default"}

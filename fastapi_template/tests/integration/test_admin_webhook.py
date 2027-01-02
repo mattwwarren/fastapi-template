@@ -346,6 +346,7 @@ class TestKratosRegistrationWebhook:
             ),
             pytest.param([(b"X-Kratos-Registration", b"\xff")], id="non-ascii-byte"),
             pytest.param([("Authorization", "Bearer ignored-token")], id="bearer-only"),
+            pytest.param([("Cookie", "operator-session=opaque-cookie")], id="operator-session-cookie-only"),
             pytest.param([("X-User-ID", str(uuid4()))], id="identity-only"),
             pytest.param([("X-Gateway-Policy", POLICY_TOKEN)], id="policy-only"),
             pytest.param([("X-Kratos-Registration", POLICY_TOKEN)], id="policy-token-not-registration-token"),
