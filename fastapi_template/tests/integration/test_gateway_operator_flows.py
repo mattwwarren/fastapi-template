@@ -45,7 +45,7 @@ from fastapi_template.models.gateway_policy import (
     GatewaySyncStatus,
 )
 from fastapi_template.models.membership import Membership
-from fastapi_template.models.platform_operator import PlatformRole
+from fastapi_template.models.platform_operator import IdentityClaim, PlatformRole
 from fastapi_template.models.user import User
 from fastapi_template.services import gateway_provisioning, kratos_admin
 from fastapi_template.services.kratos_admin import KratosIdentityEvidence
@@ -517,6 +517,38 @@ async def test_map_user_creates_one_mapping_and_refuses_another_target(operator:
     assert first["user_id"] == again["user_id"] == str(user.id)
     assert user.kratos_identity_id == (await operator.subject()).kratos_identity_id
     assert "linked to another application user" in error
+
+
+async def test_map_user_propagates_unrelated_integrity_failure(operator: Operator) -> None:
+    """The mapping flush preserves unrelated owner uniqueness failures."""
+    subject_id = await operator.activated()
+    target = User(id=uuid4(), email=f"mapping-target-{uuid4()}@example.test", name="Mapping target")
+    await operator.add(target)
+    assert target.id is not None
+
+    # Reserve this customer's owner slot under another key to exercise its unrelated constraint at mapping flush.
+    unrelated_identity_id = uuid4()
+    async with operator.database() as setup_session:
+        setup_session.add(IdentityClaim(kratos_identity_id=unrelated_identity_id, app_user_id=target.id))
+        await setup_session.commit()
+
+    evidence = await gateway_operator._subject_evidence(operator.logins.operator_a, subject_id)
+    before_audits = [audit.id for audit in await operator.rows(ActivityLog)]
+    async with operator.logins.operator_a() as session:
+        with pytest.raises(IntegrityError) as failure:
+            async with session.begin():
+                await gateway_provisioning.bind_user(session, subject_id, target.id, evidence)
+
+    constraint_name = getattr(getattr(failure.value.orig, "diag", None), "constraint_name", None)
+    assert constraint_name == "uq_identity_claim_app_user_id"
+    assert not is_external_identity_claim_conflict(failure.value)
+    persisted = await operator.one(User, id=target.id)
+    assert persisted.kratos_identity_id is None
+    claims = await operator.rows(IdentityClaim)
+    assert len(claims) == 1
+    assert claims[0].app_user_id == target.id
+    assert claims[0].kratos_identity_id == unrelated_identity_id
+    assert [audit.id for audit in await operator.rows(ActivityLog)] == before_audits
 
 
 @pytest.mark.parametrize(

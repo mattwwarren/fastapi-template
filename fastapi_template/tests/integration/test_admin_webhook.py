@@ -434,6 +434,43 @@ class TestKratosRegistrationWebhook:
         assert await _registration_counts(session_maker) == (0, 0, 0)
 
     @pytest.mark.asyncio
+    async def test_registration_propagates_unrelated_integrity_failure(
+        self,
+        client: AsyncClient,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """A duplicate customer email stays an integrity error, not an identity refusal."""
+        identity_id = uuid4()
+        existing_identity_id = uuid4()
+        email = f"duplicate-email-{uuid4()}@example.com"
+        async with session_maker() as setup_session:
+            setup_session.add(
+                User(
+                    email=email,
+                    name="Existing customer",
+                    kratos_identity_id=existing_identity_id,
+                )
+            )
+            await setup_session.commit()
+
+        before_counts = await _registration_counts(session_maker)
+        with pytest.raises(IntegrityError) as failure:
+            await client.post(
+                REGISTRATION_URL,
+                headers={"X-Kratos-Registration": REGISTRATION_TOKEN},
+                json=_payload(str(identity_id), email),
+            )
+
+        constraint_name = getattr(getattr(failure.value.orig, "diag", None), "constraint_name", None)
+        assert constraint_name == "uq_app_user_email"
+        assert not is_external_identity_claim_conflict(failure.value)
+        assert await _registration_counts(session_maker) == before_counts
+        async with session_maker() as session:
+            existing = await session.scalar(select(User).where(col(User.email) == email))
+        assert existing is not None
+        assert existing.kratos_identity_id == existing_identity_id
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("operator_commits", [True, False], ids=["operator-commit", "operator-rollback"])
     async def test_registration_waits_on_the_operator_claim(
         self,
