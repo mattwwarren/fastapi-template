@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi.encoders import jsonable_encoder
+from fastapi_pagination import Page, Params
 from psycopg import sql
 from sqlalchemy import delete, func, literal, select, text
+from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import col
@@ -196,7 +200,26 @@ async def test_failure_after_audit_flush_rolls_back_both_writes(
                 text("UPDATE organization SET enabled = false WHERE id = :organization_id"),
                 {"organization_id": organization_id},
             )
-            await record_privileged_mutation(session, event)
+            executed_audit_inserts: list[str] = []
+            connection = await session.connection()
+
+            def capture_audit_insert(
+                _connection: object,
+                _cursor: object,
+                statement: str,
+                _parameters: object,
+                _context: object,
+                _executemany: bool,
+            ) -> None:
+                if "insert into activity_log" in statement.lower():
+                    executed_audit_inserts.append(statement)
+
+            sqlalchemy_event.listen(connection.sync_connection, "after_cursor_execute", capture_audit_insert)
+            try:
+                await record_privileged_mutation(session, event)
+            finally:
+                sqlalchemy_event.remove(connection.sync_connection, "after_cursor_execute", capture_audit_insert)
+            assert len(executed_audit_inserts) == 1
             message = "caller failed after flush"
             raise RuntimeError(message)
 
@@ -672,7 +695,13 @@ async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_pre
                 .limit(1)
             )
         )
-        serialized_page = [ActivityLogRead.model_validate(row) for row in customer_page]
+        assert customer_count is not None
+        page = Page[ActivityLogRead].create(
+            items=[ActivityLogRead.model_validate(row) for row in customer_page],
+            total=customer_count,
+            params=Params(page=1, size=1),
+        )
+        serialized_page = json.dumps(jsonable_encoder(page), sort_keys=True)
         archived_customer_count = await session.scalar(
             select(func.count()).select_from(ActivityLogArchive).where(archived_customer_predicate)
         )
@@ -718,8 +747,11 @@ async def test_activity_predicates_hide_privileged_and_unauthorized_rows_and_pre
     assert all(row.resource_type == "document" for row in customer_rows)
     assert [row.resource_type for row in archived_customer_rows] == ["document"]
     assert customer_count == 2
-    assert len(serialized_page) == 1
-    assert serialized_page[0].resource_type == "document"
+    assert '"total": 2' in serialized_page
+    assert serialized_page.count('"resource_type": "document"') == 1
+    assert f'"resource_id": "{authorized_id}"' in serialized_page
+    assert "malformed_privileged_payload" not in serialized_page
+    assert "must not serialize" not in serialized_page
     assert archived_customer_count == 1
     assert [row.resource_type for row in private_rows] == ["privileged_mutation"]
     assert [row.resource_type for row in archived_private_rows] == ["privileged_mutation"]

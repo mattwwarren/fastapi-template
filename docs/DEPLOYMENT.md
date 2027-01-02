@@ -646,22 +646,28 @@ either runtime pool. The CLI suffix is a random UUID without hyphens and maps to
 one person in deployment-owned access records; do not reassign it to another
 person. Keep the service login separate from every human login.
 
-Run this once as the trusted table owner or database administrator. Replace the
-placeholder psql variables with newly generated names and secret-manager values.
-The logins do not receive `activity_log_archive` access. Their organization
-grants are separate business-operation grants and are not implied by this block.
+Run this once as the trusted table owner or database administrator in an
+interactive `psql` session. Replace the role-name placeholders with newly
+generated names. The roles stay `NOLOGIN` while `\password` securely prompts
+for each credential; do not put runtime passwords in SQL, psql variables,
+command arguments, shell history, or a provisioning file. The logins do not
+receive `activity_log_archive` access. Their organization grants are separate
+business-operation grants and are not implied by this block.
 
 ```text
 \set audit_database app
 \set audit_service audit_service_<32_lowercase_uuid_hex>
-\set audit_service_password <secret-manager-value>
 \set audit_cli audit_cli_<32_lowercase_uuid_hex>
-\set audit_cli_password <secret-manager-value>
 
-CREATE ROLE :"audit_service" LOGIN PASSWORD :'audit_service_password'
+CREATE ROLE :"audit_service" NOLOGIN
   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-CREATE ROLE :"audit_cli" LOGIN PASSWORD :'audit_cli_password'
+CREATE ROLE :"audit_cli" NOLOGIN
   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+\password :audit_service
+\password :audit_cli
+ALTER ROLE :"audit_service" LOGIN;
+ALTER ROLE :"audit_cli" LOGIN;
+
 GRANT CONNECT ON DATABASE :"audit_database" TO :"audit_service", :"audit_cli";
 GRANT USAGE ON SCHEMA public TO :"audit_service", :"audit_cli";
 

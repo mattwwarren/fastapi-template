@@ -13,9 +13,46 @@ after an upload or copy succeeds. Customer retrieval passes tenant-authorized
 `(resource_type, resource_id)` pairs through `customer_activity_predicate()` with
 its positive resource allowlist before pagination or serialization. Keeping type
 and ID paired prevents a matching UUID on another resource type from becoming
-visible. The reserved
-rows have separate private-history retention; the placeholder task does not
-expire or archive them.
+visible. The reserved rows have separate private-history retention; the
+placeholder task does not expire or archive them.
+
+`ActivityLog` and `ActivityLogArchive` have no `org_id` column. Resolve a
+tenant's resource IDs in SQL and keep each type paired with its ID:
+
+```python
+from sqlalchemy import literal, select, union_all
+from sqlmodel import col
+from fastapi_template.models.document import Document
+from fastapi_template.models.membership import Membership
+from fastapi_template.models.organization import Organization
+from fastapi_template.services.privileged_audit import (
+    customer_activity_predicate,
+    ordinary_activity_maintenance_predicate,
+)
+
+# Use org_id only after tenant authorization has resolved it.
+def tenant_authorized_activity_resources(org_id: UUID):
+    resource_pairs = union_all(
+        select(literal("document").label("resource_type"), col(Document.id).label("resource_id")).where(
+            col(Document.organization_id) == org_id
+        ),
+        select(literal("user").label("resource_type"), col(Membership.user_id).label("resource_id")).where(
+            col(Membership.organization_id) == org_id
+        ),
+        select(literal("membership").label("resource_type"), col(Membership.id).label("resource_id")).where(
+            col(Membership.organization_id) == org_id
+        ),
+        select(literal("organization").label("resource_type"), col(Organization.id).label("resource_id")).where(
+            col(Organization.id) == org_id
+        ),
+    ).subquery()
+    return select(resource_pairs.c.resource_type, resource_pairs.c.resource_id)
+```
+
+Pass this SQL select to `customer_activity_predicate()`. It adds the ordinary
+resource allowlist and exact resource type/ID match before counts, paging, or
+serialization. The same query works for the archive table, which has no tenant
+column.
 
 **Current Placeholder Behavior**:
 ```python
@@ -71,7 +108,7 @@ async def get_old_activity_logs(
     cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
 
     stmt = select(ActivityLog).where(
-        ActivityLog.org_id == org_id,
+        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
         ordinary_activity_maintenance_predicate(),
         ActivityLog.created_at < cutoff_date
     )
@@ -100,7 +137,7 @@ async def process_old_logs_in_batches(
 
     while True:
         stmt = select(ActivityLog).where(
-            ActivityLog.org_id == org_id,
+            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
             ordinary_activity_maintenance_predicate(),
             ActivityLog.created_at < cutoff_date
         ).offset(offset).limit(batch_size)
@@ -135,7 +172,7 @@ async def process_logs_by_date_range(
         next_date = current_date + timedelta(days=1)  # Process 1 day at a time
 
         stmt = select(ActivityLog).where(
-            ActivityLog.org_id == org_id,
+            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
             ordinary_activity_maintenance_predicate(),
             ActivityLog.created_at >= current_date,
             ActivityLog.created_at < next_date
@@ -393,6 +430,10 @@ async def archive_logs_to_s3_with_checkpoint(
     """Archive logs to S3 with checkpoint-based resumption."""
     from fastapi_template.core.database import AsyncSessionLocal
     from fastapi_template.core.config import settings
+    from fastapi_template.services.privileged_audit import (
+        customer_activity_predicate,
+        ordinary_activity_maintenance_predicate,
+    )
     import json
     import gzip
 
@@ -409,14 +450,14 @@ async def archive_logs_to_s3_with_checkpoint(
                 # Query logs: if resuming, fetch after last_processed_id
                 if checkpoint.last_processed_id:
                     logs_query = select(ActivityLog).where(
-                        ActivityLog.org_id == org_id,
+                        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                         ordinary_activity_maintenance_predicate(),
                         ActivityLog.created_at < cutoff_date,
                         ActivityLog.id > checkpoint.last_processed_id  # Resume after last ID
                     ).order_by(ActivityLog.id).limit(batch_size)
                 else:
                     logs_query = select(ActivityLog).where(
-                        ActivityLog.org_id == org_id,
+                        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                         ordinary_activity_maintenance_predicate(),
                         ActivityLog.created_at < cutoff_date
                     ).order_by(ActivityLog.id).limit(batch_size)
@@ -448,6 +489,7 @@ async def archive_logs_to_s3_with_checkpoint(
                     await session.execute(
                         delete(ActivityLog).where(
                             ActivityLog.id.in_(log_ids),
+                            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                             ordinary_activity_maintenance_predicate(),
                         )
                     )
@@ -527,13 +569,17 @@ async def verify_s3_archive_integrity(
     """Verify archived logs match database source."""
     from fastapi_template.core.database import AsyncSessionLocal
     from fastapi_template.core.config import settings
+    from fastapi_template.services.privileged_audit import (
+        customer_activity_predicate,
+        ordinary_activity_maintenance_predicate,
+    )
     import json
     import gzip
 
     async with AsyncSessionLocal() as session:
         # Count logs in database before archival
         db_count_stmt = select(func.count(ActivityLog.id)).where(
-            ActivityLog.org_id == org_id,
+            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
             ordinary_activity_maintenance_predicate(),
             ActivityLog.created_at >= from_date,
             ActivityLog.created_at < to_date
@@ -598,6 +644,10 @@ async def archive_logs_with_s3_fallback(
     """Archive to S3 with fallback to queue if S3 is down."""
     from fastapi_template.core.database import AsyncSessionLocal
     from fastapi_template.core.config import settings
+    from fastapi_template.services.privileged_audit import (
+        customer_activity_predicate,
+        ordinary_activity_maintenance_predicate,
+    )
     from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
     from botocore.exceptions import ClientError
 
@@ -691,7 +741,9 @@ async def safe_archival_with_transaction():
                 # Step 2: Delete from database (only if upload succeeded)
                 await session.execute(
                     delete(ActivityLog).where(
-                        ..., ordinary_activity_maintenance_predicate()
+                        ActivityLog.id.in_(batch_ids),
+                        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
+                        ordinary_activity_maintenance_predicate(),
                     )
                 )
                 # Commit happens at end of 'async with session.begin()' block
@@ -753,6 +805,10 @@ async def archive_logs_to_s3(
     """Archive logs to S3 with proper transaction handling."""
     from fastapi_template.core.database import AsyncSessionLocal
     from fastapi_template.core.config import settings
+    from fastapi_template.services.privileged_audit import (
+        customer_activity_predicate,
+        ordinary_activity_maintenance_predicate,
+    )
 
     cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
 
@@ -760,7 +816,7 @@ async def archive_logs_to_s3(
         try:
             # Step 1: Fetch logs in transaction
             logs_query = select(ActivityLog).where(
-                ActivityLog.org_id == org_id,
+                customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                 ordinary_activity_maintenance_predicate(),
                 ActivityLog.created_at < cutoff_date
             ).limit(batch_size)
@@ -793,6 +849,7 @@ async def archive_logs_to_s3(
             await session.execute(
                 delete(ActivityLog).where(
                     ActivityLog.id.in_(log_ids),
+                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                     ordinary_activity_maintenance_predicate(),
                 )
             )
@@ -814,8 +871,48 @@ async def archive_logs_to_s3(
 
 **Retrieval Pattern** (when you need archived logs):
 
+Only place tenant-visible rows in an organization-prefixed object. The database
+copy query must apply both `ordinary_activity_maintenance_predicate()` and
+`customer_activity_predicate(tenant_authorized_activity_resources(org_id))`.
+During retrieval, recheck each bounded batch of decoded records against the
+same SQL authorization source. The S3 key prefix alone is not authorization,
+and this check does not materialize all resource IDs for the tenant.
+
 ```python
+from sqlalchemy import Uuid, String, column, select, tuple_, values
+
+async def filter_s3_records_for_tenant(session, org_id: UUID, records: list[dict]) -> list[dict]:
+    """Keep only ordinary records whose exact resource pair is still authorized."""
+    authorized: list[dict] = []
+    for start in range(0, len(records), 1000):
+        batch = records[start : start + 1000]
+        pairs = [
+            (record["resource_type"], UUID(str(record["resource_id"])))
+            for record in batch
+            if record.get("resource_type") in {"user", "organization", "membership", "document"}
+            and record.get("resource_id") is not None
+        ]
+        if not pairs:
+            continue
+        record_pairs = values(
+            column("resource_type", String), column("resource_id", Uuid), name="record_pairs"
+        ).data(pairs)
+        stmt = select(record_pairs.c.resource_type, record_pairs.c.resource_id).where(
+            tuple_(record_pairs.c.resource_type, record_pairs.c.resource_id).in_(
+                tenant_authorized_activity_resources(org_id)
+            )
+        )
+        allowed_pairs = set((await session.execute(stmt)).all())
+        authorized.extend(
+            record
+            for record in batch
+            if record.get("resource_id") is not None
+            and (record.get("resource_type"), UUID(str(record["resource_id"]))) in allowed_pairs
+        )
+    return authorized
+
 async def retrieve_archived_logs(
+    session: AsyncSession,
     org_id: UUID,
     from_date: date,
     to_date: date
@@ -846,7 +943,7 @@ async def retrieve_archived_logs(
                     body = await response["Body"].read()
                     decompressed = gzip.decompress(body)
                     logs = json.loads(decompressed)
-                    all_logs.extend(logs)
+                    all_logs.extend(await filter_s3_records_for_tenant(session, org_id, logs))
 
             current_date += timedelta(days=1)
 
@@ -859,23 +956,9 @@ async def retrieve_archived_logs(
 
 **Best for**: Need to query archived logs occasionally, don't want S3 dependency.
 
-**Setup**:
-```python
-# Create archived logs table with same schema as activity_logs
-from sqlalchemy import Table, Column, String, DateTime, etc.
-
-archived_activity_logs = Table(
-    'archived_activity_logs',
-    metadata,
-    Column('id', UUID, primary_key=True),
-    Column('org_id', UUID),
-    Column('user_id', UUID),
-    Column('action', String(50)),
-    # ... same columns as ActivityLog
-    Column('created_at', DateTime(timezone=True)),
-    Column('archived_at', DateTime(timezone=True), default=lambda: datetime.now(UTC)),
-)
-```
+**Setup**: The application migrations already create `public.activity_log_archive`,
+mapped by `ActivityLogArchive` in `fastapi_template.models.activity_log`. Reuse
+that relation; it has no tenant or user ID columns.
 
 **Implementation**:
 
@@ -889,25 +972,38 @@ async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> 
         )
 
         from fastapi_template.core.database import AsyncSessionLocal
+        from fastapi_template.models.activity_log import ActivityLog, ActivityLogArchive
+        from fastapi_template.services.privileged_audit import (
+            customer_activity_predicate,
+            ordinary_activity_maintenance_predicate,
+        )
         from sqlalchemy import select, delete, insert
+        from sqlmodel import col
 
         cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
 
         async with AsyncSessionLocal() as session:
             # Use INSERT...SELECT for atomic operation
-            stmt = insert(ArchivedActivityLog).from_select(
+            stmt = insert(ActivityLogArchive).from_select(
                 [
-                    ActivityLog.id,
-                    ActivityLog.org_id,
-                    ActivityLog.user_id,
-                    ActivityLog.action,
-                    ActivityLog.resource_type,
-                    ActivityLog.resource_id,
-                    ActivityLog.created_at,
-                    # ... all other columns
+                    "id",
+                    "action",
+                    "resource_type",
+                    "resource_id",
+                    "details",
+                    "created_at",
+                    "updated_at",
                 ],
-                select(ActivityLog).where(
-                    ActivityLog.org_id == org_id,
+                select(
+                    col(ActivityLog.id),
+                    col(ActivityLog.action),
+                    col(ActivityLog.resource_type),
+                    col(ActivityLog.resource_id),
+                    col(ActivityLog.details),
+                    col(ActivityLog.created_at),
+                    col(ActivityLog.updated_at),
+                ).where(
+                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                     ordinary_activity_maintenance_predicate(),
                     ActivityLog.created_at < cutoff_date
                 )
@@ -919,7 +1015,7 @@ async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> 
             # Delete from active table
             await session.execute(
                 delete(ActivityLog).where(
-                    ActivityLog.org_id == org_id,
+                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                     ordinary_activity_maintenance_predicate(),
                     ActivityLog.created_at < cutoff_date
                 )
@@ -942,20 +1038,31 @@ async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> 
 **Query archived logs**:
 
 ```python
-async def get_archived_logs(org_id: UUID, from_date: date, to_date: date):
-    """Query archived logs from cold storage."""
-    from fastapi_template.core.database import AsyncSessionLocal
-    from sqlalchemy import select
+from fastapi_template.models.activity_log import ActivityLogArchive
 
-    async with AsyncSessionLocal() as session:
-        stmt = select(ArchivedActivityLog).where(
-            ArchivedActivityLog.org_id == org_id,
-            ArchivedActivityLog.resource_type != "privileged_mutation",
-            ArchivedActivityLog.created_at >= from_date,
-            ArchivedActivityLog.created_at < to_date,
-        )
-        result = await session.execute(stmt)
-        return result.scalars().all()
+async def get_archived_logs(
+    session: AsyncSession,
+    org_id: UUID,
+    from_date: date,
+    to_date: date,
+):
+    """Return only tenant-authorized ordinary archived logs."""
+    from datetime import datetime, time, UTC
+    from fastapi_template.services.privileged_audit import customer_activity_predicate
+    from sqlalchemy import select
+    from sqlmodel import col
+
+    authorized_resources = tenant_authorized_activity_resources(org_id)
+    start_utc = datetime.combine(from_date, time.min, tzinfo=UTC)
+    end_utc = datetime.combine(to_date, time.min, tzinfo=UTC)
+    stmt = select(ActivityLogArchive).where(
+        customer_activity_predicate(authorized_resources, archived=True),
+        ordinary_activity_maintenance_predicate(archived=True),
+        col(ActivityLogArchive.created_at) >= start_utc,
+        col(ActivityLogArchive.created_at) < end_utc,
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
 ```
 
 ---
@@ -989,7 +1096,6 @@ async def archive_old_activity_logs_task(org_id: UUID, days_older_than: int) -> 
         async with AsyncSessionLocal() as session:
             result = await session.execute(
                 delete(ActivityLog).where(
-                    ActivityLog.org_id == org_id,
                     ordinary_activity_maintenance_predicate(),
                     ActivityLog.created_at < cutoff_date
                 )
@@ -1033,18 +1139,17 @@ async def handle_gdpr_deletion_request(
         # Delete from active logs
         await session.execute(
             delete(ActivityLog).where(
-                ActivityLog.user_id == user_id,
-                ActivityLog.org_id == org_id,
+                customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                 ordinary_activity_maintenance_predicate(),
+                col(ActivityLog.details)["actor_user_id"].as_string() == str(user_id),
             )
         )
 
         # Delete from archived logs (if using cold storage)
         await session.execute(
-            delete(ArchivedActivityLog).where(
-                ArchivedActivityLog.user_id == user_id,
-                ArchivedActivityLog.org_id == org_id,
-                ArchivedActivityLog.resource_type != "privileged_mutation",
+            delete(ActivityLogArchive).where(
+                customer_activity_predicate(tenant_authorized_activity_resources(org_id), archived=True),
+                col(ActivityLogArchive.details)["actor_user_id"].as_string() == str(user_id),
             )
         )
 
@@ -1194,12 +1299,16 @@ async def archive_logs_hipaa_compliant(
     import json, gzip
     import aioboto3
     from fastapi_template.core.config import settings
+    from fastapi_template.services.privileged_audit import (
+        customer_activity_predicate,
+        ordinary_activity_maintenance_predicate,
+    )
 
     cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
 
     # Fetch logs
     logs_query = select(ActivityLog).where(
-        ActivityLog.org_id == org_id,
+        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
         ordinary_activity_maintenance_predicate(),
         ActivityLog.created_at < cutoff_date
     ).limit(1000)
@@ -1245,6 +1354,7 @@ async def archive_logs_hipaa_compliant(
     await session.execute(
         delete(ActivityLog).where(
             ActivityLog.id.in_(log_ids),
+            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
             ordinary_activity_maintenance_predicate(),
         )
     )
@@ -1348,14 +1458,22 @@ async def safe_archive_with_transaction(org_id: UUID, days_older_than: int):
                 cutoff_date = datetime.now(UTC) - timedelta(days=days_older_than)
 
                 # Step 1: Insert into archive
-                stmt = insert(ArchivedActivityLog).from_select(
-                    ..., select(...).where(..., ordinary_activity_maintenance_predicate())
+                stmt = insert(ActivityLogArchive).from_select(
+                    ..., select(...).where(
+                        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
+                        ordinary_activity_maintenance_predicate(),
+                    )
                 )
                 result = await session.execute(stmt)
                 rows_archived = result.rowcount
 
                 # Step 2: Verify archive count
-                verify_stmt = select(func.count(ArchivedActivityLog.id)).where(...)
+                verify_stmt = select(func.count(ActivityLogArchive.id)).where(
+                    customer_activity_predicate(
+                        tenant_authorized_activity_resources(org_id), archived=True
+                    ),
+                    ordinary_activity_maintenance_predicate(archived=True),
+                )
                 verify_result = await session.execute(verify_stmt)
                 rows_in_archive = verify_result.scalar()
 
@@ -1363,7 +1481,10 @@ async def safe_archive_with_transaction(org_id: UUID, days_older_than: int):
                     raise Exception(f"Archive count mismatch: {rows_archived} vs {rows_in_archive}")
 
                 # Step 3: Delete from active table
-                delete_stmt = delete(ActivityLog).where(..., ordinary_activity_maintenance_predicate())
+                delete_stmt = delete(ActivityLog).where(
+                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
+                    ordinary_activity_maintenance_predicate(),
+                )
                 await session.execute(delete_stmt)
 
             # If we get here, transaction committed successfully
@@ -1420,20 +1541,39 @@ async def test_archive_old_activity_logs_s3():
 ### Integration Test: Real Database (Test Database)
 
 ```python
+from fastapi_template.models.activity_log import ActivityAction, ActivityLog, ActivityLogArchive
+from fastapi_template.models.document import Document
+from fastapi_template.models.organization import Organization
+from fastapi_template.services.privileged_audit import (
+    customer_activity_predicate,
+    ordinary_activity_maintenance_predicate,
+)
+from sqlmodel import col
+
 @pytest.mark.asyncio
 async def test_archive_cold_storage_integration(test_session):
     """Test archival with real test database."""
     org_id = UUID("12345678-1234-5678-1234-567812345678")
+    organization = Organization(id=org_id, name="archive-test")
+    document = Document(
+        filename="archive.pdf",
+        content_type="application/pdf",
+        file_size=1,
+        organization_id=org_id,
+        storage_path=f"{org_id}/archive.pdf",
+        storage_url="https://files.example.invalid/archive.pdf",
+    )
+    test_session.add_all([organization, document])
+    await test_session.flush()
+    assert document.id is not None
 
     # Create test logs
     cutoff_date = datetime.now(UTC) - timedelta(days=91)
     old_log = ActivityLog(
         id=UUID(int=1),
-        org_id=org_id,
-        user_id=UUID(int=100),
-        action="CREATE",
-        resource_type="User",
-        resource_id=UUID(int=101),
+        action=ActivityAction.CREATE,
+        resource_type="document",
+        resource_id=document.id,
         created_at=cutoff_date
     )
     test_session.add(old_log)
@@ -1441,7 +1581,7 @@ async def test_archive_cold_storage_integration(test_session):
 
     # Verify old log exists
     stmt = select(func.count(ActivityLog.id)).where(
-        ActivityLog.org_id == org_id,
+        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
         ordinary_activity_maintenance_predicate(),
         ActivityLog.created_at < cutoff_date
     )
@@ -1452,16 +1592,16 @@ async def test_archive_cold_storage_integration(test_session):
     await archive_old_activity_logs_task(org_id, 90)
 
     # Verify log moved to archive
-    stmt = select(func.count(ArchivedActivityLog.id)).where(
-        ArchivedActivityLog.org_id == org_id,
-        ArchivedActivityLog.resource_type != "privileged_mutation",
+    stmt = select(func.count(ActivityLogArchive.id)).where(
+        customer_activity_predicate(tenant_authorized_activity_resources(org_id), archived=True),
+        ordinary_activity_maintenance_predicate(archived=True),
     )
     result = await test_session.execute(stmt)
     assert result.scalar() == 1
 
     # Verify log deleted from active table
     stmt = select(func.count(ActivityLog.id)).where(
-        ActivityLog.org_id == org_id,
+        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
         ordinary_activity_maintenance_predicate(),
     )
     result = await test_session.execute(stmt)
@@ -1710,7 +1850,7 @@ async def archive_logs_with_structured_logging(
 
         # Fetch logs
         logs_query = select(func.count(ActivityLog.id)).where(
-            ActivityLog.org_id == org_id,
+            customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
             ordinary_activity_maintenance_predicate(),
             ActivityLog.created_at < cutoff_date
         )
@@ -1739,7 +1879,7 @@ async def archive_logs_with_structured_logging(
 
             # Archive batch...
             archive_stmt = select(ActivityLog).where(
-                ActivityLog.org_id == org_id,
+                customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                 ordinary_activity_maintenance_predicate(),
                 ActivityLog.created_at < cutoff_date
             ).limit(batch_size)
@@ -1765,7 +1905,7 @@ async def archive_logs_with_structured_logging(
             # Delete from database
             await session.execute(
                 delete(ActivityLog).where(
-                    ActivityLog.org_id == org_id,
+                    customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
                     ordinary_activity_maintenance_predicate(),
                     ActivityLog.created_at < cutoff_date
                 ).limit(batch_size)
@@ -1891,9 +2031,9 @@ async def determine_optimal_batch_size(
 
     # Get average log size
     avg_size_stmt = select(
-        func.avg(func.length(ActivityLog.metadata)).label("avg_size")
+        func.avg(func.pg_column_size(col(ActivityLog.details))).label("avg_size")
     ).where(
-        ActivityLog.org_id == org_id,
+        customer_activity_predicate(tenant_authorized_activity_resources(org_id)),
         ordinary_activity_maintenance_predicate(),
     )
 
@@ -2030,6 +2170,10 @@ async def archive_all_orgs_with_concurrency(days_older_than: int = 90) -> None:
 ## S3 Retrieval Performance
 
 Optimize retrieval of archived logs:
+
+Use this only for objects created by the tenant-scoped copy query above. That
+query authorizes exact resource type/ID pairs in the database before writing;
+the per-organization key prefix does not authorize arbitrary decoded records.
 
 ```python
 async def retrieve_archived_logs_optimized(

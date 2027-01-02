@@ -353,6 +353,23 @@ def _assert_profile_package_files(package: Path, profile: str) -> None:
         assert (package / relative_path).is_file() is (profile == "ory"), relative_path
 
 
+def _assert_privileged_audit_profile_docs(deployment: str, activity_guide: str, enabled: bool) -> None:
+    """Check the privileged writer docs appear only in supported profiles."""
+    assert ("### Privileged audit writer" in deployment) is enabled
+    assert ("## Privileged mutation history" in activity_guide) is enabled
+    if enabled:
+        assert "GRANT INSERT (action, resource_type, resource_id, details)" in deployment
+        assert "\\password :audit_service" in deployment
+        assert "\\password :audit_cli" in deployment
+        assert 'CREATE ROLE :"audit_service" LOGIN PASSWORD' not in deployment
+        assert 'CREATE ROLE :"audit_cli" LOGIN PASSWORD' not in deployment
+        assert "operator_search" in activity_guide
+        assert "identification has not succeeded" in activity_guide
+    else:
+        assert "privileged_mutation" not in deployment
+        assert "privileged_mutation" not in activity_guide
+
+
 def _assert_profile_support_files(destination: Path, profile: str) -> None:
     """Check profile-specific migrations, docs and bundled infrastructure."""
     revisions = list((destination / "alembic/versions").glob("*.py"))
@@ -362,16 +379,13 @@ def _assert_profile_support_files(destination: Path, profile: str) -> None:
     for guide in ("email_service", "log_archival", "reports"):
         path = destination / f"docs/implementing_{guide}.md"
         assert path.is_file() is (profile in INTEGRATION_PROFILES), guide
+        rendered_guide = path.read_text(encoding="utf-8") if path.is_file() else ""
+        if profile not in INTEGRATION_PROFILES:
+            assert "privileged_mutation" not in rendered_guide, guide
     deployment = (destination / "docs/DEPLOYMENT.md").read_text(encoding="utf-8")
     activity_guide_path = destination / "docs/activity_logging.md"
     activity_guide = activity_guide_path.read_text(encoding="utf-8") if activity_guide_path.is_file() else ""
-    has_privileged_audit = profile in INTEGRATION_PROFILES
-    assert ("### Privileged audit writer" in deployment) is has_privileged_audit
-    assert ("## Privileged mutation history" in activity_guide) is has_privileged_audit
-    if has_privileged_audit:
-        assert "GRANT INSERT (action, resource_type, resource_id, details)" in deployment
-        assert "operator_search" in activity_guide
-        assert "identification has not succeeded" in activity_guide
+    _assert_privileged_audit_profile_docs(deployment, activity_guide, profile in INTEGRATION_PROFILES)
     assert (destination / "compose.kratos.yaml").is_file() is (profile == "ory")
     for relative_path in (
         "scripts/prepare-kratos.sh",

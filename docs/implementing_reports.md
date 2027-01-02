@@ -78,8 +78,8 @@ async def get_report_data(
     else:
         raise ValueError(f"Unknown period: {period}")
 
-    # org_id is already authorized. Resolve all ordinary tenant resources in
-    # SQL, keeping every type and ID paired without expanding a large ID list.
+    # Resolve org_id from authenticated tenant context before this call. Build
+    # ordinary resource pairs in SQL so no tenant ID list is materialized.
     resource_pairs = union_all(
         select(literal("document").label("resource_type"), col(Document.id).label("resource_id")).where(
             col(Document.organization_id) == org_id
@@ -198,7 +198,8 @@ async def get_report_data(
     else:
         raise ValueError(f"Unknown period: {period}")
 
-    # Keep tenant authorization as a type/ID pair query in SQL.
+    # org_id comes from the authenticated tenant scope. Keep document IDs and
+    # their resource type paired in this database-side authorization query.
     authorized_document_resources = select(literal("document"), col(Document.id)).where(
         col(Document.organization_id) == org_id
     )
@@ -1554,7 +1555,8 @@ async def get_report_data_with_timezone(
     else:
         raise ValueError(f"Unknown period: {period}")
 
-    # Resolve documents under this already-authorized organization as typed pairs.
+    # org_id is resolved from the authenticated tenant context; this query keeps
+    # authorized document IDs and their resource type paired in SQL.
     authorized_document_resources = select(literal("document"), col(Document.id)).where(
         col(Document.organization_id) == org_id
     )

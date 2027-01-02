@@ -436,12 +436,34 @@ async def get_resource_audit_log(
 ### In Reports
 
 ```python
-# Resource activity report. Pairs must come from a tenant-scoped query.
-from sqlalchemy import tuple_
+# Resource pairs stay in SQL. `org_id` comes from the authenticated tenant
+# context; do not build a Python collection of every resource ID.
+from sqlalchemy import literal, select, tuple_, union_all
+from fastapi_template.models.document import Document
+from fastapi_template.models.membership import Membership
+from fastapi_template.models.organization import Organization
 
-async def resource_activity_report(authorized_resources: Collection[tuple[str, UUID]], days: int = 30):
-    """Generate an ordinary activity report for authorized resource pairs."""
+def tenant_authorized_activity_resources(org_id: UUID):
+    resource_pairs = union_all(
+        select(literal("document").label("resource_type"), col(Document.id).label("resource_id")).where(
+            col(Document.organization_id) == org_id
+        ),
+        select(literal("user").label("resource_type"), col(Membership.user_id).label("resource_id")).where(
+            col(Membership.organization_id) == org_id
+        ),
+        select(literal("membership").label("resource_type"), col(Membership.id).label("resource_id")).where(
+            col(Membership.organization_id) == org_id
+        ),
+        select(literal("organization").label("resource_type"), col(Organization.id).label("resource_id")).where(
+            col(Organization.id) == org_id
+        ),
+    ).subquery()
+    return select(resource_pairs.c.resource_type, resource_pairs.c.resource_id)
+
+async def resource_activity_report(session: AsyncSession, org_id: UUID, days: int = 30):
+    """Generate an ordinary activity report for tenant-authorized resource pairs."""
     since = datetime.now(UTC) - timedelta(days=days)
+    authorized_resources = tenant_authorized_activity_resources(org_id)
 
     stmt = (
         select(ActivityLog)
@@ -471,10 +493,11 @@ from sqlalchemy import tuple_
 
 async def anonymize_user_activity(
     session: AsyncSession,
+    org_id: UUID,
     user_id: UUID,
-    authorized_resources: Collection[tuple[str, UUID]],
 ) -> None:
-    """Remove PII only from events attributed to the requested user."""
+    """Remove PII only from ordinary events attributed to this tenant's user."""
+    authorized_resources = tenant_authorized_activity_resources(org_id)
     stmt = select(ActivityLog).where(
         col(ActivityLog.resource_type).in_(("user", "organization", "membership", "document")),
         tuple_(col(ActivityLog.resource_type), col(ActivityLog.resource_id)).in_(authorized_resources),
@@ -503,7 +526,6 @@ async def archive_old_activity_logs(session: AsyncSession) -> None:
 
     stmt = delete(ActivityLog).where(
         col(ActivityLog.created_at) < cutoff,
-        col(ActivityLog.resource_type) != "privileged_mutation",
     )
     await session.execute(stmt)
     await session.commit()
@@ -511,6 +533,19 @@ async def archive_old_activity_logs(session: AsyncSession) -> None:
 
 <!-- COPIER:PROFILE-INTEGRATION-BEGIN -->
 ## Privileged mutation history
+
+In integration profiles, ordinary age-based maintenance must include the
+reserved-resource exclusion on every live and archive scan, copy, retry, and
+delete. `ordinary_activity_maintenance_predicate()` supplies that condition:
+
+```python
+from fastapi_template.services.privileged_audit import ordinary_activity_maintenance_predicate
+
+stmt = delete(ActivityLog).where(
+    col(ActivityLog.created_at) < cutoff,
+    ordinary_activity_maintenance_predicate(),
+)
+```
 
 Protected writes use `record_privileged_mutation()` inside the caller's active
 transaction. Await its flush before leaving that transaction. The insert ignores
